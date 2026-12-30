@@ -1,5 +1,6 @@
 name: try
-# One command on a runner, in the development shell: to look at something that only shows there
+# One command on one or more runners, in the development shell: to look at something that only shows there.
+# COPY is the number of the machine, from 0; what it leaves in build/try can be downloaded afterwards
 on:
   workflow_dispatch:
     inputs:
@@ -7,6 +8,9 @@ on:
         type: choice
         options: [ubuntu-26.04, ubuntu-26.04-arm]
         default: ubuntu-26.04-arm
+      copies:
+        description: "The machines, as a list: [0] or [0, 1, 2]"
+        default: "[0]"
       command:
         description: Runs in the development shell
         default: make T=box test-one
@@ -14,11 +18,23 @@ permissions:
   contents: read
 jobs:
   try:
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: ${{ fromJSON(inputs.copies) }}
     runs-on: ${{ inputs.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/tools
-      - run: nix develop -c tests/sys_env.sh bash -c "$COMMAND"
+      - run: mkdir -p build/try && nix develop -c tests/sys_env.sh bash -c "$COMMAND"
         env:
           COMMAND: ${{ inputs.command }}
+          COPY: ${{ matrix.copy }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: try-${{ matrix.copy }}
+          path: build/try
+          if-no-files-found: ignore
+          retention-days: 5

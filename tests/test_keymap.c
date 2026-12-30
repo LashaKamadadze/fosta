@@ -3,6 +3,7 @@
 // written by tests/tools/wl_keymap_compare.c, which compares far more.
 #include "wl/keymap.h"
 #include "wl/wl.h"
+#include <unistd.h>
 #include <assert.h>
 
 #define DATA "tests/data/keymap/"
@@ -224,8 +225,11 @@ int main(void) {
     odd_forms();
     setenv("XCOMPOSEFILE", "/nonexistent", 1); // our own rules
     setenv("HOME", "/nonexistent", 1);
-    setenv("XLOCALEDIR", "/nonexistent", 1);
+    char none[] = "/tmp/fosta-no-compose-XXXXXX", list[60];
+    if (!mkdtemp(none) || !write_file((snprintf(list, sizeof list, "%s/compose.dir", none), list), "", 0, 0600)) die("no temporary directory");
+    setenv("XLOCALEDIR", none, 1); // a list that names nothing: where the system has files of its own they are not looked for
     compose();
+    unlink(list), rmdir(none);
     compose_files();
     hostile();
     return wrong != 0;

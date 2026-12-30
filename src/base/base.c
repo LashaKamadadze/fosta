@@ -300,6 +300,7 @@ bool read_file(const char *path, Buf *out) {
     if (fd < 0) return false;
     char tmp[65536];
     ssize_t r;
+    buf_add(out, "", 0); // an empty file is an empty text, not NULL
     while ((r = read(fd, tmp, sizeof tmp)) > 0) buf_add(out, tmp, (size_t)r);
     close(fd);
     return r == 0;

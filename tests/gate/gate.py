@@ -195,7 +195,7 @@ def fallen(step, since):
             sig, exe, env = int(d.get("COREDUMP_SIGNAL", 0)), words(d.get("COREDUMP_EXE")), words(d.get("COREDUMP_ENVIRON"))
             log = re.search(r"^GATE_LOG=(.*)$", env, re.M)
             seen.add(int(d["COREDUMP_PID"]))
-            sent = sig != 6 and int(d.get("COREDUMP_CODE", 1)) <= 0  # by another process: a test that ends the program so
+            sent = sig != 6 and int(d.get("COREDUMP_CODE", 1)) <= 0 or re.search(rf"^GATE_SENDS={sig}$", env, re.M)  # by another process: a test that ends the program so (an older systemd does not say it)
             if sig in FELL and not sent and (log or exe.startswith(T + "/")):
                 def line_of(m):  # the journal knows no names of ours
                     p = subprocess.run(["addr2line", "-f", "-s", "-e", m[1], m[2]], capture_output=True, text=True)

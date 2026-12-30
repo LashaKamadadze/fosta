@@ -20,9 +20,9 @@ def kill(p, sig):
     try: os.kill(p, sig)
     except ProcessLookupError: pass # it had just been ended
 def zombies(pid): return sum(1 for q in glob.glob("/proc/[0-9]*") if stat(q.split("/")[2]) == (pid, "Z"))
-def start(d, script):
+def start(d, script, sends=0): # sends: the signal that we shall end it with, so that the gate does not take it for a crash
     open(d + "/s.txt", "w").write(script)
-    env = {"PATH": os.environ["PATH"], "HOME": d, "XDG_CONFIG_HOME": d + "/c", "XDG_DATA_HOME": d + "/d", "XDG_CACHE_HOME": d + "/k", "XDG_RUNTIME_DIR": d}
+    env = {"PATH": os.environ["PATH"], "HOME": d, "XDG_CONFIG_HOME": d + "/c", "XDG_DATA_HOME": d + "/d", "XDG_CACHE_HOME": d + "/k", "XDG_RUNTIME_DIR": d, "GATE_SENDS": str(int(sends))}
     return subprocess.Popen([P, "--demo", "--headless", "s.txt"], cwd=d, env=env, stdout=open(d + "/o", "w"), stderr=subprocess.STDOUT)
 NAMES = ["Giorgi, me, Bookshelf", "Samuel Okafor, [loom", "Orbeli Hosting", "Paravani Parcels", "Tiksha Ceramics", "Luca, me"]
 BUSY = "size 1440 1200 1\nwait 700\n" + "".join(f'click "{n}"\nwait 60\n' for n in NAMES) + 'click "Luca, me"\nwait 300\ncmd reply\nwait 300\ntype hello\nshot busy.png\n' + "".join(f'click "{n}"\nwait 30\n' for n in NAMES) * 40 + "wait 60000\nquit\n"
@@ -30,7 +30,8 @@ def ways():
     for name, sig in (("SIGTERM", signal.SIGTERM), ("SIGINT", signal.SIGINT), ("SIGHUP", signal.SIGHUP), ("SIGKILL", signal.SIGKILL), ("SIGSEGV", signal.SIGSEGV), ("SIGKILL with stopped boxes", signal.SIGKILL), ("SIGTERM with stopped boxes", signal.SIGTERM)):
         for at in (.02, .15, .4, 1.5, 2.5):
             with tempfile.TemporaryDirectory() as d:
-                p = start(d, BUSY); time.sleep(at); mine = boxes(p.pid)
+                p = start(d, BUSY, sig); time.sleep(at); mine = boxes(p.pid)
+                if p.poll() is not None: bad.append(f"{name} at {at}: it had ended by itself, {p.returncode}"); continue
                 if "stopped" in name:
                     for b in mine: kill(b, signal.SIGSTOP)
                 p.send_signal(sig); t = time.time()

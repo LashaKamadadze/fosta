@@ -24,6 +24,9 @@ static void files(void) {
     pthread_t t[2];
     char kinds[2] = {'a', 'b'};
     CHECK(write_file(path, kinds, 0, 0600));
+    Buf none = {0};
+    CHECK(read_file(path, &none) && !none.n && none.p && !*none.p); // an empty file is an empty text
+    buf_free(&none);
     for (int i = 0; i < 2; i++) pthread_create(&t[i], NULL, writer, &kinds[i]);
     for (int i = 0; i < ROUNDS; i++) {
         Buf b = {0};
