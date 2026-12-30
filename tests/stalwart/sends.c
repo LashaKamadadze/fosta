@@ -120,6 +120,7 @@ static void three_ways(int from, int to, const Json *here, const char *doubts, b
         if (good) continue;
         bad++;
         printf("  %s%s: beka %d, dato %d, big %d, in Sent %d, left behind %d; asked: %s\n", subject, again ? ", sent again" : "", count_of(there[0], subject), count_of(there[1], subject), count_of(there[2], subject), own, left, line);
+        show(here, "ana", subject);
         fflush(stdout);
     }
 }

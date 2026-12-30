@@ -12,6 +12,8 @@ runs:
         extra_nix_config: |
           keep-outputs = true
           accept-flake-config = false
+    - shell: bash
+      run: mkdir -p ~/.cache # else unpacking the cache makes it, as root
     - uses: nix-community/cache-nix-action@v7
       with:
         primary-key: nix-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'tests/gate/tools.nix', 'tests/sys_env.sh', '.github/actions-setup.sh') }}
