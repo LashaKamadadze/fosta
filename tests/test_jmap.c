@@ -41,8 +41,8 @@ static bool dies_at(int fd) {
     atomic_fetch_sub(&writes_left, 1);
     return false;
 }
-int unlink(const char *path) { return dead() ? 0 : (int)syscall(SYS_unlink, path); }
-int rename(const char *a, const char *b) { return dead() ? 0 : (int)syscall(SYS_rename, a, b); }
+int unlink(const char *path) { return dead() ? 0 : (int)syscall(SYS_unlinkat, AT_FDCWD, path, 0); }
+int rename(const char *a, const char *b) { return dead() ? 0 : (int)syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, 0); }
 int ftruncate(int fd, off_t n) { return dead() ? 0 : (int)syscall(SYS_ftruncate, fd, n); }
 ssize_t write(int fd, const void *p, size_t n) { if (dies_at(fd)) return (ssize_t)n; if (refused(fd)) { if (new_file(fd)) atomic_fetch_add(&no_room, 1); errno = ENOSPC; return -1; } return syscall(SYS_write, fd, p, n); }
 ssize_t pwrite(int fd, const void *p, size_t n, off_t at) { if (dies_at(fd)) return (ssize_t)n; if (refused(fd)) { errno = ENOSPC; return -1; } if (is_log(fd)) atomic_store(&log_end, at + (off_t)n); return syscall(SYS_pwrite64, fd, p, n, at); }

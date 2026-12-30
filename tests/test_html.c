@@ -296,7 +296,7 @@ static void test_links(void) {
     CHECK(link_deceptive("https://bank.example", "http://evil.test/bank.example"), "another site");
     CHECK(link_deceptive("www.paypal.com", "https://paypal.com@evil.test/"), "a name before the @");
     CHECK(link_deceptive("paypal.com", "https://paypal.com.evil.test/"), "a longer name");
-    CHECK(link_deceptive("info@bank.example", "mailto:info@bank.example"), "another address");
+    CHECK(link_deceptive("info@bank.test", "mailto:info@bank.example"), "another address");
     CHECK(!link_deceptive("https://www.bank.example/a", "https://login.bank.example/b"), "the same owner");
     CHECK(link_deceptive("a.co.uk", "https://b.co.uk"), "co.uk belongs to nobody");
     CHECK(!link_deceptive("a.example/x", "https://www.google.com/url?q=https://a.example/x") && !link_deceptive("click here", "https://x.test"), "wrapped, and no address at all");

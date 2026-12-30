@@ -473,7 +473,7 @@ static void test_typed_address(void) {
     const Addr v[] = {{"Levan Chelidze", "levan.chelidze@post.example"}, {"Levan", "levan@post.example.org"}, {"The team", NULL}};
     static const struct { const char *typed; int want; } rule[] = {
         {"levan@post.example", -1}, {"LEVAN@Post.Example", -1}, {" levan@post.example ", -1}, {"Levan <levan@post.example>", -1}, {"Levan <levan@post.example", -1},
-        {"mailto:levan@post.example", -1}, {"Levan levan@post.example", -1}, {"levan+a@post.example", -1}, {"l@post.example", -1}, {"levan@post.example", -1},
+        {"mailto:levan@post.example", -1}, {"Levan levan@post.example", -1}, {"levan+a@post.example", -1}, {"l@post.example", -1}, {"levan@post.test", -1},
         {"levan@", 1}, {"levan@post", 1}, {"levan.chel", 0}, {"levan.chelidze@", 0}, {"levan.chelidze@po", 0}, {"levn@post", -1}, {"levan@pots", -1}, {"@post", -1}, {"lev", 0}, {"", 0},
     };
     for (int i = 0; i < COUNT(rule); i++) {

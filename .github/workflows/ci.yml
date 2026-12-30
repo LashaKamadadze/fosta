@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 env:
   JOBS: 4
@@ -15,6 +15,20 @@ env:
   ROOM: 4
   DESK: 4
 jobs:
+  # Fetches every tool once, in the versions of flake.lock, and keeps them; all others take them from there
+  tools:
+    strategy:
+      matrix:
+        os: [ubuntu-26.04, ubuntu-26.04-arm]
+    name: tools (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/tools
+        with:
+          save: true
+
   # A compiler and make, nothing else: that is all it may need
   plain:
     strategy:
@@ -30,15 +44,16 @@ jobs:
       - run: build/fosta --version
 
   arm:
+    needs: tools
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
-      - uses: cachix/install-nix-action@v31
-      - run: .github/actions-setup.sh
+      - uses: ./.github/actions/tools
       - run: nix flake check -L
 
   gate:
+    needs: tools
     strategy:
       fail-fast: false
       matrix:
@@ -51,14 +66,13 @@ jobs:
           - { name: fuzz, steps: build crypto fuzz }
           - { name: sim, steps: sim }
           - { name: package, steps: build package }
-          - { name: server, steps: build stalwart, stalwart: stalwart }
+          - { name: server, steps: build stalwart }
     name: ${{ matrix.name }}
     runs-on: ubuntu-26.04
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v5
-      - uses: cachix/install-nix-action@v31
-      - run: .github/actions-setup.sh ${{ matrix.stalwart }}
+      - uses: ./.github/actions/tools
       - run: tests/gate/run.sh ${{ matrix.steps }}
       - if: failure()
         uses: actions/upload-artifact@v4
@@ -71,6 +85,7 @@ jobs:
 
   # The whole program with a real server, a real compositor, keyboard and clipboard
   live:
+    needs: tools
     strategy:
       fail-fast: false
       matrix:
@@ -80,8 +95,7 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v5
-      - uses: cachix/install-nix-action@v31
-      - run: .github/actions-setup.sh stalwart
+      - uses: ./.github/actions/tools
       - run: |
           names=$(sed -n 's/^\(desk:[^ ]*\).*/\1/p' tests/gate/there.txt | grep -v 'nothing crashed\|^desk:nothing' | sort -u | awk 'NR % 10 == ${{ matrix.part }}')
           echo "$names"; tests/gate/run.sh build $names

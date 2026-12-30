@@ -1,0 +1,24 @@
+name: try
+# One command on a runner, in the development shell: to look at something that only shows there
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        type: choice
+        options: [ubuntu-26.04, ubuntu-26.04-arm]
+        default: ubuntu-26.04-arm
+      command:
+        description: Runs in the development shell
+        default: make T=box test-one
+permissions:
+  contents: read
+jobs:
+  try:
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/tools
+      - run: nix develop -c tests/sys_env.sh bash -c "$COMMAND"
+        env:
+          COMMAND: ${{ inputs.command }}

@@ -143,7 +143,8 @@ def without_a_line():
     m.set("all:503"); a.do(f'do contact-photo "Offline" {DIR}/green.png', f'do contact-photo "Meanwhile" {DIR}/red.png', "do contact-new \"Fresh\" f@example.net", f'do contact-photo "Fresh" {DIR}/blue.png', "wait 1200")
     want = {"Offline": GREEN, "Meanwhile": RED, "Fresh": BLUE}; every = lambda: all(looks(n, t) for n, t in want.items())
     check(every(), "seen at once"); a.kill(); a = app[0] = App("one"); check(until(every, 20), "killed: seen at the next start, still without the server", [(n, here(n)) for n in want])
-    raw = b"".join(open(os.path.join(d, x), "rb").read() for d, _, xs in os.walk(f"{DIR}/one/data") for x in xs); check(b"data:image/jpeg" not in raw and b"JFIF" not in raw, "on the disk nobody can read it")
+    raw = b"".join(open(os.path.join(d, x), "rb").read() for d, _, xs in os.walk(f"{DIR}/one/data") for x in xs); clear = [w for w in (b"data:image/jpeg", b"\xff\xd8\xff\xe0\0\x10JFIF", base64.b64encode(b"\xff\xd8\xff\xe0\0\x10JFIF")[:12], b"\x89PNG\r\n\x1a\n", b"iVBORw0KGgo") if w in raw]
+    check(len(raw) > 5000 and not clear, "on the disk nobody can read it", (clear, len(raw))); note(f"{len(raw)} bytes on the disk; JFIF by itself in it: {raw.count(b'JFIF')}")  # four letters alone come by chance as well: once in 4 GB of what is sealed
     patch("Meanwhile", phones={"1": {"@type": "Phone", "number": "555"}}, media={"n": inside(png("newer", GOLD, 100, 120)), "l": inside(png("logo2", GOLD, 32, 32), "logo")})
     time.sleep(1); check(every(), "still so"); m.set(""); a.do("cmd refresh")
     for n in want: becomes(lambda: size(photo(n)) == (320, 384), f"{n}: with a line it goes out, and it is the only photo", 40) or note(str(media(ana, n))[:200])

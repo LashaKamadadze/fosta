@@ -1,0 +1,22 @@
+name: tools
+description: Nix, and every tool of the tests out of the cache; what is missing there comes from cache.nixos.org
+inputs:
+  save:
+    description: "true: fetch all of them, and keep them for the others"
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - uses: cachix/install-nix-action@v32
+      with:
+        extra_nix_config: |
+          keep-outputs = true
+          accept-flake-config = false
+    - uses: nix-community/cache-nix-action@v7
+      with:
+        primary-key: nix-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'tests/gate/tools.nix', 'tests/sys_env.sh', '.github/actions-setup.sh') }}
+        paths: |
+          ~/.cache/fosta-tools
+        save: ${{ inputs.save }}
+    - shell: bash
+      run: .github/actions-setup.sh ${{ inputs.save == 'true' && 'fetch' || '' }}

@@ -21,8 +21,7 @@ jobs:
     timeout-minutes: 330
     steps:
       - uses: actions/checkout@v5
-      - uses: cachix/install-nix-action@v31
-      - run: .github/actions-setup.sh
+      - uses: ./.github/actions/tools
       - run: nix develop -c make -s -j4 -f tests/sim/sim.mk
       - run: |
           # every third machine: letters with files; every third: Encrypt; the numbers of two machines or nights never meet
