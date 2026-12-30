@@ -1,0 +1,10 @@
+# Files under tests/app that no step of the gate starts, and why (gate.py, nobody_starts). All others have to be started, or the gate is red.
+audit/letters.py     writes the letters that the audit opens; they are kept in audit/files
+audit/look_new.py    only pictures for somebody to look at, it checks nothing of its own
+feel/frozen_box.py   only pictures of a box that does not answer, it checks nothing; live/boxes.py and live/late.py do
+feel/real.py         by real.sh
+feel/real.sh         measures milliseconds to the screen: true only on a machine that does nothing else
+feel/speed.sh        times of two versions side by side, for somebody to compare; it is never red
+letters/answer.py    prints how many of the letters go out whole, for somebody to judge; it is never red
+letters/contrast.py  a tool: prints what is hard to read
+letters/pick.py      compares with Chromium, whose texts have to be there first (tests/letters/letters.py chrome)

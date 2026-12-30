@@ -1,0 +1,54 @@
+# The lock: set, wrong passphrase, right passphrase
+cmd settings
+click "Privacy" tab
+click "Set a passphrase"
+type correct horse
+key tab
+type correct horse
+key enter
+expect "Lock now"
+click "Lock now"
+expect "Unlock"
+absent "New letter"
+type wrong horse
+key enter
+wait 1500
+expect "Unlock"
+type correct horse
+key enter
+wait 2500
+absent "Unlock"
+expect "New letter"
+# The right one entered while a wrong one is still being checked has its turn
+cmd settings
+click "Privacy" tab
+click "Lock now"
+expect "Unlock"
+type wrong horse
+key enter
+type correct horse
+key enter
+wait 2500
+absent "Unlock"
+expect "New letter"
+# What has just been said names people: it does not stay on the lock
+key esc
+wait 300
+absent "Lock now"
+key c
+wait 300
+type levan@post.example
+key enter
+click "Subject"
+type For nobody else
+click "Send" button
+expect "Sent to levan@post.example" alert
+cmd settings
+click "Privacy" tab
+expect "Sent to levan@post.example" alert
+click "Lock now"
+wait 60
+expect "Unlock"
+absent "Sent to levan@post.example" alert
+absent "Undo" button
+quit

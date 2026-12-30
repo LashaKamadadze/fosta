@@ -1,0 +1,18 @@
+From: Key <key@example.net>
+To: ana@example.org
+Subject: Signed
+Message-ID: <signed-1@example.net>
+Date: Tue, 22 Dec 2026 14:00:00 +0400
+MIME-Version: 1.0
+Content-Type: multipart/signed; micalg=pgp-sha256; protocol="application/pgp-signature"; boundary="s"
+
+--s
+Content-Type: text/plain
+
+Signed text
+--s
+Content-Type: application/pgp-signature; name="signature.asc"
+
+-----BEGIN PGP SIGNATURE-----
+-----END PGP SIGNATURE-----
+--s--

@@ -1,0 +1,14 @@
+# What answers a letter whose HTML shows nothing quotes the text part, as it is shown (363)
+size 1280 900 1
+wait 1500
+click "Reply to Ana" button
+type I shall be there
+wait 300
+click "Send" button
+wait 14000
+key /
+type bakery in:sent
+key enter
+wait 800
+check letter The hidden words
+quit

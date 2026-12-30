@@ -1,0 +1,49 @@
+# A letter in a window of its own: it lives, and what is meant for the program reaches it.
+size 1280 800 1
+wait 300
+key j enter
+wait 500
+key shift+o
+check windows 2
+window 1
+wait 300
+expect "The ხ problem" heading
+key ctrl+,
+check settings open
+window 0
+key esc
+check settings closed
+window 1
+key ctrl+k
+check palette open
+window 0
+key esc
+window 1
+key g t
+check box Sent
+check open no
+window 0
+key g i
+window 1
+key s
+wait 100
+# An answer stands beside it, not in the main window behind it
+key r
+check writing 1
+check written beside
+# Written on at once it stands in the answer; after a click into this window the same key means the letter here
+key e
+check words e
+check undo Removed the star
+click "The ხ problem" heading
+key e
+check undo Archived
+check windows 1
+window 0
+wait 200
+absent "Nino, me, The ხ problem"
+# Its window is gone: what happened, and the way back, stand in the main one
+expect "Archived" alert
+click "Undo" button
+expect "Nino, me, The ხ problem"
+quit

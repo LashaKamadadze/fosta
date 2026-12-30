@@ -1,0 +1,94 @@
+.TH FOSTA 1 2026-12-24 "Fosta 0.1"
+.SH NAME
+fosta \- mail client for Wayland
+.SH SYNOPSIS
+.B fosta
+.RI [ options ]
+.RB [ mailto: \fIaddress\fP]
+.RI [ file " ...]"
+.SH DESCRIPTION
+.B Fosta
+reads and writes mail over JMAP, and keeps a calendar and contacts.
+One copy runs at a time: starting it again hands the arguments to the running one and brings its window forward.
+.PP
+A
+.B mailto:
+address opens a new letter with the recipients, subject and text it names.
+Files:
+.I .eml
+and
+.I .mbox
+go into the inbox,
+.I .ics
+into the calendar,
+.IR .vcf ,
+.I .csv
+and
+.I .ldif
+into the contacts; anything else is attached to a new letter.
+.PP
+Press
+.B ?
+in the window for the list of shortcuts, and
+.B Ctrl+K
+to search every command, mailbox and person.
+.SH OPTIONS
+.TP
+.B \-\-compose
+Start with a new letter.
+.TP
+.B \-\-calendar
+Show the calendar.
+.TP
+.B \-\-hidden
+Start in the tray, without a window.
+.TP
+.BR \-\-theme " " dark | light
+Instead of the system's setting.
+.TP
+.B \-\-demo
+A made-up mailbox, without an account or a network.
+.TP
+.BI \-\-size " W" x H
+Size of the window.
+.TP
+.BI \-\-headless " script"
+Run the commands in
+.I script
+without a window, for tests;
+.BI \-\-scale " s"
+sets the scale.
+.TP
+.BR \-\-version ", " \-\-help
+Print the version, or a short help.
+.SH FILES
+.TP
+.I ~/.config/fosta
+Settings, readable and editable by hand.
+.TP
+.I ~/.local/share/fosta/secrets/store
+Passwords, only where no keyring (Secret Service) exists.
+Sealed with the computer's security chip (TPM) if you may use it.
+Otherwise the file is only as safe as the disk: encrypt the disk, or run a keyring.
+.TP
+.I ~/.local/share/fosta
+The accounts, the lists of your mail and what waits to be sent, encrypted; keys for signing and encryption.
+.TP
+.I ~/.cache/fosta
+Contents of letters and attachments, encrypted.
+Can be deleted at any time; they are fetched again.
+.TP
+.I ~/.config/autostart/ge.fosta.Mail.desktop
+Written when you choose to start Fosta at login.
+.SH ENVIRONMENT
+.TP
+.B FOSTA_LOG
+If set, messages about what happens go to standard error.
+.TP
+.B FOSTA_DEBUG
+If set, a crash may leave a core dump. It then holds passwords and letters.
+.TP
+.BR XDG_CONFIG_HOME ", " XDG_DATA_HOME ", " XDG_CACHE_HOME
+Used instead of the directories above.
+.SH EXIT STATUS
+0 when all went well or another copy took over, 1 when it could not start, 2 for an option it does not know.

@@ -1,0 +1,42 @@
+# A search made of chips can be replaced from the keyboard (192)
+size 1280 800 1
+wait 300
+key /
+type from:nino subject:problem
+key enter
+wait 200
+check search from:nino subject:problem
+key /
+key ctrl+a
+wait 100
+shot /tmp/search-all.png
+key backspace
+check search
+type is:unread
+key enter
+check search is:unread
+# Typing takes its place at once
+key /
+key ctrl+a
+type tomasz
+wait 100
+check search tomasz
+key ctrl+a
+key backspace
+type from:nino subject:problem
+key enter
+# An arrow lets go of it: nothing is lost
+key /
+key ctrl+a
+key end
+wait 50
+type x
+wait 100
+check search from:nino subject:problem x
+key backspace
+key backspace
+# The last chip has come back as text, with the caret at its end
+type s
+wait 100
+check search from:nino subject:problems
+quit

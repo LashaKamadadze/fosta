@@ -1,0 +1,46 @@
+# What is typed in the field under a letter is kept: past other conversations, as a draft, on a sheet, and when it is thrown away
+size 1280 1500 1
+wait 700
+click "Nino, me"
+wait 800
+click "Reply to Nino" button
+type Words that must stay
+wait 200
+click "Giorgi, me"
+wait 400
+click "Luca, me"
+wait 400
+click "Tomasz, me"
+wait 400
+click "Samuel Okafor, [loom"
+wait 400
+click "Nino, me"
+wait 800
+expect "Throw this reply away" button
+expect "Send" button
+# It stands in its field, not a second time among the letters
+absent "Me" button
+# Thrown away, and back again as a letter of its own
+click "Throw this reply away" button
+expect "Threw the letter away"
+expect "Reply to Nino" button
+click "Undo" button
+check writing 1
+check answers Nino
+key esc
+wait 600
+# An empty one leaves nothing behind
+click "Luca, me"
+wait 800
+click "Reply to Luca" button
+type x
+wait 1500
+key backspace
+wait 300
+check writing 0
+type Sent from under the letter
+key ctrl+enter
+expect "Sent to Luca Moretti"
+wait 800
+check writing 0
+quit

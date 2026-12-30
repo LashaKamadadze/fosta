@@ -1,0 +1,39 @@
+# The encrypted part is found inside of what a list or a gateway has put around it. Both are never shown at once
+size 1400 1500 1
+wait 800
+key /
+type subject:Seal
+key enter
+wait 600
+click "Nino Beridze, Seal fourteen listed"
+expect "Encrypted, and signed by Nino Beridze" status
+expect "https://inside.example/listed" link
+absent "https://outside.example/list" link
+expect "Something was added to this letter outside the protected part." status
+shot @SHOTS@/wrapped.png
+click "Show it" button
+expect "https://outside.example/list" link
+absent "https://inside.example/listed" link
+click "Back to the letter" button
+expect "https://inside.example/listed" link
+click "Reply to Nino" button
+type For Nino only
+expect "Saved on this computer" status
+click "Throw away" button
+wait 400
+click "Nino Beridze, Seal fifteen around"
+expect "Encrypted, and signed by Nino Beridze" status
+expect "https://inside.example/around" link
+absent "Something was added to this letter" status
+# It cannot be opened: what stands around it can be read all the same
+click "Nino Beridze, Seal sixteen foreign"
+expect "This letter was encrypted for a key you do not have." status
+expect "https://outside.example/minutes" link
+shot @SHOTS@/foreign.png
+click "Levan, Seal seventeen gateway"
+expect "Encrypted, and signed by Levan" status
+expect "https://inside.example/gateway" link
+# The signer inside is compared with the sender outside
+click "Boss, Seal eighteen borrowed"
+expect "Signed by Nino Beridze <nino.beridze@post.example>, which is not the address" status
+quit

@@ -1,0 +1,57 @@
+# The keys mean the row that has the ring, the buttons the letter they stand over: they are never two different ones
+# without it being seen (161)
+size 1280 800 1
+wait 300
+click "Paravani Parcels, Parcel PV 3088 214 from Oficyna Wiśniewski"
+wait 500
+key /
+type samuel
+key enter
+wait 300
+check at [loom-table]
+check open no
+key r
+check writing 1
+check answers Samuel Okafor
+wait 500
+click "Close and keep the draft" button
+check writing 0
+wait 400
+key e
+check undo Archived
+check at [loom-table]
+key ctrl+z
+check at [loom-table]
+key esc
+check search
+# The search is closed: the letter that was open before is open again
+check letter Parcel PV
+# Without Enter, by Tab into the results: the ring stands there while the letter stays
+key /
+type samuel
+wait 300
+key tab tab tab tab tab
+check at [loom-table]
+check letter Parcel PV
+key delete
+expect "Moved 3 letters to the trash" alert
+check letter Parcel PV
+key ctrl+z
+expect "Undone" alert
+# The button over the open letter means that one, wherever the ring was
+key esc
+wait 300
+click "Paravani Parcels, Parcel PV 3088 214 from Oficyna Wiśniewski"
+wait 500
+key /
+type samuel
+wait 300
+key tab tab tab tab tab
+check at [loom-table]
+click "Archive" button
+check open no
+expect "Samuel Okafor,"
+click "All inboxes" treeitem
+absent "Paravani Parcels, Parcel PV 3088 214 from Oficyna Wiśniewski"
+expect "Samuel Okafor,"
+quit

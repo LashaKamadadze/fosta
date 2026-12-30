@@ -1,0 +1,5 @@
+cmd compose
+wait 200
+click "Formatting"
+click "Emoji"
+wait 300

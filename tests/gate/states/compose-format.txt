@@ -1,0 +1,3 @@
+cmd compose
+wait 200
+click "Formatting"

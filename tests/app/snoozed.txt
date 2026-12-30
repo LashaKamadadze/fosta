@@ -1,0 +1,17 @@
+# Snoozed: the next one first, each day one heading, and a way to wake them (146, 151, 152)
+size 1280 800 1
+wait 300
+key j b
+wait 150
+type in 6 days 9:00
+key enter
+click "Snoozed" treeitem
+wait 300
+key j
+check at Please read your meter
+key end
+check at Your passport
+key enter
+click "Move to the inbox" button
+expect "Moved to the inbox"
+quit

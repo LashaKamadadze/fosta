@@ -1,0 +1,7 @@
+cmd compose
+wait 200
+type a@example.org,
+click "Subject"
+type First
+click "Enlarge"
+wait 300

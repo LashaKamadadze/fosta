@@ -1,0 +1,6 @@
+cmd go-calendar
+type שלום עולם
+click 310 333
+type is:unread OR (from:
+click 11 366
+calm

@@ -1,0 +1,2 @@
+key ctrl+a e
+wait 6500

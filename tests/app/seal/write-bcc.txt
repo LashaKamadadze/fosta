@@ -1,0 +1,38 @@
+# Somebody in Bcc.
+wait 800
+key c
+wait 500
+type nino.beridze@post.example
+key enter
+click "Add Bcc"
+wait 200
+type mariam@kvali.example
+key enter
+wait 300
+click "Subject"
+type Outgoing hidden
+key tab
+type Words with a hidden reader
+click "More"
+click "Sign and encrypt" menuitem
+wait 300
+click 1291 735
+key esc
+expect "Encrypted"
+key ctrl+enter
+wait 1200
+expect "Sent to"
+wait 14000
+click "Sent" treeitem
+wait 400
+click "To Nino Beridze, Outgoing hidden"
+# The key of the hidden reader is here as well, without a passphrase. It does not open this one: it is locked for Nino and the writer
+# alone, so that nothing in it tells of anybody else
+expect "Enter the passphrase for Mariam Kobalia" status
+never "Words with a hidden reader"
+click "Passphrase"
+type open sesame
+key enter
+expect "Encrypted. The sender did not sign it." status
+shot @SHOTS@/sent-bcc.png
+quit

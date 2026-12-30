@@ -1,0 +1,73 @@
+# A letter closed by mistake opens again, by the toast or by Ctrl+Z, with the caret where it was (65)
+wait 300
+cmd compose
+wait 300
+type nin
+key enter
+click "Subject"
+type Once more
+click "Letter" text
+type one three
+key ctrl+left
+key esc
+check writing 0
+expect "Kept in Drafts"
+expect "Open again" button
+key ctrl+z
+check writing 1
+wait 300
+absent "Open again" button
+type two
+wait 100
+key esc
+check writing 0
+click "Open again" button
+check writing 1
+wait 300
+key esc
+check writing 0
+wait 200
+# Something else was done since: that is what undoing means now
+click "Amélie, me, The labels, round three"
+wait 300
+key e
+wait 200
+key ctrl+z
+expect "Undone"
+check writing 0
+# Thrown away: the same, and there is one draft, not two
+cmd compose
+wait 300
+click "Subject"
+type Bin me
+click "Letter" text
+type words
+wait 1500
+click "Throw away" button
+check writing 0
+key ctrl+z
+check writing 1
+wait 1500
+key esc
+check writing 0
+check undo nothing
+# Ctrl+K belongs to the text: nothing happens in the lines above it (64)
+cmd compose
+wait 300
+type nino
+key ctrl+k
+absent "Set link"
+check palette closed
+type .b
+wait 200
+key ctrl+a
+type nin
+key enter
+expect "Nino Beridze"
+click "Subject"
+key ctrl+k
+absent "Set link"
+check palette closed
+click "Letter" text
+key ctrl+k
+expect "Set link"

@@ -1,0 +1,21 @@
+From: weak@x.ge
+Content-Type: multipart/signed; protocol="application/pgp-signature"; boundary=b
+
+--b
+Content-Type: text/plain; charset=utf-8
+
+გამარჯობა, dear reader.
+
+--b
+Content-Type: application/pgp-signature
+
+-----BEGIN PGP SIGNATURE-----
+
+iL4EAAEKACgWIQSiEW5Srs0f78GGhVFvawwoYl6cLwUCay3d+gocd2Vha0B4Lmdl
+AAoJEG9rDChiXpwvyfwD/2gRPlOUrvW8V3hbe+IUtLmMMNyA+ZTSLxoAlbkar6Xo
+m8JuPwqCF3KpQ0VPg5D8W3CO04MjqFZuGe9hfbPJjghMs3JayWO96PiZmdSw4URy
+K1jq9sriLZXXxSnfhgkc/ZRtFRXG1ElA0yUsuiLPo1LtWEVuCNKUB6qOx97cMPw9
+=88Eb
+-----END PGP SIGNATURE-----
+
+--b--

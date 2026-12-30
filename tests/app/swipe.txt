@@ -1,0 +1,30 @@
+# Two fingers: only lifting them acts, however long they rest.
+size 1280 800 1
+wait 300
+swipe 440 320 150 0 hold
+wait 1500
+check undo nothing
+lift
+check undo Archived
+expect "Undo" button
+key ctrl+z
+# Too short: springs back
+swipe 440 320 60 0
+wait 300
+check undo nothing
+# The end of the swipe got lost: the pointer moves, and nothing happens
+swipe 440 320 150 0 hold
+move 500 400
+wait 500
+check undo nothing
+lift
+wait 300
+check undo nothing
+# Pulling down checks for mail, on lifting too
+swipe 440 320 0 -200 hold
+expect "Inbox"
+wait 700
+absent "Checking for mail"
+lift
+expect "Checking for mail"
+quit

@@ -1,0 +1,18 @@
+From: Test Press <press@example.net>
+To: Mariam Kobalia <mariam@kobalia.example>
+Subject: Links and a receipt
+Date: Thu, 24 Dec 2026 12:00:00 +0400
+Message-ID: <links@example.net>
+Disposition-Notification-To: press@example.net
+List-Unsubscribe: <https://localhost:1/u?x=1>, <mailto:leave@example.net>
+List-Unsubscribe-Post: List-Unsubscribe=One-Click
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<p><a href=3D"https://shop.example.net/kiln?id=3D7&utm_source=3Dletter&utm_me=
+dium=3Demail&fbclid=3Dabc123&gclid=3Dzz">The kiln</a></p>
+<p><a href=3D"https://evil.example.org/login">www.paypal.com</a></p><p><a hre=
+f=3D"&#104;ttps://evil.example.org/x">https://www.paypal.com/login</a></p>
+<p><a href=3D"javascript:alert(1)">Script</a> <a href=3D"file:///etc/passwd">=
+File</a></p>

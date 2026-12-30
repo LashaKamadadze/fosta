@@ -1,0 +1,35 @@
+rawsize 1280 860 1
+cmd go-all
+click "Tiksha Ceramics, The winter kiln is open" listitem
+hold ctrl
+click "Paravani Parcels, Parcel PV 3088 214 from Oficyna Wiśniewski" listitem
+click "Tiksha Ceramics, The winter kiln is open" listitem
+click "Tiksha Ceramics, The winter kiln is open" listitem
+hold
+rawsize 640 860 1
+wait 300
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+gone 39
+wait 300

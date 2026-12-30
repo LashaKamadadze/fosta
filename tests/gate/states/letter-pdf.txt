@@ -1,0 +1,8 @@
+@tall
+click "Luca, me"
+wait 700
+click "Unfold all letters"
+wait 400
+click "svaneti-four-days.pdf"
+@back
+wait 700

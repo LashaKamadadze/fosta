@@ -1,0 +1,159 @@
+# every kind of formatting by its button and its key, and that it arrives in the letter that was sent
+size 1536 960 1
+theme dark
+wait 500
+key c
+type format@example.org,
+click "Subject"
+type All kinds
+key enter
+click "Formatting"
+wait 300
+shot w02-bar.png
+# by key: bold, italic, underline, strike, code
+type plain 
+key ctrl+b
+type fat
+key ctrl+b
+type  and 
+key ctrl+i
+type slanted
+key ctrl+i
+type  and 
+key ctrl+u
+type under
+key ctrl+u
+type  and 
+key ctrl+shift+x
+type gone
+key ctrl+shift+x
+key enter
+# some words as code: select them, press the key
+type printf
+key ctrl+shift+left
+key ctrl+e
+key end
+click "Style and size"
+click "Text" menuitem
+key enter
+wait 200
+shot w02-a.png
+# by button: the same
+click "Bold"
+type butfat
+click "Bold"
+click "Italic"
+type butslant
+click "Italic"
+click "Underline"
+type butunder
+click "Underline"
+click "Strikethrough"
+type butgone
+click "Strikethrough"
+key enter
+# colour, highlight
+click "Colour" button
+wait 200
+shot w02-color.png
+click "Carmine"
+type redword
+click "Colour" button
+click "Default"
+type  
+click "Colour" button
+click "Yellow"
+type markword
+click "Colour" button
+click "No highlight"
+key enter
+# size
+click "Style and size"
+wait 200
+shot w02-style.png
+click "Huge" menuitem
+type hugeword
+click "Style and size"
+click "Small" menuitem
+type smallword
+click "Style and size"
+click "Normal size" menuitem
+key enter
+# headings
+key ctrl+alt+1
+type Titleline
+key enter
+click "Style and size"
+click "Heading" menuitem
+type Headingline
+key enter
+key ctrl+alt+3
+type Subline
+key enter
+wait 200
+shot w02-b.png
+# lists
+click "Bulleted list"
+type bulletone
+key enter
+type bullettwo
+key tab
+key enter enter enter
+click "Numbered list"
+type numberone
+key enter
+type numbertwo
+key enter enter
+click "Quote"
+type quotedline
+key enter enter
+wait 200
+click "Alignment"
+click "Centre" menuitem
+type centredline
+key enter
+click "Alignment"
+click "Right" menuitem
+type rightline
+key enter
+click "Alignment"
+click "Left" menuitem
+type leftline
+key enter
+click "Dividing line"
+wait 200
+shot w02-c.png
+key ctrl+k
+wait 200
+type the club
+key tab
+type example.org/club
+wait 200
+shot w02-link.png
+key enter
+key enter
+click "Table"
+wait 200
+shot w02-table.png
+click "Size of the table"
+wait 200
+type cellone
+key tab
+type celltwo
+wait 300
+shot w02-d.png
+key esc
+key ctrl+end
+type afterwards
+wait 200
+shot w02-e.png
+key ctrl+enter
+check writing 0
+wait 11500
+cmd go-sent
+shot w02-list.png
+click "To format@" listitem
+wait 500
+shot w02-sent.png
+source w02.eml
+#= w02.eml html has <b>fat</b>

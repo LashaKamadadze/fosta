@@ -1,0 +1,114 @@
+# A copy is a copy: whoever takes a letter out of one mailbox does not take it out of the others (314).
+# The letter "How was your visit?" lies in the trash of Personal (y 512). First: copied out of it, and the trash emptied
+size 1280 2000 1
+wait 300
+key /
+type in:trash
+key enter
+wait 300
+click "Boulder Hall Didube, How was your visit?"
+wait 300
+cmd copy
+wait 200
+type house
+key enter
+expect "Copied to House" alert
+# It was taken out of the trash, so it is hidden nowhere
+key /
+key ctrl+a
+key backspace
+type climbed with us
+key enter
+wait 300
+expect "Boulder Hall Didube, How was your visit?"
+click 100 512
+wait 200
+click "Empty the trash" button
+wait 300
+click "Empty" button
+wait 300
+click "House" treeitem
+# The time in which it could be undone goes by
+wait 13000
+expect "Boulder Hall Didube, How was your visit?"
+click "Boulder Hall Didube, How was your visit?"
+wait 200
+# Deleted where a copy of it lies elsewhere: it leaves this one, says so, and comes back
+cmd copy
+wait 200
+type receipts
+key enter
+expect "Copied to Receipts" alert
+key delete
+expect "Removed from House. It is still in Receipts." alert
+absent "Boulder Hall Didube, How was your visit?"
+click "Receipts" treeitem
+wait 200
+expect "Boulder Hall Didube, How was your visit?"
+key ctrl+z
+click "House" treeitem
+wait 200
+expect "Boulder Hall Didube, How was your visit?"
+# For good in one of them, the same
+click "Boulder Hall Didube, How was your visit?"
+wait 200
+key shift+delete
+wait 200
+click "Delete" button
+wait 13000
+click "Receipts" treeitem
+wait 200
+expect "Boulder Hall Didube, How was your visit?"
+# Moved on from one of three: the third stays
+click "Boulder Hall Didube, How was your visit?"
+wait 200
+cmd copy
+wait 200
+type house
+key enter
+wait 200
+cmd move
+wait 200
+type letterpress
+key enter
+expect "Moved to Letterpress" alert
+absent "Boulder Hall Didube, How was your visit?"
+click "House" treeitem
+wait 200
+expect "Boulder Hall Didube, How was your visit?"
+click "Letterpress" treeitem
+wait 200
+expect "Boulder Hall Didube, How was your visit?"
+# From a search the whole letter is meant: into the trash with it, from everywhere
+key /
+type climbed with us
+key enter
+wait 300
+click "Boulder Hall Didube, How was your visit?"
+wait 200
+key delete
+expect "Moved to the trash of Personal: How was your visit?" alert
+click "House" treeitem
+wait 200
+absent "Boulder Hall Didube, How was your visit?"
+click "Letterpress" treeitem
+wait 200
+absent "Boulder Hall Didube, How was your visit?"
+click 100 512
+wait 200
+expect "Boulder Hall Didube, How was your visit?"
+# There, with a copy outside, it goes without a question: nothing is lost
+click "Boulder Hall Didube, How was your visit?"
+wait 200
+cmd copy
+wait 200
+type house
+key enter
+wait 200
+key delete
+expect "Removed from Trash. It is still in House." alert
+absent "Delete this letter for good?" dialog
+click "House" treeitem
+wait 200
+expect "Boulder Hall Didube, How was your visit?"
+quit

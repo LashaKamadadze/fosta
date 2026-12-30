@@ -1,0 +1,34 @@
+# One column: the list, the letter over it, and the sidebar as a drawer.
+size 420 800 1
+wait 300
+click 200 200
+check open yes
+wait 500
+expect "Back to the list"
+click "Back to the list"
+check open no
+click "Mailboxes" button
+wait 300
+click "Sent" treeitem
+check box Sent
+click "Mailboxes" button
+wait 300
+key esc
+wait 300
+# The button is called what it opens (274)
+cmd go-calendar
+expect "Calendars" button
+cmd go-contacts
+expect "Groups" button
+cmd go-mail
+expect "Mailboxes" button
+size 900 700 1
+wait 200
+click 200 200
+wait 300
+check open yes
+absent "Back to the list"
+size 1536 960 2
+wait 200
+expect "New letter"
+quit

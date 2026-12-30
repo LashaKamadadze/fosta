@@ -1,0 +1,9 @@
+# A whole address and Enter is that address, not somebody the completion prefers.
+wait 800
+key c
+wait 500
+type levan@post.example
+key enter
+never "Levan Chelidze" token
+expect "levan@post.example" token
+quit

@@ -1,0 +1,43 @@
+# 351, beside the notification: what else is made of an encrypted letter: redirected, forwarded whole, from a window of its own, a new sender
+size 1400 1500 1
+wait 800
+key /
+type subject:Seal
+key enter
+wait 600
+click "Nino Beridze, Seal five other"
+expect "Encrypted, and signed by Nino Beridze" status
+cmd redirect
+wait 500
+shot @SHOTS@/redirect.png
+print redirect
+type vera@post.example,
+key ctrl+enter
+wait 700
+shot @SHOTS@/redirect-sent.png
+print redirect sent
+wait 300
+cmd forward-file
+wait 400
+type vera@post.example,
+wait 200
+key ctrl+enter
+wait 500
+shot @SHOTS@/forward-file.png
+print forward-file
+key esc
+key esc
+wait 300
+click "Nino Beridze, Seal five other"
+wait 300
+key shift+o
+wait 600
+window 1
+key r
+wait 500
+type From its own window
+wait 300
+shot @SHOTS@/own.png
+expect "Encrypted"
+window 0
+quit

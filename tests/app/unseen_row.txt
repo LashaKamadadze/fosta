@@ -1,0 +1,33 @@
+# With no letter open and none chosen a key means the row where one was last. It is always to be seen which one that is:
+# it has the ring, a row that was scrolled away comes back first, and the question names it (477)
+size 640 700 1
+wait 300
+click "Tiksha Ceramics, The winter kiln is open" listitem
+wait 300
+click "Back to the list" button
+check at The winter kiln
+scroll 300 400 0 4000
+wait 600
+absent "Tiksha Ceramics, The winter kiln is open"
+key delete
+check undo nothing
+expect "Tiksha Ceramics, The winter kiln is open" listitem
+key delete
+check undo Deleted 1 conversation
+absent "Tiksha Ceramics, The winter kiln is open"
+# Down, down and a command at once: the row is on its way into sight, and is meant
+key end
+key delete
+check undo Deleted 1 conversation
+# In the trash the question says which one
+size 1280 860 1
+click "Trash" treeitem
+wait 300
+size 640 700 1
+click "Boulder Hall Didube, How was your visit?" listitem
+wait 300
+click "Back to the list" button
+key delete
+expect "Delete this letter for good?" dialog
+key esc
+quit

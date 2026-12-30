@@ -1,0 +1,29 @@
+# The field under a letter: it says when something encrypted is answered in the clear, and encrypts where it can
+size 1400 1500 1
+wait 800
+key /
+type subject:Filed
+key enter
+wait 600
+click "Vera, Filed two"
+wait 500
+click "Reply to Vera" button
+type I have read the plan
+wait 400
+expect "The original letter came with an encrypted file. Vera has no key, so this one goes out unencrypted." status
+wait 100
+shot @SHOTS@/field.png
+# With a key for everybody it is encrypted by itself, and Send sends it from there, once
+click "Nino Beridze, Filed one"
+wait 500
+click "Reply to Nino" button
+type This is for you alone
+wait 400
+expect "Encrypted" status
+shot @SHOTS@/field2.png
+click "Send" button
+wait 1500
+expect "Sent to Nino Beridze"
+check writing 0
+shot @SHOTS@/field3.png
+quit

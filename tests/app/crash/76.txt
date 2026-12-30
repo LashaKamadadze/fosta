@@ -1,0 +1,5 @@
+cmd go-contacts
+dclick "Nino Beridze" listitem
+wait 300
+cmd delete
+wait 500

@@ -1,0 +1,6 @@
+# lang ka_GE
+# size 1280 1500
+key ctrl+,
+wait 200
+click "კონფიდენციალურობა" tab
+wait 400

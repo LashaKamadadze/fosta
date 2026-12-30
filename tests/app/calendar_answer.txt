@@ -1,0 +1,36 @@
+# An invitation in a letter: the answer shows in the list of guests as well, at
+# once, after coming back to the letter, and in the planner.
+size 1280 1000 1
+wait 400
+click "Ketevan Japaridze"
+wait 500
+expect "3 guests, 1 coming" label
+# What else is there that day? Not answered yet: only the day (once a week, so whatever day it is today)
+click "Show in the calendar" button
+wait 400
+check view calendar
+expect "Bread day" event
+cmd go-inbox
+wait 300
+click "Yes" button
+wait 200
+expect "3 guests, 2 coming" label
+key esc
+wait 200
+click "Ketevan Japaridze"
+wait 500
+expect "3 guests, 2 coming" label
+click "No" button
+wait 200
+expect "3 guests, 1 coming" label
+click "Maybe" button
+wait 200
+expect "3 guests, 1 coming" label
+click "Yes" button
+expect "3 guests, 2 coming" label
+# and with its card, once it stands in the calendar
+click "Show in the calendar" button
+wait 900
+check view calendar
+expect "Rustavi, gate 4"
+expect "Edit" button

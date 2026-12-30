@@ -1,0 +1,19 @@
+#args files/links.eml
+# the real address, the warning, no tracking parameters, the receipt is asked for
+size 1280 960 1
+theme light
+wait 1200
+shot r-links.png
+move "The kiln" link
+wait 400
+shot r-links-hover.png
+click "www.paypal.com" link
+expect "Stay here"
+wait 300
+shot r-links-lie.png
+click "Stay here"
+wait 300
+click "https://www.paypal.com/login" link
+expect "Stay here"
+click "Stay here"
+wait 300

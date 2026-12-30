@@ -1,0 +1,4 @@
+cmd settings
+wait 200
+click "Rules" tab
+click "Receipts out of the way"

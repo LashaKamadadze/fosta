@@ -1,0 +1,204 @@
+# The planner: words, dragging, series, the editor, the views. Days far away,
+# so that neither the demo's events nor today get in the way.
+size 1280 800 1
+wait 300
+cmd go-calendar
+check view calendar
+wait 300
+key d
+key c
+wait 200
+type Rehearsal 3 march 2031 10:00 for 2 hours at Opera
+expect "Monday 3 March" label
+expect "Opera"
+key enter
+check undo Added Rehearsal
+expect "Rehearsal" event
+wait 400
+
+# The card, and what it says
+click "Rehearsal" event
+expect "Monday 3 March" label
+expect "2 h"
+expect "Opera"
+key esc
+wait 200
+
+# Up and down: another time. Esc in the middle leaves it where it was
+drag "Rehearsal" event 700 500
+check undo Changed Rehearsal
+wait 200
+click "Rehearsal" event
+expect "2 h"
+key esc
+wait 200
+dragover "Rehearsal" event 700 300
+key esc
+release
+check undo Changed Rehearsal
+cmd undo
+check undo Added Rehearsal
+cmd undo
+wait 300
+absent "Rehearsal" event
+
+# Drawn into the empty hours
+key c
+type Marker 5 march 2031 8:00 for 1 hour
+key enter
+wait 500
+drag 700 400 700 530
+wait 200
+type Long walk
+key enter
+expect "Long walk" event
+click "Long walk" event
+expect "Wednesday 5 March" label
+expect "2 h 30 min"
+key delete
+check undo Deleted
+wait 200
+absent "Long walk" event
+cmd undo
+expect "Long walk" event
+
+# A series: only one, this and later, all
+key c
+type Choir every tuesday from 4 march 2031 18:00 for 90 min
+key esc
+key c
+type Choir 4 march 2031 14:00 for 90 min every week
+expect "Every Tuesday"
+key enter
+wait 400
+key w
+wait 400
+click "Choir" event
+expect "Tuesday 4 March" label
+expect "Every Tuesday"
+key esc
+key shift+right
+wait 400
+click "Choir" event
+expect "Tuesday 11 March" label
+key delete
+expect "Delete a repeating event"
+click "Only this one"
+wait 300
+absent "Choir" event
+key shift+right
+wait 400
+click "Choir" event
+key delete
+click "This and later ones"
+wait 300
+absent "Choir" event
+key shift+right
+wait 400
+absent "Choir" event
+key shift+left
+key shift+left
+key shift+left
+wait 400
+expect "Choir" event
+cmd undo
+cmd undo
+wait 200
+key shift+right
+wait 400
+expect "Choir" event
+
+# Moving one of them asks, and Esc changes nothing
+drag "Choir" event 1000 500
+expect "Change a repeating event"
+key esc
+wait 200
+click "Choir" event
+expect "Tuesday 11 March" label
+click "Edit"
+wait 200
+
+# The editor understands words, and says what is wrong with them
+click "Starts" text
+wait 50
+key ctrl+a
+type 13 march 2031 9:30
+expect "Thursday 13 March" status
+key ctrl+a
+type whenever
+click "Ends" text
+wait 100
+click "Starts" text
+key ctrl+a
+type 12 march 2031 17:00
+expect "Wednesday 12 March" status
+click "Every Wednesday"
+click "Custom"
+wait 100
+click "Fri" checkbox
+expect "Every Wednesday and Friday"
+click "Times"
+expect "Every Wednesday and Friday, 10 times"
+key esc
+expect "Leave without saving?"
+click "Leave"
+wait 300
+
+# Guests by name, and a reminder
+key c
+type Tea 20 march 2031 16:00
+click "More details"
+wait 300
+click "Guests" text
+type nino
+wait 200
+key enter
+expect "Optional"
+expect "When everyone is free"
+click "Send invitations"
+wait 400
+click "Tea" event
+expect "Nino Beridze" button
+key esc
+
+# The month: draw across days, move, and what does not fit
+key m
+wait 400
+expect "Tea" event
+dclick 700 420
+wait 200
+type Holiday 24 to 27 march 2031
+expect "Mon 24 Mar"
+key enter
+wait 300
+drag "Holiday" event 700 250
+check undo Changed Holiday
+key a
+wait 400
+key t
+wait 400
+
+# Calendars: a new one, hidden, shown
+click "Add calendar"
+type Garden
+key enter
+expect "Garden" checkbox
+click "Garden" checkbox
+click "Garden" checkbox
+key w
+key t
+wait 300
+# Everything at once in little room
+size 420 700 1
+wait 300
+key d
+wait 300
+key m
+wait 300
+key w
+wait 300
+click "New event"
+wait 200
+key esc
+theme light
+wait 100

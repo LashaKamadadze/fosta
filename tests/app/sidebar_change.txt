@@ -1,0 +1,26 @@
+# What replaces mailboxes and labels while their lines are on the screen (172)
+size 1280 1400 1
+wait 500
+drag "House" treeitem "Letterpress" treeitem
+wait 300
+expect "House" treeitem
+# A label's colour, a rename, a favourite, folding: each replaces an object that is on the screen
+rclick "Family" treeitem
+wait 200
+key down enter
+wait 200
+key right down enter
+wait 300
+expect "Family" treeitem
+dclick "Receipts" treeitem
+type Bills
+key enter
+expect "Bills" treeitem
+rclick "Bills" treeitem
+click "Add to favourites" menuitem
+wait 300
+click "Mkhedruli revival" treeitem
+key left right
+drag "Bills" treeitem "Personal"
+wait 300
+quit

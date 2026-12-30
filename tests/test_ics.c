@@ -1,0 +1,264 @@
+// uses: base/base.c pim/ics.c pim/ics_line.c pim/ics_rule.c pim/zone.c pim/charset.c
+#include "pim/ics_line.h"
+#include "pim/zone.h"
+
+static int bad, checks;
+#define CHECK(x) (checks++, (x) ? 0 : (bad++, printf("%s:%d: %s\n", __FILE__, __LINE__, #x)))
+static void same(const char *got, const char *want, const char *what, int line) {
+    checks++;
+    if (got && want ? !strcmp(got, want) : got == want) return;
+    bad++;
+    printf("line %d, %s:\n  got  %s\n  want %s\n", line, what, got ? got : "(null)", want ? want : "(null)");
+}
+#define SAME(got, want) same(got, want, #got, __LINE__)
+static void drop(CalEvent *e) {
+    free(e->uid); free(e->title); free(e->place); free(e->notes); free(e->url); free(e->zone); free(e->rrule);
+    for (int i = 0; i < e->guests.n; i++) { free(e->guests.v[i].name); free(e->guests.v[i].email); }
+    vec_free(&e->guests); vec_free(&e->exdates); vec_free(&e->alarms);
+    free(e);
+}
+static void drop_all(CalEvent **v, int n) { for (int i = 0; i < n; i++) drop(v[i]); free(v); }
+
+// ── Zones; the moments are from Python's zoneinfo ───────────────
+static void test_zones(void) {
+    CHECK(zone_to_utc("UTC", 1970, 1, 1, 0, 0, 0) == 0);
+    CHECK(zone_to_utc("Europe/Berlin", 2026, 7, 1, 12, 0, 0) == 1782900000);
+    CHECK(zone_to_utc("Europe/Berlin", 2026, 3, 29, 2, 30, 0) == 1774747800);  // does not exist: 3:30
+    CHECK(zone_to_utc("Europe/Berlin", 2026, 10, 25, 2, 30, 0) == 1792888200); // twice: the first
+    CHECK(zone_to_utc("America/New_York", 2050, 7, 1, 12, 0, 0) == 2540304000); // from the rule at the end of the file
+    CHECK(zone_to_utc("Europe/London", 1970, 6, 1, 12, 0, 0) == 13086000);      // an hour ahead all year
+    CHECK(zone_to_utc(NULL, 2026, 12, 24, 14, 0, 0) == 1798106400);             // TZ is Tbilisi here
+    CHECK(zone_to_utc("UTC", 2026, 14, 32, 0, 0, 0) == zone_to_utc("UTC", 2027, 3, 4, 0, 0, 0));
+    int o[6];
+    zone_from_utc("Asia/Kathmandu", 1798106400, o);
+    CHECK(o[0] == 2026 && o[1] == 12 && o[2] == 24 && o[3] == 15 && o[4] == 45 && o[5] == 0);
+    zone_from_utc("UTC", -1, o);
+    CHECK(o[0] == 1969 && o[1] == 12 && o[2] == 31 && o[3] == 23 && o[5] == 59);
+    SAME(zone_name_of("W. Europe Standard Time"), "Europe/Berlin");
+    SAME(zone_name_of("(UTC-05:00) Eastern Time (US & Canada)"), "America/New_York");
+    SAME(zone_name_of("/mozilla.org/20050126_1/America/Argentina/Ushuaia"), "America/Argentina/Ushuaia");
+    SAME(zone_name_of("Georgian Standard Time"), "Asia/Tbilisi");
+    SAME(zone_name_of(NULL), "Asia/Tbilisi");
+    CHECK(!zone_name_of("../../etc/passwd") && !zone_name_of("/etc/passwd") && !zone_name_of("Mars/Olympus") && !zone_name_of("Europe"));
+    CHECK(zone_to_utc("UTC+3", 2026, 1, 1, 3, 0, 0) == zone_to_utc("UTC", 2026, 1, 1, 0, 0, 0));
+    CHECK(zone_to_utc("<+0330>-3:30", 2026, 1, 1, 3, 30, 0) == zone_to_utc("UTC", 2026, 1, 1, 0, 0, 0));
+    CHECK(zone_to_utc("CET-1CEST,M3.5.0,M10.5.0/3", 2026, 7, 1, 12, 0, 0) == 1782900000);
+    const char **list;
+    int n = zone_list(&list);
+    bool tbilisi = false;
+    for (int i = 0; i < n; i++) { tbilisi |= str_eq(list[i], "Asia/Tbilisi"); if (i) CHECK(strcmp(list[i - 1], list[i]) < 0); }
+    CHECK(n > 400 && tbilisi);
+}
+
+// ── Rules: the examples of RFC 5545 and some more, dates from python-dateutil
+static const char *const rules[][3] = {
+    {"19970902T090000", "FREQ=DAILY;COUNT=10", "19970902 19970903 19970904 19970905 19970906 19970907 19970908 19970909 19970910 19970911"},
+    {"19970902T090000", "FREQ=DAILY;INTERVAL=10;COUNT=5", "19970902 19970912 19970922 19971002 19971012"},
+    {"19970902T090000", "FREQ=WEEKLY;INTERVAL=2;WKST=SU", "19970902 19970916 19970930 19971014 19971028 19971111 19971125 19971209 19971223 19980106 19980120 19980203"},
+    {"19970902T090000", "FREQ=WEEKLY;COUNT=10;WKST=SU;BYDAY=TU,TH", "19970902 19970904 19970909 19970911 19970916 19970918 19970923 19970925 19970930 19971002"},
+    {"19970902T090000", "FREQ=WEEKLY;INTERVAL=2;COUNT=8;WKST=SU;BYDAY=TU,TH", "19970902 19970904 19970916 19970918 19970930 19971002 19971014 19971016"},
+    {"19970902T090000", "FREQ=MONTHLY;BYMONTHDAY=2,15;COUNT=10", "19970902 19970915 19971002 19971015 19971102 19971115 19971202 19971215 19980102 19980115"},
+    {"19970902T090000", "FREQ=MONTHLY;INTERVAL=2;BYDAY=TU", "19970902 19970909 19970916 19970923 19970930 19971104 19971111 19971118 19971125 19980106 19980113 19980120"},
+    {"19970902T090000", "FREQ=YEARLY;INTERVAL=2;BYMONTH=9,1;BYDAY=TU", "19970902 19970909 19970916 19970923 19970930 19990105 19990112 19990119 19990126 19990907 19990914 19990921"},
+    {"19970902T090000", "FREQ=MONTHLY;BYDAY=TU,WE,TH;BYSETPOS=1;COUNT=6", "19970902 19971001 19971104 19971202 19980101 19980203"},
+    {"19970902T090000", "FREQ=HOURLY;INTERVAL=3;COUNT=6", "19970902T0900 19970902T1200 19970902T1500 19970902T1800 19970902T2100 19970903T0000"},
+    {"19970902T090000", "FREQ=MINUTELY;INTERVAL=90;COUNT=4", "19970902T0900 19970902T1030 19970902T1200 19970902T1330"},
+    {"19970902T090000", "FREQ=DAILY;BYHOUR=9,10,11;BYMINUTE=0,20,40;COUNT=12", "19970902T0900 19970902T0920 19970902T0940 19970902T1000 19970902T1020 19970902T1040 19970902T1100 19970902T1120 19970902T1140 19970903T0900 19970903T0920 19970903T0940"},
+    {"19970905T090000", "FREQ=MONTHLY;COUNT=10;BYDAY=1FR", "19970905 19971003 19971107 19971205 19980102 19980206 19980306 19980403 19980501 19980605"},
+    {"19970907T090000", "FREQ=MONTHLY;INTERVAL=2;COUNT=10;BYDAY=1SU,-1SU", "19970907 19970928 19971102 19971130 19980104 19980125 19980301 19980329 19980503 19980531"},
+    {"19970922T090000", "FREQ=MONTHLY;COUNT=6;BYDAY=-2MO", "19970922 19971020 19971117 19971222 19980119 19980216"},
+    {"19970928T090000", "FREQ=MONTHLY;BYMONTHDAY=-3", "19970928 19971029 19971128 19971229 19980129 19980226 19980329 19980428 19980529 19980628 19980729 19980829"},
+    {"19970930T090000", "FREQ=MONTHLY;COUNT=10;BYMONTHDAY=1,-1", "19970930 19971001 19971031 19971101 19971130 19971201 19971231 19980101 19980131 19980201"},
+    {"19970910T090000", "FREQ=MONTHLY;INTERVAL=18;COUNT=10;BYMONTHDAY=10,11,12,13,14,15", "19970910 19970911 19970912 19970913 19970914 19970915 19990310 19990311 19990312 19990313"},
+    {"19970610T090000", "FREQ=YEARLY;COUNT=10;BYMONTH=6,7", "19970610 19970710 19980610 19980710 19990610 19990710 20000610 20000710 20010610 20010710"},
+    {"19970101T090000", "FREQ=YEARLY;INTERVAL=3;COUNT=10;BYYEARDAY=1,100,200", "19970101 19970410 19970719 20000101 20000409 20000718 20030101 20030410 20030719 20060101"},
+    {"19970519T090000", "FREQ=YEARLY;BYDAY=20MO", "19970519 19980518 19990517 20000515 20010514 20020520 20030519 20040517 20050516 20060515 20070514 20080519"},
+    {"19970512T090000", "FREQ=YEARLY;BYWEEKNO=20;BYDAY=MO", "19970512 19980511 19990517 20000515 20010514 20020513 20030512 20040510 20050516 20060515 20070514 20080512"},
+    {"19970313T090000", "FREQ=YEARLY;BYMONTH=3;BYDAY=TH", "19970313 19970320 19970327 19980305 19980312 19980319 19980326 19990304 19990311 19990318 19990325 20000302"},
+    {"19980213T090000", "FREQ=MONTHLY;BYDAY=FR;BYMONTHDAY=13", "19980213 19980313 19981113 19990813 20001013 20010413 20010713 20020913 20021213 20030613 20040213 20040813"},
+    {"19970913T090000", "FREQ=MONTHLY;BYDAY=SA;BYMONTHDAY=7,8,9,10,11,12,13", "19970913 19971011 19971108 19971213 19980110 19980207 19980307 19980411 19980509 19980613 19980711 19980808"},
+    {"19961105T090000", "FREQ=YEARLY;INTERVAL=4;BYMONTH=11;BYDAY=TU;BYMONTHDAY=2,3,4,5,6,7,8", "19961105 20001107 20041102 20081104 20121106 20161108 20201103 20241105 20281107 20321102 20361104 20401106"},
+    {"19970929T090000", "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-2", "19970929 19971030 19971127 19971230 19980129 19980226 19980330 19980429 19980528 19980629 19980730 19980828"},
+    {"19970805T090000", "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=MO", "19970805 19970810 19970819 19970824"},
+    {"19970805T090000", "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=SU", "19970805 19970817 19970819 19970831"},
+    {"20070115T090000", "FREQ=MONTHLY;BYMONTHDAY=15,30;COUNT=5", "20070115 20070130 20070215 20070315 20070330"},
+    {"20240229T090000", "FREQ=YEARLY", "20240229 20280229 20320229 20360229 20400229 20440229 20480229 20520229 20560229 20600229 20640229 20680229"},
+    {"20240131T090000", "FREQ=MONTHLY", "20240131 20240331 20240531 20240731 20240831 20241031 20241231 20250131 20250331 20250531 20250731 20250831"},
+    {"20241231T090000", "FREQ=YEARLY;BYYEARDAY=-1,366", "20241231 20251231 20261231 20271231 20281231 20291231 20301231 20311231 20321231 20331231 20341231 20351231"},
+};
+static void expect(const CalEvent *e, const char *want, bool hours, int line) {
+    i64 t[12];
+    int n = rrule_expand(e, 0, 1ll << 40, t, 12);
+    Buf b = {0};
+    buf_add(&b, "", 0);
+    for (int i = 0; i < n; i++) {
+        int o[6];
+        zone_from_utc(e->all_day ? "UTC" : e->zone, t[i], o);
+        buf_fmt(&b, "%s%04d%02d%02d", i ? " " : "", o[0], o[1], o[2]);
+        if (hours) buf_fmt(&b, "T%02d%02d", o[3], o[4]);
+    }
+    same(b.p, want, e->rrule, line);
+    buf_free(&b);
+}
+static i64 at(const char *zone, const char *s) {
+    int y, m, d, h = 0, mi = 0, sec = 0;
+    sscanf(s, "%4d%2d%2dT%2d%2d%2d", &y, &m, &d, &h, &mi, &sec);
+    return zone_to_utc(zone, y, m, d, h, mi, sec);
+}
+static void test_rules(void) {
+    for (int i = 0; i < COUNT(rules); i++) {
+        CalEvent e = {.zone = "America/New_York", .rrule = (char *)rules[i][1], .start = at("America/New_York", rules[i][0])};
+        expect(&e, rules[i][2], strstr(rules[i][2], "T") != NULL, __LINE__);
+    }
+    CalEvent e = {.zone = "America/New_York", .start = at("America/New_York", "19970902T090000"), .rrule = "FREQ=DAILY;UNTIL=19970905T130000Z"};
+    expect(&e, "19970902 19970903 19970904 19970905", false, __LINE__);
+    e.rrule = "FREQ=DAILY;UNTIL=19970904"; expect(&e, "19970902 19970903 19970904", false, __LINE__);
+    e.rrule = "FREQ=WEEKLY;BYDAY=WE;COUNT=3"; expect(&e, "19970902 19970903 19970910", false, __LINE__); // a start outside its rule still happens
+    e.rrule = "FREQ=DAILY;COUNT=4\nRDATE:19970901T130000Z,19970930T130000Z";
+    vec_push(&e.exdates, at("America/New_York", "19970903T090000"));
+    expect(&e, "19970901 19970902 19970904 19970905 19970930", false, __LINE__);
+    vec_free(&e.exdates);
+    e.rrule = NULL; expect(&e, "19970902", false, __LINE__);
+    e.rrule = "nonsense"; expect(&e, "19970902", false, __LINE__);
+    e.rrule = "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30"; expect(&e, "19970902", false, __LINE__);              // never: must end
+    e.rrule = "FREQ=SECONDLY;BYMONTH=2;BYMONTHDAY=30"; expect(&e, "19970902", false, __LINE__);
+    e.rrule = "FREQ=SECONDLY;INTERVAL=1;COUNT=999999999";
+    i64 t[4];
+    CHECK(rrule_expand(&e, 1798106400, 1798106500, t, 4) == 0);                                            // too far away to count to
+    // Over the change of the clocks: nine in the morning stays nine, half past two moves
+    CalEvent z = {.zone = "Europe/Berlin", .start = at("Europe/Berlin", "20260328T023000"), .rrule = "FREQ=DAILY;COUNT=3"};
+    CHECK(rrule_expand(&z, 0, 1ll << 40, t, 4) == 3 && t[0] == 1774661400 && t[1] == 1774747800 && t[2] == 1774830600);
+    CalEvent a = {.all_day = true, .start = 1798070400, .rrule = "FREQ=YEARLY"}; // 24 December, whichever zone
+    CHECK(rrule_expand(&a, 4000000000, 4070000000, t, 4) == 2 && t[0] % 86400 == 0);
+    // A window far from the start, and few wanted
+    z.rrule = "FREQ=MONTHLY;BYDAY=-1FR";
+    CHECK(rrule_expand(&z, at("UTC", "20900101"), at("UTC", "20910101"), t, 4) == 4 && t[0] == at("Europe/Berlin", "20900127T023000"));
+}
+static const char *const texts[][2] = {
+    {"FREQ=DAILY", "Every day"}, {"FREQ=DAILY;INTERVAL=3", "Every 3 days"}, {"FREQ=WEEKLY", "Every week"}, {"FREQ=WEEKLY;BYDAY=TU", "Every week on Tuesday"},
+    {"FREQ=WEEKLY;INTERVAL=2;BYDAY=TH,MO", "Every 2 weeks on Monday and Thursday"}, {"FREQ=WEEKLY;BYDAY=MO,WE,FR;WKST=SU", "Every week on Monday, Wednesday and Friday"},
+    {"FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", "Every weekday"}, {"FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TU,WE,TH,FR", "Every 2 weeks on weekdays"},
+    {"FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR,SA,SU", "Every day"}, {"FREQ=WEEKLY;COUNT=10", "Every week, 10 times"}, {"FREQ=DAILY;UNTIL=20270305T220000Z", "Every day until 5 March 2027"},
+    {"FREQ=MONTHLY;BYMONTHDAY=15", "Every month on the 15th"}, {"FREQ=MONTHLY;BYMONTHDAY=1,22,-1", "Every month on the 1st, 22nd and the last day"},
+    {"FREQ=MONTHLY;BYDAY=2TU", "Every month on the second Tuesday"}, {"FREQ=MONTHLY;BYDAY=-1FR", "Every month on the last Friday"}, {"FREQ=MONTHLY;BYDAY=1MO,3MO", "Every month on the first and third Monday"},
+    {"FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1", "Every month on the last weekday"}, {"FREQ=MONTHLY;BYDAY=TU;BYSETPOS=2", "Every month on the second Tuesday"},
+    {"FREQ=MONTHLY;BYDAY=-2SU", "Every month on the second to last Sunday"}, {"FREQ=MONTHLY;BYDAY=FR;BYMONTHDAY=13", "Every month on Friday when it is the 13th"},
+    {"FREQ=YEARLY;BYMONTH=12;BYMONTHDAY=24", "Every year on 24 December"}, {"FREQ=YEARLY;BYMONTH=11;BYDAY=4TH", "Every year on the fourth Thursday of November"}, {"FREQ=YEARLY", "Every year"},
+    {"FREQ=YEARLY;BYMONTH=3,6", "Every year in March and June"}, {"FREQ=HOURLY;INTERVAL=6", "Every 6 hours"}, {"FREQ=DAILY;BYHOUR=9,14;BYMINUTE=30", "Every day at 9:30 and 14:30"},
+    {"FREQ=WEEKLY\nRDATE:20260101T100000Z,20260105T100000Z", "Every week, and on 2 other days"}, {"RDATE:20260101T100000Z", "Also on 1 other day"}, {"", "Does not repeat"}};
+static void test_texts(void) {
+    char t[200];
+    for (int i = 0; i < COUNT(texts); i++) { rrule_text(texts[i][0], t, sizeof t); same(t, texts[i][1], texts[i][0], __LINE__); }
+    rrule_text("FREQ=WEEKLY;BYDAY=TU", t, 8);
+    SAME(t, "Every w");
+}
+
+// ── Files as other programs write them ──────────────────────────
+static const char outlook[] =
+    "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nPRODID:Microsoft Exchange Server 2010\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Customized Time Zone\r\n"
+    "BEGIN:STANDARD\r\nDTSTART:16010101T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nRRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=10\r\nEND:STANDARD\r\n"
+    "BEGIN:DAYLIGHT\r\nDTSTART:16010101T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nRRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=3\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n"
+    "BEGIN:VEVENT\r\nORGANIZER;CN=\"Beridze, Nino\":MAILTO:nino@x.ge\r\nATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=me@x.ge:MAILTO:me@x.ge\r\n"
+    "ATTENDEE;ROLE=OPT-PARTICIPANT;PARTSTAT=ACCEPTED;CN='Giorgi':MAILTO:g@x.ge\r\nDESCRIPTION;LANGUAGE=en-US:Line one\\nline two\\, with a comma\\; and \\\\ more te\r\n xt that is folded\r\n"
+    "RRULE:FREQ=WEEKLY;UNTIL=20270301T080000Z;INTERVAL=1;BYDAY=TU;WKST=MO\r\nEXDATE;TZID=Customized Time Zone:20260113T090000,20260120T090000\r\nUID:040000008200E00074C5B7101A82E008\r\n"
+    "SUMMARY;LANGUAGE=en-US:Planning ქართულად\r\nDTSTART;TZID=Customized Time Zone:20260106T090000\r\nDTEND;TZID=Customized Time Zone:20260106T100000\r\n"
+    "DTSTAMP:20260101T000000Z\r\nSEQUENCE:3\r\nSTATUS:CONFIRMED\r\nTRANSP:OPAQUE\r\nX-MICROSOFT-CDO-BUSYSTATUS:TENTATIVE\r\nLOCATION;LANGUAGE=en-US:Room 1\r\n"
+    "BEGIN:VALARM\r\nDESCRIPTION:REMINDER\r\nTRIGGER;RELATED=START:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+static void test_parse(void) {
+    CalEvent **v;
+    char method[16];
+    int n = ics_parse(outlook, strlen(outlook), &v, method);
+    CHECK(n == 1); SAME(method, "REQUEST");
+    CalEvent *e = v[0];
+    SAME(e->title, "Planning ქართულად"); SAME(e->notes, "Line one\nline two, with a comma; and \\ more text that is folded"); SAME(e->place, "Room 1");
+    SAME(e->zone, "Europe/Berlin"); // found by its rules
+    CHECK(e->start == 1767686400 && e->end == 1767690000); CHECK(e->busy && !e->all_day && !e->cancelled);
+    CHECK(e->exdates.n == 2 && e->exdates.v[0] == e->start + 7 * 86400); CHECK(e->alarms.n == 1 && e->alarms.v[0] == 15);
+    CHECK(e->guests.n == 3 && e->guests.v[0].organizer && e->guests.v[2].optional && e->guests.v[2].status == 1);
+    SAME(e->guests.v[0].name, "Beridze, Nino"); SAME(e->guests.v[0].email, "nino@x.ge"); SAME(e->guests.v[1].name, ""); SAME(e->guests.v[2].name, "Giorgi");
+    SAME(e->rrule, "FREQ=WEEKLY;UNTIL=20270301T080000Z;INTERVAL=1;BYDAY=TU;WKST=MO");
+    // And back, twice
+    Buf b = {0};
+    ics_write((const CalEvent *const *)v, n, "REQUEST", &b);
+    for (const char *s = b.p; *s;) { size_t k = strcspn(s, "\r"); CHECK(k <= 75 && s[k + 1] == '\n'); s += k + 2; }
+    CHECK(strstr(b.p, "BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\n") && strstr(b.p, "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\n") && strstr(b.p, "DTSTART;TZID=Europe/Berlin:20260106T090000\r\n"));
+    CHECK(strstr(b.p, "ORGANIZER;CN=\"Beridze, Nino\":mailto:nino@x.ge\r\n") != NULL); CHECK(!strstr(b.p, "VALARM"));
+    CalEvent **w;
+    CHECK(ics_parse(b.p, b.n, &w, method) == 1); SAME(method, "REQUEST");
+    CHECK(e->stamp == time_parse_iso("2026-01-01T00:00:00Z"));
+    CHECK(w[0]->sequence == 3 && w[0]->start == e->start && w[0]->end == e->end && w[0]->exdates.n == 2 && w[0]->exdates.v[1] == e->exdates.v[1] && w[0]->guests.n == 3);
+    SAME(w[0]->notes, e->notes); SAME(w[0]->rrule, e->rrule); SAME(w[0]->uid, e->uid); SAME(w[0]->zone, e->zone);
+    drop_all(v, 1); drop_all(w, 1);
+    buf_free(&b);
+
+    static const char mixed[] =
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nDTSTART;VALUE=DATE:20261224\nDTEND;VALUE=DATE:20261226\nSUMMARY:Holiday\nTRANSP:TRANSPARENT\nRRULE:FREQ=YEARLY\nEXDATE;VALUE=DATE:20271224\nEND:VEVENT\n"
+        "BEGIN:VEVENT\nUID:b\nDTSTART:20261224T100000Z\nDURATION:PT1H30M\nSUMMARY:A\nSTATUS:CANCELLED\nRECURRENCE-ID:20261217T100000Z\nBEGIN:VALARM\nTRIGGER:-P1DT2H\nEND:VALARM\n"
+        "BEGIN:VALARM\nTRIGGER;RELATED=END:PT0S\nEND:VALARM\nBEGIN:VALARM\nTRIGGER;VALUE=DATE-TIME:20261224T093000Z\nEND:VALARM\nEND:VEVENT\n"
+        "BEGIN:VEVENT\nUID:c\nDTSTART:20261224T100000\nSUMMARY:Floating\nDESCRIPTION:not escaped\nthe second line, https://x.ge/a\nhttps://x.ge/b\nRDATE:20261225T100000,20261226T110000\nEXDATE;VALUE=DATE:20261225\nEND:VEVENT\n"
+        "BEGIN:VEVENT\nUID:d\nSUMMARY:no start\nEND:VEVENT\nBEGIN:VTODO\nDTSTART:20261224T100000Z\nEND:VTODO\n"
+        "BEGIN:VEVENT\nUID:e\nDTSTART;TZID=Nowhere/Known:20261224T100000\nDTSTART;TZID=Eastern Standard Time:20261224T100000\nSUMMARY:cut off";
+    n = ics_parse(mixed, strlen(mixed), &v, method);
+    CHECK(n == 4); SAME(method, "");
+    CHECK(v[0]->all_day && v[0]->start == 1798070400 && v[0]->end == v[0]->start + 2 * 86400 && !v[0]->busy && v[0]->exdates.v[0] == 1829606400);
+    CHECK(v[1]->start == 1798106400 && v[1]->end == v[1]->start + 5400 && v[1]->cancelled && v[1]->recurrence == v[1]->start - 7 * 86400); SAME(v[1]->zone, "UTC");
+    CHECK(v[1]->alarms.n == 3 && v[1]->alarms.v[0] == 26 * 60 && v[1]->alarms.v[1] == -90 && v[1]->alarms.v[2] == 30);
+    SAME(v[2]->zone, NULL); CHECK(v[2]->start == 1798092000); SAME(v[2]->notes, "not escaped\nthe second line, https://x.ge/a\nhttps://x.ge/b");
+    i64 t[8];
+    CHECK(rrule_expand(v[2], 0, 1ll << 40, t, 8) == 2 && t[1] == v[2]->start + 2 * 86400 + 3600);
+    SAME(v[3]->zone, "America/New_York"); CHECK(v[3]->start == 1798124400); SAME(v[3]->title, "cut off");
+    ics_write((const CalEvent *const *)v, n, NULL, &b);
+    CHECK(strstr(b.p, "DTSTART;VALUE=DATE:20261224\r\nDTEND;VALUE=DATE:20261226\r\n") && strstr(b.p, "EXDATE;VALUE=DATE:20271224\r\n"));
+    CHECK(strstr(b.p, "DTSTART:20261224T100000Z\r\n") && strstr(b.p, "RECURRENCE-ID:20261217T100000Z\r\n") && strstr(b.p, "TRIGGER:-PT1560M\r\n") && strstr(b.p, "TRIGGER:PT90M\r\n"));
+    CHECK(strstr(b.p, "DTSTART;TZID=Asia/Tbilisi:20261224T100000\r\n") && strstr(b.p, "RDATE;TZID=Asia/Tbilisi:20261226T110000\r\n"));
+    CHECK(ics_parse(b.p, b.n, &w, method) == 4);
+    for (int i = 0; i < 4; i++) { CHECK(w[i]->start == v[i]->start && w[i]->end == v[i]->end && w[i]->alarms.n == v[i]->alarms.n && w[i]->exdates.n == v[i]->exdates.n); SAME(w[i]->rrule, v[i]->rrule); SAME(w[i]->notes, v[i]->notes); }
+    drop_all(v, 4); drop_all(w, 4);
+    b.n = 0;
+    // Hostile text stays inside its own line; an UNTIL of the wrong kind is put right
+    CalEvent x = {.title = "a\r\nATTENDEE:mailto:x", .uid = "u\nX:1", .start = 1798106400, .end = 1798110000, .zone = "Europe/Paris", .rrule = "FREQ=DAILY;UNTIL=20261230", .place = "p\r\nX:2", .url = "https://x.example/\r\nX:3"};
+    vec_push(&x.guests, ((Guest){.name = "Eve\r\nX:4\nX:5", .email = "eve@x.example\r\nX:6", .organizer = true}));
+    vec_push(&x.guests, ((Guest){.name = "\"\nX:7", .email = "b@x.example"}));
+    const CalEvent *px = &x;
+    ics_write(&px, 1, "PUB\r\nLISH", &b);
+    CHECK(!strstr(b.p, "\nATTENDEE:") && !strstr(b.p, "\nX:") && strstr(b.p, "METHOD:PUBLISH\r\n") && strstr(b.p, "UNTIL=20261230T225959Z\r\n"));
+    vec_free(&x.guests);
+    buf_free(&b);
+}
+
+// ── Noise ───────────────────────────────────────────────────────
+static u32 seed = 7;
+static u32 rnd(void) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
+static void test_noise(void) {
+    static const char *const bits[] = {"BEGIN:VEVENT\n", "END:VEVENT\n", "BEGIN:VTIMEZONE\nTZID:x\n", "BEGIN:DAYLIGHT\n", "END:DAYLIGHT\nBEGIN:STANDARD\n", "END:STANDARD\nEND:VTIMEZONE\n", "DTSTART;TZID=x:", "DTSTART:",
+        "DTEND:", "20260101T100000", "19970102", "99999999T999999Z", "00010101", "RRULE:FREQ=", "YEARLY", "MONTHLY", "SECONDLY", "HOURLY", ";BYDAY=-1SU", ";BYMONTH=", "3", "-53", ";BYSETPOS=", ";BYMONTHDAY=31", ";COUNT=",
+        ";UNTIL=", ";INTERVAL=", "999999999", "TZOFFSETTO:+", "TZOFFSETFROM:-9999\n", "RDATE:", "EXDATE:", "DURATION:-P", "W", "T", "\n", "\n ", ",", ";", ":", "\"", "\\", "ATTENDEE;CN=", "BEGIN:VALARM\nTRIGGER:", "\xE1\x83", "RECURRENCE-ID:"};
+    Buf b = {0}, o = {0};
+    for (int i = 0; i < 20000; i++) {
+        b.n = 0;
+        buf_str(&b, "BEGIN:VEVENT\nDTSTART:20260101T100000Z\n");
+        for (int k = (int)(rnd() % 40); k > 0; k--) if (rnd() % 10) buf_str(&b, bits[rnd() % COUNT(bits)]); else buf_ch(&b, (char)rnd());
+        char *exact = malloc(b.n);
+        memcpy(exact, b.p, b.n);
+        CalEvent **v;
+        char method[16], t[64];
+        int n = ics_parse(exact, b.n, &v, method);
+        free(exact);
+        for (int k = 0; k < n; k++) {
+            i64 at_[50], from = v[k]->start + (i64)(rnd() % 100000000);
+            rrule_expand(v[k], from, from + 86400 * 1000, at_, 50);
+            rrule_text(v[k]->rrule, t, sizeof t);
+        }
+        o.n = 0;
+        if (i % 20 == 0) ics_write((const CalEvent *const *)v, n, "", &o);
+        drop_all(v, n);
+    }
+    buf_free(&b);
+    buf_free(&o);
+}
+int main(void) {
+    setenv("TZ", "Asia/Tbilisi", 1);
+    test_zones(); test_rules(); test_texts(); test_parse(); test_noise();
+    printf("ics: %d checks, %d bad\n", checks, bad);
+    return bad != 0;
+}

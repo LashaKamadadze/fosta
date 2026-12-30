@@ -1,0 +1,31 @@
+# A drag that is given up does nothing: by Esc, by letting go beside everything, by losing the window
+wait 300
+down 440 210
+glide 440 260 60
+glide 110 456 150
+key esc
+up
+wait 300
+check undo nothing
+down 440 210
+glide 110 456 150
+glide 1000 400 150
+up
+wait 300
+check undo nothing
+down 440 210
+glide 110 456 150
+focusout
+up
+focusin
+wait 300
+check undo nothing
+# and one that is meant does it once
+down 440 210
+glide 110 456 150
+up
+wait 300
+check undo Archived
+key ctrl+z
+check undo nothing
+quit

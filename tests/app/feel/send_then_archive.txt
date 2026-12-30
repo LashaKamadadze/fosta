@@ -1,0 +1,14 @@
+# E right after Ctrl+Enter archives, as in every program where one answers and archives (162)
+wait 300
+click "Orbeli Hosting, Backup finished, with one remark"
+wait 700
+key r
+wait 400
+type Thanks
+wait 100
+key ctrl+enter
+wait 200
+key e
+wait 800
+check undo Archived
+quit

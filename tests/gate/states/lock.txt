@@ -1,0 +1,10 @@
+cmd settings
+click "Privacy" tab
+click "Set a passphrase"
+type correct horse
+key tab
+type correct horse
+key enter
+wait 300
+click "Lock now"
+wait 300

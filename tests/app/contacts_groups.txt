@@ -1,0 +1,43 @@
+# A group holds only contacts of its own account: others are not offered, and
+# one that is dragged there is refused in so many words.
+size 1280 800 1
+wait 300
+cmd go-contacts
+wait 300
+# Ketevan is of the studio's account, the bicycles are private
+click "Ketevan Japaridze" listitem
+wait 200
+click "Groups" button
+expect "Studio" menuitem
+never "Svaneti by bike" menuitem
+key esc
+wait 200
+rclick "Ketevan Japaridze" listitem
+wait 100
+click "Groups" menuitem
+wait 300
+expect "Studio" menuitem
+never "Svaneti by bike" menuitem
+key esc esc
+wait 200
+key e
+wait 300
+expect "Studio" button
+never "Svaneti by bike" button
+key esc
+wait 200
+drag "Ketevan Japaridze" listitem "Svaneti by bike" treeitem
+wait 100
+expect "Not added. A group holds only contacts of its own account."
+check undo nothing
+# her own new group is of her account, so she is in it
+click "Groups" button
+click "New group" menuitem
+wait 200
+type Print shop
+key enter
+wait 200
+click "Print shop" treeitem
+wait 200
+expect "Ketevan Japaridze" listitem
+absent "Nino Beridze" listitem

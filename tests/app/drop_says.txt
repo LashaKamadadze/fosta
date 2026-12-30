@@ -1,0 +1,43 @@
+# What a drop in the sidebar says when it changes nothing (338, 339)
+size 1280 1400 1
+wait 300
+key j e
+check undo Archived
+# Into another account: the line does not take it, and a word says why
+drag "Amélie, me, The labels, round three" "House" treeitem
+expect "Letters can only be moved within their own account." alert
+check undo Archived
+expect "Amélie, me, The labels, round three" listitem
+# Archive and trash: whichever one meets, the letter goes into that of its own account
+drag "Amélie, me, The labels, round three" 100 448
+wait 200
+check undo Archived
+absent "Amélie, me, The labels, round three" listitem
+click 100 940
+check box Archive
+expect "Amélie, me, The labels, round three" listitem
+key ctrl+z
+click "All inboxes" treeitem
+drag "Amélie, me, The labels, round three" 100 512
+wait 200
+absent "Amélie, me, The labels, round three" listitem
+key ctrl+z
+expect "Amélie, me, The labels, round three" listitem
+# A letter that has not left yet
+key c
+wait 300
+type levan@post.example
+key enter
+click "Subject"
+type Waits a little
+click "Send" button
+wait 400
+click 100 352
+check box Sent
+expect "To levan@post.example, Waits a little" listitem
+drag "To levan@post.example, Waits a little" listitem 100 640
+expect "Not sent yet" alert
+click "Take back" button
+expect "Send" button
+check writing 1
+quit

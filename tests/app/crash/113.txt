@@ -1,0 +1,6 @@
+# A letter opened, one page down with Space: the window has to come to rest
+size 956 514 1
+cmd open
+key space
+wait 3000
+rest

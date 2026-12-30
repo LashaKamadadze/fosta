@@ -1,0 +1,40 @@
+# Docked, enlarged, put aside, several, narrow
+wait 400
+cmd compose
+wait 300
+type a@example.org,
+click "Subject"
+type First
+wait 100
+click "Enlarge"
+expect "Make smaller"
+key ctrl+b
+click "Make smaller"
+wait 200
+click "Put aside"
+expect "First" tab
+cmd compose
+wait 300
+expect "First" tab
+click "First" tab
+wait 300
+expect "a@example.org" token
+size 420 700 2
+wait 300
+expect "a@example.org" token
+absent "Enlarge"
+size 1280 800 1
+wait 200
+click "More"
+expect "Templates"
+key esc
+click "Formatting"
+expect "Bold"
+click "Table"
+expect "Size of the table"
+key esc
+click "Emoji"
+expect "Search emoji"
+type rocket
+key enter
+absent "Search emoji"

@@ -1,0 +1,19 @@
+# A photo that is dropped, fitted and replaced while the frame that shows it is being drawn.
+# The picture is one of this window, so that the script needs nothing but itself
+shot /tmp/fosta-76b.png
+cmd go-contacts
+wait 200
+dclick "Nino Beridze" listitem
+wait 300
+drop "Choose a photo" /tmp/fosta-76b.png
+wait 300
+click "Use this photo" button
+wait 300
+drop "Choose a photo" /tmp/fosta-76b.png
+wait 300
+click "Use this photo" button
+wait 300
+drop "Choose a photo" /tmp/fosta-76b.png
+wait 300
+click "Cancel" button
+wait 300

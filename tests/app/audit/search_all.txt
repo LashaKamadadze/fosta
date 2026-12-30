@@ -1,0 +1,76 @@
+# 3.9: as you type, every operator with completion, hits marked, recent and saved searches, the palette
+size 1536 960 1
+theme light
+wait 500
+key /
+type kiln
+wait 500
+shot s-typing.png
+key esc esc
+key /
+type from:nin
+wait 300
+shot s-from.png
+key esc esc
+key /
+type from:nino subject:problem
+key enter
+wait 300
+expect "Nino, me, The"
+shot s-from-subject.png
+key esc esc
+key /
+type has:attachment larger:20k before:2026-12-24
+key enter
+wait 300
+check search has:attachment larger:20k before:2026-12-24
+shot s-has.png
+key esc esc
+key /
+type in:trash is:read
+key enter
+wait 300
+check search in:trash is:read
+shot s-in.png
+key esc esc
+key /
+type to:mariam after:2026-12-20 is:unread
+key enter
+wait 300
+check search to:mariam after:2026-12-20 is:unread
+shot s-to.png
+key esc esc
+key /
+type ha
+wait 300
+shot s-op.png
+key esc esc
+key /
+wait 300
+shot s-recent.png
+key esc esc
+key /
+type grandmother
+key enter
+wait 400
+expect "Keep this search in the sidebar"
+shot s-hits.png
+click "Keep this search in the sidebar"
+wait 300
+shot s-save.png
+key enter
+wait 300
+key esc
+key esc
+key ctrl+k
+type archi
+wait 300
+shot s-pal1.png
+key ctrl+a
+type Rece
+wait 300
+shot s-pal2.png
+key ctrl+a
+type hannah
+wait 300
+shot s-pal3.png

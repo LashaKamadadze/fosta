@@ -1,0 +1,9 @@
+#args files/css.eml
+# blocks, inline, tables, lists, floats, backgrounds
+size 1280 1100 1
+theme light
+wait 1200
+shot r-css.png
+theme dark
+wait 300
+shot r-css-dark.png

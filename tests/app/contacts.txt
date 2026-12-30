@@ -1,0 +1,139 @@
+# The address book: find, add, change, group, merge, delete and take back.
+size 1280 800 1
+wait 300
+cmd go-contacts
+check view contacts
+wait 300
+key /
+type hannah
+expect "Hannah Weber" listitem
+absent "Nino Beridze" listitem
+key enter
+expect "Hannah Weber" heading
+# in either alphabet
+key ctrl+a
+type ნინო
+expect "Nino Beridze" listitem
+absent "Hannah Weber" listitem
+key ctrl+a
+type tamar
+expect "თამარ კობალია" listitem
+absent "Nino Beridze" listitem
+key ctrl+a
+key backspace
+key esc
+wait 100
+
+# A new one, with an address
+cmd new-contact
+wait 200
+type Salome Kancheli
+click "Address" text
+type salome@letters.example
+click "Birthday" text
+type 24.5.1990
+key tab
+wait 100
+click "Add contact"
+wait 300
+expect "Salome Kancheli" heading
+expect "salome@letters.example"
+expect "24 May 1990"
+click "Edit"
+wait 200
+click "Company" text
+type Museum
+key esc
+expect "Leave without saving?"
+click "Leave"
+wait 200
+
+# The same person again: found and merged, and undone in one go
+cmd new-contact
+wait 200
+type Kancheli Salome
+click "Phone" text
+type 599 10 20 30
+click "Add contact"
+wait 300
+click "Import, export, duplicates"
+click "Find duplicates"
+wait 200
+click "Merge"
+wait 300
+key esc
+wait 200
+expect "599 10 20 30"
+expect "salome@letters.example"
+cmd undo
+wait 200
+expect "Kancheli Salome" listitem
+expect "Salome Kancheli" listitem
+
+# Groups
+click "Kancheli Salome" listitem
+click "Groups" button
+click "New group" menuitem
+wait 200
+type Friends of paper
+key enter
+wait 200
+expect "Friends of paper"
+click "Friends of paper" treeitem
+wait 200
+absent "Hannah Weber" listitem
+expect "Kancheli Salome" listitem
+click "All contacts" treeitem
+wait 200
+drag "Giorgi Abashidze" listitem "Friends of paper" treeitem
+wait 200
+click "Friends of paper" treeitem
+wait 200
+expect "Giorgi Abashidze" listitem
+click "All contacts" treeitem
+wait 200
+
+# Deleting, and back again
+click "Kancheli Salome" listitem
+key delete
+wait 200
+absent "Kancheli Salome" listitem
+click "Undo"
+wait 200
+expect "Kancheli Salome" listitem
+
+# Several at once
+click "Hannah Weber" listitem
+hold ctrl
+click "Giorgi Abashidze" listitem
+hold
+expect "Merge into one"
+key esc
+wait 100
+
+# Letters and plans together lead there
+click "Nino Beridze" listitem
+expect "See all letters"
+click "Write" button
+check writing 1
+size 420 700 2
+wait 300
+theme light
+wait 100
+
+# Duplicates: what stands there is also said, not only shown
+size 1280 860 1
+key esc
+wait 200
+cmd go-contacts
+wait 400
+click "Import, export, duplicates" button
+wait 200
+click "Find duplicates" menuitem
+wait 300
+expect "Duplicates" heading
+expect "Kancheli Salome" label
+click "These are different people" button
+wait 200
+expect "No duplicates. Everyone is here only once." label
+key esc

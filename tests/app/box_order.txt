@@ -1,0 +1,68 @@
+# Mailboxes in an order of one's own (230): by hand and by keyboard. What stands where is asked by clicking there
+size 1280 1000 1
+wait 300
+# By keyboard, and the focus goes with it
+key shift+tab
+key tab tab
+key down
+held down 18
+key alt+up
+check undo Moved
+wait 200
+key alt+up
+wait 200
+key alt+up
+wait 200
+key down enter
+check box Projects
+key ctrl+z ctrl+z ctrl+z
+check undo nothing
+wait 200
+# Between House and Travel
+drag "Receipts" treeitem 100 658
+check undo Moved
+wait 200
+click 100 672
+check box Receipts
+click 100 704
+check box Travel
+key ctrl+z
+wait 200
+click 100 736
+check box Receipts
+check undo nothing
+# Back to where it is: nothing happens
+drag "Receipts" treeitem 100 724
+check undo nothing
+# Under an open one: its first child
+drag "Receipts" treeitem 100 558
+wait 200
+click 100 576
+check box Receipts
+key ctrl+z
+wait 200
+# On top of all, from the heading of the account
+drag "Receipts" treeitem "Personal" button
+wait 200
+click 100 544
+check box Receipts
+key ctrl+z
+wait 200
+# In the middle of one: inside
+drag "Receipts" treeitem 100 641
+wait 200
+rclick "Receipts" treeitem
+expect "Move to the top level"
+key esc
+key ctrl+z
+wait 200
+# Not into what lies in itself
+drag "Projects" treeitem 100 608
+check undo nothing
+# From the menu
+rclick "House" treeitem
+click "Move up"
+wait 200
+click 100 544
+check box House
+quit

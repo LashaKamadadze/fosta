@@ -1,0 +1,24 @@
+# a rule with the editor, tried on what is there, and run now
+size 1536 960 1
+theme light
+wait 400
+key ctrl+,
+click "Rules" tab
+click "Add a rule"
+click "Sender" text
+type tiksha
+wait 400
+expect "What it would catch"
+click 654 388
+wait 200
+click "Star" menuitem
+wait 400
+shot c7-rule.png
+click "Apply it to the one in the inbox"
+wait 400
+shot c7-applied.png
+key esc
+key esc
+wait 300
+click "Starred" treeitem
+expect "Tiksha Ceramics, The winter kiln is open"

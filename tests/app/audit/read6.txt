@@ -1,0 +1,20 @@
+size 1536 1900 1
+theme light
+wait 400
+click "Luca, me"
+wait 500
+size 1536 960 1
+wait 300
+click "Unfold all letters"
+wait 500
+drag 760 340 1000 382
+wait 200
+shot r6-selected.png
+rclick 900 361
+wait 250
+shot r6-sel-menu.png
+key esc
+key ctrl+c
+dclick 760 338
+wait 100
+shot r6-word.png

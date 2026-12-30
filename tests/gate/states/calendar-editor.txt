@@ -1,0 +1,7 @@
+cmd go-calendar
+wait 300
+key c
+wait 200
+type Tea friday 16:00
+click "More details"
+wait 300

@@ -1,0 +1,23 @@
+# nothing is drawn while a letter lies open, also when its stamp has been scrolled away
+size 1280 860 1
+wait 400
+key j enter
+wait 2000
+cpu 1500
+print open
+scroll 900 500 0 300
+wait 1500
+cpu 1500
+print scrolled
+size 1280 520 1
+wait 1500
+cpu 1500
+print low window
+scroll 900 300 0 200
+wait 1500
+cpu 1500
+print low, scrolled
+key space
+wait 1500
+cpu 1500
+print after space

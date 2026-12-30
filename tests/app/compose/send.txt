@@ -1,0 +1,46 @@
+# Addressing, checks, sending, taking back, later
+wait 400
+cmd compose
+wait 300
+key ctrl+enter
+expect "Who is it for?"
+key esc
+absent "Who is it for?"
+wait 200
+type somebody@gmial.com,
+key ctrl+enter
+expect "Did you mean somebody@gmail.com?"
+expect "The letter is empty"
+click "Change it"
+absent "The letter is empty"
+wait 300
+expect "somebody@gmail.com"
+key ctrl+shift+c
+expect "Cc"
+type other@example.org,
+key tab tab
+click "Subject"
+type Papers
+key enter
+type They are attached.
+key ctrl+enter
+expect "You mention an attachment"
+click "Send anyway"
+absent "Send later"
+expect "Undo"
+click "Undo"
+expect "somebody@gmail.com" token
+expect "other@example.org" token
+wait 300
+key ctrl+shift+enter
+expect "Tomorrow morning"
+click "Tomorrow morning"
+expect "You mention an attachment"
+click "Schedule anyway"
+absent "Send later"
+cmd compose
+wait 300
+click "Send later"
+click "Letters that are waiting"
+expect "Take back"
+key esc

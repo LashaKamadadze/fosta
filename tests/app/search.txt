@@ -1,0 +1,35 @@
+# Searching for people who do not know the codes.
+size 1280 800 1
+wait 300
+key /
+expect "Unread"
+expect "With attachments"
+expect "Last month" menuitem
+type yester
+expect "Yesterday" menuitem
+key down enter
+check search on:yesterday
+key esc esc
+key /
+type last mon
+expect "Last month" menuitem
+key ctrl+a backspace
+type november
+expect "From November" menuitem
+click "From November" menuitem
+key esc
+key esc
+# People are found in either alphabet (232)
+key /
+type ნინო
+expect "Nino Beridze" menuitem
+key enter
+wait 200
+expect "Nino, me, The ხ problem" listitem
+key /
+key ctrl+a
+type tamar
+key enter
+wait 200
+expect "თამარ, me, კვირის სადილი" listitem
+quit

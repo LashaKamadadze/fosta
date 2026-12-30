@@ -1,0 +1,3 @@
+cmd new-contact
+click "Choose a photo" button
+wait 1000

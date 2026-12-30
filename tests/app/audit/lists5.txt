@@ -1,0 +1,51 @@
+# labels, smart mailboxes, density
+size 1536 960 1
+theme dark
+wait 400
+rclick 400 460
+click "Label" menuitem
+wait 300
+click "Money"
+wait 200
+key esc
+wait 300
+check undo Added the label Money
+shot l5-labelled.png
+scroll 100 700 0 3000
+wait 300
+shot l5-side-end.png
+click "Unread" treeitem
+wait 200
+shot l5-unread.png
+click "Today" treeitem
+wait 200
+shot l5-today.png
+click "Attachments" treeitem
+wait 200
+shot l5-attachments.png
+click "Travel" treeitem
+wait 200
+shot l5-travel.png
+rclick "Travel" treeitem
+wait 200
+shot l5-label-menu.png
+key esc
+key ctrl+,
+click "Look" tab
+click "Compact"
+scroll 860 650 0 500
+wait 400
+click "3"
+key esc
+wait 300
+key g i
+wait 300
+shot l5-compact3.png
+key ctrl+,
+click "Roomy"
+scroll 860 650 0 500
+wait 400
+click "None"
+key esc
+wait 300
+shot l5-roomy0.png

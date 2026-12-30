@@ -1,0 +1,42 @@
+# The rest of the split inbox by keyboard, and empty places
+size 1536 960 1
+theme light
+wait 400
+click "Sort"
+click "Split the inbox" menuitem
+wait 300
+click "News" tab
+wait 300
+shot l4-news.png
+click "Notifications" tab
+wait 300
+shot l4-notices.png
+click "Sort"
+click "Split the inbox" menuitem
+click "Trash" treeitem
+wait 300
+shot l4-trash.png
+click "Spam" treeitem
+wait 300
+shot l4-spam.png
+click "Letterpress" treeitem
+wait 300
+shot l4-empty.png
+click "Sent" treeitem
+wait 300
+shot l4-sent.png
+click "Scheduled" treeitem
+wait 300
+shot l4-scheduled.png
+click "Snoozed" treeitem
+wait 300
+shot l4-snoozed.png
+click "Drafts" treeitem
+wait 300
+shot l4-drafts.png
+key g i
+wait 200
+key ctrl+a e
+wait 500
+shot l4-inbox-zero.png
+key ctrl+z

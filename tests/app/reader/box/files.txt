@@ -1,0 +1,20 @@
+# The same for the preview of a page, a PDF and a picture
+size 1440 1700 1
+wait 300
+click "Luca, me"
+wait 500
+click "Unfold all letters"
+wait 700
+shot storm.png
+wait 500
+click "svaneti-four-days.pdf"
+wait 1000
+expect "Something in this file stopped Fosta from showing it."
+shot calm.png
+wait 200
+click "Try again" button
+wait 1000
+absent "Something in this file stopped Fosta from showing it."
+never "Something on this page stopped Fosta from showing it."
+expect "Page 1 of 1"
+quit

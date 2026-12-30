@@ -1,0 +1,7 @@
+#args files/plain.eml
+# format=flowed, links, quotes by level, the signature
+size 1280 960 1
+theme light
+wait 1200
+expect "https://example.net/a?b=1" link
+shot r-plain.png

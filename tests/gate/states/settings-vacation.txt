@@ -1,0 +1,3 @@
+cmd settings
+wait 200
+click "Automatic reply" tab

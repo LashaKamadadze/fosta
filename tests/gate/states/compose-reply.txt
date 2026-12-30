@@ -1,0 +1,5 @@
+key enter
+wait 500
+cmd reply
+wait 300
+type Thank you, I will be there.

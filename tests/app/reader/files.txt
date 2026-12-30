@@ -1,0 +1,42 @@
+# Attachments: preview, next, zoom, PDF pages and text, open; printing
+size 1440 1700 1
+wait 200
+click "Luca, me"
+wait 500
+click "Unfold all letters"
+wait 400
+click "svaneti-four-days.pdf"
+expect "Page 1 of 1"
+wait 800
+never "Something on this page stopped Fosta from showing it."
+click "Text"
+click "Pages"
+click "Open"
+wait 500
+key esc
+absent "Pages"
+swipe 1000 900 0 3000
+wait 500
+click "the view.png"
+expect "Save"
+wait 800
+never "Something in this file stopped Fosta from showing it."
+key + + -
+key 0
+key esc
+click "Tomasz, me"
+wait 400
+click "proof notes.txt"
+expect "Open"
+wait 200
+key ctrl+a ctrl+c
+key esc
+click "Luca, me"
+wait 300
+cmd print
+expect "2 pages, A4"
+click "Print" button
+wait 1500
+expect "Sent to the printer"
+wait 500
+quit

@@ -1,0 +1,18 @@
+# The skin tone is reached with Tab, and chosen without a mouse (128)
+wait 300
+cmd compose
+wait 300
+click "Letter" text
+key ctrl+.
+expect "Search emoji"
+wait 200
+key tab enter
+expect "Dark skin" button
+key tab tab enter
+absent "Dark skin" button
+type wave
+wait 100
+shot TMP/tone.png
+key enter
+absent "Search emoji"
+check writing 1

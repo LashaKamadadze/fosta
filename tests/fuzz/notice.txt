@@ -1,0 +1,57 @@
+# One mistake on each line, for notice.sh: fuzzer, what is wrong then, file, the right code (there once), the wrong code. Tabs between; \n is a line end, \\n the two signs
+# Not among them, because nothing bad comes of it: in plain text, broken characters that whole_text (doc.c) leaves as they are. w_text (doc_wire.c) mends them once more
+html	the tree has no greatest depth	html/parse.c	    while (parent->depth >= MAX_DEPTH && parent->parent) parent = parent->parent;\n	
+html	one attribute too many	html/parse.c	if (p->nattr == COUNT(p->attrs) || !nn || nn > 100) continue;	if (p->nattr > COUNT(p->attrs) || !nn || nn > 100) continue;
+html	a name of an attribute of any length	html/parse.c	|| !nn || nn > 100) continue;	|| !nn || nn > 101) continue;
+html	cleaning: a picture of any address	html/sanitize.c	if (a->id == A_src && n->tag == T_img) ok = image_quotable(a->val);	if (a->id == A_src && n->tag == T_img) ok = true;
+html	cleaning: a link to javascript:	html/sanitize.c	if (a->id == A_href && n->tag == T_a) ok = link_ok(a->val);	if (a->id == A_href && n->tag == T_a) ok = true;
+html	cleaning: a value with a bare quote	html/sanitize.c	        html_escape(out, a->val, -1);\n        buf_ch(out, '"');\n    }\n    buf_ch(out, '>');	        buf_str(out, a->val);\n        buf_ch(out, '"');\n    }\n    buf_ch(out, '>');
+html	cleaning: a style that fetches	html/sanitize.c	    return !contains(s, n, "expression")	    return true || !contains(s, n, "expression")
+html	cleaning: buttons and fields stay	html/sanitize.c	    case T_input: case T_button: case T_select: case T_textarea: case T_option: case T_embed: case T_area: case T_map: case T_video: case T_toggle: case T_wbr: return true;	    case T_input: case T_button: case T_select: case T_textarea: case T_option: case T_embed: case T_area: case T_map: case T_video: case T_toggle: case T_wbr: return false;
+html	what is no UTF-8 is not mended	html/doc.c	    if (utf8_good(s, *n)) return s;	    return s;
+parts	an end too many no longer says that the quotation was longer	mail/plain.c	            doubt = quote->end; //	            doubt = false; //
+parts	a signature from inside the quotation stays (367)	mail/plain.c	if (signature->at >= quote->at) *signature = (HtmlPart){0};	
+parts	a second quotation is the person's own	mail/plain.c	bool doubt = quote->end && !z.closing && (quotes_ours(&z) || quotes(&z));	bool doubt = false;
+parts	a quotation inside of a signature belongs to it	mail/plain.c	if (depth == COUNT(open) || (alone && (quotes_ours(z) || quotes(z)))) return false;	if (depth == COUNT(open)) return false;
+parts	one element too many on the stack of 256	mail/plain.c	if (depth == COUNT(open) || (alone	if (depth == COUNT(open) + 1 || (alone
+parts	a cited blockquote is no quotation	mail/plain.c	(z->cites && !strcmp(z->tag, "blockquote")); }	false; }
+parts	moz-cite-prefix is no quotation	mail/plain.c	class_is(z, "gmail_quote") || class_is(z, "moz-cite-prefix")	class_is(z, "gmail_quote")
+parts	what closes something else counts as an end	mail/plain.c	        if (strcmp(open[depth - 1], z->tag)) return false;\n        if (!--depth)	        if (!--depth)
+parts	a </body> in the middle ends the quotation	mail/plain.c	        else if (c == AT_TAG ? !z->closing || strcmp(z->tag, "html") : to_be_seen(c)) p->end = (size_t)(z->end - html);\n	
+split	a cited blockquote is no quotation	mail/plain.c	(z->cites && !strcmp(z->tag, "blockquote")); }	false; }
+split	moz-cite-prefix is no quotation	mail/plain.c	class_is(z, "gmail_quote") || class_is(z, "moz-cite-prefix")	class_is(z, "gmail_quote")
+split	html_closed: an end of something else	mail/plain.c	} else if (!depth || strcmp(open[--depth], z.tag)) return false;	} else if (!depth || !depth--) return false;
+split	html_closed: what is still open at the end	mail/plain.c	    return !depth;\n}	    return true;\n}
+split	html_closed: <svg> and its kind	mail/plain.c	if (!k || one_of(z.tag, NEVER)) return false;	if (!k) return false;
+split	html_closed: a tag that never ends	mail/plain.c	        if (s >= end || *s++ != '>') return false;\n        if (!marks	        if (s < end) s++;\n        if (!marks
+split	html_closed: a mark in the person's own part	mail/plain.c	if (!marks && (quotes_ours(&z) || quotes(&z) || signs(&z))) return false;	
+split	html_closed: deeper than the scan can count	mail/plain.c	char open[250][sizeof ((Scan *)0)->tag];	char open[400][sizeof ((Scan *)0)->tag];
+split	the quotation is put in as it came (359)	app/compose_split.c	if (ours && q.end == n && html_closed(quote, n, true)) return xstrdup(quote);	if (ours && q.end == n) return xstrdup(quote);
+split	own words are put in as they came	app/compose_split.c	    if (html_closed(html, n, marks)) return xstrdup(html);	    return xstrdup(html);
+split	what stands behind the early end of a quotation is lost	app/compose_split.c	size_t end = q.end == n ? q.in_end : n;	size_t end = q.in_end;
+split	a line of the quotation gets no sign	app/compose_split.c	buf_str(&out, *l == '>' ? ">" : "> ");	buf_str(&out, *l == '>' ? ">" : *l == ' ' || *e == 0 ? "" : "> ");
+split	a line of text becomes HTML	app/compose_split.c	        else html_escape(out, l, (int)(e - l));\n        buf_str(out, "</div>");	        else buf_add(out, l, (size_t)(e - l));\n        buf_str(out, "</div>");
+split	text: the line that introduces the quotation is the person's own	app/compose_split.c	            while (l > text && l[-1] != '\\n') l--;\n            q = l;	            while (l > text && l[-1] != '\\n') l--;
+text	an address cut inside a character	html/links.c	            while (b < p && ((u8)*b & 0xC0) == 0x80) b++;	            while (0) b++;
+text	a link longer than its text	html/links.c	if (e - b > 200) continue;	if (e - b > 200) continue; e += 3;
+wire	numbers without a bound	html/doc_wire.c	    refuse(w, !(f >= -FAR && f <= FAR));	
+wire	texts that are no UTF-8	html/doc_wire.c	refuse(w, (size_t)k > w->n - w->at || !utf8_good((const char *)w->p + w->at, (size_t)k));	refuse(w, (size_t)k > w->n - w->at);
+wire	a text longer than what came	html/doc_wire.c	refuse(w, (size_t)k > w->n - w->at || !utf8_good((const char *)w->p + w->at, (size_t)k));	refuse(w, !utf8_good((const char *)w->p + w->at, MIN((size_t)k, w->n - w->at)));
+wire	a picture that is not there	html/doc_wire.c	(it.kind == W_PIC && it.pic.pic >= npics)	(it.kind == W_PIC && it.pic.pic > npics)
+wire	clips closed in another order	html/doc_wire.c	refuse(&w, !depth || open[depth - 1] != (it.kind == W_UNCLIP ? W_CLIP : W_ALPHA));	refuse(&w, !depth);
+wire	a piece beyond its paragraph	html/doc_wire.c	t->n > w->para_n - t->at);	t->n > w->para_n - t->at + 1);
+wire	an area of a link that is not there	html/doc_wire.c	w_int(w, &a->link, -1, p->links.n - 1);	w_int(w, &a->link, -1, p->links.n);
+wire	a link to javascript:	html/doc_wire.c	    if (!w->out) refuse(w, !link_ok(*href));	
+wire	room for things that are not there	html/doc_wire.c	refuse(w, (size_t)n_ > w->n - w->at); if	if
+wire	HTML for an answer: an end of something else	html/doc_wire.c	if (!depth || open[depth - 1].n != nn || memcmp(open[depth - 1].s, name, nn)) return false;	if (!depth) return false;
+wire	HTML for an answer: 257 deep on a stack of 256	html/doc_wire.c	            if (depth == COUNT(open)) return false;	            if (depth > COUNT(open)) return false;
+wire	HTML for an answer: a link to javascript:	html/doc_wire.c	if (word_in(" href cite ", name, nn)) ok = ok && link_ok(v.p);	
+wire	HTML for an answer: a style that fetches	html/doc_wire.c	if (word_in(" style ", name, nn)) ok = ok && css_harmless(v.p, v.n);	
+wire	HTML for an answer: a picture of any address	html/doc_wire.c	ok = ok && (image_quotable(v.p) ||	ok = ok && (true ||
+words	a comment ends too late	mail/plain.c	        if (end - q >= 3 && q[1] == '-' && q[2] == '>') return q + 3;	        if (end - q >= 3 && q[1] == '-' && q[2] == '>') return MIN(q + 9, end);
+words	a quote hides a '>' where none ends	mail/plain.c	            while (s < end && *s != '>') s++; // the quote never ends	            s = end; // the quote never ends
+words	an empty <svg/> hides what follows	mail/plain.c	if (!self_close) z->hidden = 1,	z->hidden = 1,
+words	raw text ends nowhere	mail/plain.c	        if (i == n && (q >= end || space(*q) || *q == '>' || *q == '/')) return s;	        if (i == n && q < end && *q == '/') return s;
+words	a number of a character is read past the end	mail/plain.c	        for (; s < end; s++) {\n            int d =	        for (;; s++) {\n            int d =
+words	a character by its number is not seen	mail/plain.c	if (d < 0) break;\n            v = MIN(v * (hex ? 16 : 10) + (u32)d, 0x110000u);	if (d < 0) break;\n            v = 0x200B;
+words	one byte behind the end	mail/plain.c	        char c = s + 1 < end ? s[1] : 0;\n        z->closing = c == '/';	        char c = s[1];\n        z->closing = c == '/';

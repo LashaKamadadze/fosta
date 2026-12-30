@@ -1,0 +1,58 @@
+#args files/three.eml
+# each kind of answer is really sent and stands in Sent, with the right people and the letter it carries
+size 1536 960 1
+wait 800
+expect "Paper for three people" heading
+key a
+check writing 1
+wait 300
+expect "Hans" token
+expect "Tomasz" token
+expect "Giorgi" token
+type Thank you all for this.
+key ctrl+enter
+wait 300
+shot w01b-ask0.png
+click "Send anyway"
+check writing 0
+expect "Undo"
+wait 11500
+source w01b-all.eml
+key f
+wait 200
+type inline@example.org,
+key ctrl+enter
+check writing 0
+wait 11500
+source w01b-inline.eml
+cmd forward-file
+wait 200
+type asfile@example.org,
+key tab tab
+key ctrl+enter
+wait 500
+check writing 0
+wait 11500
+source w01b-asfile.eml
+cmd redirect
+wait 200
+type redirected@example.org,
+key ctrl+enter
+wait 700
+shot w01b-ask2.png
+check writing 0
+wait 11500
+source w01b-redirected.eml
+#= w01b-all.eml header has To:.*hans@papier
+#= w01b-all.eml header has [Tt]omasz@oficyna
+#= w01b-all.eml header has Cc:.*giorgi@example.org
+#= w01b-all.eml subject has ^Re: Paper for three people$
+#= w01b-all.eml header has In-Reply-To: <three-people@post.example>
+#= w01b-all.eml header has References: .*<three-people@post.example>
+#= w01b-all.eml text has Thank you all for this.*> .*second sentence
+#= w01b-inline.eml text has Forwarded message.*Hans Papier.*second sentence
+#= w01b-asfile.eml files has message/rfc822
+#= w01b-redirected.eml subject has ^Paper for three people$
+#= w01b-redirected.eml header has Reply-To:.*hans@papier
+#= w01b-redirected.eml text has ^Dear all.*second sentence
+#= w01b-redirected.eml text lacks Forwarded

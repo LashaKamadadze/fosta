@@ -1,0 +1,8 @@
+cmd go-calendar
+key d
+key c
+wait 200
+type Rehearsal 3 march 2031 10:00 for 2 hours at Opera
+key enter
+wait 500
+click "Rehearsal" event

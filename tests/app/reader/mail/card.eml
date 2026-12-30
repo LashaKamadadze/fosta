@@ -1,0 +1,32 @@
+From: Ana <ana@example.org>
+To: mariam@kobalia.example
+Subject: Two people
+Date: Fri, 25 Dec 2026 00:00:00 +0400
+Message-ID: <cards@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=zz
+
+--zz
+Content-Type: text/plain
+
+Here they are.
+--zz
+Content-Type: text/vcard; name="people.vcf"
+Content-Disposition: attachment; filename="people.vcf"
+
+BEGIN:VCARD
+VERSION:4.0
+FN:Lia
+EMAIL:lia@example.org
+END:VCARD
+BEGIN:VCARD
+VERSION:4.0
+FN:Beka
+TEL:+995 555 000
+END:VCARD
+--zz
+Content-Type: text/vcard; name="words.vcf"
+Content-Disposition: attachment; filename="words.vcf"
+
+no card at all
+--zz--

@@ -1,0 +1,33 @@
+# Whatever has the keyboard in a letter, single keys never reach the mail behind it (107, 120)
+wait 300
+click "Amélie, me, The labels, round three"
+check open yes
+check letter The labels
+cmd compose
+wait 300
+type nin
+key enter
+key tab e l m s f r j shift+3 u
+key tab e l m s f r j shift+3 u
+key tab e l m s f r j shift+3 u
+key tab e l m s f r j shift+3 u
+key tab e l m s f r j shift+3 u
+key tab e l m s f r j shift+3 u
+key tab e l m s f r j shift+3 u
+key tab e l m s f r j shift+3 u
+key tab e l m s f r j shift+3 u
+key tab e l m s f r j shift+3 u
+key tab e l m s f r j shift+3 u
+key tab e l m s f r j shift+3 u
+key tab e l m s f r j shift+3 u
+key tab e l m s f r j shift+3 u
+key tab e l m s f r j shift+3 u
+key tab e l m s f r j shift+3 u
+key tab e l m s f r j shift+3 u
+key tab e l m s f r j shift+3 u
+wait 200
+check letter The labels
+check undo nothing
+check writing 1
+check selected 0
+check view mail

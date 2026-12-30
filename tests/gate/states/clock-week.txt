@@ -1,0 +1,5 @@
+# lang en_US
+# size 900 700
+cmd go-calendar
+key w
+wait 400

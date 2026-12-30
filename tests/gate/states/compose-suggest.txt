@@ -1,0 +1,4 @@
+cmd compose
+wait 200
+type ni
+wait 200

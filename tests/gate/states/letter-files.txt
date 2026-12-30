@@ -1,0 +1,4 @@
+@tall
+click "Luca, me"
+@back
+wait 700

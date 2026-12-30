@@ -1,0 +1,15 @@
+# The longest of the live tests, and the parts that the gate runs side by side, each with a server of its own.
+#   test   one,two: these cases in one part   one/3: this case in three parts, each with every third round of its loop (kit.part)
+#          one=word: the case is asked for by this word.   What is not named here goes into one more part, so nothing new is forgotten
+# A row is green only when every case has been seen to begin in its part, and its loop to be shared out.
+earlier_ways     the_earlier_one_was_encrypted/5 the_persons_own_choice whatever_the_person_says
+boxes            draft_opened_changed_closed,scheduled_and_called_back,template_put_in pasted,pasted_and_sent,files_previewed answers_begun,program_dies_or_ends read_and_scrolled,invitation_opened letters_for_hours,photo_and_contacts
+posting          broken_while_the_server_is_at_it what_the_person_reads_and_each_choice,let_it_be,left_as_it_is_and_still_there told_without_looking,undo_and_then_dead undone_sent_again_and_dead,two_computers_one_draft
+desks            killed_after_encrypt numbers_after_a_kill,pictures_and_passed_on_files both_without_a_line,refused_for_as_long_as_it_takes,one_without_a_line thrown_away_while_it_is_open_elsewhere,file_of_a_version_that_is_gone,file_and_saved_twice,killed_in_between,opened_while_the_other_one_writes
+copies           rescued_on_the_other_one rescued_in_other_ways
+sealed_doubt     killed_at_the_choice/3 two_of_two_runs a_file_in_it,the_finished_one_is_lost
+given_and_taken  in_every_order/3
+one_step         retry let_be=let-be take_back=take-back
+on_its_way       offline_and_killed=offline online_and_killed=online undone clicked
+torn             dead_at_the_nth_write/3
+moody            in_every_mood/2

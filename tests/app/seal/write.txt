@@ -1,0 +1,41 @@
+# A letter signed and encrypted here, with a passphrase, sent, and opened again in Sent.
+wait 800
+key c
+wait 500
+type nino.beridze@post.example
+key enter
+click "Subject"
+type Outgoing one
+key tab
+type Words nobody else may read
+click "More"
+click "Sign and encrypt" menuitem
+wait 300
+click 1291 718
+click 1291 767
+key esc
+expect "Encrypted"
+key ctrl+enter
+expect "Passphrase"
+type wrong
+key enter
+wait 900
+expect "Keep writing" button
+click "Passphrase"
+type open sesame
+key enter
+wait 1200
+expect "Sent to Nino Beridze"
+check writing 0
+wait 14000
+click "Sent" treeitem
+wait 400
+click "To Nino Beridze, Outgoing one"
+expect "Enter the passphrase for Mariam Kobalia" status
+never "Words nobody else may read"
+click "Passphrase"
+type open sesame
+key enter
+expect "Encrypted, and signed by Mariam Kobalia" status
+shot @SHOTS@/sent.png
+quit

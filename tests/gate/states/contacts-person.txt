@@ -1,0 +1,3 @@
+cmd go-contacts
+wait 200
+click "Nino Beridze" listitem

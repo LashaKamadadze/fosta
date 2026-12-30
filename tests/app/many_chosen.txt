@@ -1,0 +1,41 @@
+# With very many chosen what all of them allow is kept between the frames (481): it follows every change all the same
+size 1280 900 1
+wait 300
+cmd settings
+wait 200
+click "Reading" tab
+click "Group letters into conversations" switch
+key esc
+drop "House" treeitem tests/app/files/sixty.mbox
+wait 200
+drop "House" treeitem tests/app/files/sixty.mbox
+wait 200
+drop "House" treeitem tests/app/files/sixty.mbox
+wait 200
+drop "House" treeitem tests/app/files/sixty.mbox
+wait 500
+click "House" treeitem
+wait 300
+key ctrl+a
+expect "Mark as unread" button
+expect "Star" button
+absent "Remove star" button
+key s
+expect "Remove star" button
+key ctrl+z
+expect "Star" button
+key u
+key ctrl+a
+expect "Mark as read" button
+# One less, by a click with Ctrl: it stays when the others go
+check selected 245
+hold ctrl
+click "Sopho Kiknadze, Water off on Thursday" listitem
+hold
+check selected 244
+key delete
+check selected 0
+expect "Moved 244 letters to the trash"
+expect "Sopho Kiknadze, Water off on Thursday" listitem
+absent "Giorgi Abashidze, Re: Bookshelf" listitem
+quit

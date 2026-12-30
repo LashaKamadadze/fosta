@@ -1,0 +1,2 @@
+# lang ka_GE
+key j

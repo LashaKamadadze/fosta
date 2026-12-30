@@ -1,0 +1,14 @@
+# What the notice must not play down, and where a passphrase is of no use.
+wait 800
+key /
+type subject:Seal
+key enter
+wait 600
+scroll 420 600 0 2000
+wait 400
+click "Boss, Seal three borrowed"
+expect "Signed by Nino Beridze <nino.beridze@post.example>, which is not the address" status
+click "Nino Beridze, Seal six stranger"
+expect "This letter was encrypted for a key you do not have." status
+never "Unlock" button
+quit

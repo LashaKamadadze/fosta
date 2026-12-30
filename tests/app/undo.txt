@@ -1,0 +1,98 @@
+# Undo leads back to where one was; its button takes back what it stands beside.
+size 1280 800 1
+wait 300
+key j enter
+check letter The ხ problem
+key e
+check letter The labels
+key ctrl+z
+expect "Undone"
+check letter The ხ problem
+check at The ხ problem
+# Without an open letter
+key esc
+check open no
+click "თამარ, me, კვირის სადილი"
+key esc
+check at კვირის
+key e
+check open no
+key ctrl+z
+check at კვირის
+key home
+# Far down the list, after scrolling away
+key end
+wait 300
+check list scrolled
+key e
+key home
+check list top
+wait 200
+key ctrl+z
+wait 300
+check list scrolled
+# The same thing several times is one toast, and its button takes back all of it
+key home
+wait 6200
+key e e e
+expect "Archived 3 conversations"
+absent "Archived 2 conversations" alert
+click "Undo"
+wait 200
+check at The ხ problem
+expect "Nino, me, The ხ problem"
+expect "Amélie, me, The labels, round three"
+# Ctrl+Z takes the toast away along with what it was about
+key e
+expect "Undo" button
+key ctrl+z
+absent "Undo" button
+expect "Undone"
+# Snoozed, moved, deleted: the same
+key delete
+expect "Moved to the trash"
+key ctrl+z
+check at The ხ problem
+key b
+wait 150
+key enter
+expect "Snoozed until"
+key ctrl+z
+check at The ხ problem
+# Redo takes it away again
+key ctrl+shift+z
+expect "Redone"
+absent "Nino, me, The ხ problem"
+# An Undo button never takes back anything but what its toast says. One taken back with
+# Ctrl+Z no longer counts
+key ctrl+z
+wait 6200
+key home
+key e e
+expect "Archived 2 conversations"
+key ctrl+z
+# The key does what the button beside it does, and says what came back (156)
+expect "Undone: Archived 2 conversations" alert
+absent "Undo" button
+check undo nothing
+key e
+expect "Archived" alert
+absent "Archived 2 conversations"
+absent "Archived 3 conversations"
+click "Undo" button
+check undo nothing
+# Something else done since, without a toast of its own: the old button goes
+key e
+expect "Undo" button
+key p
+check undo Pinned
+absent "Undo" button
+key e
+expect "Archived" alert
+absent "Archived 2 conversations"
+wait 400
+click "Undo" button
+check undo Pinned
+key ctrl+z ctrl+z
+check undo nothing
+quit

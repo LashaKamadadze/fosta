@@ -1,0 +1,24 @@
+# From the quick reply into the whole letter: what is typed next goes after what is there (53)
+size 1440 1100 1
+wait 300
+click "Nino, me"
+check open yes
+wait 700
+swipe 1000 600 0 5000
+wait 400
+click "Reply to Nino" button
+type First words
+click "Open in full" button
+wait 400
+type , and more
+wait 100
+check writing 1
+key esc
+check writing 0
+wait 300
+# The paperclip takes the words along (52)
+click "Reply to Nino" button
+type With a photo
+click "Attach files" button
+check writing 1
+expect "Your desktop has no file dialog."

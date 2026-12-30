@@ -1,0 +1,4 @@
+rclick "House" treeitem
+click "New mailbox inside" menuitem
+wait 200
+type Garden

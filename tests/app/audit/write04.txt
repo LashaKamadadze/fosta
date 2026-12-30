@@ -1,0 +1,44 @@
+# plain text really sent, a picture in the text made smaller, the signature of another identity
+size 1536 960 1
+theme light
+wait 500
+cmd compose
+type plain@example.org,
+click "Subject"
+type No frills
+key enter
+type Only words here
+click "More"
+click "Plain text" menuitem
+wait 300
+shot w4-plain.png
+key ctrl+enter
+wait 300
+shot w4-ask.png
+check writing 0
+wait 11500
+cmd go-sent
+wait 300
+click "To plain" listitem
+wait 700
+source w04-plain.eml
+cmd compose
+type pic@example.org,
+click "Subject"
+type A picture
+click "Letter" text
+clip image/png files/pic.png
+key ctrl+v
+wait 600
+shot w4-pic.png
+click 1000 520
+wait 300
+shot w4-pic2.png
+click "From" button
+wait 200
+click "press@kobalia.example" option
+wait 300
+shot w4-sig.png
+#= w04-plain.eml header has text/plain
+#= w04-plain.eml text has Only words here
+#= w04-plain.eml html lacks Only

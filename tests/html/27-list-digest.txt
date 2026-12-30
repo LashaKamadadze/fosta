@@ -1,0 +1,23 @@
+From the tz list, digest 14.
+
+1. Re: Georgia and summer time (Paul)
+2. New release (Tim)
+
+----------------------------------------------------------------------
+
+Hello,
+
+The release is out: ftp://ftp.example.org/tz/2026c.tar.gz
+Checksums at https://example.org/sums.
+
+Привет из Москвы, спасибо за работу! Пишите на почта@example.ru.
+
+გამარჯობა, ეს ტექსტი ქართულია და არ უნდა გამოჩნდეს კოდის ასოებით.
+
+-----Original Message-----
+From: Paul
+Sent: Monday, 14 December 2026 08:00
+To: tz
+Subject: Georgia and summer time
+
+Nothing has changed since 2005.

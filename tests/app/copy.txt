@@ -1,0 +1,59 @@
+# A letter can be put into a second mailbox: by key, menu, All commands, and by dragging with Ctrl (173)
+size 1280 1100 1
+wait 300
+key j shift+v
+wait 200
+expect "Copy to" text
+type house
+key enter
+expect "Copied to House" alert
+expect "Nino, me, The ხ problem"
+click "House" treeitem
+expect "Nino, me, The ხ problem"
+key ctrl+z
+absent "Nino, me, The ხ problem"
+key g i
+key j ctrl+k
+wait 200
+type copy
+wait 200
+expect "Copy to a mailbox" menuitem
+key esc
+hold ctrl
+dragover "Nino, me, The ხ problem" "Receipts" treeitem
+expect "Copy" label
+release
+hold
+check undo Copied
+# Not to spam or the trash: it would be gone from where it lies (266). Without Ctrl it goes there
+key ctrl+z
+hold ctrl
+drag "Nino, me, The ხ problem" 100 512
+drag "Nino, me, The ხ problem" 100 480
+hold
+check undo nothing
+drag "Nino, me, The ხ problem" 100 480
+check undo Moved
+# By key neither: what is meant there is to move it (266)
+key ctrl+z
+key j shift+v
+wait 200
+type spam
+wait 100
+never "Spam" menuitem
+key ctrl+a
+type trash
+wait 100
+never "Trash" menuitem
+key ctrl+a
+type receipts
+wait 100
+expect "Receipts" menuitem
+key esc
+# "Remind me" did the same as Snooze and is gone; its key does nothing
+key ctrl+z
+key j shift+b
+wait 300
+never "Tomorrow" menuitem
+check undo nothing
+quit

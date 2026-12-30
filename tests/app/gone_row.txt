@@ -1,0 +1,16 @@
+# The cursor does not stay on a row that has gone (281)
+size 1280 900 1
+wait 300
+click "Drafts" treeitem
+click "To Hannah Weber"
+wait 300
+click "Throw away" button
+wait 400
+key x
+wait 200
+check selected 0
+key j
+check cursor yes
+key x
+check selected 1
+quit

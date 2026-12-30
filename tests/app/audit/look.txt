@@ -1,0 +1,24 @@
+# The main window at rest and with a letter, in every shape
+size 1536 960 1
+theme dark
+wait 600
+shot look-dark-1.png
+key j enter
+wait 1500
+shot look-dark-1-open.png
+theme light
+wait 400
+shot look-light-1-open.png
+size 1536 960 2
+wait 400
+shot look-light-2-open.png
+theme dark
+size 900 700 1
+wait 400
+shot look-900.png
+size 420 800 2
+wait 400
+shot look-420-open.png
+key esc
+wait 400
+shot look-420.png

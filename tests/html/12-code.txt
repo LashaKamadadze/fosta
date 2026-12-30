@@ -1,0 +1,33 @@
+Hi Levan,
+
+the numbers from last night, see https://ci.example.org/run/4411?tab=log#L20 (the second
+job is the slow one). Write to ops@example.org, or call.
+
+Name            Before     After
+--------------  ---------  --------
+parse           41 ms      12 ms
+layout          180 ms     63 ms
+draw            22 ms      21 ms
+
+The change is small:
+
+    if (!cached(key)) {
+        value = compute(key);
+        store(key, value);
+    }
+
+Two notes: "http://example.com/a_(b)", and <https://example.com/c>. Also www.example.net,
+and docs.example.ge/start!
+
+> Did you measure with the cache off?
+
+No, with it on. I can repeat it.
+
+>> And which machine?
+> The old one, I think.
+
+The new one.
+
+-- 
+Giorgi Maisuradze
+Tbilisi, +995 555 98 76 54

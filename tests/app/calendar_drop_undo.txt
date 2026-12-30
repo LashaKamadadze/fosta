@@ -1,0 +1,19 @@
+# Events dropped on the week open the card of one of them. Ctrl+Z takes the import back while it is open, and brings it back (498)
+size 1280 900 1
+wait 300
+cmd go-calendar
+wait 300
+drop 900 500 tests/app/files/five.ics
+expect "Imported 5 events"
+check undo Imported 5 events
+wait 1500
+expect "Edit" button
+shot /tmp/card-undo1.png
+key ctrl+z
+expect "Undone: Imported 5 events"
+check undo nothing
+absent "Edit" button
+shot /tmp/card-undo2.png
+key ctrl+shift+z
+expect "Redone: Imported 5 events"
+quit

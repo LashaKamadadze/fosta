@@ -1,0 +1,14 @@
+size 1536 960 1
+theme dark
+wait 400
+# pin
+rclick 400 460
+click "Pin to the top" menuitem
+wait 300
+check undo Pinned
+shot l3-pinned.png
+# split inbox
+click "Sort"
+click "Split the inbox" menuitem
+wait 400
+shot l3-split.png

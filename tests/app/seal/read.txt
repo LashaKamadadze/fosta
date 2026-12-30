@@ -1,0 +1,47 @@
+# Letters that came in: each must show what it is, and the right text.
+# Tall enough for all of them, with room for the words at the bottom that say they were imported
+size 1400 1750 1
+wait 800
+key /
+type subject:Seal
+key enter
+wait 600
+click "Zaza, Seal thirteen unknown"
+expect "Signed with a key you do not have" status
+click "Nino Beridze, Seal twelve inline"
+expect "Encrypted, and signed by Nino Beridze" status
+click "Nino Beridze, Seal eleven broken"
+expect "This letter is damaged or was changed on the way." status
+click "Levan, Seal ten sealed"
+expect "Encrypted, and signed by Levan <levan@post.example>" status
+click "Levan, Seal nine tampered"
+expect "The signature does not match" status
+absent "Signed by Levan" status
+click "Levan, Seal eight certified"
+expect "Signed by Levan <levan@post.example>" status
+click "Boss, Seal seven unconfirmed"
+expect "Signed with the key that letters from boss@post.example bring along. Nobody has confirmed that it is theirs." status
+never "Signed by Boss" status
+click "Nino Beridze, Seal six stranger"
+expect "This letter was encrypted for a key you do not have." status
+click "Nino Beridze, Seal five other"
+expect "Encrypted, and signed by Nino Beridze" status
+click "Nino Beridze, Seal two tampered"
+expect "The signature does not match" status
+click "Nino Beridze, Seal one signed"
+expect "Signed by Nino Beridze <nino.beridze@post.example>" status
+# The passphrase: first a wrong one, then the right one
+click "Nino Beridze, Seal four closed"
+expect "Enter the passphrase for Mariam Kobalia" status
+shot @SHOTS@/ask.png
+click "Passphrase"
+type wrong
+key enter
+expect "That is not the right passphrase." status
+click "Passphrase"
+key ctrl+a
+type open sesame
+key enter
+expect "Encrypted, and signed by Nino Beridze" status
+shot @SHOTS@/opened.png
+quit

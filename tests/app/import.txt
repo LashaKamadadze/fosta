@@ -1,0 +1,22 @@
+# Letters of another program: found by its name, a file of many gets a mailbox like it, Show leads there (264)
+cmd settings
+click "Search settings"
+type thunderbird
+expect "Import from another program"
+key ctrl+a backspace
+click "Accounts" tab
+wait 300
+expect "Import from another program"
+drop "Import from another program" label tests/app/audit/files/Old Mail
+wait 400
+expect "Imported 2 letters into Old Mail"
+click "Show"
+wait 400
+expect "B, Two old"
+check box Old Mail
+cmd settings
+click "Accounts" tab
+wait 300
+drop "Import from another program" label Makefile
+expect "There is no letter in this file."
+quit

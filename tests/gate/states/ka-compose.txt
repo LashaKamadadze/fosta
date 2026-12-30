@@ -1,0 +1,12 @@
+# lang ka_GE
+key c
+wait 300
+type nino
+key enter
+key tab
+type ქართული წერილი
+key tab
+type გამარჯობა, ნინო.
+wait 300
+click 798 772
+wait 300

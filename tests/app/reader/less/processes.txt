@@ -1,0 +1,10 @@
+# No process can be started any more: it is not the letter that is to blame (402). reader.sh takes the processes away with tests/app/less.c
+size 1280 1000 1
+wait 300
+click "Samuel Okafor, [loom"
+wait 900
+expect "This computer has no room left to open this. Close a program and try again."
+click "Show as plain text" button
+wait 200
+expect "Shown as plain text, without its look and pictures."
+quit

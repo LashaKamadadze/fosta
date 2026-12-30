@@ -1,0 +1,119 @@
+# The main flows with the keyboard alone, on the demo mailbox.
+size 1280 1500 1
+wait 300
+check open no
+# Walking and opening
+key j
+check cursor yes
+check open no
+key enter
+check open yes
+wait 600
+key down
+check open yes
+key esc
+check open no
+# Archive, and take it back
+key e
+check undo Archived
+key ctrl+z
+expect "Undone"
+# Star, unread, select
+key s u
+key x j x
+check selected 2
+key esc
+check selected 0
+key shift+down shift+down
+check selected 3
+key esc
+# Snooze by the keyboard alone
+key b
+expect "Tomorrow"
+key down enter
+check undo Snoozed
+absent "Tomorrow" menuitem
+key ctrl+z
+# A label that does not exist yet
+key l
+wait 150
+type Ink samples
+expect "Create “Ink samples”"
+key enter
+key esc
+expect "Ink samples" treeitem
+# Move, by typing the name
+key v
+wait 150
+type receipts
+wait 100
+key enter
+check undo Moved
+key ctrl+z
+# Places
+key g t
+check box Sent
+key g s
+check box Starred
+key g a
+check box All mail
+key g i
+# The palette
+key ctrl+k
+wait 200
+type draft
+expect "Go to drafts"
+key down enter
+check box Drafts
+key g i
+key ctrl+k
+key esc
+absent "Search mail" menuitem
+# Shortcuts, calendar, contacts, settings
+key ?
+expect "Change shortcuts"
+key esc
+absent "Change shortcuts"
+key ctrl+2
+check view calendar
+key ctrl+3
+check view contacts
+key ctrl+1
+check view mail
+key ctrl+shift+l
+check theme light
+key ctrl+shift+l
+check theme dark
+# Search
+key /
+wait 100
+type from:me
+key esc
+key esc
+check search
+# From the field to the list, the letter, and all the way back
+key /
+wait 100
+type proof
+wait 200
+key enter
+check cursor yes
+key enter
+check open yes
+wait 500
+key tab
+key esc
+check open no
+check search proof
+key esc
+check search
+# With a letter at hand the palette offers what can be done with it first
+key j enter
+check open yes
+key ctrl+k
+wait 200
+type arch
+wait 100
+key enter
+check undo Archived
+quit

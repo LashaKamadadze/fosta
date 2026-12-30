@@ -1,0 +1,46 @@
+# the mailbox tree, by mouse and keyboard
+size 1536 960 1
+theme dark
+wait 500
+click 12 544
+wait 250
+absent "Letterpress" treeitem
+click 12 544
+expect "Letterpress" treeitem
+# A new mailbox inside another, by the menu
+rclick "House" treeitem
+click "New mailbox inside" menuitem
+wait 300
+shot l-new-box.png
+type Garden
+key enter
+expect "Garden" treeitem
+wait 200
+shot l-new-box2.png
+rclick "Garden" treeitem
+click "Rename" menuitem
+wait 200
+shot l-rename.png
+key ctrl+a
+type Balcony
+key enter
+expect "Balcony" treeitem
+absent "Garden" treeitem
+rclick "Balcony" treeitem
+click "Colour" menuitem
+wait 300
+shot l-colour.png
+key esc
+key esc
+rclick "Balcony" treeitem
+click "Add to favourites" menuitem
+wait 200
+shot l-fav.png
+# Move it by dragging to the top level or into another one
+drag "Balcony" treeitem "Receipts" treeitem
+wait 400
+shot l-moved.png
+rclick "Balcony" treeitem
+click "Delete" menuitem
+wait 300
+shot l-delete.png

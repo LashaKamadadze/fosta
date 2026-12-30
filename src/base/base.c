@@ -1,0 +1,397 @@
+#include "base/base.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdatomic.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/random.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include <wctype.h>
+
+void *xmalloc(size_t n) {
+    void *p = malloc(n ? n : 1);
+    if (!p) die("out of memory");
+    return p;
+}
+void *xcalloc(size_t n, size_t size) {
+    void *p = calloc(n ? n : 1, size ? size : 1);
+    if (!p) die("out of memory");
+    return p;
+}
+void *xrealloc(void *old, size_t n) {
+    void *p = realloc(old, n ? n : 1);
+    if (!p) die("out of memory");
+    return p;
+}
+char *xstrndup(const char *s, size_t n) {
+    char *p = xmalloc(n + 1);
+    if (n) memcpy(p, s, n);
+    p[n] = 0;
+    return p;
+}
+char *xstrdup(const char *s) { return xstrndup(s ? s : "", s ? strlen(s) : 0); }
+
+// ── Arena ───────────────────────────────────────────────────────
+struct ArenaBlock { ArenaBlock *next; size_t used, cap; _Alignas(16) char data[]; };
+
+void *arena_alloc(Arena *a, size_t n) {
+    n = (n + 15) & ~(size_t)15;
+    if (!a->head || a->head->used + n > a->head->cap) {
+        size_t cap = MAX(a->head ? a->head->cap * 2 : 16384, n);
+        ArenaBlock *b = xmalloc(sizeof *b + cap);
+        *b = (ArenaBlock){.next = a->head, .cap = cap};
+        a->head = b;
+    }
+    void *p = a->head->data + a->head->used;
+    a->head->used += n;
+    return memset(p, 0, n);
+}
+char *arena_strndup(Arena *a, const char *s, size_t n) {
+    char *p = arena_alloc(a, n + 1);
+    if (n) memcpy(p, s, n);
+    return p;
+}
+char *arena_printf(Arena *a, const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    char *p = arena_alloc(a, (size_t)n + 1);
+    vsnprintf(p, (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
+    return p;
+}
+void arena_reset(Arena *a) {
+    if (!a->head) return;
+    ArenaBlock *b = a->head->next;
+    while (b) { ArenaBlock *next = b->next; free(b); b = next; }
+    a->head->next = NULL;
+    a->head->used = 0;
+}
+void arena_free(Arena *a) {
+    arena_reset(a);
+    free(a->head);
+    a->head = NULL;
+}
+
+// ── Buffer ──────────────────────────────────────────────────────
+static void buf_room(Buf *b, size_t more) {
+    if (b->n + more + 1 <= b->cap) return;
+    b->cap = MAX(b->cap * 2, b->n + more + 64);
+    b->p = xrealloc(b->p, b->cap);
+}
+void buf_add(Buf *b, const void *p, size_t n) {
+    buf_room(b, n);
+    if (n) memcpy(b->p + b->n, p, n);
+    b->n += n;
+    b->p[b->n] = 0;
+}
+void buf_str(Buf *b, const char *s) { if (s) buf_add(b, s, strlen(s)); }
+void buf_ch(Buf *b, char c) { buf_add(b, &c, 1); }
+void buf_fmt(Buf *b, const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    buf_room(b, (size_t)n);
+    vsnprintf(b->p + b->n, (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
+    b->n += (size_t)n;
+}
+void buf_utf8(Buf *b, u32 cp) {
+    char t[4];
+    buf_add(b, t, (size_t)utf8_put(t, cp));
+}
+void buf_free(Buf *b) { free(b->p); *b = (Buf){0}; }
+void buf_drop(Buf *b, size_t n) {
+    if (n >= b->n) { b->n = 0; if (b->p) b->p[0] = 0; return; }
+    memmove(b->p, b->p + n, b->n - n + 1);
+    b->n -= n;
+}
+
+// ── Strings ─────────────────────────────────────────────────────
+static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+bool str_eq(const char *a, const char *b) { return !strcmp(a ? a : "", b ? b : ""); }
+bool str_ieq(const char *a, const char *b) {
+    a = a ? a : ""; b = b ? b : "";
+    while (*a && lower((u8)*a) == lower((u8)*b)) a++, b++;
+    return lower((u8)*a) == lower((u8)*b);
+}
+bool str_starts(const char *s, const char *p) { return s && !strncmp(s, p, strlen(p)); }
+bool str_istarts(const char *s, const char *p) {
+    if (!s) return false;
+    while (*p) if (lower((u8)*s++) != lower((u8)*p++)) return false;
+    return true;
+}
+bool str_ends(const char *s, const char *suffix) {
+    size_t n = s ? strlen(s) : 0, m = strlen(suffix);
+    return n >= m && !strcmp(s + n - m, suffix);
+}
+const char *str_ifind(const char *hay, const char *needle) {
+    if (!hay || !needle) return NULL;
+    if (!*needle) return hay;
+    const char *hend = hay + strlen(hay), *nend = needle + strlen(needle);
+    const char *n1 = needle;
+    u32 first = cp_lower(utf8_next(&n1, nend));
+    for (const char *h = hay; h < hend;) {
+        const char *start = h;
+        if (cp_lower(utf8_next(&h, hend)) != first) continue;
+        const char *a = h, *b = n1;
+        while (b < nend && a < hend && cp_lower(utf8_next(&a, hend)) == cp_lower(utf8_next(&(const char *){b}, nend)))
+            utf8_next(&b, nend);
+        if (b >= nend) return start;
+    }
+    return NULL;
+}
+u64 hash_bytes(const void *p, size_t n, u64 h) {
+    const u8 *s = p;
+    h ^= 0x9E3779B97F4A7C15u + n;
+    while (n >= 8) {
+        u64 v;
+        memcpy(&v, s, 8);
+        h = (h ^ v) * 0xff51afd7ed558ccdu;
+        h ^= h >> 32;
+        s += 8; n -= 8;
+    }
+    u64 v = 0;
+    if (n) memcpy(&v, s, n);
+    h = (h ^ v) * 0xc4ceb9fe1a85ec53u;
+    return h ^ (h >> 29);
+}
+u64 hash_str(const char *s) { return hash_bytes(s ? s : "", s ? strlen(s) : 0, 1); }
+int hex_value(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+
+// ── UTF-8 ───────────────────────────────────────────────────────
+u32 utf8_next(const char **sp, const char *end) {
+    const u8 *s = (const u8 *)*sp;
+    size_t left = (size_t)(end - *sp);
+    if (!left) return 0;
+    u32 c = s[0];
+    int need = c < 0x80 ? 0 : c >= 0xC2 && c < 0xE0 ? 1 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xF0 && c < 0xF5 ? 3 : -1;
+    if (need == 0) { *sp += 1; return c; }
+    if (need < 0 || left <= (size_t)need) { *sp += 1; return 0xFFFD; }
+    u32 cp = c & (0x3Fu >> need);
+    for (int i = 1; i <= need; i++) {
+        if ((s[i] & 0xC0) != 0x80) { *sp += 1; return 0xFFFD; }
+        cp = cp << 6 | (s[i] & 0x3F);
+    }
+    if ((need == 2 && cp < 0x800) || (need == 3 && (cp < 0x10000 || cp > 0x10FFFF)) || (cp >= 0xD800 && cp < 0xE000)) {
+        *sp += 1;
+        return 0xFFFD;
+    }
+    *sp += need + 1;
+    return cp;
+}
+int utf8_put(char *o, u32 c) {
+    if (c < 0x80) { o[0] = (char)c; return 1; }
+    if (c < 0x800) { o[0] = (char)(0xC0 | c >> 6); o[1] = (char)(0x80 | (c & 63)); return 2; }
+    if (c > 0x10FFFF || (c >= 0xD800 && c < 0xE000)) c = 0xFFFD;
+    if (c < 0x10000) {
+        o[0] = (char)(0xE0 | c >> 12); o[1] = (char)(0x80 | (c >> 6 & 63)); o[2] = (char)(0x80 | (c & 63));
+        return 3;
+    }
+    o[0] = (char)(0xF0 | c >> 18); o[1] = (char)(0x80 | (c >> 12 & 63));
+    o[2] = (char)(0x80 | (c >> 6 & 63)); o[3] = (char)(0x80 | (c & 63));
+    return 4;
+}
+int utf8_prev(const char *s, int i) {
+    if (i <= 0) return 0;
+    int k = i - 1;
+    while (k > 0 && i - k < 4 && ((u8)s[k] & 0xC0) == 0x80) k--;
+    return k;
+}
+int utf8_after(const char *s, int n, int i) {
+    if (i >= n) return n;
+    const char *p = s + i;
+    utf8_next(&p, s + n);
+    return (int)(p - s);
+}
+u32 cp_lower(u32 c) {
+    if (c < 0x80) return c >= 'A' && c <= 'Z' ? c + 32 : c;
+    if ((c >= 0xC0 && c <= 0xDE && c != 0xD7) || (c >= 0x391 && c <= 0x3A9) || (c >= 0x410 && c <= 0x42F)) return c + 32;
+    if (c >= 0x400 && c <= 0x40F) return c + 80;
+    if ((c >= 0x100 && c <= 0x137) || (c >= 0x14A && c <= 0x177) || (c >= 0x460 && c <= 0x481) || (c >= 0x1E00 && c <= 0x1EFF)) return c | 1;
+    if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E)) return c & 1 ? c + 1 : c;
+    if (c >= 0x1C90 && c <= 0x1CBF) return c - 0x1C90 + 0x10D0; // Georgian capitals
+    return c;
+}
+bool cp_is_space(u32 c) {
+    return c == ' ' || (c >= 9 && c <= 13) || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
+           c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+}
+bool cp_ends_line(u32 c) { return c < 32 || (c >= 127 && c < 160) || c == 0x2028 || c == 0x2029; }
+bool cp_turns(u32 c) { return (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069); }
+char *str_line(char *s) {
+    if (!s) return NULL;
+    char *out = s;
+    bool gap = false;
+    for (const char *p = s, *end = s + strlen(s); p < end;) {
+        const char *was = p;
+        u32 c = utf8_next(&p, end);
+        if (cp_ends_line(c)) { gap = true; continue; }
+        if (cp_turns(c)) continue;
+        if (gap && c != ' ' && out > s && out[-1] != ' ') *out++ = ' '; // there is room: something was left out before
+        gap = false;
+        while (was < p) *out++ = *was++;
+    }
+    *out = 0;
+    return s;
+}
+bool cp_is_word(u32 c) {
+    if (c < 0x80) return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+    return !cp_is_space(c) && !(c >= 0x2010 && c <= 0x206F) && !(c >= 0x3001 && c <= 0x3003) && c != 0xAB && c != 0xBB;
+}
+
+// ── Time ────────────────────────────────────────────────────────
+double now_s(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+i64 time_parse_iso(const char *s) {
+    struct tm t = {0};
+    int used = 0;
+    if (!s || sscanf(s, "%4d-%2d-%2dT%2d:%2d:%2d%n", &t.tm_year, &t.tm_mon, &t.tm_mday, &t.tm_hour, &t.tm_min, &t.tm_sec, &used) < 6) return 0;
+    t.tm_year -= 1900;
+    t.tm_mon -= 1;
+    i64 v = timegm(&t);
+    s += used;
+    if (*s == '.') for (s++; *s >= '0' && *s <= '9'; s++) {}
+    int h, m;
+    if ((*s == '+' || *s == '-') && sscanf(s + 1, "%2d:%2d", &h, &m) == 2) v -= (*s == '+' ? 1 : -1) * (h * 3600 + m * 60);
+    return v;
+}
+void time_iso(char out[24], i64 v) {
+    time_t t = (time_t)CLAMP(v, -30610224000, 253402300799);
+    struct tm tm;
+    gmtime_r(&t, &tm);
+    strftime(out, 24, "%Y-%m-%dT%H:%M:%SZ", &tm);
+}
+
+// ── Files ───────────────────────────────────────────────────────
+static int open_plain(const char *path, struct stat *st) { // a pipe or a device under the name of a file would hold us up for good
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    if (fd < 0) return -1;
+    if (!fstat(fd, st) && S_ISREG(st->st_mode)) return fd;
+    close(fd);
+    errno = EINVAL;
+    return -1;
+}
+Map map_file(const char *path) {
+    Map m = {0};
+    struct stat st;
+    int fd = open_plain(path, &st);
+    if (fd < 0) return m;
+    if (st.st_size > 0) {
+        void *p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (p != MAP_FAILED) m = (Map){p, (size_t)st.st_size};
+    }
+    close(fd);
+    return m;
+}
+void unmap(Map m) { if (m.p) munmap((void *)m.p, m.n); }
+bool read_file(const char *path, Buf *out) {
+    struct stat st;
+    int fd = open_plain(path, &st);
+    if (fd < 0) return false;
+    char tmp[65536];
+    ssize_t r;
+    while ((r = read(fd, tmp, sizeof tmp)) > 0) buf_add(out, tmp, (size_t)r);
+    close(fd);
+    return r == 0;
+}
+static bool write_beside(const char *path, const void *p, size_t n, int mode, bool held) {
+    static atomic_uint count; // two threads may write the same file
+    char tmp[4096];
+    if (snprintf(tmp, sizeof tmp, "%s.new%d-%u", path, (int)getpid(), atomic_fetch_add(&count, 1)) >= (int)sizeof tmp) return false;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    if (fd < 0) return false;
+    while (held && flock(fd, LOCK_EX) && errno == EINTR) {}
+    const char *s = p;
+    bool ok = true;
+    while (n && ok) {
+        ssize_t w = write(fd, s, n);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) ok = false;
+        else s += w, n -= (size_t)w;
+    }
+    ok = ok && !fsync(fd);
+    if (!held) ok = !close(fd) && ok;
+    ok = ok && !rename(tmp, path);
+    if (!ok) unlink(tmp);
+    if (held) close(fd);
+    return ok;
+}
+bool write_file(const char *path, const void *p, size_t n, int mode) { return write_beside(path, p, n, mode, false); }
+bool write_file_held(const char *path, const void *p, size_t n, int mode) { return write_beside(path, p, n, mode, true); }
+bool sync_path(const char *path) { // a file, or a directory: the names in it. What is not there is not missing
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT;
+    bool ok = !fsync(fd);
+    close(fd);
+    return ok;
+}
+static void just_run(void (*fn)(void *), void *user) { fn(user); }
+void (*run_outside)(void (*fn)(void *user), void *user) = just_run;
+typedef struct { const char *path, *how; const void *p; size_t n; int mode, err; FILE *f; bool ok; } Chosen;
+static void chosen_write(void *user) { Chosen *c = user; errno = 0; c->ok = write_file(c->path, c->p, c->n, c->mode); c->err = errno; }
+static void chosen_open(void *user) { Chosen *c = user; errno = 0; c->f = fopen(c->path, c->how); c->err = errno; }
+static void chosen_dirs(void *user) { Chosen *c = user; errno = 0; c->ok = make_dirs(c->path); c->err = errno; }
+bool write_chosen(const char *path, const void *p, size_t n, int mode) { Chosen c = {.path = path, .p = p, .n = n, .mode = mode}; run_outside(chosen_write, &c); errno = c.err; return c.ok; }
+FILE *open_chosen(const char *path, const char *mode) { Chosen c = {.path = path, .how = mode}; run_outside(chosen_open, &c); errno = c.err; return c.f; }
+bool make_dirs_chosen(const char *path) { Chosen c = {.path = path}; run_outside(chosen_dirs, &c); errno = c.err; return c.ok; }
+bool make_dirs(const char *path) {
+    char t[4096];
+    if (snprintf(t, sizeof t, "%s", path) >= (int)sizeof t) return false;
+    for (char *s = t + 1; *s; s++)
+        if (*s == '/') { *s = 0; mkdir(t, 0700); *s = '/'; }
+    return !mkdir(t, 0700) || errno == EEXIST;
+}
+static const char *xdg(char *out, const char *env, const char *fallback) {
+    if (*out) return out;
+    const char *e = getenv(env), *home = getenv("HOME");
+    if (e && *e == '/') snprintf(out, 1024, "%s/fosta", e);
+    else snprintf(out, 1024, "%s/%s/fosta", home ? home : "/tmp", fallback);
+    make_dirs(out);
+    return out;
+}
+const char *dir_config(void) { static char d[1024]; return xdg(d, "XDG_CONFIG_HOME", ".config"); }
+const char *dir_data(void) { static char d[1024]; return xdg(d, "XDG_DATA_HOME", ".local/share"); }
+const char *dir_cache(void) { static char d[1024]; return xdg(d, "XDG_CACHE_HOME", ".cache"); }
+
+void random_bytes(void *p, size_t n) {
+    u8 *s = p;
+    while (n) {
+        ssize_t r = getrandom(s, n, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) die("no randomness from the kernel");
+        s += r; n -= (size_t)r;
+    }
+}
+void log_msg(const char *fmt, ...) {
+    static _Atomic int known = -1; // any thread may be the first
+    int on = known;
+    if (on < 0) known = on = getenv("FOSTA_LOG") != NULL;
+    if (!on) return;
+    va_list ap;
+    va_start(ap, fmt);
+    flockfile(stderr); // one line stays one line
+    fprintf(stderr, "fosta %.3f ", now_s());
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    funlockfile(stderr);
+    va_end(ap);
+}
+void die(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    fputs("fosta: ", stderr);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+    exit(1);
+}

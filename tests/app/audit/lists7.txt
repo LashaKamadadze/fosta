@@ -1,0 +1,31 @@
+size 1536 960 1
+theme light
+wait 400
+rclick 90 256
+wait 250
+shot l7-account.png
+key esc
+rclick 60 850
+wait 200
+key esc
+scroll 100 700 0 3000
+wait 200
+rclick 60 448
+wait 250
+shot l7-labels-head.png
+key esc
+rclick "Big attachments" treeitem
+wait 250
+shot l7-search-menu.png
+key esc
+# Walking the window with Tab: where does the focus go?
+key esc
+key tab
+wait 100
+shot l7-tab1.png
+key tab tab tab
+wait 100
+shot l7-tab4.png
+key tab tab tab tab
+wait 100
+shot l7-tab8.png

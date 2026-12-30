@@ -1,0 +1,12 @@
+# On a letter that was put away the first tool is the way back, in words
+size 1280 800 1
+wait 300
+click "Trash" treeitem
+wait 300
+key j enter
+wait 400
+expect "Move to the inbox" button
+expect "Reply" button
+click "Move to the inbox" button
+expect "Moved to the inbox"
+quit

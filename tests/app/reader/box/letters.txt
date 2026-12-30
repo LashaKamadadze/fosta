@@ -1,0 +1,25 @@
+# The boxes of all letters die as soon as they begin: a sentence, the bare words, and with another try the letter itself
+size 1440 1700 1
+wait 300
+shot storm.png
+click "Nino, Data, The roof"
+wait 700
+click "Unfold all letters" button
+wait 700
+expect "Something in this letter stopped Fosta from showing it."
+click "Show as plain text" button
+wait 300
+expect "Shown as plain text, without its look and pictures."
+expect "Something in this letter stopped Fosta from showing it."
+shot calm.png
+wait 300
+click "Try again" button
+wait 500
+click "Try again" button
+wait 500
+click "Try again" button
+wait 500
+absent "Something in this letter stopped Fosta from showing it."
+absent "Shown as plain text, without its look and pictures."
+expect "the shop" link
+quit

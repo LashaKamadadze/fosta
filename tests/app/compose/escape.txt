@@ -1,0 +1,60 @@
+# Esc closes what is open over the letter, one thing at a time, and the caret is where it was (63)
+wait 300
+cmd compose
+wait 300
+click "Subject"
+type S
+click "Letter" text
+type one two
+key ctrl+left ctrl+left
+wait 50
+key ctrl+k
+expect "Set link"
+wait 200
+key esc
+absent "Set link"
+check writing 1
+type zero
+wait 100
+expect "Letter" text
+# The other field in it
+key ctrl+k
+wait 200
+key shift+tab
+key esc
+absent "Set link"
+check writing 1
+# Emoji, with something in the search
+key ctrl+.
+expect "Search emoji"
+wait 200
+type kett
+key esc
+absent "Search emoji"
+check writing 1
+# Templates
+click "More" button
+click "Templates"
+expect "Search templates"
+wait 200
+key esc
+absent "Search templates"
+check writing 1
+# Another time
+key ctrl+shift+enter
+click "Another day or time"
+expect "Send then"
+wait 200
+click "8:00" text
+key esc
+absent "Send then"
+check writing 1
+# And an address of its own
+click "From" button
+expect "shop" text
+click "shop" text
+key esc
+absent "shop" text
+check writing 1
+key esc
+check writing 0

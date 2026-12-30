@@ -1,0 +1,42 @@
+# Swipes: only lifting acts, going back takes it back, Esc and too short do nothing
+wait 300
+move 440 370
+fingers 40 0 100
+lift
+wait 300
+check undo nothing
+fingers 120 0 150
+fingers -100 0 150
+lift
+wait 300
+check undo nothing
+fingers 150 0 150
+key esc
+lift
+wait 300
+check undo nothing
+fingers 0 200 100
+fingers 150 0 100
+lift
+wait 300
+check undo nothing
+key home
+wait 200
+fingers 150 0 150
+wait 1000
+check undo nothing
+lift
+wait 300
+check undo Archived
+key ctrl+z
+wait 300
+# to the right: a time is asked for, and Esc leaves the letter where it is
+fingers -150 0 150
+lift
+expect "In a month"
+key esc
+absent "In a month"
+check undo nothing
+wait 200
+quiet 300
+quit

@@ -1,0 +1,30 @@
+# A GIF in a letter moves while it is in view, and only then; reader.sh counts the frames that `cpu` prints
+size 1280 960 1
+wait 6000
+click "Ana, Goes round for ever"
+wait 700
+print GIF in view
+cpu 1300
+size 1280 240 1
+wait 300
+print GIF out of view
+cpu 1300
+size 1280 960 1
+click "Ana, Goes round once"
+print GIF once at first
+cpu 1300
+wait 1500
+print GIF after its rounds
+cpu 1300
+key ctrl+,
+click "Look" tab
+wait 200
+scroll 760 700 0 3000
+wait 300
+click "Reduce motion" switch
+key esc
+click "Ana, Goes round for ever"
+wait 1500
+print GIF with reduced motion
+cpu 1300
+quit

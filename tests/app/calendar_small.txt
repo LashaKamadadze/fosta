@@ -1,0 +1,49 @@
+# The month in a narrow window: numbers and dots, and below them the chosen day
+# with the names of its events in full.
+size 420 800 1
+wait 300
+cmd go-calendar
+wait 300
+key c
+type Walk through the botanical garden with everybody 12 march 2031 9:00
+key enter
+wait 300
+key m
+wait 400
+expect "Wednesday 12 March" heading
+expect "Walk through the botanical garden with everybody" event
+click "Thursday 13 March" button
+wait 100
+expect "Thursday 13 March" heading
+absent "Walk through the botanical garden with everybody" event
+key left
+expect "Wednesday 12 March" heading
+click "Walk through the botanical garden with everybody" event
+expect "Wednesday 12 March 2031, " label
+key esc
+wait 200
+# up and down goes by weeks, a swipe over the days turns the month
+key down
+expect "Wednesday 19 March" heading
+swipe 200 200 300 0
+wait 400
+expect "April 2031" heading
+scroll 200 200 0 -60
+wait 400
+expect "March 2031" heading
+# over the list below nothing turns
+scroll 200 700 0 60
+wait 400
+expect "March 2031" heading
+# two clicks on a day write something in
+dclick "Thursday 20 March" button
+wait 200
+type Tea
+key enter
+wait 300
+expect "Tea" event
+# wide again: the names stand in the days
+size 1280 800 1
+wait 300
+expect "Thursday 20 March" cell
+expect "Tea" event

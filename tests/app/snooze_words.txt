@@ -1,0 +1,47 @@
+# Snoozing until what one types; words that mean nothing take nothing (150)
+size 1280 800 1
+wait 300
+key j b
+wait 200
+type tomorrow 7:15
+wait 100
+key enter
+expect "Snoozed until"
+check undo Snoozed 1 conversation
+key ctrl+z
+expect "Undone: Snoozed"
+# A date far away reads the same on whatever day this runs
+key b
+wait 200
+type 12 march 2031 7:15
+wait 100
+key enter
+expect "Snoozed until Wed 12 Mar 2031, 7:15 AM"
+key ctrl+z
+expect "Undone: Snoozed"
+key b
+wait 200
+type whenever
+wait 100
+expect "Write a day or a time" label
+key enter
+wait 200
+check undo nothing
+key esc
+# In the small calendar typing goes back to the words
+key b
+wait 200
+click "Pick a date" menuitem
+wait 200
+type 12 march 2031
+wait 100
+key enter
+expect "Snoozed until Wed 12 Mar 2031, 8:00 AM"
+key ctrl+z
+expect "Undone: Snoozed"
+# Without words, as always
+key b
+wait 200
+key enter
+expect "Snoozed until"
+quit

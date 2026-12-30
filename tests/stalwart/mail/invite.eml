@@ -1,0 +1,30 @@
+From: Dato <dato@example.net>
+To: ana@example.org
+Subject: Invitation: Planning
+Message-ID: <invite-1@example.net>
+Date: Tue, 22 Dec 2026 12:00:00 +0400
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="b"
+
+--b
+Content-Type: text/plain; charset=utf-8
+
+You are invited.
+--b
+Content-Type: text/calendar; method=REQUEST; charset=utf-8
+
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//test//EN
+METHOD:REQUEST
+BEGIN:VEVENT
+UID:inv-1@example.net
+DTSTAMP:20261222T080000Z
+DTSTART:20270110T080000Z
+DTEND:20270110T090000Z
+SUMMARY:Planning
+ORGANIZER;CN=Dato:mailto:dato@example.net
+ATTENDEE;CN=Ana;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:ana@example.org
+END:VEVENT
+END:VCALENDAR
+--b--

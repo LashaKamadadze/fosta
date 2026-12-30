@@ -1,0 +1,41 @@
+# Folding, finding, selecting, answering within one conversation
+size 1440 1700 1
+wait 200
+click "Nino, me"
+wait 700
+expect "3 older letters"
+click "3 older letters"
+absent "3 older letters"
+key ctrl+f
+type book
+expect "Next"
+key enter
+key shift+enter
+key esc
+absent "Next"
+click "Unfold all letters"
+expect "Fold all but the newest"
+wait 200
+click "Fold all but the newest"
+expect "Unfold all letters"
+# The letter has the focus now: k goes up inside of the conversation, esc lets go, ctrl+a selects
+key k k
+check open yes
+key ctrl+a ctrl+c
+click "to me"
+expect "Checks, headers and source"
+click "Checks, headers and source"
+expect "Headers"
+key esc
+size 1440 900 1
+wait 200
+swipe 1000 600 0 5000
+wait 400
+click "Reply to Nino" button
+type On my way.
+key ctrl+enter
+expect "Undo"
+click "Undo"
+check writing 1
+key esc
+quit

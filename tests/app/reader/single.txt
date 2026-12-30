@@ -1,0 +1,27 @@
+# Single letters in the list: the one that is clicked is unfolded, in view, and the one that an answer goes to
+size 1280 1700 1
+wait 300
+key ctrl+,
+click "Reading" tab
+click "Group letters into conversations" switch
+key esc
+wait 200
+key /
+type The drawer closes
+key enter
+wait 500
+click "Davit Lomidze, Re:"
+wait 700
+expect "Stamp of Davit Lomidze" image
+expect "Reply to Davit Lomidze" button
+# Another one of the same conversation, from the list
+click "Samuel Okafor, Re:"
+wait 400
+expect "Reply to Samuel Okafor" button
+click "Davit Lomidze, Re:"
+wait 400
+expect "Reply to Davit Lomidze" button
+cmd reply
+expect "Reply to Davit Lomidze"
+check writing 1
+quit

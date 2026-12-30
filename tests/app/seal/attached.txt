@@ -1,0 +1,14 @@
+# An encrypted letter that is attached: neither its name nor its kind says so. Whoever answers the letter around it has it read for that, and
+# the answer is encrypted by itself, without the file having been opened (352)
+size 1400 1500 1
+wait 800
+key /
+type subject:Filed
+key enter
+wait 600
+click "Nino Beridze, Filed three"
+wait 500
+click "Reply to Nino" button
+type About the old letter
+expect "Encrypted" status
+quit

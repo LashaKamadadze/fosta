@@ -1,0 +1,20 @@
+# who was written to once is offered the next time
+size 1536 960 1
+theme light
+wait 300
+cmd compose
+type zebulon.quist@far.example,
+click "Subject"
+type First time
+key enter
+type Hello there
+key ctrl+enter
+check writing 0
+wait 11500
+cmd compose
+type zebu
+wait 300
+expect "zebulon.quist@far.example"
+shot k-known.png
+key esc
+wait 1500

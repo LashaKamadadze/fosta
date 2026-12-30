@@ -1,0 +1,12 @@
+# With a filter on, "Empty the trash" would take those too that it hides, without a word: it is not offered then (480)
+size 1280 860 1
+wait 300
+click "Trash" treeitem
+wait 300
+expect "Empty the trash"
+click "Filter" button
+wait 200
+click "Unread" menuitem
+wait 400
+absent "Empty the trash"
+quit

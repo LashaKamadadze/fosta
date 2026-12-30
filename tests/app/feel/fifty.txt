@@ -1,0 +1,223 @@
+# Fifty letters archived in a row with E, the next one open each time; one Undo brings all of them back.
+# The demo has too few, so the archive is emptied into the inbox and one round is taken back.
+wait 300
+key g e
+wait 300
+key ctrl+a
+key v
+wait 200
+type inbox
+wait 100
+key enter
+wait 300
+key g i
+wait 300
+click "Nino, me, The ხ problem"
+wait 700
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+expect "Archived 25 conversations"
+click "Undo" button
+wait 300
+check letter The ხ problem
+check at The ხ problem
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+key e
+wait 60
+check open yes
+check cursor yes
+expect "Archived 25 conversations"
+quit

@@ -1,0 +1,24 @@
+size 1536 1900 1
+theme light
+wait 400
+click "Luca, me"
+wait 400
+click "Unfold all letters"
+wait 500
+click "the view.png"
+size 1536 960 1
+wait 600
+shot r5-png.png
+key esc
+key ctrl+p
+wait 800
+shot r5-print.png
+key esc
+# Selecting by mouse, then a menu
+drag 760 560 1100 600
+wait 200
+shot r5-selected.png
+rclick 900 580
+wait 200
+shot r5-sel-menu.png
+key esc

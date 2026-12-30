@@ -1,0 +1,20 @@
+From: gia@x.ge
+Content-Type: multipart/signed; protocol="application/pgp-signature"; boundary=b
+
+--b
+Content-Type: text/plain; charset=utf-8
+
+გამარჯობა, dear reader.
+
+--b
+Content-Type: application/pgp-signature
+
+-----BEGIN PGP SIGNATURE-----
+
+iH8EABYKACcWIQQ4J2L+IksZgYF1fpjZ3IrFxsUpXwUCayw/nwkcZ2lhQHguZ2UA
+CgkQ2dyKxcbFKV9E1QD9FHaRlwMliE+7aVF9CLu88YEPn4Bpcz5cmayvI98GFE0A
+/RNIcr6h6IlLctQNy30UXe8xCN7lZkBkwaEqCEFmd98K
+=XKvH
+-----END PGP SIGNATURE-----
+
+--b--

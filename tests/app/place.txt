@@ -1,0 +1,29 @@
+# Every mailbox keeps its place, and a search gives it back.
+size 1280 800 1
+wait 300
+key j j enter
+check letter The labels
+scroll 440 400 0 900
+wait 500
+check list scrolled
+click "Sent" treeitem
+check box Sent
+check list top
+check open no
+click "All inboxes" treeitem
+check list scrolled
+check letter The labels
+key /
+type proof
+wait 200
+check list top
+key esc
+key esc
+check search
+check list scrolled
+check letter The labels
+# Once more on the same one: to the newest
+click "All inboxes" treeitem
+wait 400
+check list top
+quit

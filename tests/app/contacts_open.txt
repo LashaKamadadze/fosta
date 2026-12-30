@@ -1,0 +1,82 @@
+# A contact that changes, goes away and comes back while it is on the screen: its card,
+# its photo and its editor. Made for the sanitizer build, where each of these once read freed memory
+cmd go-contacts
+wait 200
+click "Nino Beridze" listitem
+wait 300
+click "Remove from favourites" button
+wait 200
+click "Add to favourites" button
+wait 200
+click "More" button
+click "Remove from favourites" menuitem
+wait 200
+click "More" button
+click "Add to favourites" menuitem
+wait 200
+click "More" button
+click "Delete" menuitem
+wait 200
+absent "Nino Beridze" listitem
+cmd undo
+wait 200
+click "Nino Beridze" listitem
+rclick "Nino Beridze" listitem
+wait 100
+click "Remove from favourites" menuitem
+wait 200
+key e
+wait 300
+click "Company" text
+key ctrl+a
+type Museum
+click "Save" button
+wait 300
+check undo Changed Nino Beridze
+key e
+wait 200
+click "Remove photo" button
+click "Save" button
+wait 300
+cmd undo
+wait 300
+wait 200
+
+# The editor and the photo in its frame, when the contact is deleted under them
+shot /tmp/fosta-76c.png
+cmd go-contacts
+wait 200
+dclick "Nino Beridze" listitem
+wait 300
+drop "Choose a photo" /tmp/fosta-76c.png
+wait 300
+expect "Fit the photo into the stamp" heading
+cmd delete
+wait 300
+absent "Fit the photo into the stamp" heading
+expect "This contact was deleted"
+cmd undo
+wait 200
+cmd new-contact
+wait 300
+absent "Fit the photo into the stamp" heading
+expect "Add contact" button
+key esc
+wait 200
+# written in while it goes away: kept, and the same person again when that is undone
+dclick "Nino Beridze" listitem
+wait 300
+click "Company" text
+key ctrl+a
+type Post office
+cmd delete
+wait 300
+expect "Add contact" button
+cmd undo
+wait 300
+expect "Save" button
+absent "Add contact" button
+click "Save" button
+wait 300
+check undo Changed Nino
+cmd undo

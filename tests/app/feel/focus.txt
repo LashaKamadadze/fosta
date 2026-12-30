@@ -1,0 +1,65 @@
+# After everything one does, the next J, E or Esc finds what the eye is on
+wait 300
+click "Paravani Parcels, Parcel PV 3088 214 from Oficyna Wiśniewski"
+wait 700
+key delete
+wait 300
+check letter Bookshelf
+check at Bookshelf
+key b
+wait 200
+key enter
+wait 300
+check open yes
+key ctrl+z
+wait 300
+check letter Bookshelf
+key r
+wait 300
+type abc
+key esc
+wait 300
+check letter Bookshelf
+key j
+wait 300
+check letter The winter kiln
+key ctrl+k
+wait 200
+key esc
+wait 200
+key j
+wait 300
+check letter [loom-table]
+key ctrl+,
+wait 200
+key esc
+wait 200
+key k
+wait 300
+check letter The winter kiln
+key ctrl+2
+wait 300
+key ctrl+1
+wait 300
+check letter The winter kiln
+# another letter than the open one, by its menu: the open one stays
+rclick "Nino, me, The ხ problem"
+wait 200
+click "Archive" menuitem
+wait 300
+check letter The winter kiln
+check undo Archived
+click "Undo" button
+wait 300
+check letter The winter kiln
+# a time typed in the menu of moving
+key v
+wait 200
+type trash
+wait 100
+key enter
+wait 300
+# into the trash is deleting, whichever way it goes there
+check undo Deleted
+check open yes
+quit

@@ -1,0 +1,29 @@
+# More letters in windows of their own than anybody counted on: each keeps its place, and all of them rest
+size 1280 1500 1
+wait 500
+dclick "Nino, me"
+wait 300
+dclick "Giorgi, me"
+wait 300
+dclick "Luca, me"
+wait 300
+dclick "Tomasz, me"
+wait 300
+click "Samuel Okafor, [loom"
+wait 1500
+check windows 5
+window 1
+click "3 older letters"
+wait 300
+absent "3 older letters"
+click "Reply to Nino" button
+type Hello words with an e in them
+wait 300
+expect "Throw this reply away" button
+window 0
+click "Kino Metekhi"
+wait 500
+check undo nothing
+print four windows
+cpu 1500
+quit

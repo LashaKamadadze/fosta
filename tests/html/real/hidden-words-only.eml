@@ -1,0 +1,18 @@
+From: Old Shop <mail@oldshop.example>
+To: Mariam Kobalia <mariam@kobalia.example>
+Subject: Hidden words only
+Date: Fri, 18 Dec 2026 11:20:00 +0400
+Message-ID: <hidden-words-only@letters.example>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="=_h"
+
+--=_h
+Content-Type: text/plain; charset="utf-8"
+
+Your table is ready. Come before six.
+
+--=_h
+Content-Type: text/html; charset="utf-8"
+
+<html><head><style>.pre{display:none;max-height:0}</style></head><body><div class="pre">Preheader that no program shows</div><div style="font-size:0;color:#fff">0482-A</div><div style="display:none">Your browser cannot show this letter.</div></body></html>
+--=_h--

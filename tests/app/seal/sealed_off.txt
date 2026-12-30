@@ -1,0 +1,48 @@
+# 379: Encrypt is not switched off by one press where words of an encrypted letter stand: by the chip, the switch, in a window of its own, in Georgian
+size 1400 1500 1
+wait 800
+key /
+type subject:Seal
+key enter
+wait 600
+click "Nino Beridze, Seal five other"
+expect "Encrypted, and signed by Nino Beridze" status
+wait 300
+dclick 740 295
+wait 200
+shot @SHOTS@/off-0.png
+click "Reply to the selection" button
+wait 500
+type My own words
+wait 300
+shot @SHOTS@/off-1.png
+# The cross of the chip
+click 934 1000
+wait 400
+shot @SHOTS@/off-2.png
+expect "Turn Encrypt off?" heading
+key esc
+wait 300
+expect "Encrypted" chip
+click 934 1000
+expect "Turn Encrypt off?" heading
+wait 1500
+key enter
+wait 300
+expect "Encrypted" chip
+expect "Saved on this computer" status
+shot @SHOTS@/off-3.png
+# In Georgian, and yes this time
+cmd settings
+click "General" tab
+click "Language"
+click "ქართული" menuitem
+key esc
+key esc
+wait 400
+click 934 1000
+wait 400
+shot @SHOTS@/off-4.png
+key esc
+wait 300
+quit

@@ -1,0 +1,17 @@
+From: Ana <ana@example.org>
+To: mariam@kobalia.example
+Subject: The hidden words
+Date: Fri, 25 Dec 2026 00:00:00 +0400
+Message-ID: <hidden@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary=B
+
+--B
+Content-Type: text/plain; charset=utf-8
+
+The meeting is on Monday at nine, in the old bakery.
+--B
+Content-Type: text/html; charset=utf-8
+
+<html><body><div style="display:none;max-height:0;overflow:hidden">preheader of the campaign</div><table width="600"><tr><td style="font-size:0;line-height:0">&nbsp;</td></tr></table></body></html>
+--B--

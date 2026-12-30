@@ -1,0 +1,4 @@
+wait 500
+drag "House" treeitem "Letterpress" treeitem
+wait 300
+print alive

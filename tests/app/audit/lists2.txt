@@ -1,0 +1,44 @@
+size 1536 960 1
+theme light
+wait 400
+click "Sort"
+wait 250
+shot l-sort.png
+click "Sender" menuitem
+wait 300
+shot l-by-sender.png
+click "Sort"
+click "Subject" menuitem
+wait 200
+shot l-by-subject.png
+click "Sort"
+click "Size" menuitem
+wait 200
+shot l-by-size.png
+click "Sort"
+click "Date" menuitem
+click "Filter"
+wait 250
+shot l-filter.png
+click "With attachments" menuitem
+wait 250
+shot l-filtered.png
+click "Filter"
+wait 200
+shot l-filter-on.png
+click "With attachments" menuitem
+wait 200
+rclick 400 300
+wait 250
+click "More" menuitem
+wait 250
+shot l-row-more.png
+key esc
+key esc
+move 580 185
+wait 900
+shot l-hover-tip.png
+key ctrl+a
+wait 200
+shot l-all.png
+key esc

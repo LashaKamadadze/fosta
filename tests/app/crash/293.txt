@@ -1,0 +1,9 @@
+lang en
+arrive 1 tests/app/crash/quoted_link.eml
+wait 500
+click "Ana Example" listitem
+wait 800
+click "Show quoted text" button
+wait 500
+click "Hide quoted text" button
+wait 500

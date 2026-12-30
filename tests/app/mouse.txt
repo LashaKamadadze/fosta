@@ -1,0 +1,58 @@
+# The main flows with the pointer alone, on the demo mailbox.
+size 1280 800 1
+wait 200
+check open no
+click 400 120
+check open yes
+wait 500
+# One conversation after another by its stamp, then all together
+hold ctrl
+click 440 320
+click 440 400
+hold
+# The open letter is the first of them (163)
+check selected 3
+expect "Clear the selection"
+click "Clear the selection"
+check selected 0
+# The menu of a row
+rclick 400 220
+expect "Reply to all" menuitem
+key esc
+absent "Reply to all" menuitem
+# Quick filter and back
+click "Filter"
+click "Starred" menuitem
+wait 200
+click "Filter"
+click "Starred" menuitem
+# Drag a conversation onto a mailbox; take it back in the toast
+drag 440 220 "Archive" treeitem
+click "Undo"
+wait 200
+# Two fingers to the left archive
+swipe 440 320 150 0
+wait 400
+click "Undo"
+wait 200
+# The other views
+click "Calendar"
+check view calendar
+click "Contacts"
+check view contacts
+click "Mail"
+check view mail
+# Mailboxes
+click "Sent" treeitem
+check box Sent
+click "Inbox" treeitem
+check box Inbox
+# The search field
+click "Search mail"
+type is:unread
+key enter
+check search is:unread
+click "Close the search"
+check search
+check box Inbox
+quit

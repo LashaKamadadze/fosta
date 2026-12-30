@@ -1,0 +1,7 @@
+#args files/scripts.eml
+# kerning, Georgian, Cyrillic, Greek, CJK (CFF outlines), right to left, joining, emoji sequences
+size 1280 960 1
+theme light
+wait 1200
+expect "Every script" heading
+shot g-scripts.png

@@ -1,0 +1,38 @@
+# Links: a plain one, one that lies, pictures from the web, a tracker, leaving a list
+size 1440 1700 1
+wait 200
+click "Samuel"
+wait 400
+expect "[loom-table] The drawer closes"
+click 860 498
+wait 100
+click "Bank of Rioni"
+wait 400
+expect "This letter may be forged. It says it is from Bank of Rioni (security@rioni-bank.account-check.example)"
+absent "Unsubscribe" link
+click "https://rioni-bank.example/secure" link
+expect "Stay here"
+click "Stay here"
+absent "Stay here"
+click "https://rioni-bank.example/secure" link
+click "Open it anyway"
+absent "Open it anyway"
+click "Details"
+expect "Checks"
+click "Headers"
+click "Source"
+key esc
+absent "Headers"
+click "Hide"
+absent "This letter may be forged"
+# A cinema with pictures and a tracker
+click "Kino Metekhi"
+wait 400
+expect "Show pictures"
+click "Show pictures"
+absent "Show pictures"
+wait 300
+click "Unsubscribe"
+wait 1500
+absent "Unsubscribe" link
+quit

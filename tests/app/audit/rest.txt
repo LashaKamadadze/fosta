@@ -1,0 +1,74 @@
+# What the other scripts leave out: shared pictures, contact from a link, plain text, groups as recipients, presets, Georgian
+size 1536 960 1
+theme light
+wait 500
+# always for this sender
+click 440 105
+size 1536 1900 1
+click "Kino Metekhi"
+size 1536 960 1
+wait 600
+click "Always for this sender"
+wait 600
+absent "Show pictures"
+# a group; plain text
+cmd compose
+type Studio
+wait 300
+shot x-group.png
+key enter
+wait 200
+shot x-group2.png
+click "Letter" text
+type some
+key ctrl+b
+type bold
+click "More"
+click "Plain text" menuitem
+wait 300
+shot x-plain.png
+key esc
+click "Tiksha"
+wait 900
+drag 770 555 1060 560
+rclick 900 558
+wait 200
+shot x-sel.png
+click "Reply to the selection" menuitem
+wait 400
+click "Show the quoted text"
+wait 200
+shot x-quotesel.png
+key esc
+# presets
+key ctrl+,
+click "Shortcuts" tab
+click "Vim"
+key esc
+key esc
+wait 300
+key z
+wait 300
+expect "Snooze until"
+key esc
+key ctrl+,
+click "Shortcuts" tab
+click "Gmail"
+key esc
+key esc
+wait 300
+key shift+3
+wait 300
+print after hash in Gmail
+key ctrl+z
+# X05
+key ctrl+,
+click "General" tab
+click "Language"
+wait 200
+click "ქართული" menuitem
+wait 300
+shot x-ka-set.png
+key esc
+wait 300
+shot x-ka.png

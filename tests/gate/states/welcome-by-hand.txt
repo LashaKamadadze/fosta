@@ -1,0 +1,7 @@
+# args --theme dark
+wait 600
+type ana@example.org
+key enter
+wait 600
+click "Set up by hand"
+wait 1200

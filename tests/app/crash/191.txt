@@ -1,0 +1,19 @@
+key j
+key enter
+wait 500
+cmd new-window
+wait 400
+use 0
+key j
+wait 400
+cmd new-window
+wait 400
+use 0
+key j
+wait 400
+cmd new-window
+wait 400
+use 0
+key j
+wait 400
+rest

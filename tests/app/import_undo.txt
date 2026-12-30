@@ -1,0 +1,37 @@
+# Letters dropped on the list are counted, and go again by the button or by Ctrl+Z: they and nothing else (425)
+size 1280 860 1
+wait 300
+click "Tiksha Ceramics, The winter kiln is open" listitem
+key e
+check undo Archived
+drop 440 400 tests/app/reader/mail/odd-forged.eml
+expect "Imported 1 letter into Inbox"
+check undo Imported 1 letter
+shot /tmp/import-undo1.png
+key ctrl+z
+expect "Undone: Imported 1 letter into Inbox"
+check undo Archived
+absent "Tiksha Ceramics, The winter kiln is open"
+key ctrl+shift+z
+expect "Redone: Imported 1 letter into Inbox"
+# Twice the same: only the second goes
+drop 440 400 tests/app/reader/mail/odd-forged.eml
+expect "Imported 1 letter into Inbox"
+click "Undo" button
+check undo Imported 1 letter
+key ctrl+z
+check undo Archived
+# A file of many, which is taken in slices
+drop "House" treeitem tests/app/files/sixty.mbox
+expect "Imported 60 letters into House"
+wait 300
+click "House" treeitem
+expect "Old List, Old letter 12" listitem
+shot /tmp/import-undo2.png
+key ctrl+z
+expect "Undone: Imported 60 letters into House"
+wait 300
+absent "Old List, Old letter 12" listitem
+click "Trash" treeitem
+expect "Old List, Old letter 12" listitem
+quit

@@ -1,0 +1,41 @@
+# An empty mailbox says what comes there, and never what cannot be: nobody moves letters into Sent, to a label or to Today
+size 1280 2000 1
+wait 300
+click "Sent" treeitem
+wait 200
+key ctrl+a delete
+expect "Letters you send will show up here."
+shot /tmp/empty1.png
+click "Family" treeitem
+wait 200
+key ctrl+a delete
+expect "Letters with this label will show up here."
+click "Today" treeitem
+wait 200
+key ctrl+a delete
+expect "Letters that arrive today will show up here."
+click "Attachments" treeitem
+wait 200
+key ctrl+a delete
+expect "Letters with attachments will show up here."
+# The last letter for later is taken back while one looks at them
+click "Scheduled" treeitem
+wait 200
+rclick "To Tomasz Wiśniewski, Proofs are dry"
+click "Take back" menuitem
+expect "Letters you send later wait here until their time."
+click "Throw away" button
+click "All mail" treeitem
+wait 200
+key ctrl+a delete
+wait 200
+key ctrl+a delete
+expect "All your letters will show up here."
+click "All inboxes" treeitem
+expect "New letters arrive here by themselves."
+click "Big attachments" treeitem
+expect "Letters that this search finds will show up here."
+# What was right before: the archive is filled by hand, the trash is not
+click "Archive" treeitem
+expect "Letters you move here will show up in this list."
+quit

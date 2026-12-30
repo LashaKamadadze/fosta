@@ -1,0 +1,47 @@
+# 352, beside the field under the letter: a composer already open when the attachment is read, one opened later, a forward, a window of its own. Its answer is encrypted from the first word on: the attachment is read for that
+size 1400 1500 1
+wait 800
+key /
+type subject:Filed
+key enter
+wait 600
+click "Nino Beridze, Filed three"
+wait 500
+cmd reply
+wait 300
+type Begun before
+wait 300
+shot @SHOTS@/att-0.png
+expect "Encrypted" chip
+click "Put aside" button
+wait 200
+click "old letter.eml"
+wait 900
+key esc
+wait 400
+click "Re: Filed three" tab
+wait 500
+shot @SHOTS@/att-1.png
+expect "Encrypted" chip
+click "Throw away" button
+wait 400
+cmd reply
+expect "Encrypted" chip
+click "Throw away" button
+wait 400
+cmd forward
+type nino.beridze@post.example,
+wait 300
+shot @SHOTS@/att-2.png
+expect "Encrypted" chip
+click "Throw away" button
+wait 400
+# From the search the letter is opened again
+key esc
+click "Nino Beridze, Filed one"
+wait 300
+click "Nino Beridze, Filed three"
+wait 300
+cmd reply-all
+expect "Encrypted" chip
+quit

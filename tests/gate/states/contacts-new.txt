@@ -1,0 +1,5 @@
+cmd go-contacts
+wait 200
+cmd new-contact
+wait 200
+type Salome Kancheli

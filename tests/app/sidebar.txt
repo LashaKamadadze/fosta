@@ -1,0 +1,11 @@
+# The sidebar by keyboard: one stop for Tab, the arrows walk through it.
+size 1280 800 1
+wait 300
+key shift+tab
+key tab tab
+key down down down
+key enter
+check box Mkhedruli revival
+key tab tab enter
+check view calendar
+quit

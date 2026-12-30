@@ -1,0 +1,40 @@
+# A letter in several mailboxes, dragged out of one: the others keep theirs (314)
+size 1280 1100 1
+wait 300
+hold ctrl
+drag "Nino, me, The ხ problem" 100 640
+wait 200
+drag "Nino, me, The ხ problem" 100 736
+hold
+wait 200
+click 100 640
+check box House
+expect "Nino, me, The ხ problem" listitem
+drag "Nino, me, The ხ problem" 100 512
+wait 200
+absent "Nino, me, The ხ problem" listitem
+click 100 736
+check box Receipts
+expect "Nino, me, The ხ problem" listitem
+# And moved on from there: only that one goes
+drag "Nino, me, The ხ problem" 100 608
+wait 200
+absent "Nino, me, The ხ problem" listitem
+click 100 608
+check box Letterpress
+expect "Nino, me, The ხ problem" listitem
+click "All inboxes" treeitem
+expect "Nino, me, The ხ problem" listitem
+# Out of a search no mailbox is meant: the conversation goes whole, one's own letters too, and comes back whole
+key /
+type talk
+key enter
+wait 300
+drag "Priya, me, Letters & Tools: would you give a talk?" 100 512
+wait 200
+absent "Priya, me, Letters & Tools: would you give a talk?" listitem
+never "To Priya Raghavan, Letters & Tools: would you give a talk?" listitem
+never "To Priya Raghavan, Re: Letters & Tools: would you give a talk?" listitem
+key ctrl+z
+expect "Priya, me, Letters & Tools: would you give a talk?" listitem
+quit

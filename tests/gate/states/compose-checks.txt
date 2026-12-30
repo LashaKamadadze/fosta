@@ -1,0 +1,5 @@
+cmd compose
+wait 200
+type somebody@gmial.com,
+key ctrl+enter
+wait 200

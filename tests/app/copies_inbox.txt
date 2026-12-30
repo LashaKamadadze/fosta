@@ -1,0 +1,68 @@
+# The same from All inboxes, for a conversation, and for several at once (314)
+size 1280 1400 1
+wait 300
+click "Tiksha Ceramics, The winter kiln is open"
+wait 300
+cmd copy
+wait 200
+type receipts
+key enter
+expect "Copied to Receipts" alert
+key delete
+expect "Removed from Inbox. It is still in Receipts." alert
+absent "Tiksha Ceramics, The winter kiln is open"
+click "Undo" button
+wait 200
+expect "Tiksha Ceramics, The winter kiln is open"
+# One with and one without a copy: what goes into the trash is said, and what stays
+hold ctrl
+click "Tiksha Ceramics, The winter kiln is open"
+click "Giorgi, me, Bookshelf"
+hold
+check selected 2
+key delete
+expect "Moved to the trash of Personal: Re: Bookshelf. One letter is still in Receipts." alert
+click "Receipts" treeitem
+wait 200
+expect "Tiksha Ceramics, The winter kiln is open"
+click 100 512
+wait 200
+expect "Giorgi, me, Bookshelf"
+absent "Tiksha Ceramics, The winter kiln is open"
+key ctrl+z
+# Archived from a mailbox of one's own: the copy in another one stays too
+click "Receipts" treeitem
+wait 200
+click "Tiksha Ceramics, The winter kiln is open"
+wait 200
+cmd copy
+wait 200
+type house
+key enter
+wait 200
+click "House" treeitem
+wait 200
+click "Tiksha Ceramics, The winter kiln is open"
+wait 200
+cmd archive
+wait 200
+click "Receipts" treeitem
+wait 200
+expect "Tiksha Ceramics, The winter kiln is open"
+# Like a letter to oneself: in the inbox and among the sent ones
+click 100 352
+wait 200
+click "To Priya Raghavan, Letters & Tools: would you give a talk?"
+wait 300
+cmd copy
+wait 200
+type inbox
+key enter
+expect "Copied to Inbox" alert
+wait 300
+cmd delete
+wait 200
+expect "Removed from Sent. It is still in Inbox." alert
+key ctrl+z
+expect "Undone" alert
+quit

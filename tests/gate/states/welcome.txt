@@ -1,0 +1,2 @@
+# args --theme dark
+wait 600

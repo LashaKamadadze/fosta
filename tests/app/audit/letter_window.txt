@@ -1,0 +1,10 @@
+# compose in a window of its own, and back
+size 1536 960 1
+wait 400
+key c
+wait 300
+check writing 1
+expect "Open in a new window" button
+click "Open in a new window" button
+wait 500
+shot own-compose.png

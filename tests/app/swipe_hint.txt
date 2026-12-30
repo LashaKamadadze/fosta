@@ -1,0 +1,39 @@
+# After the third archive with the mouse somebody with a touchpad is told once that a swipe does it too
+size 1280 1400 1
+wait 300
+# Without a touchpad there is nothing to tell
+move "Nino, me, The ხ problem"
+wait 200
+click "Archive" button
+wait 300
+never "Two fingers to the left do this too." alert
+key ctrl+z
+wait 200
+# The fingers scroll: there is one
+swipe "Amélie, me, The labels, round three" 0 40
+wait 400
+swipe "Amélie, me, The labels, round three" 0 -400
+wait 400
+rclick "Bank of Rioni, Your card has been suspended"
+click "Archive" menuitem
+expect "Archived: Your card has been suspended" alert
+rclick "Kino Metekhi, This week: three films with mountains in them"
+click "Archive" menuitem
+expect "Archived 2 conversations" alert
+rclick "Orbeli Hosting, Backup finished, with one remark"
+click "Archive" menuitem
+expect "Archived 3 conversations. Two fingers to the left do this too." alert
+wait 250
+key ctrl+z
+expect "Undone: Archived 3 conversations" alert
+wait 300
+# Once is enough
+rclick "Bank of Rioni, Your card has been suspended"
+click "Archive" menuitem
+rclick "Kino Metekhi, This week: three films with mountains in them"
+click "Archive" menuitem
+rclick "Orbeli Hosting, Backup finished, with one remark"
+click "Archive" menuitem
+expect "Archived 3 conversations" alert
+absent "Archived 3 conversations. Two fingers to the left do this too." alert
+quit

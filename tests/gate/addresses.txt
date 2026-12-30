@@ -1,0 +1,9 @@
+# Hosts that may stand in src/: pattern of "path host", two blanks, why
+src/mail/jmap_auth\.c 127\.0\.0\.1  the browser comes back to this computer after signing in
+src/html/links\.c .*  names of trackers and redirectors, compared with a link and never asked
+src/app/reader_data\.c .*  names of trackers and of companies that are imitated, compared and never asked
+src/app/compose_(to|send)\.c .*  mail providers, to notice a slip like gmial.com
+src/app/calendar_card\.c (whereby|webex)\.com  a link in an event that is a video call
+src/app/calendar_card\.c www\.openstreetmap\.org  opened in the browser when the place of an event is clicked
+src/sys/bus\.c www\.freedesktop\.org  the name of a document type (D-Bus introspection)
+src/mail/demoart\.c schemas\.openxmlformats\.org  the names of a file format, inside a demo attachment

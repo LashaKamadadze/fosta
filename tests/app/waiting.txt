@@ -1,0 +1,29 @@
+# A letter that waits to be sent: what one does to letters says that it is not sent yet, and offers to take it back (250)
+size 1280 900 1
+wait 300
+key c
+wait 300
+type jonas@lindqvist.example
+key enter
+key tab
+type Not quite yet
+key tab
+type Wait for it
+key ctrl+enter
+wait 900
+check writing 0
+click "Sent" treeitem
+wait 300
+click "To Jonas Lindqvist, Not quite yet"
+wait 300
+key e
+expect "Not sent yet" alert
+check undo nothing
+key delete
+wait 200
+check undo nothing
+click "Take back" button
+check writing 1
+check answers jonas
+absent "Not sent yet" alert
+quit

@@ -1,0 +1,9 @@
+From: Ana Example <ana@example.org>
+To: mariam@kobalia.example
+Subject: A quoted link
+Date: Thu, 24 Dec 2026 09:00:00 +0400
+Message-ID: <quoted-link@example.org>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<div>Yes, that is the one.</div><br><div class="gmail_quote"><div class="gmail_attr">On Wed, 23 Dec 2026, Mariam wrote:<br></div><blockquote class="gmail_quote"><div>Is it <a href="https://example.org/a">this page</a>?</div><div>Or <a href="https://example.org/b">the other</a>?</div></blockquote></div>

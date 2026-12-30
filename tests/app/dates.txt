@@ -1,0 +1,12 @@
+# The calendar for "later", with the keyboard alone.
+size 1280 800 1
+wait 300
+key j b
+expect "Tomorrow"
+key up enter
+expect "Day" grid
+key right right down
+key pagedown
+key enter
+check undo Snoozed
+quit

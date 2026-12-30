@@ -1,0 +1,30 @@
+# A key that is held walks on, but does what it stands for only once.
+size 1280 800 1
+wait 300
+key j
+held e 12
+wait 200
+check undo Archived 1
+key ctrl+z
+check undo nothing
+held j 5
+held delete 8
+wait 100
+check undo Deleted 1
+key ctrl+z
+held x 3
+check selected 1
+key esc
+held down 20
+wait 300
+check list scrolled
+# While writing nothing is held back
+key /
+held a 4
+check search aaaaa
+key ctrl+a
+key backspace
+type b
+held backspace 3
+check search
+quit

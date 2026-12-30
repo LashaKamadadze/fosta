@@ -1,0 +1,6 @@
+@tall
+click "Kino Metekhi"
+@back
+wait 700
+click "Show pictures"
+wait 3000

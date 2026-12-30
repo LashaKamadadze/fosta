@@ -1,0 +1,5 @@
+# lang ka_GE
+@tall
+click "Bank of Rioni"
+@back
+wait 1200

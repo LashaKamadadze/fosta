@@ -1,0 +1,14 @@
+# "Change shortcuts" in the list of keys leads to where one starts with those of Gmail or Vim, also in a small window
+size 700 520 1
+wait 300
+key ?
+click "Change shortcuts" button
+check settings open
+wait 300
+expect "Gmail"
+click "Gmail"
+key esc esc
+check settings closed
+key ?
+expect "Keyboard shortcuts"
+quit

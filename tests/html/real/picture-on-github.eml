@@ -1,0 +1,9 @@
+From: Gitgrove <news@gitgrove.example>
+To: Mariam Kobalia <mariam@kobalia.example>
+Subject: A picture on github
+Date: Fri, 18 Dec 2026 11:20:00 +0400
+Message-ID: <gh@letters.example>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<p>Our new mark:</p><img src="https://github.com/mark.png" width="120" height="60"><p><a href="https://github.com/loom">Look</a></p>

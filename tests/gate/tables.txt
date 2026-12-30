@@ -1,0 +1,4 @@
+# Files that a script in tests/ may have written: pattern of the path, two blanks, the reason
+src/font/unidata\.h  Unicode's properties of characters are data, not code; gen_unicode.py packs them
+src/app/emoji_table\.c  the names of the emoji are data; emoji_table.py puts them in order
+src/app/emoji_ka\.c  the names of the emoji in Georgian are data of CLDR (NOTICE); emoji_table.py puts them in order

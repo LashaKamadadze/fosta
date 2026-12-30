@@ -1,0 +1,5 @@
+lang en
+click "Tiksha Ceramics" listitem
+wait 1500
+gone 64
+wait 500

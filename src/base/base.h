@@ -1,0 +1,120 @@
+// Memory, strings, UTF-8, time and files: what every other module stands on.
+#pragma once
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int8_t i8;
+typedef int16_t i16;
+typedef int32_t i32;
+typedef int64_t i64;
+
+#define APP_NAME "Fosta"
+#define APP_ID "ge.fosta.Mail"
+
+#define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define CLAMP(v, lo, hi) ((v) < (lo) ? (lo) : (v) > (hi) ? (hi) : (v))
+#define UNUSED __attribute__((unused))
+#define PRINTF(a, b) __attribute__((format(printf, a, b)))
+
+// ── Allocation: never returns NULL ──────────────────────────────
+void *xmalloc(size_t n);
+void *xcalloc(size_t n, size_t size);
+void *xrealloc(void *p, size_t n);
+char *xstrdup(const char *s);
+char *xstrndup(const char *s, size_t n);
+
+// A growable array: struct { T *v; int n, cap; }
+#define Vec(T) struct { T *v; int n, cap; }
+#define vec_push(a, x) (vec_room((a), 1), (a)->v[(a)->n++] = (x))
+#define vec_room(a, more) \
+    ((a)->n + (more) > (a)->cap ? ((a)->cap = MAX((a)->cap * 2, (a)->n + (more) + 8), \
+                                   (a)->v = xrealloc((a)->v, (size_t)(a)->cap * sizeof *(a)->v)) : (void *)0)
+#define vec_free(a) (free((a)->v), (a)->v = NULL, (a)->n = (a)->cap = 0)
+#define vec_del(a, i) \
+    (memmove((a)->v + (i), (a)->v + (i) + 1, (size_t)((a)->n - (i) - 1) * sizeof *(a)->v), (a)->n--)
+
+// ── Arena: everything freed at once ─────────────────────────────
+typedef struct ArenaBlock ArenaBlock;
+typedef struct { ArenaBlock *head; } Arena;
+void *arena_alloc(Arena *a, size_t n); // zeroed, 16-byte aligned
+char *arena_strndup(Arena *a, const char *s, size_t n);
+char *arena_printf(Arena *a, const char *fmt, ...) PRINTF(2, 3);
+void arena_reset(Arena *a); // keeps the largest block
+void arena_free(Arena *a);
+
+// ── Byte buffer; always has a NUL after the last byte ───────────
+typedef struct { char *p; size_t n, cap; } Buf;
+void buf_add(Buf *b, const void *p, size_t n);
+void buf_str(Buf *b, const char *s);
+void buf_ch(Buf *b, char c);
+void buf_fmt(Buf *b, const char *fmt, ...) PRINTF(2, 3);
+void buf_utf8(Buf *b, u32 cp);
+void buf_free(Buf *b);
+void buf_drop(Buf *b, size_t n); // remove the first n bytes
+
+// ── Strings ─────────────────────────────────────────────────────
+bool str_eq(const char *a, const char *b); // NULL counts as ""
+bool str_ieq(const char *a, const char *b);
+bool str_starts(const char *s, const char *prefix);
+bool str_istarts(const char *s, const char *prefix);
+bool str_ends(const char *s, const char *suffix);
+const char *str_ifind(const char *hay, const char *needle); // UTF-8, case folded
+u64 hash_bytes(const void *p, size_t n, u64 seed);
+u64 hash_str(const char *s);
+int hex_value(char c); // its value, or -1
+
+// ── UTF-8: malformed input decodes to U+FFFD, one byte at a time ─
+u32 utf8_next(const char **s, const char *end);
+int utf8_put(char *out, u32 cp);
+int utf8_prev(const char *s, int i); // start of the character before i
+int utf8_after(const char *s, int n, int i);
+u32 cp_lower(u32 cp);
+bool cp_is_space(u32 cp);
+bool cp_is_word(u32 cp);
+bool cp_ends_line(u32 cp); // C0, DEL, C1, U+2028 and U+2029: they end a line, or are nothing one could see
+bool cp_turns(u32 cp);     // turns the direction of what follows, until something ends it: U+202A to 202E, U+2066 to 2069. Not the marks U+200E, 200F and 061C, which honest Hebrew and Arabic have
+// Names, addresses, subjects, titles, file names, however they come in from outside: one line, in place. What ends a line becomes one
+// space, what turns the direction goes, for it would turn what stands behind the name as well. Joined emoji stay whole. Returns s, also NULL
+char *str_line(char *s);
+
+// ── Time ────────────────────────────────────────────────────────
+double now_s(void);       // monotonic seconds
+i64 time_parse_iso(const char *s); // "2026-12-24T10:00:00Z" → unix time, or 0
+void time_iso(char out[24], i64 t); // the years 1000 to 9999; what lies outside becomes the nearest
+
+// ── Files ───────────────────────────────────────────────────────
+typedef struct { const u8 *p; size_t n; } Map;
+Map map_file(const char *path); // read-only; p is NULL on failure
+void unmap(Map m);
+bool read_file(const char *path, Buf *out);
+bool write_file(const char *path, const void *p, size_t n, int mode); // whole or not at all
+bool sync_path(const char *path); // what others have written to this file, or the names in this directory, are on the disk for certain. Waits for it: never on the interface thread
+bool write_file_held(const char *path, const void *p, size_t n, int mode); // the temporary file is locked (flock) until it has its name: whoever clears up sees that somebody is at it
+bool make_dirs(const char *path);
+// The program locks itself out of every folder but its own (sys/self.c), so that no mistake of ours, a strange name of an
+// attachment for one, writes over somebody's files. What a person asks for elsewhere goes by these; errno is as usual
+extern void (*run_outside)(void (*fn)(void *user), void *user); // runs fn without that lock, and waits for it
+bool write_chosen(const char *path, const void *p, size_t n, int mode); // write_file
+FILE *open_chosen(const char *path, const char *mode);                  // fopen
+bool make_dirs_chosen(const char *path);
+const char *dir_config(void); // ~/.config/fosta
+const char *dir_data(void);   // ~/.local/share/fosta
+const char *dir_cache(void);  // ~/.cache/fosta
+
+void random_bytes(void *p, size_t n);
+void log_msg(const char *fmt, ...) PRINTF(1, 2); // stderr, with FOSTA_LOG=1
+_Noreturn void die(const char *fmt, ...) PRINTF(1, 2);

@@ -1,0 +1,12 @@
+# A file with contacts is read by a worker, and shown when it is there
+size 1280 900 1
+wait 500
+click "people.vcf"
+expect "Add all to the contacts" button
+key esc
+absent "Add all to the contacts"
+click "words.vcf"
+wait 300
+expect "Save" button
+never "Add to the contacts"
+quit

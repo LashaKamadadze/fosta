@@ -1,0 +1,10 @@
+cmd next
+cmd open
+wait 300
+cmd print
+wait 500
+shot /work/print.png
+click "Only the newest letter" radio
+wait 500
+click "Only the newest letter" radio
+wait 500

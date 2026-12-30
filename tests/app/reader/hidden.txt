@@ -1,0 +1,11 @@
+# Every word of the HTML part is hidden by its style: the text part is shown (356)
+size 1280 900 1
+wait 1500
+click 950 210
+key ctrl+f
+type bakery
+wait 300
+expect "1 of 1" status
+key esc
+wait 100
+quit

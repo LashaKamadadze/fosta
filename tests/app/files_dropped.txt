@@ -1,0 +1,13 @@
+# Letters dropped from other programs onto the list and onto a mailbox (265)
+size 1280 800 1
+wait 300
+dropover 440 400 tests/app/reader/mail/odd-forged.eml
+wait 200
+shot /tmp/dropped1.png
+drop "Archive" treeitem tests/app/reader/mail/odd-forged.eml
+expect "Imported 1 letter into Archive"
+click "Archive" treeitem
+expect "Nino Beridze, Quick favour" listitem
+drop 440 400 Makefile
+expect "This file cannot be read here."
+quit

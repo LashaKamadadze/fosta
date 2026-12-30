@@ -1,0 +1,23 @@
+# "Loading ..." goes from the window it stands in, also from a letter's own: else that one draws for ever
+size 1440 1500 1
+wait 500
+click "Luca, me"
+wait 700
+click "Unfold all letters"
+wait 300
+dclick "Luca, me"
+wait 700
+check windows 2
+window 1
+click "Unfold all letters"
+wait 300
+swipe 400 600 0 1300
+wait 500
+rclick "the view.png"
+click "Open" menuitem
+wait 2500
+absent "Loading"
+window 0
+print toast in another window
+cpu 1500
+quit

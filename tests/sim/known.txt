@@ -1,0 +1,2 @@
+# What the program is known to do wrong, as the simulator says it. A * stands for anything. Such a run is counted and goes on; it does not
+# fail. SIM_STRICT=1 takes no notice of this file. When one of these is mended its line goes, or it could come back unseen.

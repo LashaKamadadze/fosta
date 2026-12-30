@@ -1,0 +1,93 @@
+# 3.7: every action on mail, reached as a person reaches it, and taken back
+size 1536 960 1
+theme light
+wait 400
+# archive, delete, move, copy
+click "Nino, me"
+key esc
+key e
+check undo Archived
+key ctrl+z
+click "Nino, me"
+key esc
+key delete
+check undo Deleted
+key ctrl+z
+click "Nino, me"
+key esc
+key v
+wait 300
+shot c-move.png
+type house
+key enter
+check undo Moved 1
+key ctrl+z
+check undo nothing
+# read, unread, star, spam, not spam
+# the rows glide back into their places first
+wait 400
+click "Tiksha"
+wait 1300
+key esc
+key shift+u
+check undo Marked
+key ctrl+z
+key s
+key ctrl+z
+key !
+wait 200
+print spam
+key ctrl+z
+click 60 480
+click "SuperSavers"
+wait 600
+shot c-spam.png
+expect "Not spam" button
+click "Not spam" button
+wait 300
+print not spam
+key ctrl+z
+# for good
+click 60 512
+click "Boulder Hall Didube"
+wait 200
+key delete
+expect "Delete this letter for good?" dialog
+shot c-forgood.png
+click "Delete" button
+wait 300
+absent "Boulder Hall Didube, How was your visit?"
+print for good
+click "Empty the trash" button
+wait 300
+shot c-empty.png
+key esc
+click 60 480
+click "Empty spam" button
+wait 300
+shot c-empty-spam.png
+key esc
+click "All inboxes" treeitem
+key j
+key b
+wait 300
+shot c-snooze.png
+click "Pick a date" menuitem
+wait 300
+shot c-snooze-pick.png
+key esc
+key esc
+key m
+check undo Muted
+key ctrl+z
+rclick 440 420
+click "Block sender" menuitem
+wait 300
+shot c-block.png
+key esc
+print block
+key j
+key shift+v
+wait 300
+shot c-remind.png
+key esc

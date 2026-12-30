@@ -1,0 +1,13 @@
+# Whoever goes to another conversation and comes back finds what is quoted as he left it, though the letter was read again
+size 1280 900 1
+wait 1500
+click "Show quoted text" button
+wait 200
+expect "Hide quoted text" button
+click "Samuel Okafor, [loom"
+wait 600
+key k
+click "Ana, The keys"
+wait 600
+expect "Hide quoted text" button
+quit

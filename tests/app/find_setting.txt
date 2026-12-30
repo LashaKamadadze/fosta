@@ -1,0 +1,61 @@
+# All commands finds the settings themselves and leads to them (154); Z and # work too (157)
+size 1280 800 1
+wait 300
+key ctrl+k
+wait 200
+type split
+wait 200
+expect "Split the inbox" menuitem
+key enter
+wait 300
+check settings open
+expect "Split the inbox" switch
+shot /tmp/find-setting.png
+click "Split the inbox" switch
+key esc
+wait 200
+expect "People" tab
+key ctrl+k
+wait 200
+type tracking
+wait 200
+expect "Clean links" menuitem
+key ctrl+a
+type thunderbird
+wait 200
+expect "Import from another program" menuitem
+# Named as on their pages, or it would lead nowhere
+key ctrl+a
+type accent
+wait 200
+click "Accent colour" menuitem
+expect "Accent colour"
+key esc
+wait 200
+key ctrl+k
+type sender subject
+wait 200
+click "What a notification shows" menuitem
+expect "What a notification shows"
+key esc
+wait 200
+key ctrl+k
+key esc
+key j shift+3
+check undo Deleted 1
+key z
+check undo nothing
+# Find belongs to the letter: over the settings it does nothing, and Esc goes on closing them (348)
+key ctrl+,
+wait 200
+cmd find
+key esc
+check settings closed
+# While a letter is written they are letters
+key c
+wait 300
+type z#
+wait 100
+check undo nothing
+check writing 1
+quit

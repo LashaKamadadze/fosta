@@ -1,0 +1,3 @@
+# lang ka_GE
+# args --theme dark
+wait 600

@@ -1,0 +1,4 @@
+@tall
+click "Samuel"
+@back
+wait 700

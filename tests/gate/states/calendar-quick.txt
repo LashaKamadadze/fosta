@@ -1,0 +1,5 @@
+cmd go-calendar
+wait 300
+key c
+wait 200
+type Rehearsal friday 10:00 for 2 hours at Opera

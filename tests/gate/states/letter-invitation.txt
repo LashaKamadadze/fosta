@@ -1,0 +1,4 @@
+@tall
+click "Ketevan Japaridze"
+@back
+wait 700

@@ -1,0 +1,19 @@
+# Right after Send: Ctrl+Z takes the letter back, not what was done before it (160)
+wait 300
+click "Orbeli Hosting, Backup finished, with one remark"
+wait 700
+key e
+wait 700
+key r
+wait 400
+type Thanks
+wait 100
+key ctrl+enter
+wait 800
+expect "Undo" button
+check writing 0
+key ctrl+z
+wait 500
+check undo Archived
+check writing 1
+quit

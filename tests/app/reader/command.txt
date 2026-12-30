@@ -1,0 +1,23 @@
+# A command of one's own gets the words of the letter, what it writes stands above them, and it may do what this program has forbidden
+# itself: otherwise nothing in it could get rights of its own (sys_outside)
+size 1280 900 1
+wait 300
+key ctrl+,
+wait 300
+click "Reading" tab
+wait 300
+click 915 484
+type grep -q frame && sed -n s/NoNewPrivs:.0/unlocked/p /proc/self/status
+key esc
+wait 200
+key esc
+wait 300
+click "Samuel Okafor, [loom"
+wait 500
+rclick 1000 500
+wait 200
+click "Translate" menuitem
+wait 1000
+expect "Copy" button
+expect "unlocked"
+quit

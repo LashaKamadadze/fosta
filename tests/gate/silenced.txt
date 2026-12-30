@@ -1,0 +1,63 @@
+# rule<TAB>place and words<TAB>reason. Both are patterns; the rule has to fit as a whole. Only what somebody has read belongs here
+bugprone-suspicious-string-compare	.	a style: memcmp and strcmp without == 0 are read easily here
+cert-err34-c	.	atoi on purpose: 0 for what is no number, and the result is bounded where it matters
+cert-flp30-c|clang-analyzer-security\.FloatLoopCounter	.	loops of drawing, over a handful of pixels
+performance-no-int-to-ptr	.	small numbers travel in the user pointer of a callback
+bugprone-casting-through-void|bugprone-inc-dec-in-conditions|clang-analyzer-optin\.performance\.Padding	.	styles
+bugprone-integer-division	.	rows and columns of a grid: whole numbers are meant (all 15 read 2026)
+bugprone-signed-char-misuse	.	numbers of eight bits with a sign, not letters (all 5 read)
+bugprone-not-null-terminated-result	.	bytes of a protocol, never strings (all 9 read)
+bugprone-misplaced-widening-cast	.	sizes far below what an int holds (all 4 read)
+bugprone-suspicious-memory-comparison	.	the structures are cleared before; when not, valgrind says so (css.c)
+clang-analyzer-valist\.Uninitialized	.	the analyzer does not follow va_start of the fortified headers
+clang-analyzer-deadcode\.DeadStores	.	an initial value that no branch leaves is caution
+clang-analyzer-security\.ArrayBound	.	does not follow counts that a loop or a table keeps in bounds (all 85 read); the sanitizers and the fuzzers watch the same places
+clang-analyzer-core\.NonNullParamChecker|-Wanalyzer-null-argument	.	length 0 with NULL, or lengths that are only not 0 when there is something (all read); UBSan would tell
+uninitvar|legacyUninitvar	.	cppcheck does not know what a call fills in, nor {0} of C23; gcc, valgrind and the sanitizers do
+constStatement|syntaxError|internalAstError|objectIndex	.	cppcheck stumbles over #embed, (void)a, (void)b; and casts of C23
+bufferAccessOutOfBounds	src/(crypto/aead|draw/image_jpeg)\.c	registers of the processor's vector instructions, taken for buffers
+varFuncNullUB	.	NULL is a pointer on every system with Wayland
+clang-analyzer-core\.uninitialized\.Assign|clang-analyzer-core\.UndefinedBinaryOperatorResult|clang-analyzer-core\.CallAndMessage|-Wanalyzer-use-of-uninitialized-value|-Wanalyzer-out-of-bounds	src/pim/pdf_color\.c	every operator checks before how much lies on the stack (need[]), and a function without inputs is refused
+clang-analyzer-core\.uninitialized\.Assign	src/crypto/(crypto_int\.h|hash\.c)	cleared, or filled by the call, just before
+clang-analyzer-core\.uninitialized\.Assign|clang-analyzer-core\.CallAndMessage	src/draw/render\.c	the row was painted by the call before
+clang-analyzer-core\.UndefinedBinaryOperatorResult	src/(draw/icons|font/fit|mail/people|net/tls|pim/charset|pim/smime_store)\.c	tables with an entry at the end; names that str_eq has just compared; a digit of two that is shifted out
+clang-analyzer-core\.CallAndMessage|-Wanalyzer-use-of-uninitialized-value	src/app/calendar_grid\.c	there is always one page
+clang-analyzer-core\.CallAndMessage	src/pim/pgp_auto\.c	peer_load fills it in, also when there is nothing
+clang-analyzer-core\.NullDereference|-Wanalyzer-null-dereference	src/app/app\.c.*inbox	mail_import refuses a mailbox that is none
+clang-analyzer-core\.NullDereference	src/app/main\.c	argv has no holes
+clang-analyzer-core\.NullDereference|-Wanalyzer-null-dereference	src/app/(prefs_rules|prefs_accounts|shared|compose_keep)\.c	counted loops over what is there; a note that was made in the line before
+clang-analyzer-core\.NullDereference	src/draw/(image_jpeg\.c|image_path\.h|image_webp\.c)	planes and canvases exist from the header on
+clang-analyzer-core\.NullDereference	src/html/css\.c.*parent	a body has a parent
+clang-analyzer-core\.NullDereference	src/mail/(jmap_map|jmap_net|lists|people)\.c	just added; or a count of 0; or grown above
+clang-analyzer-core\.NullDereference	src/(pim/mime_head|sys/tray|ui/edit|ui/edit_cmd|ui/edit_doc)\.c	empty only when the count is 0
+-Wanalyzer-null-dereference	src/wl/wire\.c	there is room for a header
+clang-analyzer-unix\.Malloc|-Wanalyzer-use-after-free	src/app/reader_data\.c	counted references; and in_hand, which the freeing clears
+clang-analyzer-unix\.StdCLibraryFunctions	src/(mail/store|wl/wire)\.c	the descriptor was looked at before
+clang-analyzer-unix\.BlockInCriticalSection	src/base/loop\.c	an eventfd that does not block
+clang-analyzer-optin\.core\.EnumCastOutOfRange	src/pim/(ics_rule|pdf_color)\.c	-1 stands for none
+bugprone-suspicious-missing-comma	src/draw/icons\.c	PAGE is the first half of the path
+arrayIndexOutOfBoundsCond|negativeIndex	src/(app/calendar_card|app/calendar_layout|app/compose_bar|html/parse|pim/pdf_image|pim/spell_suggest|ui/ui_menu)\.c	the condition above keeps it in bounds (each read)
+nullPointer|nullPointerRedundantCheck|ctunullpointer	src/(app/compose_text|app/compose_to|app/preview|mail/jmap_sync|mail/jmap_ops|pim/pgp)\.c	str_istarts and the like take NULL; one of two is always given (each read)
+invalidPointerCast	src/draw/stamp\.c	the bits of a float, on purpose
+shiftTooManyBitsSigned	src/pim/pdf_color\.c	a shift to the right by up to 31 of 32 bits
+sizeofDivisionMemfunc	src/draw/image_font\.c	cleared by the element, not by the byte
+-Wformat-truncation=	src/app/prefs\.c	a name of a language, cut to its place
+clang-analyzer-unix\.Errno	src/sys/conn\.c	set to 0 before, and a call that failed sets it
+clang-analyzer-core\.NullDereference|-Wanalyzer-null-dereference	src/app/(calendar_editor|compose)\.c	an open editor has an event; the moment is only the bin's when there is one
+nullPointerRedundantCheck	src/mail/people\.c.*old	moves is only true with an old one
+-Wanalyzer-double-free	src/mail/people\.c	object_moved_json gives back a text of its own and frees neither (read)
+clang-analyzer-unix\.Malloc	src/mail/jmap\.c:.*Use of memory after it is freed	end_all: fetch_free takes the fetch out of the list before it frees it (read)
+clang-analyzer-core\.NullDereference	src/mail/jmap_ops\.c:.*null pointer	jmap_ops_take: without a draft there is neither a mark nor a draft_id, and the line above goes on (read)
+clang-analyzer-optin\.core\.EnumCastOutOfRange	src/mail/model\.c	0 stands for not opened yet
+clang-analyzer-core\.NullDereference	src/html/doc\.c:.*(cleared|tag)	a box of a picture is only made of a node (box.c)
+clang-analyzer-core\.NullDereference	src/html/select\.c:.*tag	a mark of <q> stands in the box of its <q>, and a cell always in a table (box.c, parse.c)
+ctunullpointer|nullPointerRedundantCheck	src/html/text\.c	the line above returns, or the loop ends, without a node (read)
+clang-analyzer-optin\.core\.EnumCastOutOfRange	src/app/reader\.c	0 stands for nothing put off (read)
+clang-analyzer-core\.NullDereference	src/app/sidebar\.c:.*'may_seen'	shared is only true with a mailbox (read)
+clang-analyzer-core\.NullDereference	src/app/sidebar\.c:.*'id'	only a mailbox has a parent and folds (read)
+autoVariables	src/html/doc_box\.c	the wire is the caller's own and is not read after take (read)
+clang-analyzer-core\.NullDereference	src/html/doc_box\.c	without a letter the wire is bad, and wire_done returns before it is touched (read)
+-Wanalyzer-null-dereference	src/html/doc_box\.c.*‘d’	web_known is only asked of a letter that is there (read)
+-Wanalyzer-null-dereference	src/html/doc_serve\.c.*‘l’	without a letter only an opening is taken, else the wire is bad and it ends (read)
+-Wanalyzer-use-after-free	src/mail/draft\.c.*‘x’	export_done takes it out of the list before it frees it (read)
+-Wanalyzer-fd-leak	src/sys/instance\.c.*Place	handed back in the Place (read)

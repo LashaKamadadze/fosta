@@ -1,0 +1,85 @@
+# Ways to break the program on purpose (mutate.py): owner | what is lost | file under src/ | text | text instead
+model | archiving leaves the letter in the inbox | mail/act.c | if (pass \|\| ROLE_BIT(box_get(s.boxes.v[k])->role) & LYING) vec_del(&s.boxes, k); | ;
+model | a letter marked as spam stays where it is | mail/act.c | state_box(&s, place_for(e, junk ? ROLE_JUNK : ROLE_INBOX), true); | state_box(&s, place_for(e, ROLE_INBOX), true);
+model | a snoozed letter comes back already read | mail/act.c | s.flags &= ~(u32)F_SEEN;\n    s.snooze = at; | s.snooze = at;
+model | an unsubscribe letter may carry a stranger's words | mail/act.c | return !strpbrk(s, " \t"); // a single word | return true; // a single word
+model | blocking a whole domain does nothing | mail/act.c | return block_at(address) >= 0 \|\| (at && block_at(at) >= 0); | return block_at(address) >= 0;
+model | undo gives changes back in the wrong order | mail/act.c | a->changes.v[back ? a->changes.n - 1 - i : i] | a->changes.v[i]
+engine | a send that the server never answered is repeated | mail/jmap_send.c | if (calls[i] >= 0 && !list) n = NET_LATER; | if (0) n = NET_LATER;
+engine | an unclear answer to sending counts as sent | mail/jmap_send.c | if (n == NET_OK && (!ids \|\| !list)) n = NET_LATER; | if (0) n = NET_LATER;
+engine | what is larger than the server takes is sent all the same | mail/jmap_net.c | if ((i64)body.n > q->ses->max_request) { | if (0) {
+engine | deleted letters stay in the store | mail/jmap_sync.c | if (r == NET_OK) { if (drop_missing(a, t, &seen)) state_set(a, t, state); | if (r == NET_OK) { if (1) state_set(a, t, state);
+engine | after a damaged store nothing is compared again | mail/jmap_sync.c | if (lost \|\| jmap_db_damaged(a->store)) { | if (0) {
+engine | the password goes with a link to another host | mail/jmap_net.c | if (url[n] && (!at | if (0 && url[n] && (!at
+engine | TLS 1.2 downgrade mark is not looked at | net/tls.c | return fail(t, AL_ILLEGAL, tr("Something between this computer and %.120s is weakening | if (0) return fail(t, AL_ILLEGAL, tr("Something between this computer and %.120s is weakening
+engine | the server need not prove that the certificate is its own | net/tls.c | return fail(t, AL_DECRYPT, tr("The server at %.120s could not prove | if (0) return fail(t, AL_DECRYPT, tr("The server at %.120s could not prove
+engine | gzip: a wrong checksum is taken | net/http.c | if (want != crc \|\| size != (u32)(out->n - before)) return false; | 
+engine | HTTP: an answer cut short counts as whole | net/http.c | if (!r) return fail(x, x->answered ? | if (!r && !x->answered) return fail(x, x->answered ?
+engine | HTTP: callers may smuggle our own headers | net/http.c | for (int i = 0; i < COUNT(ours); i++) if (is_header(h, ours[i])) return false; | 
+settings | any passphrase opens the lock | app/lock.c | bool ok = ct_equal(got, l.hash, 32); | bool ok = true;
+settings | a damaged lock file opens the program | app/lock.c | if (!lock_read(&l)) return false; | if (!lock_read(&l)) return true;
+calendar | reminders are told again and again | app/calendar_remind.c | rem.told.v[i].at == at) return true; | rem.told.v[i].at == at) return false;
+calendar | every other week becomes every week | app/calendar_repeat.c | r->every = CLAMP(atoi(val), 1, 999); return true; | r->every = 1; return true;
+calendar | a birthday in the future is taken | app/contacts_data.c | if (has_year && w.date > today()) return false; | 
+calendar | the 31st of February is a date | app/calendar_words.c | if (!real_date(c, b, a)) return false; | 
+compose | no word about a missing subject | app/compose_send.c | else if (blank(d->subject)) problem( | else if (0) problem(
+compose | the better address is offered and not taken | app/compose_send.c | a->v[p->index].email = xstrdup(p->better); | a->v[p->index].email = xstrdup("wrong@example.org");
+compose | after sending there is no Undo | app/compose_send.c | else if (undo <= 0) ui_toast( | else if (1) ui_toast(
+reader | an unknown sender who looks like a friend gets no warning | app/reader_data.c | l->warning >= WARN_LINKS \|\| known \|\| known_sender(from->email, l->email)) return; | 1) return;
+reader | an encrypted letter shows before it is known what it is | app/reader_data.c | if (!b \|\| b->body != BODY_READY \|\| l->crypto == 1) return; | if (!b \|\| b->body != BODY_READY) return;
+html | the shown address and the real one may differ | html/links.c | if (same_site(shown, real)) return false; | return false;
+html | tracking pictures of one pixel are not noticed | html/links.c | return w <= 3 \|\| h <= 3; // a real picture | return false; // a real picture
+html | a scheme with a backslash passes as an address | html/links.c | else if (scheme_length(url) && !digit(url[scheme_length(url) + 1])) return false; | 
+pim | series never end | pim/ics_rule.c | if (t > u->until \|\| t >= u->to) return false; | if (t >= u->to) return false;
+pim | a letter signed long after the certificate ran out is good | pim/smime.c | if (c->not_after < at \|\| c->not_before > at) { | if (0) {
+pim | SHA-1 signatures are trusted | pim/smime.c | if (kind == 160 \|\| signed_kind == 160) { | if (0) {
+pim | weak keys are trusted | pim/pgp.c | if (!pgp_key_strong(k)) { | if (0) {
+pim | a letter signed for somebody else passes | pim/pgp.c | if (!me) { say(r, tr("The signer wrote this for somebody else | if (0) { say(r, tr("The signer wrote this for somebody else
+pim | encrypted data without a seal against changes is not told apart | pim/pgp.c | } else if (k.tag == PKT_SED) { | } else if (0) {
+pim | a file type may be written that is none | pim/mime_write.c | if (!slash \|\| slash == t \|\| !slash[1] \|\| strlen(t) > 120) return false; | 
+pim | a filter by exact word matches nothing | pim/sieve.c | if (op == RO_IS) return str_ieq(text, v); | if (op == RO_IS) return false;
+pim | a phone number with a type loses its label | pim/vcard.c | return xstrdup(kinds[i].label); | return xstrdup("");
+engine | JSON: infinity is written as a number | base/json.c | if (!isfinite(v)) { buf_str(b, "null"); return; } | 
+engine | a file that cannot be read counts as read | base/base.c | int fd = open_plain(path, &st);\n    if (fd < 0) return false;\n    char tmp | int fd = open_plain(path, &st);\n    if (fd < 0) return true;\n    char tmp
+model | Georgian and Greek capitals are other letters in a search | base/base.c | \|\| (c >= 0x391 && c <= 0x3A9) \|\| | \|\|
+wl | shift is not seen in shortcuts of a second layout | wl/keymap.c | if ((group < 32 && k->latin >> group & 1) \|\| (own | if ((0) \|\| (own 
+wl | files copied in a file manager are not understood | wl/clip.c | if (!strcmp(mime, GNOME_FILES)) { gnome_to_uris(b); return; } | 
+wl | a key that was let go goes on repeating | wl/input.c | if (code == s->repeat_code) stop_repeat(s); | ;
+wl | letting go of one key stops the repeat of another | wl/input.c | if (code == s->repeat_code) stop_repeat(s); | stop_repeat(s);
+wl | of two held keys the first goes on repeating | wl/input.c | stop_repeat(s);\n            s->repeat_code = code; | s->repeat_code = code;
+wl | Shift takes the repeat over | wl/input.c | s->focus && keymap_repeats(s->map, code)) { | s->focus) {
+wl | a key goes on repeating after the window was left and entered again | wl/input.c | stop_repeat(s);\n    if (old && | if (old &&
+wl | a key goes on repeating after the keymap was changed | wl/input.c | s->compose = (Compose){0};\n    stop_repeat(s);\n} | s->compose = (Compose){0};\n}
+wl | a held key repeats once more after repeating was switched off | wl/input.c | if (!s->rate) stop_repeat(s); | ;
+wl | a window closed with a key held leaves the repeat running | wl/input.c | s->focus = NULL; stop_repeat(s); | s->focus = NULL;
+calendar | an import counts the contacts of the one before | app/contacts_table.c | \n    memset(&brought, 0, sizeof brought); | 
+settings | what came while no window was there counts for the next import | app/prefs.c | contacts_brought(NULL, 0);\n    brought.letters | brought.letters
+settings | an import counts the letters of the one before | app/prefs.c | brought.letters = brought.box = 0, | brought.box = 0,
+model | an import counts the events of the one before | mail/calmodel.c | \n    imported.n = 0; | 
+ui | redo is gone | ui/edit.c | { editor_redo(e); return true; } | { return true; }
+ui | a letter that may only be read can be changed | ui/edit.c | if (!e \|\| !data \|\| e->opt.readonly) return; | if (!e \|\| !data) return;
+ui | Enter breaks the line in a field of one line | ui/edit.c | if (e->opt.single_line) return false; | 
+ui | what lies under a menu can be pressed | ui/ui.c | if (under_popup(ui, key == KEY_ESC)) return false; | 
+ui | the popup timer is lost | ui/ui.c | if (s->timer && s->timer_due <= due + .001 && s->timer_due > ui_clock()) return; | if (s->timer) return;
+engine | a certificate that has run out is accepted | crypto/x509.c | if (k->now > c->not_after) { | if (0) {
+engine | a certificate that is not valid yet is accepted | crypto/x509.c | if (k->now < c->not_before) { | if (0) {
+engine | a store that was made shorter loses the old one before the new is safe | mail/store.c | ok = ok && !fsync(fd) && !rename(tmp.p, s->path); | ok = !rename(tmp.p, s->path);
+engine | the store never becomes shorter | mail/store.c | s->end > 2 * s->live_bytes + 4 * SMALL) compact(s); | 0) compact(s);
+sys | a signal of a stranger on the bus is believed | sys/bus.c | (!x->sender \|\| (from && str_eq(from, m->sender))) | true
+sys | the program starts a second time | sys/instance.c | if (passed > 0) return 0; | if (passed > 0) return 1;
+draw | text stands without kerning | font/shape.c | {"kern", "mark", | {"xxxx", "mark",
+media | the pictures of a GIF are not cleared away | draw/image.c | if (dispose == 2) { | if (0) {
+shell | deleting in the trash does not ask | app/commands.c | if (may) { ask_delete(w, may, no, no.n > 0); return; } | if (may) { act_destroy(w, may, mailbox_meant()); return; }
+shell | actions show no Undo in the toast | app/commands.c | text, tr("Undo"), undo_shown, NULL); | text, NULL, NULL, NULL);
+shell | the snoozed list sorts and shows by arrival | app/list.c | if (b && b->role == ROLE_SNOOZED && e->snooze_until) return e->snooze_until; | 
+model | a file too large for mail is taken without a word | mail/draft.c | else if (st.st_size > MOST) | else if (0)
+model | an answer comes from another identity than was written to | mail/draft.c | if (str_ieq(a->identities.v[i].email, e->from.v[0].email)) { out->identity | if (0) { out->identity
+model | the list shows letters of other mailboxes | mail/lists.c | if (h->box[0] != L->q.box && h->box[1] != L->q.box && (h->nbox <= 2 \|\| !email_in(m.em[id], L->q.box))) return false; | 
+model | search: filename: looks for nothing | mail/search.c | if (!strcmp(op, "filename:")) return words(v, strlen(v), IN_FILE, false); | 
+draw | what is clipped away is drawn | draw/render.c | { memset(t->cov, 0, (size_t)(xb - xa)); *sa = *sb = xb; return; } | { return; }
+html | a rule for a printer applies on the screen | html/css.c | if (seen) empty = false, any \|= ok != not_; | if (seen) empty = false, any = true;
+html | cells over several rows get no height | html/table.c | have += t->rowh[r]; | have = 1e9f;
+pim | a private key is deleted without asking | pim/smime_store.c | if (key && !key_too) return false; | 
+pim | many huge photos in one file hold the program up | pim/vcard.c | if (b.n && t->spent < .4 + (double)t->bytes * 400e-9) { | if (b.n) {
+pim | a passphrase is no longer asked for in another language | pim/pgp_say.c | const char *s = k ? asks[i] : tr(asks[i]), | const char *s = asks[i],
+pim | a genuine SHA-1 signature over a letter counts as good | pim/pgp.c | if (s.hash == 2) { | if (0) {

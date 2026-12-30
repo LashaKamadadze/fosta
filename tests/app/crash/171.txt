@@ -1,0 +1,13 @@
+size 1400 560 1
+key ctrl+3
+wait 800
+click 400 300
+wait 500
+swipe 400 400 0 -60
+click 710 26
+wait 300
+swipe 400 400 0 60
+click 710 26
+swipe 400 400 0 -40
+click 710 26
+wait 300

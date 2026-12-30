@@ -1,0 +1,23 @@
+# an outside command translates; tr stands in for it
+size 1536 960 1
+theme light
+wait 300
+key ctrl+,
+click "Search settings"
+type translate
+wait 300
+click "Translate with"
+type tr a-z A-Z
+key enter
+wait 200
+shot r9-set.png
+key esc
+key esc
+wait 200
+click "Nino"
+wait 700
+click "More"
+wait 200
+click "Translate" menuitem
+wait 900
+shot r9-translated.png

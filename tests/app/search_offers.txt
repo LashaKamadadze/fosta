@@ -1,0 +1,38 @@
+# What is offered covers nothing that was found; words that are a time can be looked for as one (209, 210)
+size 1440 900 1
+wait 300
+key /
+type yester
+wait 500
+shot /tmp/offers1.png
+key esc
+key esc
+wait 200
+key /
+type november
+key enter
+wait 400
+shot /tmp/offers2.png
+# Nothing was found, and the field has let go of the keyboard all the same
+key g
+type i
+check search
+key /
+type november
+key enter
+wait 300
+click "Show letters: From November 2026" button
+wait 300
+check search on:2026-11
+key esc
+wait 200
+# An earlier search, in words
+key /
+type from:nino letter
+key enter
+wait 200
+key esc
+key /
+wait 400
+shot /tmp/offers3.png
+quit

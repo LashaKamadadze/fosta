@@ -1,0 +1,59 @@
+# Encryption keys: make one, change it, withdraw it, delete it. All of it runs
+# in threads; the waits are for the arithmetic behind a passphrase.
+cmd settings
+click "Privacy" tab
+wait 200
+scroll 800 500 0 3000
+wait 300
+click "Create" button
+wait 200
+scroll 800 500 0 3000
+wait 300
+expect "Create the key"
+# Different passphrases are refused
+click "Passphrase" password
+type abc defg
+click "The same again" password
+type abc defh
+click "Create the key"
+wait 300
+expect "Create the key"
+click "Cancel"
+wait 200
+scroll 800 500 0 3000
+wait 300
+click "Create" button
+wait 200
+scroll 800 500 0 3000
+wait 300
+click "Passphrase" password
+type abc defg
+click "The same again" password
+type abc defg
+key enter
+wait 3000
+absent "Create the key"
+# Its own page
+click "Open" button
+expect "Copy the fingerprint"
+expect "Change this key"
+scroll 800 500 0 300
+wait 300
+click "Passphrase" password
+type abc defg
+wait 200
+scroll 800 500 0 3000
+wait 300
+expect "Withdraw this key"
+click "Withdraw" button
+expect "Withdraw this key for good?"
+key esc
+click "Delete" button
+wait 300
+click "Delete" button
+wait 500
+scroll 800 500 0 3000
+wait 300
+absent "Open" button
+expect "Create a key"
+quit

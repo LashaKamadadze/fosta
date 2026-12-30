@@ -1,0 +1,9 @@
+# Seeds that are run every time (sim list; the gate does it before the fresh ones): the number, "files" if SIM_FILES=1 belongs to it, and
+# what they stand for. Each was found by putting the old fault back (its line in mutants.txt), and broke a rule with it. When src/ or the person changes, a seed may play
+# another story, and then proves nothing about its fault: mutate.sh finds a new one
+808             522: a letter on the wire can be taken back
+969             530: a letter that could not go comes forward while another one is written
+64              534: no mailbox known and a letter waits, for ever
+106             513, 535: what was sent or taken back is not brought to the disk
+2               528: an older draft stays
+60002920        575: a letter that has gone is deleted by an order that is done late

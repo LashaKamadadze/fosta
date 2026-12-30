@@ -1,0 +1,45 @@
+# With conversations off, a letter in a window of its own is the one that was clicked: it is unfolded, answered, and
+# archived without the others of its conversation
+size 1280 1700 1
+wait 300
+key ctrl+,
+click "Reading" tab
+click "Group letters into conversations" switch
+key esc
+wait 200
+key /
+type The drawer closes
+key enter
+wait 500
+expect "Samuel Okafor, Re:"
+dclick "Davit Lomidze, Re:"
+check windows 2
+# The main window goes on to another one of the same conversation: this one stays with its own
+click "Samuel Okafor, Re:"
+window 1
+wait 700
+expect "Stamp of Davit Lomidze" image
+scroll 400 500 0 3000
+wait 300
+expect "Reply to Davit Lomidze" button
+key r
+check writing 1
+check written beside
+check answers Davit Lomidze
+# Whoever writes on at once writes into the reply: the e is no shortcut
+key e
+check words e
+check undo nothing
+check windows 2
+# After a click into the letter it is one
+click "Stamp of Davit Lomidze" image
+key esc
+key e
+check undo Archived 1 letter
+check words e
+check windows 1
+window 0
+expect "Samuel Okafor, Re:"
+key ctrl+z
+check undo nothing
+quit

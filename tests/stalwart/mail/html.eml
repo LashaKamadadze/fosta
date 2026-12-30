@@ -1,0 +1,43 @@
+From: =?UTF-8?B?4YOc4YOY4YOc4YOd?= <nino@example.net>
+To: Ana Test <ana@example.org>, Beka <beka@example.org>
+Cc: Team <team@example.net>
+Reply-To: Desk <desk@example.net>
+Subject: =?UTF-8?B?4YOS4YOU4YOS4YOb4YOQ?= and pictures
+Message-ID: <html-1@example.net>
+Date: Tue, 22 Dec 2026 10:00:00 +0400
+Authentication-Results: localhost; spf=pass smtp.mailfrom=example.net; dkim=pass; dmarc=pass
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="m1"
+
+--m1
+Content-Type: multipart/related; boundary="r1"
+
+--r1
+Content-Type: multipart/alternative; boundary="a1"
+
+--a1
+Content-Type: text/plain; charset=utf-8; format=flowed
+
+A line that is flowed 
+and goes on here.
+> quoted
+--a1
+Content-Type: text/html; charset=utf-8
+
+<p>Hello <b>Ana</b></p><img src="cid:pic1@example.net">
+--a1--
+--r1
+Content-Type: image/png; name="dot.png"
+Content-ID: <pic1@example.net>
+Content-Disposition: inline; filename="dot.png"
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==
+--r1--
+--m1
+Content-Type: application/pdf; name="report.pdf"
+Content-Disposition: attachment; filename="report.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKJSBub3QgcmVhbGx5
+--m1--

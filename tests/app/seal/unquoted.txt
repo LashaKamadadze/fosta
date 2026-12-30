@@ -1,0 +1,38 @@
+# Nothing that was opened is quoted by itself, and that is said (378); not when words were marked, and not for a letter that came in the clear
+size 1400 1700 1
+wait 800
+key /
+type subject:Seal
+key enter
+wait 600
+click "Nino Beridze, Seal five other"
+expect "Encrypted, and signed by Nino Beridze" status
+key r
+wait 600
+expect "What was encrypted in the original letter is not quoted. To quote from it, mark words there and choose Reply to the selection."
+shot @SHOTS@/un1.png
+click "Close" button
+wait 300
+absent "What was encrypted in the original letter is not quoted. To quote from it, mark words there and choose Reply to the selection."
+click "Throw away" button
+wait 500
+dclick 740 295
+wait 200
+click "Reply to the selection" button
+wait 600
+absent "What was encrypted in the original letter is not quoted. To quote from it, mark words there and choose Reply to the selection."
+expect "Encrypted"
+click "Throw away" button
+wait 500
+click "Forward" button
+wait 600
+expect "The original letter goes along encrypted. The recipient probably cannot open it." status
+shot @SHOTS@/un2.png
+click "Throw away" button
+wait 500
+click "Nino Beridze, Seal one signed"
+expect "Signed by Nino Beridze" status
+key r
+wait 600
+absent "What was encrypted in the original letter is not quoted. To quote from it, mark words there and choose Reply to the selection."
+quit

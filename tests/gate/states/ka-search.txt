@@ -1,0 +1,3 @@
+# lang ka_GE
+key /
+wait 400

@@ -1,0 +1,13 @@
+# In a narrow window the list has the yellow button itself, as the calendar and the contacts have (273)
+size 683 740 1
+wait 300
+expect "New letter" button
+key j enter
+wait 300
+key esc
+size 360 700 1
+wait 300
+shot /tmp/narrow-new.png
+click "New letter" button
+check writing 1
+quit

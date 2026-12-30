@@ -1,0 +1,30 @@
+# Which buttons a row shows under the pointer is one's own choice (182)
+size 1280 900 1
+wait 300
+move "Nino, me, The ხ problem"
+expect "Archive" button
+expect "Snooze" button
+key ctrl+k
+wait 200
+type hover
+wait 200
+key enter
+wait 300
+expect "Buttons on a letter in the list, 1" combobox
+shot /tmp/row-buttons.png
+click "Buttons on a letter in the list, 1" combobox
+click "Star" menuitem
+wait 200
+click "Buttons on a letter in the list, 2" combobox
+click "Nothing" menuitem
+wait 200
+key esc
+wait 200
+move 440 300
+move "Nino, me, The ხ problem"
+wait 100
+absent "Snooze" button
+expect "Remove star" button
+click "Archive" button
+check undo Archived
+quit

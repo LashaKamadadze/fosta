@@ -1,0 +1,31 @@
+size 1536 960 1
+theme light
+wait 400
+size 1536 1900 1
+click "Kino Metekhi"
+size 1536 960 1
+wait 900
+shot r-kino-blocked.png
+click "Show pictures"
+wait 700
+shot r-kino-shown.png
+size 1536 1900 1
+click "Samuel"
+size 1536 960 1
+wait 900
+shot r-samuel.png
+size 1536 1900 1
+click "Bank of Rioni"
+size 1536 960 1
+wait 900
+shot r-phish.png
+click "Details"
+wait 300
+shot r-details.png
+click "Headers"
+wait 250
+shot r-headers.png
+click "Source"
+wait 250
+shot r-source.png
+key esc

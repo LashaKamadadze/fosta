@@ -1,0 +1,46 @@
+# A letter in the clear, but with an encrypted file: the answer is encrypted by itself, or says plainly that it cannot be
+size 1400 1000 1
+wait 800
+key /
+type subject:Filed
+key enter
+wait 600
+click "Nino Beridze, Filed one"
+wait 300
+cmd reply
+expect "Encrypted" chip
+absent "The original letter"
+type Only for Nino
+expect "Saved on this computer" status
+shot @SHOTS@/about-on.png
+# Off by hand is said, and stays off
+click "More"
+click "Sign and encrypt" menuitem
+wait 300
+click "Encrypt" switch
+# It is asked first; until then nothing changes
+expect "Turn Encrypt off?" heading
+wait 1500
+shot @SHOTS@/about-ask-off.png
+expect "Saved on this computer" status
+click "Turn it off" button
+expect "The original letter came with an encrypted file. This one goes out unencrypted." status
+click "Throw away" button
+wait 500
+click "Vera, Filed two"
+wait 300
+cmd reply
+absent "Encrypted" chip
+expect "The original letter came with an encrypted file. Vera has no key, so this one goes out unencrypted." status
+shot @SHOTS@/about-off.png
+click "Throw away" button
+wait 500
+# Below the letter one press sends: it is asked there
+click "Reply to Vera" button
+type Yes, please
+key ctrl+enter
+expect "Send it unencrypted?"
+shot @SHOTS@/about-asked.png
+key esc
+check writing 1
+quit

@@ -1,0 +1,23 @@
+# While a letter is being written, single keys never reach the mail behind it, whatever has the keyboard.
+size 1280 800 1
+wait 300
+key j c
+check writing 1
+wait 200
+type nino
+wait 200
+key enter
+key tab
+key tab
+key tab
+type mee#!
+check undo nothing
+check selected 0
+key ctrl+k
+key esc
+# Back in the list they work again
+click "Nino, me" listitem
+wait 100
+key e
+check undo Archived
+quit

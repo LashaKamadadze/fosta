@@ -1,0 +1,13 @@
+lang en
+arrive 1 tests/app/crash/quoted_link.eml
+wait 500
+click "Ana Example" listitem
+wait 600
+cmd redirect
+wait 600
+click "More" button
+wait 300
+click "Plain text"
+wait 500
+click "Use plain text" button
+wait 300

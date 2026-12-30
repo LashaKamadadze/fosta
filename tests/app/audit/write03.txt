@@ -1,0 +1,93 @@
+# 3.8, the rest: plain text, tokens, groups, Bcc, Reply-to, plus-addresses, pictures, templates, emoji by name, Markdown, spelling, importance, receipt
+size 1536 960 1
+theme light
+wait 500
+cmd compose
+type nin
+wait 300
+shot w3-suggest.png
+key enter
+type giorgi
+key enter
+expect "Giorgi Abashidze" token
+click "Add Cc"
+wait 200
+click "Add Bcc"
+wait 200
+shot w3-ccbcc.png
+drag "Giorgi Abashidze" token "Bcc" text
+wait 300
+shot w3-dragged.png
+click "Subject"
+type Everything else
+key enter
+# Markdown
+type **strong** and `code` and
+key enter
+type # A heading
+key enter
+type - first
+key enter
+type second
+key enter enter
+type 1. one
+key enter
+type two
+key enter enter
+type > quoted
+key enter enter
+# emoji by name
+type a kettle :rocket:
+wait 200
+shot w3-markdown.png
+key enter
+# snippet
+type ;quote
+wait 300
+shot w3-snippet.png
+key tab
+wait 300
+shot w3-snippet2.png
+key ctrl+z
+key ctrl+shift+z
+key ctrl+home
+key ctrl+shift+end
+wait 100
+shot w3-selected.png
+key right
+click "More"
+wait 300
+shot w3-more.png
+click "Ask for a read receipt" menuitem
+click "More"
+click "Importance" menuitem
+wait 200
+click "Important" menuitem
+click "More"
+click "Set a reply address" menuitem
+wait 300
+type answers@kobalia.example,
+wait 300
+shot w3-replyto.png
+click "From" button
+wait 300
+shot w3-from.png
+key esc
+key ctrl+enter
+wait 500
+shot w3-ask.png
+key enter
+wait 11500
+cmd go-sent
+wait 300
+click "To Nino Beridze, Everything else" listitem
+wait 500
+shot w3-sent.png
+source w03.eml
+#= w03.eml html has <b>strong</b>
+#= w03.eml html has <code
+#= w03.eml html has <h[12][^>]*>A heading
+#= w03.eml html has <ul.*first.*second.*</ul>
+#= w03.eml html has <ol.*one.*two.*</ol>
+#= w03.eml html has 🚀
+#= w03.eml header has Reply-To:.*answers@kobalia

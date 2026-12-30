@@ -1,0 +1,18 @@
+# A file by drag, a picture by the clipboard, a picture dragged into the text
+wait 400
+cmd compose
+wait 300
+drop "Letter" TMP/picture.png
+wait 500
+drop "Send" TMP/notes.txt
+expect "notes.txt" file
+click "Letter"
+clip image/png TMP/picture.png
+key ctrl+v
+wait 500
+click "Remove"
+absent "notes.txt" file
+click "Throw away"
+expect "Threw the letter away"
+click "Undo"
+expect "Letter"

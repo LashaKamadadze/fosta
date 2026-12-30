@@ -1,0 +1,27 @@
+# Every box dies while an encrypted letter is opened: neither its words nor a verdict on the signature stand there, and another try opens it
+size 1400 1700 1
+wait 800
+key /
+type subject:Seal
+key enter
+wait 600
+shot storm.png
+wait 200
+click "Nino Beridze, Seal five other"
+wait 1500
+expect "Something in this letter stopped Fosta from showing it."
+absent "Encrypted, and signed by Nino Beridze" status
+click "Nino Beridze, Seal one signed"
+wait 1500
+expect "The signature could not be checked"
+never "Signed by Nino Beridze" status
+shot @SHOTS@/lost1.png
+shot calm.png
+wait 500
+click "Nino Beridze, Seal five other"
+wait 700
+shot @SHOTS@/lost2.png
+click "Try again" button
+wait 1500
+expect "Encrypted, and signed by Nino Beridze" status
+quit

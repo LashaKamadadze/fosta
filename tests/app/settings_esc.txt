@@ -1,0 +1,124 @@
+# Esc leaves a text in the settings as it leaves a field: first the text, then the page, then the settings (368).
+# Nothing that was written goes with it
+size 1280 800 1
+cmd settings
+click "Templates" tab
+click "Add a template" button
+wait 200
+click "Name"
+type Way
+click "Text" text
+type Over the bridge
+key esc
+wait 100
+expect "Delete this template"
+key esc
+wait 200
+expect "Way" button
+expect "Add a template" button
+check settings open
+# In a list, too, where Tab belongs to the text
+click "Way" button
+wait 200
+click "Text" text
+key ctrl+end
+key enter
+type - mill
+key esc
+wait 100
+expect "Delete this template"
+key esc
+wait 200
+expect "Add a template" button
+# The popup over the text goes first
+click "Way" button
+wait 200
+click "Text" text
+click "Link" button
+wait 200
+expect "Link" text
+key esc
+wait 300
+absent "Link" text
+expect "Delete this template"
+key esc
+wait 200
+key esc
+wait 200
+expect "Add a template" button
+key esc
+wait 300
+check settings closed
+# With a short name only it is kept as well
+cmd settings
+click "Templates" tab
+click "Add a template" button
+wait 200
+click "Short name"
+type byname
+key esc
+wait 100
+key esc
+wait 300
+expect "byname" button
+# The automatic reply has no page of its own: the text, then the settings
+click "Automatic reply" tab
+wait 200
+click "Text" text
+type Back on Monday
+key esc
+wait 100
+check settings open
+key esc
+wait 300
+check settings closed
+cmd settings
+click "Automatic reply" tab
+wait 200
+expect "Text" text
+# A signature
+click "Accounts" tab
+click "mariam@kobalia.example" button
+wait 300
+click "Add an identity" button
+wait 300
+click "Address"
+type mill@
+click "Signature" text
+type The mill
+key esc
+wait 100
+expect "Signature" text
+key esc
+wait 300
+expect "Add an identity" button
+# Without a whole address it cannot be saved: it says so, and leads back to every word
+expect "The identity was not saved, because its address is not complete."
+key esc
+wait 300
+key esc
+wait 300
+check settings closed
+click "Edit" button
+wait 400
+check settings open
+expect "Signature" text
+click "Address"
+key end
+type kobalia.example
+wait 1200
+click "Signature" text
+key esc
+wait 100
+key esc
+wait 300
+expect "Mariam Kobalia <mill@kobalia.example>"
+absent "The identity was not saved, because its address is not complete."
+# What the search finds opens, and does not only lead to its page
+click "Search settings"
+type add a rule
+wait 200
+click "Add" button
+wait 300
+expect "Add a condition" button
+quit

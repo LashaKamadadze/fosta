@@ -1,0 +1,13 @@
+Dear Levan, 
+
+this paragraph was typed in a program that sends format=flowed, so every 
+line that ends in a space goes on in the next one, and the reader may 
+wrap it at whatever width the window has.
+
+It ends here.
+On 21 Dec 2026 at 09:00, Levan <levan@example.ge> wrote:
+> The first question is a long one, it goes over more than one line and 
+> should be put together again too.
+>
+>> And this one is older.
+> Bye

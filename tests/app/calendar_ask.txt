@@ -1,0 +1,117 @@
+# The questions before something is lost: they lie above what they ask about,
+# whether it was closed with Esc or with a click beside it, and Cancel leads back.
+size 1280 800 1
+wait 300
+cmd go-calendar
+wait 300
+key d
+key c
+wait 200
+type Choir 4 march 2031 14:00 for 90 min every week
+key enter
+wait 500
+
+# A click beside the event editor: the question, back to the editor, and out of it
+click "Choir" event
+wait 200
+click "Edit"
+wait 300
+click "Place" text
+type Opera
+click 11 366
+wait 300
+expect "Leave without saving?"
+click "Cancel"
+wait 300
+absent "Leave without saving?"
+expect "Title" text
+click 11 366
+wait 300
+expect "Leave without saving?"
+# beside the question: it goes, the editor stays
+click 11 366
+wait 300
+absent "Leave without saving?"
+expect "Title" text
+key esc
+wait 300
+expect "Leave without saving?"
+key esc
+wait 300
+absent "Leave without saving?"
+expect "Title" text
+
+# Which ones are meant: no answer leads back, with what was written
+click "Save" button
+expect "Change a repeating event"
+click "Cancel"
+wait 300
+expect "Title" text
+click "Save" button
+wait 300
+click 11 366
+wait 300
+expect "Title" text
+click "Delete" button
+expect "Delete a repeating event"
+key esc
+wait 300
+expect "Title" text
+check undo Added Choir
+click "Save" button
+click "Only this one"
+wait 300
+absent "Title" text
+check undo Changed Choir
+click "Choir" event
+expect "Opera"
+key esc
+wait 200
+
+# Nothing written: a click beside it closes it without a word
+click "Choir" event
+wait 200
+click "Edit"
+wait 300
+click 11 366
+wait 300
+absent "Leave without saving?"
+absent "Title" text
+
+# A letter and Enter in one go mean what is written then, and the button stays where it is
+key c
+type Walk 6 march 2031 9:00 at Mtatsminda
+click "More details"
+wait 300
+expect "Guests" text
+key esc
+wait 300
+expect "Leave without saving?"
+click "Cancel" button
+wait 300
+expect "Title" text
+key esc
+wait 300
+click "Leave" button
+wait 300
+absent "Guests" text
+
+# The same for a contact
+cmd go-contacts
+wait 200
+dclick "Nino Beridze" listitem
+wait 300
+click "Company" text
+type Post office
+click 11 366
+wait 300
+expect "Leave without saving?"
+click "Cancel"
+wait 300
+expect "Company" text
+click 11 366
+wait 300
+click "Leave"
+wait 300
+absent "Company" text
+check undo Changed Choir

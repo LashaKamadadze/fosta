@@ -1,0 +1,4 @@
+cmd go-drafts
+click "To Hannah Weber, The orange one" listitem
+click "Throw away" button
+key x

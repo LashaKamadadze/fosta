@@ -1,0 +1,23 @@
+# The search looks into what is quoted and folded, unfolds it where it finds something, and folds it again
+size 1280 900 1
+wait 1500
+expect "Show quoted text" button
+key ctrl+f
+type cellar
+wait 200
+expect "Show quoted text" button
+key ctrl+a
+type attic
+wait 300
+expect "Hide quoted text" button
+key ctrl+a
+type cellar
+wait 300
+expect "Show quoted text" button
+key ctrl+a
+type attic
+wait 300
+key esc
+wait 200
+expect "Hide quoted text" button
+quit

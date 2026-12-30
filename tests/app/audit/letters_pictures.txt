@@ -1,0 +1,8 @@
+#args files/pictures.eml
+# PNG, JPEG, progressive, GIF that moves, WebP, SVG, BMP
+size 1280 960 1
+theme light
+wait 1200
+shot g-pictures.png
+wait 400
+shot g-pictures-2.png

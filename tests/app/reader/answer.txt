@@ -1,0 +1,12 @@
+# The quick reply: a file makes a whole letter of it, with what was typed
+size 1440 1200 1
+wait 300
+click "Samuel"
+wait 500
+click "Reply to Samuel" button
+type Here it is.
+expect "Attach files" button
+shot answer.png
+drop 1000 700 answer.png
+check writing 1
+quit

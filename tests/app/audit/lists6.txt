@@ -1,0 +1,22 @@
+size 1536 960 1
+theme light
+wait 400
+swipe 440 200 -200 0
+wait 500
+shot l6-swiped-right.png
+print after swiping right
+key esc
+key ctrl+z
+hold shift
+click 440 120
+click 440 460
+hold
+wait 200
+check selected 5
+print after shift
+key esc
+key ctrl+,
+click "Look" tab
+wait 300
+shot l6-look.png
+key esc

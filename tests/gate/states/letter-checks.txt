@@ -1,0 +1,5 @@
+@tall
+click "Bank of Rioni"
+@back
+wait 700
+click "Details"

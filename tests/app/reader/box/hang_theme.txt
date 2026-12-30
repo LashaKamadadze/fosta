@@ -1,0 +1,17 @@
+# The boxes hang while the theme changes: what is known of the letter stays, and with it the lines above it, until the new layout is there (369)
+size 1280 1000 1
+wait 300
+click "Tamta Tea, Colours of autumn"
+wait 900
+expect "Show pictures" button
+shot storm.png
+wait 300
+theme light
+wait 50
+expect "Show pictures" button
+wait 700
+expect "Show pictures" button
+shot calm.png
+wait 1000
+expect "Show pictures" button
+quit

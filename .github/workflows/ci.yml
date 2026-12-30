@@ -1,0 +1,93 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  JOBS: 4
+  PAR: 2
+  ROOM: 4
+  DESK: 4
+jobs:
+  # A compiler and make, nothing else: that is all it may need
+  plain:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: gcc --version && make -j4
+      - run: "! ldd build/fosta | grep -vE 'linux-vdso|ld-linux|lib(c|m|pthread)\\.so'"
+      - run: build/fosta --version
+
+  arm:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - run: .github/actions-setup.sh
+      - run: nix flake check -L
+
+  gate:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: quick, steps: build source binary unit app traces }
+          - { name: pictures, steps: build golden-all }
+          - { name: sanitizers, steps: build-san unit-san app-san }
+          - { name: clang, steps: build-clang unit-clang static }
+          - { name: release, steps: build release valgrind }
+          - { name: fuzz, steps: build crypto fuzz }
+          - { name: sim, steps: sim }
+          - { name: package, steps: build package }
+          - { name: server, steps: build stalwart, stalwart: stalwart }
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - run: .github/actions-setup.sh ${{ matrix.stalwart }}
+      - run: tests/gate/run.sh ${{ matrix.steps }}
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            build/gate/runs
+            build/gate/sheets
+          retention-days: 5
+
+  # The whole program with a real server, a real compositor, keyboard and clipboard
+  live:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    name: live ${{ matrix.part }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - run: .github/actions-setup.sh stalwart
+      - run: |
+          names=$(sed -n 's/^\(desk:[^ ]*\).*/\1/p' tests/gate/there.txt | grep -v 'nothing crashed\|^desk:nothing' | sort -u | awk 'NR % 10 == ${{ matrix.part }}')
+          echo "$names"; tests/gate/run.sh build $names
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-${{ matrix.part }}
+          path: build/gate/runs
+          retention-days: 5

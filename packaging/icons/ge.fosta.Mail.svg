@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+<!-- Fosta: a yellow stamp whose print is an envelope's flap, cancelled at its corner. From 64 px on -->
+<defs>
+  <linearGradient id="ink" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#34495F"/>
+    <stop offset="1" stop-color="#1B2634"/>
+  </linearGradient>
+  <clipPath id="print"><path d="M154 101h220v276h-220z"/></clipPath>
+  <path id="paper" d="M121 68H140.54a12.43 12.43 0 0 0 24.87 0H184.95a12.43 12.43 0 0 0 24.87 0H229.36a12.43 12.43 0 0 0 24.87 0
+      H273.77a12.43 12.43 0 0 0 24.87 0H318.18a12.43 12.43 0 0 0 24.87 0H362.59a12.43 12.43 0 0 0 24.87 0H407V88.66
+      a12.43 12.43 0 0 0 0 24.87V134.63a12.43 12.43 0 0 0 0 24.87V180.6a12.43 12.43 0 0 0 0 24.87V226.57
+      a12.43 12.43 0 0 0 0 24.87V272.53a12.43 12.43 0 0 0 0 24.87V318.5a12.43 12.43 0 0 0 0 24.87V364.47
+      a12.43 12.43 0 0 0 0 24.87V410H387.46a12.43 12.43 0 0 0 -24.87 0H343.05a12.43 12.43 0 0 0 -24.87 0H298.64
+      a12.43 12.43 0 0 0 -24.87 0H254.23a12.43 12.43 0 0 0 -24.87 0H209.82a12.43 12.43 0 0 0 -24.87 0H165.41
+      a12.43 12.43 0 0 0 -24.87 0H121V389.34a12.43 12.43 0 0 0 0 -24.87V343.37a12.43 12.43 0 0 0 0 -24.87V297.4
+      a12.43 12.43 0 0 0 0 -24.87V251.43a12.43 12.43 0 0 0 0 -24.87V205.47a12.43 12.43 0 0 0 0 -24.87V159.5
+      a12.43 12.43 0 0 0 0 -24.87V113.53a12.43 12.43 0 0 0 0 -24.87z"/>
+  <clipPath id="on-paper"><use href="#paper"/></clipPath>
+  <g id="postmark" fill="none" stroke-width="10" stroke-linecap="round">
+    <circle cx="146" cy="362" r="68"/>
+    <circle cx="146" cy="362" r="47" stroke-width="7"/>
+    <path d="M221 338q15.5 -16 31 0t31 0t31 0t31 0t31 0M221 362q15.5 -16 31 0t31 0t31 0t31 0t31 0M221 386q15.5 -16 31 0t31 0t31 0t31 0t31 0"/>
+  </g>
+</defs>
+<rect x="24" y="24" width="464" height="464" rx="108" fill="url(#ink)"/>
+<g transform="rotate(-7 256 240)">
+  <use href="#postmark" stroke="#7D92AB"/>
+  <use href="#paper" fill="#0A0F16" opacity=".5" transform="translate(-1 9)"/>
+  <use href="#paper" fill="#FCF9F2"/>
+  <g clip-path="url(#print)">
+    <path d="M154 101h220v276h-220z" fill="#FFCB2E"/>
+    <path d="M154 95L264 213L374 95" fill="none" stroke="#17202C" stroke-width="20" stroke-linejoin="round"/>
+  </g>
+  <g clip-path="url(#on-paper)"><use href="#postmark" stroke="#17202C"/></g>
+</g>
+</svg>

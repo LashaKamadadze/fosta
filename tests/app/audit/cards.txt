@@ -1,0 +1,46 @@
+# 3.10 and 3.11 pictures: month, week, day, agenda, the editor, contacts, a card, groups, the menus
+size 1536 960 1
+theme light
+wait 500
+cmd go-calendar
+wait 300
+key m
+wait 400
+shot d-month.png
+key w
+wait 400
+shot d-week.png
+key d
+wait 400
+shot d-day.png
+key a
+wait 400
+shot d-agenda.png
+key w
+key c
+type Lunch tomorrow 13:00 for 1 hour
+click "More details"
+wait 300
+click "Guests" text
+type nino
+key enter
+wait 500
+shot d-editor.png
+scroll 900 700 0 1500
+wait 300
+shot d-editor2.png
+key esc
+click "Leave"
+cmd go-contacts
+wait 400
+click "Nino Beridze" listitem
+wait 400
+shot k-card.png
+click "Edit"
+wait 300
+shot k-edit.png
+key esc
+click "Import, export, duplicates"
+wait 300
+shot k-menu.png
+key esc

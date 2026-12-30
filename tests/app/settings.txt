@@ -1,0 +1,117 @@
+# The settings: every page opens, settings take effect at once, the search finds
+# them, and what was changed is still there after closing.
+wait 300
+key ctrl+,
+expect "Language"
+click "Look" tab
+expect "Same as the system"
+click "Light"
+check theme light
+click "Dark"
+check theme dark
+click "Larger text"
+expect "Text size"
+click "Smaller text"
+
+# The search shows the settings themselves
+click "Search settings"
+type quiet
+expect "Be quiet at night"
+absent "Language"
+click "Be quiet at night" switch
+expect "Starts at"
+expect "Ends at"
+click "Be quiet at night" switch
+absent "Ends at"
+key ctrl+a backspace
+type nothinglikethis
+expect "No setting like this"
+key ctrl+a backspace
+
+# Accounts, identities
+click "Accounts" tab
+click "mariam@kvali.example" button
+expect "Storage"
+click "Edit"
+expect "Signature"
+key alt+left
+expect "Storage"
+click "Add an identity"
+expect "New identity"
+expect "Picture" button
+key alt+left alt+left
+expect "mariam@kobalia.example"
+
+# Rules: open one, add a condition, take it away, delete with a question
+click "Rules" tab
+expect "Receipts out of the way"
+click "Receipts out of the way"
+expect "What it would catch"
+click "Add a condition"
+wait 100
+click "Remove this condition"
+click "Back"
+expect "Show the script"
+click "Show the script"
+expect "Hide the script"
+click "Add a rule"
+expect "New rule"
+click "Back"
+
+# Labels
+click "Labels" tab
+click "New label"
+type Paper
+key enter
+expect "Delete this label"
+
+click "Templates" tab
+click "Print quote"
+expect "Short name"
+click "Back"
+click "Automatic reply" tab
+expect "Reply while I am away"
+
+# Shortcuts: press new keys, a conflict asks first, Esc leaves them alone
+click "Shortcuts" tab
+click "Search by action or keys"
+type archive
+click "Archive" button
+expect "Cancel"
+key r
+expect "Use them here"
+click "Cancel"
+click "Archive" button
+key ctrl+alt+e
+wait 100
+absent "Cancel"
+
+click "Privacy" tab
+expect "Load pictures from the internet"
+click "About" tab
+expect "Export everything"
+click "Close"
+absent "Search settings"
+
+# The new keys work, and the preset was not touched
+key j enter
+check open yes
+key ctrl+alt+e
+check undo Archived
+key ctrl+z
+
+# What protects from harmful letters is found by plain words, and its details open and close (421)
+cmd settings
+click "Search settings"
+type hacker
+wait 1500
+expect "How Fosta protects you"
+click "Details" button
+wait 200
+expect "Hide the details" button
+click "Hide the details" button
+wait 200
+expect "Details" button
+click "Close"
+wait 200
+quit

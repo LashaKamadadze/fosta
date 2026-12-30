@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+<!-- The same stamp upright and without its postmark, for 24 px: its edges lie on pixels -->
+<defs>
+  <linearGradient id="ink" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#34495F"/>
+    <stop offset="1" stop-color="#1B2634"/>
+  </linearGradient>
+  <clipPath id="print"><path d="M6 5h12v14h-12z"/></clipPath>
+</defs>
+<rect width="24" height="24" rx="5" fill="url(#ink)"/>
+<path d="M3 2H4.92a1 1 0 0 0 2 0H8.97a1 1 0 0 0 2 0H13.03a1 1 0 0 0 2 0H17.08a1 1 0 0 0 2 0H21V3.65a1 1 0 0 0 0 2V7.32
+      a1 1 0 0 0 0 2V11a1 1 0 0 0 0 2V14.68a1 1 0 0 0 0 2V18.35a1 1 0 0 0 0 2V22H19.08a1 1 0 0 0 -2 0H15.03
+      a1 1 0 0 0 -2 0H10.97a1 1 0 0 0 -2 0H6.92a1 1 0 0 0 -2 0H3V20.35a1 1 0 0 0 0 -2V16.68a1 1 0 0 0 0 -2V13
+      a1 1 0 0 0 0 -2V9.32a1 1 0 0 0 0 -2V5.65a1 1 0 0 0 0 -2z" fill="#FCF9F2"/>
+<path d="M6 5h12v14h-12z" fill="#FFCB2E"/>
+<path d="M6 5L12 11.5L18 5" clip-path="url(#print)" fill="none" stroke="#17202C" stroke-width="1.8"/>
+</svg>

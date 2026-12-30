@@ -1,0 +1,52 @@
+# new, reply, reply all, forward, forward as attachment, redirect: by key, by button, by menu, each sent
+size 1536 960 1
+theme dark
+wait 500
+key c
+expect "Letter"
+check writing 1
+wait 300
+shot w01-new.png
+key esc
+check writing 0
+click "New letter"
+check writing 1
+key esc
+check writing 0
+key j
+key enter
+check open yes
+wait 500
+shot w01-open.png
+key r
+check writing 1
+wait 300
+shot w01-reply.png
+key esc
+check writing 0
+key a
+check writing 1
+wait 300
+shot w01-replyall.png
+key esc
+check writing 0
+key f
+check writing 1
+wait 300
+shot w01-forward.png
+key esc
+check writing 0
+click "More"
+wait 300
+shot w01-more.png
+click "Forward as attachment" menuitem
+check writing 1
+wait 300
+shot w01-forwardfile.png
+key esc
+check writing 0
+click "More"
+click "Redirect" menuitem
+check writing 1
+wait 300
+shot w01-redirect.png

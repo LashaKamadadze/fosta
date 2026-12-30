@@ -1,0 +1,23 @@
+# answer, card, files, find and select, zoom and colours, print
+size 1536 1900 1
+theme dark
+wait 400
+click "Ketevan Japaridze"
+size 1536 960 1
+wait 500
+click "Yes"
+wait 700
+shot r3-yes.png
+# the card of a person
+click "Ketevan Japaridze" button
+wait 400
+shot r3-card.png
+key esc
+size 1536 1900 1
+click "Tiksha Ceramics"
+size 1536 960 1
+wait 900
+shot r3-tiksha.png
+click "More"
+wait 300
+shot r3-more.png

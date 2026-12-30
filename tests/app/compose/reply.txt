@@ -1,0 +1,29 @@
+# Answer, unfold what is quoted, undo closing, forward in three ways
+wait 400
+key enter
+wait 600
+cmd reply
+expect "Reply to"
+wait 300
+type Thank you, I will be there.
+expect "Show the quoted text"
+click "Show the quoted text"
+expect "Quoted text"
+click "Fold the quoted text"
+absent "Quoted text"
+wait 1500
+expect "Saved"
+key esc
+expect "Kept in Drafts"
+absent "Send later"
+cmd forward
+expect "Quoted text"
+key esc
+absent "Send later"
+cmd forward-file
+expect "Letter"
+key esc
+cmd redirect
+expect "Reply to"
+key esc
+absent "Send later"

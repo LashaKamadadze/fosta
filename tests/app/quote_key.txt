@@ -1,0 +1,26 @@
+# R and All commands are about the marked words too, unless the ring stands on another letter
+size 1440 1200 1
+wait 300
+click "Samuel Okafor, [loom"
+wait 600
+dclick 760 440
+wait 200
+key ctrl+k
+wait 200
+expect "Reply to the selection" menuitem
+key esc
+key r
+wait 600
+check writing 1
+check answers Samuel Okafor
+click "Close and keep the draft" button
+wait 300
+# The menu of another row is about that one
+dclick 760 440
+wait 200
+expect "Reply to the selection" button
+rclick "Bank of Rioni, Your card has been suspended"
+expect "Reply" menuitem
+absent "Reply to the selection" menuitem
+key esc
+quit

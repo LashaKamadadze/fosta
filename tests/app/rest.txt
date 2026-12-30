@@ -1,0 +1,8 @@
+# Nothing moves, nothing is drawn: `cpu` prints what a second of rest costs.
+size 1536 960 2
+wait 3000
+cpu 3000
+key j enter
+wait 3000
+cpu 3000
+quit

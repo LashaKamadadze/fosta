@@ -1,0 +1,4 @@
+# lang ka_GE
+cmd go-calendar
+key w
+wait 400

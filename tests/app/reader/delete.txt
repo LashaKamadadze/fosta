@@ -1,0 +1,48 @@
+# "Delete this letter" in the menu of one letter: out of here when it lies elsewhere too, else into the trash, and from there for good only after a question
+size 1440 1500 1
+wait 500
+click 65 512
+wait 300
+click "Boulder Hall Didube, How was your visit?"
+wait 600
+move 1000 300
+click "More for this letter" button
+expect "Delete for good" menuitem
+click "Delete for good" menuitem
+expect "Delete this letter for good?" dialog
+click "Cancel" button
+wait 200
+expect "Boulder Hall Didube, How was your visit?"
+# A second copy of it, in House: from the trash it only leaves the trash
+key shift+v
+wait 300
+type House
+key enter
+wait 400
+click 65 512
+wait 300
+click "Boulder Hall Didube, How was your visit?"
+wait 600
+move 1000 300
+click "More for this letter" button
+click "Delete this letter" menuitem
+wait 300
+absent "Delete this letter for good?" dialog
+expect "Removed"
+click "House" treeitem
+wait 400
+expect "Boulder Hall Didube, How was your visit?"
+# One that lies in one mailbox goes into the trash whole
+click "All inboxes" treeitem
+wait 300
+click "Tiksha Ceramics"
+wait 600
+move 1000 300
+click "More for this letter" button
+click "Delete this letter" menuitem
+wait 300
+expect "Deleted"
+click 65 512
+wait 300
+expect "Tiksha Ceramics"
+quit

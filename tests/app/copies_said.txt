@@ -1,0 +1,73 @@
+# Delete says what went into the trash, and what of it stayed where, because it lies in another mailbox too (320)
+size 1280 1400 1
+wait 300
+# One letter of the conversation is copied into House: for that each letter has to stand by itself for a moment
+key ctrl+,
+click "Reading" tab
+click "Group letters into conversations" switch
+key esc
+wait 300
+click "Paravani Parcels, Parcel PV 3088 214 from Oficyna Wiśniewski"
+wait 300
+cmd copy
+wait 200
+type house
+key enter
+expect "Copied to House" alert
+key ctrl+,
+click "Reading" tab
+click "Group letters into conversations" switch
+key esc
+wait 300
+click "Paravani Parcels, Parcel PV 3088 214 from Oficyna Wiśniewski"
+wait 300
+key delete
+expect "Moved to the trash of Personal: Parcel PV 3088 214 from Oficyna Wiśniewski. One letter of it is still in House." alert
+wait 250
+key ctrl+z
+expect "Undone: Moved to the trash of Personal: Parcel PV 3088 214 from Oficyna Wiśniewski" alert
+never "Undone: Moved to the trash of Personal: Parcel PV 3088 214 from Oficyna Wiśniewski. One" alert
+wait 300
+# Dragged onto the trash, the same
+drag "Paravani Parcels, Parcel PV 3088 214 from Oficyna Wiśniewski" listitem 100 512
+expect "Moved to the trash of Personal: Parcel PV 3088 214 from Oficyna Wiśniewski. One letter of it is still in House." alert
+click "Undo" button
+wait 300
+# With another conversation that goes as a whole
+click "Paravani Parcels, Parcel PV 3088 214 from Oficyna Wiśniewski"
+wait 200
+hold ctrl
+click "Giorgi, me, Bookshelf"
+hold
+check selected 2
+key delete
+expect "Moved 2 conversations to the trash. One letter is still in House." alert
+wait 250
+key ctrl+z
+wait 300
+expect "Giorgi, me, Bookshelf"
+# With one that only leaves the inbox: one went, and it is named
+click "Tiksha Ceramics, The winter kiln is open"
+wait 200
+cmd copy
+wait 200
+type receipts
+key enter
+expect "Copied to Receipts" alert
+hold ctrl
+click "Giorgi, me, Bookshelf"
+hold
+check selected 2
+key delete
+expect "Moved to the trash of Personal: Re: Bookshelf. One letter is still in Receipts." alert
+key ctrl+z
+wait 300
+# From everywhere the whole conversation goes, the copy too, and nothing stays that would have to be said
+key g a
+wait 200
+click "Paravani Parcels, Parcel PV 3088 214 from Oficyna Wiśniewski"
+wait 200
+key delete
+expect "Moved 2 letters to the trash" alert
+never "Moved 2 letters to the trash. One" alert
+quit

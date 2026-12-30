@@ -1,0 +1,25 @@
+# Somebody without a key joins a letter that is to be encrypted: it must stop, and never go in the clear.
+wait 800
+key c
+wait 500
+type nino.beridze@post.example
+key enter
+click "Subject"
+type Outgoing halted
+key tab
+type Words that stay here
+click "More"
+click "Sign and encrypt" menuitem
+wait 300
+click 1291 767
+key esc
+expect "Encrypted"
+click "To"
+type nobody@post.example,
+expect "nobody@post.example has no key"
+key ctrl+enter
+wait 300
+shot @SHOTS@/missing.png
+check writing 1
+expect "Keep writing" button
+quit

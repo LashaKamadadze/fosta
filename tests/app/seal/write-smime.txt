@@ -1,0 +1,26 @@
+# Levan has a certificate only: the same switches make an S/MIME letter.
+wait 800
+key c
+wait 500
+type levan@post.example,
+click "Subject"
+type Outgoing certified
+key tab
+type Words for Levan
+click "More"
+click "Sign and encrypt" menuitem
+wait 300
+click 1291 718
+click 1291 767
+key esc
+expect "Encrypted"
+key ctrl+enter
+wait 1200
+expect "Sent to"
+wait 14000
+click "Sent" treeitem
+wait 400
+click "To levan@post.example, Outgoing certified"
+expect "Encrypted, and signed by Mariam Kobalia" status
+shot @SHOTS@/sent-smime.png
+quit

@@ -1,0 +1,49 @@
+From: Data Lomidze <data@example.net>
+To: Levan <levan@example.org>
+Subject: Three files of three kinds
+Message-ID: <lost4@example.org>
+Date: Fri, 25 Dec 2026 14:00:00 +0400
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=B
+
+--B
+Content-Type: text/plain
+
+Here they are
+--B
+Content-Type: application/octet-stream; name="tuesday.ics"
+Content-Disposition: attachment; filename="tuesday.ics"
+
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:x
+BEGIN:VEVENT
+UID:roof@example.org
+DTSTAMP:20261225T100000Z
+DTSTART:20261229T060000Z
+DTEND:20261229T080000Z
+SUMMARY:Roof of the boathouse
+END:VEVENT
+END:VCALENDAR
+--B
+Content-Type: text/vcard; name="tina.vcf"
+Content-Disposition: attachment; filename="tina.vcf"
+
+BEGIN:VCARD
+VERSION:3.0
+FN:Tina Smith
+EMAIL:tin@example.net
+END:VCARD
+--B
+Content-Type: application/octet-stream; name="offer.eml"
+Content-Disposition: attachment; filename="offer.eml"
+
+From: Shop <tin@example.net>
+To: data@example.net
+Subject: Offer 71
+Date: Thu, 24 Dec 2026 10:00:00 +0400
+MIME-Version: 1.0
+Content-Type: text/plain
+
+Three sheets of tin.
+--B--

@@ -1,0 +1,6 @@
+@tall
+click "Luca, me"
+@back
+wait 700
+cmd print
+wait 700

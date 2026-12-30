@@ -1,0 +1,26 @@
+size 1536 1900 1
+theme dark
+wait 400
+click "Ketevan Japaridze"
+size 1536 960 1
+wait 900
+shot r2-invite.png
+size 1536 1900 1
+click "Amélie"
+size 1536 960 1
+wait 900
+shot r2-files.png
+size 1536 1900 1
+click "Davit, me"
+size 1536 960 1
+wait 900
+shot r2-davit.png
+size 1536 1900 1
+click "Giorgi, me"
+size 1536 960 1
+wait 900
+shot r2-giorgi.png
+click "to me"
+wait 300
+shot r2-to-me.png
+key esc

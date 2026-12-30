@@ -1,0 +1,96 @@
+# Esc closes one thing at a time, the innermost first, and what is below stays as it was
+wait 300
+click "Amélie, me, The labels, round three"
+wait 700
+# find in the letter
+key ctrl+f
+wait 200
+type vit
+key esc
+wait 200
+check open yes
+# a menu with its submenu, a list of labels, a time to come back
+rclick "Amélie, me, The labels, round three"
+wait 200
+move "More" menuitem
+wait 300
+key esc
+wait 200
+check open yes
+cmd label
+wait 200
+type Fa
+key esc
+wait 200
+check open yes
+key shift+v
+wait 200
+key esc
+wait 200
+check open yes
+# a selection over an open letter
+key x
+check selected 1
+key esc
+check selected 0
+check open yes
+# settings, shortcuts, palette
+key ctrl+,
+check settings open
+key esc
+wait 200
+key ctrl+k
+check palette open
+type arch
+key esc
+check palette closed
+check open yes
+# search: first what it proposes, then the search, then the letter
+key /
+wait 200
+type nino
+wait 300
+key esc
+wait 200
+check search nino
+key esc
+wait 200
+check letter The labels
+key esc
+check open no
+# a letter with completions, then with the times of Send later, below the settings
+key c
+wait 300
+type Nin
+wait 300
+key esc
+wait 200
+check writing 1
+key ctrl+shift+enter
+wait 200
+key esc
+wait 200
+check writing 1
+key ctrl+,
+wait 300
+key esc
+wait 200
+check writing 1
+key esc
+check writing 0
+# an event with something changed asks, and Esc there goes back to it
+key ctrl+2
+wait 300
+key c
+wait 300
+type Escaping
+click "More details"
+wait 300
+type xx
+wait 300
+key esc
+expect "Leave without saving?"
+key esc
+absent "Leave without saving?"
+expect "Create" button
+quit

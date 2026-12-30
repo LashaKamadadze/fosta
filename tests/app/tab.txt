@@ -1,0 +1,20 @@
+# Tab comes to the list from a letter being written, and from a search in a letter: the cursor shows it, the arrows
+# move it, and single keys still never touch the mail behind the letter.
+size 1280 800 1
+wait 300
+expect "All inboxes" list
+key c
+wait 300
+key tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab
+check cursor yes
+check at The ხ problem
+check open no
+key down
+check at The labels
+key e
+key delete
+check undo nothing
+key enter
+check letter The labels
+check writing 1
+quit

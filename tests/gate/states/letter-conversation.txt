@@ -1,0 +1,4 @@
+@tall
+click "Nino, me"
+@back
+wait 700

@@ -1,0 +1,47 @@
+# What is quoted is folded and unfolded while links, a selection, a found word and a menu hold on to the letter
+size 1280 900 1
+wait 1500
+click "Show quoted text" button
+wait 200
+click "Hide quoted text" button
+wait 200
+click "Show quoted text" button
+expect "this page" link
+key tab tab tab tab
+click 950 300
+key ctrl+a
+theme light
+wait 100
+cmd zoom-in
+wait 100
+size 700 900 2
+wait 200
+click "Hide quoted text" button
+key ctrl+c
+absent "this page" link
+size 1280 900 1
+theme dark
+wait 200
+# The search unfolds it; folded by hand it stays folded for this word, and is unfolded for the next
+key ctrl+f
+type other
+wait 200
+click "Hide quoted text" button
+wait 200
+expect "Show quoted text" button
+key enter
+wait 100
+expect "Show quoted text" button
+click "Find in this conversation"
+key ctrl+a
+type page
+wait 200
+expect "Hide quoted text" button
+key esc
+rclick "this page" link
+wait 100
+key esc
+click "Hide quoted text" button
+wait 200
+expect "Show quoted text" button
+quit

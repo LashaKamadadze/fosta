@@ -1,0 +1,26 @@
+lang en
+cmd settings
+wait 300
+click "Rules"
+wait 300
+key esc
+wait 200
+key esc
+wait 300
+rawsize 481 862 1
+wait 300
+cmd go-inbox
+click "Tiksha Ceramics" listitem
+wait 500
+cmd reply
+wait 500
+type a
+wait 200
+cmd snooze
+wait 100
+cmd settings
+wait 400
+wait 1
+click "Letters worth keeping" button
+wait 400
+calm

@@ -1,0 +1,121 @@
+# The hand on the planner: a drag that is given up with Esc, two fingers from
+# side to side, a wheel that goes sideways, and what Esc does with nothing held.
+size 1280 800 1
+wait 300
+cmd go-calendar
+wait 300
+key d
+key c
+wait 200
+type Later 12 march 2031 10:00 for 2 hours
+key enter
+wait 400
+key c
+wait 200
+type Rehearsal 5 march 2031 10:00 for 2 hours
+key enter
+check undo Added Rehearsal
+wait 400
+
+# Esc, and the button is still down: moving on and letting go do nothing
+key w
+wait 400
+dragover "Rehearsal" event 700 500
+key esc
+move 760 520
+move 800 540
+release
+wait 100
+check undo Added Rehearsal
+click "Rehearsal" event
+expect "Wednesday 5 March" label
+key esc
+wait 200
+# the same for something new
+dragover 700 600 700 700
+key esc
+move 760 640
+move 760 700
+release
+wait 200
+absent "What and when" text
+check undo Added Rehearsal
+# and in the month
+key m
+wait 400
+dragover "Rehearsal" event 700 600
+key esc
+move 760 520
+move 800 540
+release
+wait 100
+check undo Added Rehearsal
+# the next press counts again
+drag "Rehearsal" event 700 600
+check undo Changed Rehearsal
+cmd undo
+wait 200
+check undo Added Rehearsal
+
+# Two fingers to the left bring what lies at the right, in each view
+key d
+wait 400
+expect "5 March 2031" heading
+swipe 800 500 400 0
+wait 400
+expect "6 March 2031" heading
+swipe 800 500 -400 0
+wait 400
+expect "5 March 2031" heading
+swipe 800 500 60 0
+wait 400
+expect "5 March 2031" heading
+key w
+wait 400
+expect "Rehearsal" event
+swipe 800 500 400 0
+wait 400
+absent "Rehearsal" event
+expect "Later" event
+swipe 800 500 -400 0
+wait 400
+expect "Rehearsal" event
+absent "Later" event
+key m
+wait 400
+expect "March 2031" heading
+swipe 800 500 400 0
+wait 400
+expect "April 2031" heading
+swipe 800 500 -400 0
+wait 400
+expect "March 2031" heading
+# up and down turns the month too
+swipe 800 500 0 60
+wait 400
+expect "April 2031" heading
+swipe 800 500 0 -60
+wait 400
+expect "March 2031" heading
+
+# A wheel has no fingers to lift: a step is a page, and none hangs between two
+key d
+wait 400
+scroll 800 500 60 0
+wait 400
+expect "6 March 2031" heading
+expect "Agenda"
+scroll 800 500 -60 0
+wait 400
+click "Rehearsal" event
+expect "Wednesday 5 March" label
+key esc
+wait 200
+
+# Esc lets go of the event, and the planner stays
+key esc
+key esc
+key esc
+check view calendar
+key ctrl+1
+check view mail

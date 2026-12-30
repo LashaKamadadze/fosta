@@ -1,0 +1,41 @@
+# Several chosen, and a letter open beside them (155, 163)
+size 1280 800 1
+wait 300
+click "Amélie, me, The labels, round three"
+check open yes
+hold ctrl
+click "Giorgi, me, Bookshelf"
+hold
+# The open letter is the first of them
+check selected 2
+key r
+expect "This is for one conversation" alert
+check writing 0
+key ctrl+k
+wait 200
+expect "Snooze" menuitem
+never "Reply" menuitem
+key esc
+key esc
+check selected 0
+check letter The labels
+# One, by its stamp: what stands beside the list is about that one
+click "Giorgi, me, Bookshelf"
+wait 300
+click "Amélie, me, The labels, round three"
+wait 300
+key x
+key x
+check selected 0
+hold ctrl
+click "Giorgi, me, Bookshelf"
+click "Amélie, me, The labels, round three"
+hold
+check selected 1
+expect "1 conversation selected" heading
+click "Archive" button
+check undo Archived 1
+expect "Amélie, me, The labels, round three"
+absent "Giorgi, me, Bookshelf"
+check letter The labels
+quit

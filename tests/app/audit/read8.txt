@@ -1,0 +1,11 @@
+# with a command of our own, narrow
+size 1536 960 1
+theme light
+wait 300
+key ctrl+,
+click "Reading" tab
+wait 300
+shot r8-reading.png
+scroll 860 600 0 900
+wait 300
+shot r8-reading2.png

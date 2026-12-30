@@ -1,0 +1,33 @@
+# One is named, several are counted, and undoing repeats the words (219); the pickers stand under their buttons (212)
+size 1440 900 1
+wait 300
+key j
+key e
+expect "Archived: The ხ problem" alert
+key ctrl+z
+expect "Undone: Archived: The ხ problem" alert
+key m
+expect "Muted: The ხ problem" alert
+key ctrl+z
+expect "Undone: Muted: The ხ problem" alert
+wait 400
+hold ctrl
+click "Amélie, me, The labels, round three"
+click "Giorgi, me, Bookshelf"
+hold
+check selected 2
+key !
+expect "Moved 2 conversations to spam" alert
+key ctrl+z
+expect "Undone: Moved 2 conversations to spam" alert
+key ctrl+shift+z
+expect "Redone: Moved 2 conversations to spam" alert
+key ctrl+z
+wait 300
+key esc
+key j enter
+wait 400
+key l
+wait 400
+shot /tmp/label-place.png
+quit

@@ -1,0 +1,3 @@
+# size 420 800
+cmd compose
+wait 300

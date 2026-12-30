@@ -1,0 +1,16 @@
+# HTML whose words are all hidden by its style: who answers from the list and has never opened the letter still quotes the text part (363)
+size 1440 1500 1
+wait 1000
+rclick "Ana, The hidden words"
+wait 200
+click "Forward" menuitem
+wait 500
+type nino.beridze@post.example
+key enter ctrl+enter
+wait 14000
+key /
+type bakery in:sent
+key enter
+wait 800
+check at Fwd: The hidden words
+quit

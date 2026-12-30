@@ -1,0 +1,28 @@
+# What answers an encrypted letter is never kept in the clear: not from the field, not from the letter's own buttons
+size 1400 1500 1
+wait 800
+key /
+type subject:Seal
+key enter
+wait 600
+click "Nino Beridze, Seal five other"
+expect "Encrypted, and signed by Nino Beridze" status
+click "Reply to Nino" button
+type Words for Nino only
+expect "Saved on this computer" status
+click "Throw away" button
+wait 500
+click "Forward" button
+type nino.beridze@post.example
+key enter
+expect "Saved on this computer" status
+click "Throw away" button
+wait 500
+# Without encryption nothing of this applies: the draft is saved as ever
+click "Nino Beridze, Seal one signed"
+expect "Signed by Nino Beridze" status
+click "Forward" button
+type nino.beridze@post.example
+key enter
+expect "Saved" status
+quit

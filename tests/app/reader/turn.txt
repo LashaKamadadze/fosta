@@ -1,0 +1,23 @@
+# Two fingers over the letter: the page turns both ways, and springs back where there is no other
+size 1280 800 1
+wait 300
+click "Nino, me"
+wait 400
+swipe 1000 500 -150 0
+wait 400
+check letter The
+swipe 1000 500 150 0
+wait 30
+swipe 1000 500 150 0
+wait 400
+absent "The ხ problem" heading
+swipe 1000 500 150 0
+key k
+wait 300
+size 420 860 2
+wait 200
+swipe 200 500 -150 0
+wait 60
+click "Back"
+check open no
+quit

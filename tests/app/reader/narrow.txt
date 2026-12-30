@@ -1,0 +1,22 @@
+# Swipes from one conversation to the next; one column, large text
+size 1440 900 1
+wait 200
+click "Nino, me"
+wait 700
+check open yes
+swipe 1000 600 200 0
+wait 700
+absent "3 older letters"
+swipe 1000 600 -200 0
+wait 700
+expect "3 older letters"
+size 420 860 2
+wait 300
+key space space space space
+check open yes
+cmd zoom-in
+cmd zoom-in
+cmd zoom-reset
+click "Back"
+check open no
+quit

@@ -1,0 +1,69 @@
+# Once through everything, slowly enough for valgrind and strace. No checks of its own beyond
+# that each thing is there: the scripts in tests/app do that.
+size 1100 800 1
+wait 1500
+key j
+key enter
+wait 2500
+key ctrl+f
+type the
+wait 500
+key esc
+key esc
+wait 500
+key e
+wait 500
+key ctrl+z
+key /
+type from:nino
+key enter
+wait 1500
+key esc
+key esc
+key ctrl+k
+wait 500
+type draft
+wait 500
+key esc
+key esc
+cmd compose
+wait 1500
+type nino
+wait 800
+key enter
+wait 300
+key tab
+type Paper
+wait 300
+key tab
+type Some words, and more of them.
+key ctrl+b
+type bold
+wait 1500
+key esc
+wait 1000
+cmd go-calendar
+wait 2000
+key m
+wait 1500
+key d
+wait 1000
+key a
+wait 1000
+key w
+wait 1000
+cmd go-contacts
+wait 2000
+key down
+wait 1000
+cmd go-mail
+wait 1000
+cmd settings
+wait 2000
+key esc
+wait 500
+theme light
+wait 1000
+size 420 700 2
+wait 1500
+quit

@@ -1,0 +1,4 @@
+click "Trash" treeitem
+wait 300
+click "Boulder Hall Didube, How was your visit?"
+wait 1200

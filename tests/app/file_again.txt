@@ -1,0 +1,19 @@
+# A letter closed while its file goes up, and opened again: the file goes up again, and the letter can be sent (357)
+size 1280 800 1
+wait 300
+key c
+wait 300
+type levan@post.example
+key enter
+click "Subject"
+type With a file
+drop 900 500 Makefile
+wait 80
+click "Close and keep the draft" button
+wait 400
+click "Open again" button
+wait 1500
+click "Send" button
+wait 700
+check writing 0
+quit

@@ -1,0 +1,20 @@
+# 472: a letter that begins while the settings stand open does not take their Esc, and has the keyboard when they are gone
+wait 300
+key j
+key enter
+wait 300
+cmd rule
+wait 300
+expect "New rule" heading
+cmd redirect
+wait 400
+expect "New rule" heading
+key esc
+wait 400
+key esc
+wait 400
+absent "New rule" heading
+type nino@example.org
+key enter
+wait 200
+expect "nino@example.org"

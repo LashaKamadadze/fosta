@@ -1,0 +1,30 @@
+# A forged letter wears no stamp, an empty HTML part gives way to the text, and AMP is no file
+size 1440 1000 1
+wait 1500
+key /
+type quick favour
+key enter
+wait 500
+key j enter
+wait 500
+expect "This letter may be forged."
+expect "No stamp: it is not proven who sent this" image
+never "Stamp of Nino Beridze" image
+key /
+key ctrl+a
+type broken empty html
+key enter
+wait 500
+key j enter
+wait 500
+expect "https://oldshop.example/words" link
+key /
+key ctrl+a
+type hello@tamta.example
+key enter
+wait 500
+key j enter
+wait 500
+expect "Smoked" link
+never "attachment" button
+quit

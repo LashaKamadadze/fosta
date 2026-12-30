@@ -1,0 +1,6 @@
+@tall
+click "Nino, me"
+@back
+wait 700
+key ctrl+f
+type book

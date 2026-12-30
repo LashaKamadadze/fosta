@@ -1,0 +1,43 @@
+# S/MIME: a certificate from a file with its passphrase stands in the list, and one's own goes only after a question
+cmd settings
+click "Privacy" tab
+wait 300
+scroll 800 500 0 3000
+wait 300
+drop "Add a key you have" label tests/pgp/fix/lia.p12
+wait 600
+scroll 800 500 0 3000
+wait 300
+click "Passphrase of the file" password
+type wrong
+key enter
+wait 800
+expect "Passphrase of the file" password
+key ctrl+a
+type pw
+key enter
+wait 1500
+scroll 800 500 0 3000
+wait 300
+expect "S/MIME certificates" heading
+drop "Add a key you have" label tests/pgp/fix/ca.crt
+wait 800
+scroll 800 500 0 3000
+wait 300
+click "Delete" button
+expect "Deleted the certificate of Test Root"
+wait 300
+scroll 800 500 0 3000
+wait 300
+click "Delete" button
+expect "Delete your certificate for lia@x.ge?"
+key esc
+wait 300
+expect "S/MIME certificates" heading
+click "Delete" button
+expect "Delete your certificate for lia@x.ge?"
+wait 300
+click "Delete" button
+wait 500
+absent "S/MIME certificates" heading
+quit

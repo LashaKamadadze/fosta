@@ -1,0 +1,16 @@
+# The keys mean the row with the ring, also when another letter is open beside it (161)
+wait 300
+click "Paravani Parcels, Parcel PV 3088 214 from Oficyna Wiśniewski"
+wait 700
+key /
+wait 100
+type samuel
+wait 300
+key enter
+wait 400
+check at [loom-table]
+key delete
+wait 400
+# three letters are the conversation with the ring, one's own among them; the open one beside it has two
+expect "Moved 3 letters to the trash"
+quit

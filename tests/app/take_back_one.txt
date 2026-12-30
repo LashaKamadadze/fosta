@@ -1,0 +1,32 @@
+# Two letters sent one after the other, and the first one taken back: the Undo of the second one stays (540)
+size 1280 1400 1
+wait 300
+key c
+wait 300
+type levan@post.example
+key enter
+click "Subject"
+type The first one
+click "Send" button
+wait 300
+key c
+wait 300
+type levan@post.example
+key enter
+click "Subject"
+type The second one
+click "Send" button
+wait 300
+click 100 352
+check box Sent
+rclick "To levan@post.example, The first one"
+click "Take back" menuitem
+expect "Send" button
+check writing 1
+absent "To levan@post.example, The first one" listitem
+expect "Undo" button
+click "Undo" button
+absent "To levan@post.example, The second one" listitem
+absent "Undo" button
+check writing 2
+quit

@@ -1,0 +1,28 @@
+[Desktop Entry]
+Type=Application
+Name=Fosta
+GenericName=Mail client
+GenericName[ka]=საფოსტო პროგრამა
+Comment=Read and write mail, with calendar and contacts
+Comment[ka]=წერილები, კალენდარი და კონტაქტები
+Exec=fosta %U
+Icon=ge.fosta.Mail
+Terminal=false
+StartupNotify=true
+StartupWMClass=ge.fosta.Mail
+DBusActivatable=true
+Categories=Network;Email;
+Keywords=email;e-mail;mail;inbox;letter;jmap;calendar;contacts;
+Keywords[ka]=ფოსტა;წერილი;იმეილი;კალენდარი;კონტაქტები;
+MimeType=x-scheme-handler/mailto;message/rfc822;text/calendar;text/vcard;text/x-vcard;text/x-ldif;application/mbox;
+Actions=compose;calendar;
+
+[Desktop Action compose]
+Name=New letter
+Name[ka]=ახალი წერილი
+Exec=fosta --compose
+
+[Desktop Action calendar]
+Name=Calendar
+Name[ka]=კალენდარი
+Exec=fosta --calendar

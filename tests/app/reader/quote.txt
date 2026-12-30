@@ -1,0 +1,26 @@
+# With words marked in a letter Reply is about them, and quotes nothing else
+size 1440 1200 1
+wait 300
+click "Samuel Okafor, [loom"
+wait 600
+expect "Reply" button
+absent "Reply to the selection" button
+dclick 760 440
+wait 200
+expect "Reply to the selection" button
+rclick 760 440
+expect "Reply to the selection" menuitem
+key esc
+click "Reply to the selection" button
+wait 500
+check writing 1
+key esc
+wait 400
+check writing 0
+# and with the key
+dclick 760 440
+wait 200
+key r
+wait 500
+check writing 1
+quit

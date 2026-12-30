@@ -1,0 +1,15 @@
+# With two accounts the message says whose trash it is, and numbers are those of the rows (145, 158)
+size 1280 1100 1
+wait 300
+click "Amélie, me, The labels, round three"
+key delete
+expect "Moved to the trash of Kvali Studio: The labels" alert
+key ctrl+z
+wait 300
+key esc
+key j b
+wait 200
+key enter
+wait 300
+shot /tmp/snoozed-count.png
+quit

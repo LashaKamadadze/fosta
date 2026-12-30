@@ -1,0 +1,3 @@
+# size 420 800
+click "Mailboxes" button
+wait 300

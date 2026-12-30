@@ -1,0 +1,19 @@
+# A poster of 112 MB is not simply "Sent" (179)
+wait 300
+cmd compose
+wait 300
+type amelie
+key enter
+click "Subject"
+type Poster
+click "Letter" text
+type Here is it.
+drop "Letter" TMP/poster.pdf
+wait 1500
+key ctrl+enter
+wait 300
+check writing 1
+expect "The files are very large"
+click "Keep writing" button
+wait 300
+check writing 1

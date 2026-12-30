@@ -1,0 +1,124 @@
+# Where no mailbox is meant, Delete takes the whole conversation, one's own letters too, and counts them (314)
+size 1280 2000 1
+wait 300
+# In a mailbox: only what lies there, one's own answers stay in Sent
+click "Giorgi, me, Bookshelf"
+wait 300
+key delete
+expect "Moved to the trash of Personal: Re: Bookshelf" alert
+click 100 352
+wait 200
+expect "To Giorgi Abashidze, Bookshelf"
+key ctrl+z
+expect "Undone: Moved to the trash of Personal: Re: Bookshelf" alert
+# All mail
+key g a
+wait 200
+check box All mail
+click "Giorgi, me, Bookshelf"
+wait 300
+key delete
+expect "Moved 5 letters to the trash" alert
+absent "Giorgi, me, Bookshelf"
+absent "To Giorgi Abashidze, Bookshelf"
+click 100 352
+wait 200
+absent "To Giorgi Abashidze, Bookshelf"
+key ctrl+z
+expect "Undone: Moved 5 letters to the trash" alert
+wait 200
+expect "To Giorgi Abashidze, Bookshelf"
+# Two at once: the open one and another
+key g a
+wait 200
+click "Giorgi, me, Bookshelf"
+wait 200
+hold ctrl
+click "Tiksha Ceramics, The winter kiln is open"
+hold
+check selected 2
+key delete
+expect "Moved 6 letters to the trash" alert
+absent "Giorgi, me, Bookshelf"
+absent "Tiksha Ceramics, The winter kiln is open"
+click "Undo" button
+wait 200
+expect "Giorgi, me, Bookshelf"
+expect "Tiksha Ceramics, The winter kiln is open"
+# Only one letter: its subject, as ever
+click "Tiksha Ceramics, The winter kiln is open"
+wait 200
+key delete
+expect "Moved to the trash of Personal: The winter kiln is open" alert
+# The next row is a draft: it does not open by itself, and the keys go on meaning the list (316)
+check writing 0
+check open no
+check cursor yes
+key ctrl+z
+wait 200
+expect "Tiksha Ceramics, The winter kiln is open"
+# Starred
+key g s
+wait 200
+click "Nino, me, The ხ problem"
+wait 300
+key delete
+expect "Moved 6 letters to the trash" alert
+absent "Nino, me, The ხ problem"
+key ctrl+z
+wait 200
+expect "Nino, me, The ხ problem"
+# A label
+click "Waiting for" treeitem
+wait 200
+click "Giorgi, me, Bookshelf"
+wait 300
+key delete
+expect "Moved 5 letters to the trash" alert
+absent "Giorgi, me, Bookshelf"
+key ctrl+z
+wait 200
+expect "Giorgi, me, Bookshelf"
+# A search
+key /
+type subject:bookshelf
+key enter
+wait 300
+click "Giorgi, me, Bookshelf"
+wait 300
+key delete
+expect "Moved 5 letters to the trash" alert
+absent "Giorgi, me, Bookshelf"
+key ctrl+z
+wait 200
+expect "Giorgi, me, Bookshelf"
+# Dragged onto the trash, the same
+key g a
+wait 200
+drag "Giorgi, me, Bookshelf" listitem 100 512
+wait 200
+absent "Giorgi, me, Bookshelf"
+absent "To Giorgi Abashidze, Bookshelf"
+key ctrl+z
+wait 200
+expect "Giorgi, me, Bookshelf"
+# An answer that is being written stays; the rest goes
+key g a
+wait 200
+click "Giorgi, me, Bookshelf"
+wait 300
+key r
+wait 200
+type A shelf is a shelf
+wait 6000
+click "Tiksha Ceramics, The winter kiln is open"
+wait 300
+click "Giorgi, me, Bookshelf"
+wait 300
+cmd delete
+expect "Moved 5 letters to the trash" alert
+check writing 1
+click 100 320
+wait 200
+expect "To Giorgi Abashidze, Re: Bookshelf"
+quit

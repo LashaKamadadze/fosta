@@ -1,0 +1,39 @@
+# One conversation is chosen while another one is open, and the window becomes too narrow for two columns: what stands in
+# front is what the keys mean, so it is said which one is chosen (476)
+size 1280 860 1
+wait 300
+click "Tiksha Ceramics, The winter kiln is open" listitem
+wait 200
+hold ctrl
+click "Paravani Parcels, Parcel PV 3088 214 from Oficyna Wiśniewski" listitem
+click "Tiksha Ceramics, The winter kiln is open" listitem
+hold
+check selected 1
+expect "1 conversation selected" heading
+size 640 860 1
+expect "1 conversation selected" heading
+key delete
+check selected 0
+check letter The winter kiln
+key esc
+expect "Tiksha Ceramics, The winter kiln is open" listitem
+absent "Paravani Parcels, Parcel PV 3088 214 from Oficyna Wiśniewski"
+key ctrl+z
+expect "Paravani Parcels, Parcel PV 3088 214 from Oficyna Wiśniewski" listitem
+# Esc lets go of the choice first: then the open letter is there again, and is what the keys mean
+size 1280 860 1
+wait 300
+click "Tiksha Ceramics, The winter kiln is open" listitem
+hold ctrl
+click "Paravani Parcels, Parcel PV 3088 214 from Oficyna Wiśniewski" listitem
+click "Tiksha Ceramics, The winter kiln is open" listitem
+hold
+size 640 860 1
+expect "1 conversation selected" heading
+key esc
+check selected 0
+check letter The winter kiln
+key delete
+expect "Paravani Parcels, Parcel PV 3088 214 from Oficyna Wiśniewski" listitem
+absent "Tiksha Ceramics, The winter kiln is open"
+quit

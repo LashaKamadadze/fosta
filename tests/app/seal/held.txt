@@ -1,0 +1,53 @@
+# What came inside of an encrypted letter is shown, or said: an invitation too (436)
+size 1400 1700 1
+wait 800
+key /
+type subject:Held
+key enter
+wait 600
+click "Nino Beridze, Held invitation"
+expect "Encrypted, and signed by Nino Beridze" status
+expect "There is an invitation or a date in this letter. Open its file below to see it."
+shot @SHOTS@/h1.png
+click "invitation.ics" button
+# Before there is anything to press
+expect "This came encrypted. If you answer it or add it to the calendar, it leaves the encryption: the mail servers can read it." status
+expect "Yes" button
+shot @SHOTS@/h2.png
+key esc
+wait 300
+click "Nino Beridze, Held everything"
+expect "The letter within.eml" button
+expect "key of zaza.asc" button
+expect "smime.p7m" button
+shot @SHOTS@/h3.png
+click "The letter within.eml" button
+expect "Attachments: deep.txt"
+shot @SHOTS@/h5.png
+key esc
+wait 300
+click "tina.vcf" button
+expect "This came encrypted. If you add it to the contacts, it leaves the encryption: the mail server can read it." status
+expect "Add to the contacts" button
+shot @SHOTS@/h4.png
+key esc
+wait 300
+# An invitation around an encrypted letter does not stand beside what was opened, as if it had been in there
+click "Nino Beridze, Held around"
+expect "Encrypted, and signed by Nino Beridze" status
+expect "Something was added to this letter outside the protected part. It is not shown here."
+wait 600
+shot @SHOTS@/h6.png
+absent "Yes" button
+click "Show it" button
+expect "Yes" button
+# The same kinds of files in a letter that came in the clear say nothing of the sort
+key /
+key ctrl+a
+type Rustavi Works, first look
+key enter
+wait 500
+key j enter
+wait 500
+never "There is an invitation or a date in this letter. Open its file below to see it."
+quit

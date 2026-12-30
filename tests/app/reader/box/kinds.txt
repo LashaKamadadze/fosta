@@ -1,0 +1,32 @@
+# An event, a contact and a letter in a file: the sentence, their text as it came, and with another try the thing itself
+size 1440 1400 1
+wait 300
+click "Data Lomidze, Three files of three kinds"
+wait 700
+shot storm.png
+wait 300
+click "tuesday.ics"
+wait 700
+expect "Something in this file stopped Fosta from showing it."
+click "Show as plain text" button
+wait 200
+key right
+wait 700
+expect "Something in this file stopped Fosta from showing it."
+key right
+wait 700
+expect "Something in this file stopped Fosta from showing it."
+click "Show as plain text" button
+wait 200
+shot calm.png
+wait 200
+key left
+wait 700
+absent "Something in this file stopped Fosta from showing it."
+key left
+wait 700
+absent "Something in this file stopped Fosta from showing it."
+key right right
+wait 800
+absent "Something in this file stopped Fosta from showing it."
+quit
