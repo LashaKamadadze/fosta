@@ -28,7 +28,7 @@ void draft_put(JW *w, const Draft *d, bool data) {
     for (int i = 0; i < d->files.n; i++) {
         const OutFile *f = &d->files.v[i];
         jw_obj(w);
-        put_some(w, "name", f->name); put_some(w, "type", f->type); put_some(w, "cid", f->cid); put_some(w, "path", f->path); put_some(w, "blob", f->blob);
+        put_some(w, "name", f->name); put_some(w, "type", f->type); put_some(w, "cid", f->cid); put_some(w, "path", f->path); put_some(w, "blob", f->blob); put_some(w, "kept", f->kept);
         if (f->blob_in) jw_kint(w, "blobIn", f->blob_in);
         jw_kint(w, "size", (i64)f->size);
         if (data && !f->path && f->data.n && f->data.n <= DRAFT_DATA) {
@@ -65,7 +65,7 @@ void draft_take(const Json *o, Draft *d) {
     d->send_at = json_int(o, "sendAt", 0); d->remind_at = json_int(o, "remindAt", 0);
     for (const Json *j = list_of(o, "files"); j; j = j->next) {
         OutFile f = {.name = str_line(dup_of(j, "name")), .type = str_line(dup_of(j, "type")), .cid = dup_of(j, "cid"), .path = dup_of(j, "path"), .blob = dup_of(j, "blob"),
-                     .size = (u64)MAX(json_int(j, "size", 0), 0), .blob_in = (int)json_int(j, "blobIn", 0)};
+                     .size = (u64)MAX(json_int(j, "size", 0), 0), .blob_in = (int)json_int(j, "blobIn", 0), .kept = dup_of(j, "kept")};
         const char *data = json_str(j, "data");
         if (data) base64_decode(data, strlen(data), &f.data);
         if (f.blob) f.progress = 1;
@@ -90,7 +90,7 @@ bool draft_from_json(const char *s, size_t n, Draft *d) {
     for (int i = d->files.n - 1; i >= 0; i--) { // too large to be kept: only a name is left of it
         OutFile *f = &d->files.v[i];
         if (f->path || f->blob || f->data.n) continue;
-        free(f->name), free(f->type), free(f->cid);
+        free(f->name), free(f->type), free(f->cid), free(f->kept);
         vec_del(&d->files, i);
     }
     arena_free(&a);

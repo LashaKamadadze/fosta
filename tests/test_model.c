@@ -906,6 +906,72 @@ static u64 all_letters(void) { // everything that a deed could change
 static void rights(Mailbox *b, const char *r) { // l leave, a add, s seen, k keywords
     b->may_remove = strchr(r, 'l'), b->may_add = strchr(r, 'a'), b->may_seen = strchr(r, 's'), b->may_keywords = strchr(r, 'k');
 }
+// While somebody only looks, some letters stand for all that are chosen (574): of these some may exactly when of all some may, and
+// where none may the reason is the same. Over mixed choices: two accounts, conversations, several mailboxes with any rights, any marks
+static void stand_for_all(void) {
+    enum { N = 90 };
+    static const Role roles[] = {ROLE_INBOX, ROLE_ARCHIVE, ROLE_SENT, ROLE_DRAFTS, ROLE_TRASH, ROLE_JUNK, ROLE_SNOOZED};
+    static const u32 marks[] = {0, 0, F_SEEN, F_JUNK, F_MUTED, F_DRAFT, F_STAR};
+    Account *acc = account_of(2);
+    const int was_parent = acc->parent, plain = box_new(0, 2, "kinds-a")->id, other = box_new(0, 2, "kinds-b")->id;
+    int mine = box_role(1, ROLE_INBOX)->id, ids[N], box[COUNT(roles) + 2] = {plain, other}, nb = 2;
+    u32 dice = 574;
+#define DICE(n) (dice ^= dice << 13, dice ^= dice >> 17, dice ^= dice << 5, (int)(dice % (u32)(n)))
+    for (int i = 0; i < COUNT(roles); i++) if (box_role(2, roles[i])) box[nb++] = box_role(2, roles[i])->id;
+    for (int i = 0; i < N; i++) {
+        char jid[30];
+        snprintf(jid, sizeof jid, i % 15 == 7 ? "out:kinds-%d" : "kinds-%d", i);
+        if (i >= N - 6) { // of our own account, each a conversation
+            Email *e = email_new(1, jid, NULL);
+            vec_push(&e->boxes, mine);
+            model_email_ready(e, false);
+            ids[i] = e->id;
+        } else ids[i] = lent_letter(jid, plain, i % 5 == 1 || i % 5 == 3 || i % 5 == 4 ? ids[i - 1] : 0, i % 4 ? "p@far.example" : account_get(2)->email); // conversations of two and of three
+    }
+    acc->parent = 1;
+    int none = 0, fewer = 0, wrong = 0;
+    for (int round = 0; round < 1500; round++) {
+        Role had[COUNT(box)];
+        const int same = DICE(nb), denies = DICE(3), solo = DICE(4), rare[] = {2, 40, 1000}, boxes = rare[DICE(3)], flags = rare[DICE(3)]; // nearly all are alike, or every other one is different. solo: only our own words, each a conversation
+        const u32 usual = marks[DICE(COUNT(marks))];
+        for (int i = 0; i < nb; i++) {
+            Mailbox *b = box_get(box[i]);
+            had[i] = b->role;
+            if (!DICE(6)) b->role = ROLE_NONE; // not shared with us
+            b->may_remove = DICE(3) > denies, b->may_add = DICE(3) > denies, b->may_seen = DICE(3) > denies, b->may_keywords = DICE(3) > denies;
+        }
+        int v[N], out[N], x[N], n = 0;
+        for (int i = 0; i < N; i++) {
+            Email *e = m.em[ids[i]];
+            e->boxes.n = 0, e->flags = DICE(flags) ? usual : marks[DICE(COUNT(marks))], e->snooze_until = DICE(flags * 4) ? 0 : clock_now() + 5000;
+            vec_push(&e->boxes, e->account == 1 ? mine : box[DICE(boxes) ? same : DICE(nb)]);
+            if (e->account == 2 && !DICE(boxes * 2)) { int b = box[DICE(nb)]; if (b != e->boxes.v[0]) vec_push(&e->boxes, b); }
+            model_email_ready(e, false);
+            if (!solo && (i % 4 || (i % 5 != 0 && i % 5 != 2))) continue;
+            if (DICE(4) && (e->account == 2 || !DICE(8)) && (round % 4 || !str_starts(e->jid, "out:"))) v[n++] = ids[i];
+        }
+        const int k = act_kinds(v, n, out), from[] = {0, box[same], SMART_ALL_INBOXES}, to[] = {0, box[DICE(nb)]};
+        fewer += k < n;
+        CHECK(k <= n && (n < 2 || k != 1));
+        for (int d = DEED_ARCHIVE; d <= DEED_UNMUTE; d++) for (int f = 0; f < 3; f++) for (int t = 0; t < 2; t++) {
+            MayNot all, some;
+            memcpy(x, v, sizeof x);
+            const int may = act_allowed((Deed)d, x, n, to[t], from[f], &all);
+            memcpy(x, out, sizeof x);
+            const bool short_ = k ? act_allowed((Deed)d, x, k, to[t], from[f], &some) > 0 : true;
+            if (n && !may) none++;
+            if (n && (short_ != (may > 0) || (!may && (some.why != all.why || some.box != all.box || some.role != all.role || some.account != all.account || all.n != n || some.n != k))) && ++wrong < 4)
+                printf("    round %d, deed %d, %d of %d letters: some may: %d, of all %d; reasons %d and %d\n", round, d, k, n, short_, may, some.why, all.why);
+        }
+        for (int i = 0; i < nb; i++) { Mailbox *b = box_get(box[i]); b->role = had[i], b->may_remove = b->may_add = b->may_seen = b->may_keywords = true; }
+    }
+#undef DICE
+    CHECK(!wrong);
+    CHECK((none > 2000 && fewer > 400) || (printf("    none may: %d times, fewer: %d\n", none, fewer), false));
+    for (int i = 0; i < N; i++) email_drop(m.em[ids[i]]);
+    box_drop(plain), box_drop(other);
+    acc->parent = was_parent;
+}
 static void lent_mail(void) {
     Account *acc = account_of(2);
     const int was_parent = acc->parent;
@@ -2206,6 +2272,40 @@ static void engine_talk(void) {
         acc1->state = st; acc1->sync = sy; idle = false;
         ops_clear();
     }
+    // An earlier run left a letter in the outbox, and there is neither an order for it nor news: a power cut may take those (578). It has gone only if it lies in Sent
+    for (int lies = 0; lies < 2; lies++) {
+        Draft lost = {.account = 1, .subject = "Without an order", .html = "<p>every word</p>"};
+        addr_push(&lost.to, NULL, "ana@post.example");
+        AccState st = acc1->state; double sy = acc1->sync;
+        acc1->state = ACC_OK; acc1->sync = 1;
+        int id_ = mail_send(&lost, 0);
+        addrs_free(&lost.to);
+        keep_now();
+        char *saved = engine_load_blob("outbox"), *when = strstr(saved, "\"when\":");
+        CHECK(when != NULL);
+        for (char *c = when ? when + 7 : ""; *c >= '0' && *c <= '9'; c++) *c = c == when + 7 ? '1' : '0'; // long ago
+        Arena m_ = {0};
+        drafts_reset(); ops_clear();
+        if (lies) {
+            Email *it = model_email(1, "Lost1", "TS-lost");
+            set_str(&it->subject, "Without an order"); addr_push(&it->to, NULL, "ana@post.example"); vec_push(&it->boxes, model_box_id(1, "Msent")); it->date = it->sent = clock_now(); it->body = BODY_READY;
+            model_email_ready(it, false);
+        }
+        outbox_load(json_parse(&m_, saved, strlen(saved)));
+        idle = true;
+        outbox_check();
+        if (lies) CHECK(!outbox_count());
+        else {
+            CHECK(outbox_count() == 1 && outbox_at(0).doubt && strstr(outbox_at(0).error, "cannot tell whether it arrived"));
+            Draft again_ = {0};
+            CHECK(mail_unsend(id_, &again_) && str_eq(again_.html, "<p>every word</p>")); // and every word is there
+            draft_free(&again_);
+        }
+        model_email_gone(1, "Lost1");
+        arena_free(&m_); free(saved);
+        drafts_reset(); ops_clear();
+        acc1->state = st; acc1->sync = sy; idle = false;
+    }
     // A reply sent from another account: its server cannot mark the letter that was answered, so its own account is told, also when the person lets it be
     model_account(2, "work@post.example");
     model_box(2, "Wsent")->role = ROLE_SENT;
@@ -2933,6 +3033,37 @@ static void undone_and_its_file(void) {
         CHECK(str_eq(copy.files.v[0].blob, want) && !copy.files.v[0].path);
         free(sent); free(disk);
         draft_free(&d); draft_free(&copy); draft_free(&back);
+        mail_shutdown(); ops_clear();
+        for (int i = 0; i < kept_keys.n; i++) { free(kept_keys.v[i]); free(kept_json.v[i]); }
+        kept_keys.n = kept_json.n = 0;
+    }
+}
+// Taken back, and the power goes: the order for that is on the disk, but the outbox still has the letter as one that waits. It is marked as taken back, and so it is there
+// once: the copy that the composer has written since counts, or this one if it is the newer (585)
+static void undone_by_order(void) {
+    for (int older = 0; older < 2; older++) {
+        mail_init(false);
+        model_account(1, "me@post.example");
+        Draft d = {.account = 1, .subject = xstrdup("By order"), .html = xstrdup("<p>x</p>"), .rev = 4}, copy = {0};
+        addr_push(&d.to, NULL, "you@post.example");
+        draft_name(&d);
+        draft_copy(&copy, &d);
+        copy.rev = older ? 3 : 5;
+        mail_send(&d, 30);
+        const int temp = op_last(OP_SEND)->temp;
+        keep_now();
+        char *disk = engine_load_blob("outbox"), key[40], note[60];
+        snprintf(key, sizeof key, "op-posted/%s", d.letter); snprintf(note, sizeof note, "%lld -1 0 4 0", (long long)clock_now());
+        mail_shutdown(); ops_clear();
+        engine_save_blob("outbox", disk); engine_save_blob(key, note); // the note goes with the order
+        mail_init(false);
+        model_account(1, "me@post.example");
+        model_called_off(temp);
+        CHECK(outbox_count() == 1 && outbox_at(0).state == 2 && model_undone(temp) && strstr(outbox_at(0).error, "took this letter back"));
+        CHECK(mail_posted(&copy) == older && outbox_count() == older);
+        model_called_off(temp + 1);
+        free(disk);
+        draft_free(&d); draft_free(&copy);
         mail_shutdown(); ops_clear();
         for (int i = 0; i < kept_keys.n; i++) { free(kept_keys.v[i]); free(kept_json.v[i]); }
         kept_keys.n = kept_json.n = 0;
@@ -4062,6 +4193,7 @@ int main(void) {
     held_over();
     any_hour();
     lent_mail();
+    stand_for_all();
     act_unsubscribe(find("The winter kiln is open"), on_left, NULL);
     CHECK(COMES(left) && *left_text);
     act_unsubscribe(find("Bookshelf"), on_left, NULL);
@@ -4082,7 +4214,7 @@ int main(void) {
     account_leaves(); nobody_is_told();
     own_order();
     sealed_letters(); one_line_each(); answers_as_oneself(); only_here();
-    numbers(); undone_and_dead(); undone_and_its_file(); one_letter(); refused_after_doubt(); taken_back_twice(); at_once(); files_with_it(); brought_back(); no_archive(); photos_asked(); no_number(); two_lunches(); let_be_and_moved(); draft_goes();
+    numbers(); undone_and_dead(); undone_and_its_file(); undone_by_order(); one_letter(); refused_after_doubt(); taken_back_twice(); at_once(); files_with_it(); brought_back(); no_archive(); photos_asked(); no_number(); two_lunches(); let_be_and_moved(); draft_goes();
     large();
     address_book();
     vec_free(&whole); vec_free(&up); vec_free(&ops); vec_free(&kept_keys); vec_free(&kept_json);

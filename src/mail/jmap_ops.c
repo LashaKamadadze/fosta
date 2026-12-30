@@ -299,7 +299,7 @@ void jmap_post_partly(Acc *a, int temp, Sent how, const char *why, bool partly, 
     jw_end_obj(&w);
     jmap_sent_key(a->id, temp, key);
     jmap_db_put(jmap_ops_db(), key, w.b.p, w.b.n);
-    jmap_db_commit(jmap_ops_db(), false);
+    jmap_db_commit(jmap_ops_db(), how != SENT_YES); // for certain, before the order is forgotten: of a letter that has neither, the next run believes that it went (578)
     buf_free(&w.b);
     Post *p = jmap_post_new(a, jmap_run_sent);
     p->num = temp;

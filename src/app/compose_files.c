@@ -217,6 +217,7 @@ static bool coming(const Composer *c, const OutFile *f) {
     for (int i = 0; i < coming_.n; i++) if (coming_.v[i]->num == c->num && coming_.v[i]->size == f->size && str_eq(coming_.v[i]->name, f->name)) return f->progress < 0;
     return false;
 }
+static bool bring(Composer *c, OutFile *f);
 static void fetched(const void *data, size_t n, const char *err, void *user) {
     Fetch *w_ = user;
     Composer *c = compose_by_num(w_->num);
@@ -225,12 +226,18 @@ static void fetched(const void *data, size_t n, const char *err, void *user) {
         OutFile *f = &c->d.files.v[i];
         if (f->progress >= 0 || f->path || f->data.n || f->error || f->size != w_->size || !str_eq(f->name, w_->name)) continue;
         f->progress = 0;
+        if ((!data || err) && f->kept) { // sent again when the disk was full: the copy from the time before has the same bytes
+            free(f->blob), f->blob = f->kept, f->kept = NULL;
+            bring(c, f);
+            break;
+        }
         if ((!data || err) && f->blob && str_starts(f->blob, "#kept/back/")) err = tr("This file is no longer there."); // the copy from when the letter was sent (engine.h): no server ever had it
         if (!data || err || !n) f->error = xstrdup(err ? err : tr("This file cannot be read")); // it keeps the name of its blob: files_again
         else {
             buf_add(&f->data, data, n);
             f->size = n;
-            free(f->blob), f->blob = NULL, f->blob_in = 0;
+            if (f->blob && str_starts(f->blob, "#kept/back/")) free(f->kept), f->kept = f->blob; else free(f->blob);
+            f->blob = NULL, f->blob_in = 0;
         }
         files_upload(c);
         c->dirty = true;
@@ -371,7 +378,7 @@ void file_add_data(Composer *c, const void *p, size_t n, const char *type, const
 void file_remove(Composer *c, int i) {
     if (i < 0 || i >= c->d.files.n) return;
     OutFile *f = &c->d.files.v[i];
-    free(f->name), free(f->type), free(f->cid), free(f->path), free(f->blob), free(f->error);
+    free(f->name), free(f->type), free(f->cid), free(f->path), free(f->blob), free(f->error), free(f->kept);
     buf_free(&f->data);
     vec_del(&c->d.files, i);
     compose_touch(c);

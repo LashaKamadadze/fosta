@@ -12,7 +12,7 @@
 #include <time.h>
 
 // ── Drafts as values ────────────────────────────────────────────
-static void outfile_free(OutFile *f) { free(f->name); free(f->type); free(f->cid); free(f->path); free(f->blob); free(f->error); buf_free(&f->data); }
+static void outfile_free(OutFile *f) { free(f->name); free(f->type); free(f->cid); free(f->path); free(f->blob); free(f->error); free(f->kept); buf_free(&f->data); }
 static char *dup(const char *s) { return s ? xstrdup(s) : NULL; }
 void draft_copy(Draft *to, const Draft *d) {
     Draft c = *d;
@@ -23,7 +23,7 @@ void draft_copy(Draft *to, const Draft *d) {
     for (int i = 0; i < d->files.n; i++) {
         const OutFile *f = &d->files.v[i];
         float done = f->blob || f->progress >= 1 ? f->progress : 0; // an upload under way belongs to the draft it began in: a copy has to begin its own
-        OutFile n = {dup(f->name), dup(f->type), dup(f->cid), dup(f->path), {0}, dup(f->blob), f->size, done, dup(f->error), f->blob_in};
+        OutFile n = {dup(f->name), dup(f->type), dup(f->cid), dup(f->path), {0}, dup(f->blob), f->size, done, dup(f->error), f->blob_in, dup(f->kept)};
         if (f->data.n) buf_add(&n.data, f->data.p, f->data.n);
         vec_push(&c.files, n);
     }
@@ -1051,6 +1051,18 @@ static void undone_once(void) {
         keep(KEEP_OUTBOX);
     }
 }
+void model_called_off(int temp) { // as it would have been read (outbox_load): so an open copy of the letter and this one know each other (585)
+    for (int i = 0; i < outbox.n; i++) {
+        Out *o = outbox.v[i];
+        if (o->temp != temp || o->undone) continue;
+        o->undone = o->failed = true;
+        set_str(&o->error, tr("You took this letter back, and Fosta closed right after that. It was not sent."));
+        undone_once(); // o may be gone
+        keep(KEEP_OUTBOX);
+        touch(CH_OUTBOX);
+        return;
+    }
+}
 bool model_undone(int temp) {
     for (int i = 0; i < outbox.n; i++) if (outbox.v[i]->temp == temp) return outbox.v[i]->undone;
     return false;
@@ -1233,8 +1245,16 @@ void outbox_load(const Json *j) {
     undone_once();
     if (outbox.n && !m.demo) disk_soon(); // likewise
 }
-// Letters that went out while the last run was ending: nobody was there to hear of it.
-// The engine has nothing left to send, so they are not waiting
+static bool lies_in_sent(const Out *o) { // the server's copy of it
+    for (int i = m.n_em - 1; i > 0; i--) {
+        const Email *e = email_get(i);
+        if (e && e->account == o->d.account && !email_local(e) && !(e->flags & F_DRAFT) && email_in_role(e, ROLE_SENT) && e->date >= o->made - 300 && str_eq(e->subject ? e->subject : "", o->d.subject ? o->d.subject : "") &&
+            e->to.n == o->d.to.n && (!e->to.n || str_ieq(e->to.v[0].email, o->d.to.v[0].email))) return true;
+    }
+    return false;
+}
+// Letters of an earlier run that wait, and the engine has neither an order for them nor news. Those that lie in Sent went out while that run was ending.
+// Of all others the order was lost, as by a power cut (578, 582): nobody says that such a letter has gone, it stays and the person is asked
 void outbox_check(void) {
     for (int i = 0; i < outbox.n && !m.demo; i++) { // of an earlier run, as soon as its account and what it answers are here
         Out *o = outbox.v[i];
@@ -1248,7 +1268,9 @@ void outbox_check(void) {
         Account *a = account_of(o->d.account);
         if (o->partly && o->failed && o->there && !model_find(o->d.account, o->as) && a && a->state == ACC_OK && a->sync >= 1) { out_forget(o); continue; } // the person has deleted the letter from Sent: that is an answer, too
         if (o->filed && o->old && a && a->state == ACC_OK && a->sync >= 1) { o->old = false; out_push(o); continue; } // the order was lost; done twice it does no harm
-        if (o->old && !o->failed && !o->filed && a && a->state == ACC_OK && a->sync >= 1 && o->when + 45 < clock_now()) model_sent(o->temp, true, NULL);
+        if (o->old && !o->failed && !o->filed && a && a->state == ACC_OK && a->sync >= 1 && o->when + 45 < clock_now())
+            lies_in_sent(o) ? model_sent(o->temp, SENT_YES, NULL)
+                            : model_sent(o->temp, SENT_DOUBT, tr("Fosta closed while this letter was waiting, and cannot tell whether it arrived. Ask the recipient before you send it again."));
     }
 }
 

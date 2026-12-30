@@ -619,7 +619,12 @@ void act_seen(const int *emails, int n) {
     for (int i = 0; i < batch.ops.n; i++) batch.ops.v[i]->quiet = true;
     batch_out(NULL);
 }
-static bool any_lent(const int *emails, int n) { for (int i = 0; i < n; i++) if (email_live(emails[i]) && lent(m.em[emails[i]])) return true; return false; }
+static bool any_lent(const int *emails, int n) {
+    bool some = false;
+    for (int i = 0; i < m.accounts.n; i++) some |= m.accounts.v[i]->parent != 0;
+    for (int i = 0; some && i < n; i++) if (email_live(emails[i]) && lent(m.em[emails[i]])) return true;
+    return false;
+}
 static void do_flag(const int *emails, int n, u32 flag, bool on) {
     const char *c = those_text(emails, n);
     act_begin();
@@ -906,12 +911,37 @@ static void try_out(Deed d, const int *v, int n, int to, int from) { // the deed
         state_free(&s);
     }
 }
+// Whether a deed may be done with a letter follows from its account, its mailboxes and its marks, and from what else is chosen of its
+// conversation (do_archive). So of conversations whose letters are the same in all this two are enough: one letter alone is treated otherwise
+int act_kinds(const int *emails, int n, int *out) {
+    if (!any_lent(emails, n)) return 0;
+    u64 *kind = xcalloc((size_t)m.n_th + 1, sizeof *kind); // by thread
+    u8 *stands = xcalloc((size_t)m.n_th + 1, 1);           // 1: for others, 2: another one does
+    Dict seen = {0};
+    int k = 0;
+#define THREAD(e) ((e)->thread > 0 && (e)->thread < m.n_th ? (e)->thread : m.n_th)
+    for (int i = 0; i < n; i++) {
+        const Email *e = email_get(emails[i]);
+        if (!e) continue;
+        const u64 is[] = {(u64)e->account, e->flags, (u64)e->snooze_until, m.hot[e->id].bits & H_MINE, in_flight(e), kind[THREAD(e)]};
+        kind[THREAD(e)] = hash_bytes(e->boxes.v, (size_t)e->boxes.n * sizeof *e->boxes.v, hash_bytes(is, sizeof is, 574)) | 1;
+    }
+    for (int i = 0; i < n; i++) {
+        const Email *e = email_get(emails[i]);
+        if (!e) continue;
+        u8 *s = &stands[THREAD(e)];
+        const int had = *s ? 0 : dict_get(&seen, kind[THREAD(e)]);
+        if (!*s) *s = had < 2 ? 1 : 2, dict_set(&seen, kind[THREAD(e)], had + 1);
+        if (*s == 1) out[k++] = e->id;
+    }
+#undef THREAD
+    dict_free(&seen);
+    free(kind), free(stands);
+    return k;
+}
 int act_allowed(Deed d, int *emails, int n, int to, int from, MayNot *why) {
     if (why) *why = (MayNot){0};
-    bool any = false, some = false;
-    for (int i = 0; i < m.accounts.n; i++) some |= m.accounts.v[i]->parent != 0;
-    for (int i = 0; some && i < n && !any; i++) { const Email *e = email_get(emails[i]); any = e && lent(e); }
-    if (!any) return n;
+    if (!any_lent(emails, n)) return n;
     trial.on = true, trial.no.n = 0, missing = ROLE_NONE;
     try_out(d, emails, n, to, from);
     trial.on = false, missing = ROLE_NONE;

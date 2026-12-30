@@ -304,7 +304,7 @@ static void prune_pictures(Draft *d) {
     for (int i = d->files.n - 1; i >= 0; i--) {
         OutFile *f = &d->files.v[i];
         if (!f->cid || !*f->cid || (d->html && strstr(d->html, f->cid))) continue;
-        free(f->name), free(f->type), free(f->cid), free(f->path), free(f->blob), free(f->error);
+        free(f->name), free(f->type), free(f->cid), free(f->path), free(f->blob), free(f->error), free(f->kept);
         buf_free(&f->data);
         vec_del(&d->files, i);
     }

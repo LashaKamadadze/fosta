@@ -137,6 +137,7 @@ void model_temp_used(int temp); // this number names something of an earlier run
 // A letter of an earlier run that still waits. The outbox may not know it: it is written a moment later than the op, and the
 // program can end in between. Before anything is said about it with model_sent. answers, forwards: ids, or NULL
 bool model_undone(int temp); // an earlier run has written down that this letter was taken back
+void model_called_off(int temp); // an earlier run has ordered that: when the outbox does not know it, it is written down there now
 void model_outgoing(int account, int temp, const Draft *d, i64 made, i64 when, const char *answers, const char *forwards);
 bool outbox_knows(int temp);                       // a letter with this number waits, or is in doubt
 void model_op_failed(const Op *o, const char *why); // shows why, in plain words

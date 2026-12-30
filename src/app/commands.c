@@ -346,7 +346,7 @@ int whole_targets(int n, int **emails) {
     if (k) *emails = all;
     return k ? k : n;
 }
-static struct { u64 key; Vec(int) v; } letters_of[3]; // the letters of what is chosen: those that lie here, all of the conversations, what Delete takes
+static struct { u64 key; Vec(int) v, few; } letters_of[3]; // the letters of what is chosen: those that lie here, all of the conversations, what Delete takes. few: those that stand for all, made when somebody asks
 static int targets_anew(Cmd c, int **emails);
 int cmd_targets(Cmd c, int **emails) {
     const u64 key = looking ? many_key() : 0;
@@ -357,10 +357,20 @@ int cmd_targets(Cmd c, int **emails) {
         k->v.n = 0;
         vec_room(&k->v, n + 1);
         memcpy(k->v.v, v, (size_t)n * sizeof *v);
-        k->v.n = n, k->key = key;
+        k->v.n = n, k->few.n = 0, k->key = key;
     }
     *emails = k->v.v; // for looking: nobody writes into it, and it holds as long as the frame
     return k->v.n;
+}
+enum { FEW = 500 };
+static int stand_for(int **v, int n) { // while it is only looked whether something may be done: some of them instead of 100,000 (574)
+    for (int i = 0; looking && n > FEW && i < COUNT(letters_of); i++) {
+        typeof(letters_of[0]) *k = &letters_of[i];
+        if (*v != k->v.v || n != k->v.n) continue;
+        if (!k->few.n) vec_room(&k->few, n), k->few.n = act_kinds(*v, n, k->few.v);
+        if (k->few.n) return *v = k->few.v, k->few.n;
+    }
+    return n;
 }
 static int targets_anew(Cmd c, int **emails) {
     int single[1] = {only_row ? only_row : row_here()};
@@ -588,12 +598,14 @@ static const char *why_not(Cmd c) { // NULL: the rights are not what is in the w
 }
 static const char *why_asked(Cmd c) {
     int *v, n = cmd_targets(c, &v), *w;
-    enum { FEW = 500 };
+    const int all = n;
     MayNot no;
     const Mailbox *b = c == CMD_MARK_ALL_READ && app.query.box > 0 ? box_get(app.query.box) : NULL;
     if (b) return lent_account(b->account) && !b->may_seen ? may_not_text(&(MayNot){1, MAY_NOT_MARK, b->id, b->account, ROLE_NONE}) : NULL;
     if (looking && n > FEW && may_do(c, v, FEW, &w, &no)) return NULL; // it can be done with some of them: enough to offer it
+    n = stand_for(&v, n);
     if (may_do(c, v, n, &w, &no) || !no.n || (c == CMD_TRASH && letters_doomed(v, n))) return NULL;
+    if (n < all) no.n = all; // none of them may
     return may_not_text(&no);
 }
 
@@ -658,7 +670,7 @@ static const char *label_now(Cmd c) {
     case CMD_MUTE: return n = cmd_targets(c, &v), any_has(v, n, F_MUTED) ? tr("Unmute conversation") : tr("Mute conversation");
     case CMD_TOGGLE_READ: return n = cmd_targets(c, &v), all_have(v, n, F_SEEN) ? tr("Mark as unread") : tr("Mark as read");
     case CMD_SPAM: return here_is(ROLE_JUNK) ? tr("Not spam") : tr("Report spam");
-    case CMD_TRASH: return n = cmd_targets(c, &v), letters_doomed(v, n) ? tr("Delete for good") : tr("Delete");
+    case CMD_TRASH: return n = cmd_targets(c, &v), n = stand_for(&v, n), letters_doomed(v, n) ? tr("Delete for good") : tr("Delete");
     case CMD_ARCHIVE: return tr("Archive");
     case CMD_REPLY: return reply_to_words() ? tr("Reply to the selection") : tr("Reply");
     case CMD_BLOCK: {

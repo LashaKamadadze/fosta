@@ -176,16 +176,20 @@ bool outbox_knows(int temp) { (void)temp; return !forgotten; }
 bool mail_outbox_has(const char *letter) { (void)letter; return false; }
 static int in_doubt;
 static const char *doubt_file; // the letters nobody knows about, over several runs: their numbers
-static bool outbox_kept; // what the letter comes to is written down here, as the outbox does it
-void model_sent(int outbox, Sent how, const char *err) { here(); M.last_sent = outbox; if (outbox_kept) engine_save_blob("outbox", how == SENT_YES ? "gone" : "failed"); if (how == SENT_DOUBT && doubt_file) { FILE *f = fopen(doubt_file, "a"); if (f) { fprintf(f, "[%d]", outbox); fclose(f); } } in_doubt += how == SENT_DOUBT; if (how == SENT_YES) M.sent_ok++; else M.sent_bad++; snprintf(M.why, sizeof M.why, "%s", err ? err : ""); }
+static int outbox_kept; // the letter with this number stands in an outbox of one word, which is written down as the real one: "waits", "undone", "failed", or "gone"
+static void (*at_news)(void); // right after that
+static void outbox_is(int temp, Sent how) { char *is = temp == outbox_kept ? engine_load_blob("outbox") : NULL; if (is && !str_eq(is, "gone")) engine_save_blob("outbox", how == SENT_YES ? "gone" : "failed"); free(is); if (temp == outbox_kept && at_news) at_news(); }
+void model_sent(int outbox, Sent how, const char *err) { here(); M.last_sent = outbox; if (outbox_kept) outbox_is(outbox, how); if (how == SENT_DOUBT && doubt_file) { FILE *f = fopen(doubt_file, "a"); if (f) { fprintf(f, "[%d]", outbox); fclose(f); } } in_doubt += how == SENT_DOUBT; if (how == SENT_YES) M.sent_ok++; else M.sent_bad++; snprintf(M.why, sizeof M.why, "%s", err ? err : ""); }
 static struct { int begun, partly; char jid[80]; } in_parts; // letters that leave as several
 void model_begun(int outbox) { here(); in_parts.begun = outbox; }
 void model_partly(int outbox, const char *jid) { here(); in_parts.partly = outbox; if (jid) snprintf(in_parts.jid, sizeof in_parts.jid, "%s", jid); }
 static struct { int n, temp; char subject[60]; } outgoing;
 static int temp_most, undone_temp;
-bool model_undone(int temp) { here(); return temp == undone_temp; }
+void model_called_off(int temp) { here(); if (temp == outbox_kept) engine_save_blob("outbox", "undone"); }
+bool model_undone(int temp) { if (outbox_kept) { char *is = engine_load_blob("outbox"); const bool yes = str_eq(is, "undone"); free(is); return yes; } here(); return temp == undone_temp; }
 void model_temp_used(int temp) { here(); temp_most = MAX(temp_most, temp); }
-void model_outgoing(int account, int temp, const Draft *d, i64 made, i64 when, const char *answers, const char *forwards) { here(); (void)account; (void)made; (void)when; (void)answers; (void)forwards; outgoing.n++; outgoing.temp = temp; snprintf(outgoing.subject, sizeof outgoing.subject, "%s", d->subject); }
+void model_outgoing(int account, int temp, const Draft *d, i64 made, i64 when, const char *answers, const char *forwards) { here(); if (outbox_kept == temp && model_undone(temp)) { Op *o = op_new(OP_UNSEND, account); o->temp = temp; engine_push(o); } // as the real one: that order was lost
+    (void)account; (void)made; (void)when; (void)answers; (void)forwards; outgoing.n++; outgoing.temp = temp; snprintf(outgoing.subject, sizeof outgoing.subject, "%s", d->subject); }
 static struct { int temp, n; } watched; // refusals of one op
 void model_op_failed(const Op *o, const char *why) { here(); watched.n += o->temp && o->temp == watched.temp; Account *a = account_get(o->account); if (a) { free(a->error); a->error = xstrdup(why); a->told = true; } M.failed++; snprintf(M.why, sizeof M.why, "%s", why); snprintf(M.refused, sizeof M.refused, "%s", why); }
 static struct { int temp, n, dropped, lacks; char why[1024]; } refusal; // of a draft

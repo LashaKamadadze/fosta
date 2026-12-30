@@ -2184,6 +2184,7 @@ const TrPair tr_ka[] = {
     {"This server only lets you read mail, not send it.", "ეს სერვერი ფოსტის მხოლოდ წაკითხვის უფლებას გაძლევთ და არა გაგზავნისას."},
     {"The finished letter is no longer on this computer, so no copy of it can be put into Sent.", "მზა წერილი ამ კომპიუტერში აღარ არის, ამიტომ მისი ასლი გაგზავნილებში ვერ ჩაიდება."},
     {"The finished letter is no longer on this computer. Take it back, and sign or encrypt it again.", "მზა წერილი ამ კომპიუტერში აღარ არის. დააბრუნეთ და ხელახლა მოაწერეთ ხელი ან დაშიფრეთ."},
+    {"Fosta closed while this letter was waiting, and cannot tell whether it arrived. Ask the recipient before you send it again.", "Fosta დაიხურა, როცა ეს წერილი გაგზავნას ელოდა, და უცნობია, მივიდა თუ არა. სანამ ხელახლა გაგზავნით, ჰკითხეთ მიმღებს."},
     {"Fosta closed before this letter was ready to go, and it was not sent. Take it back, and send it again.", "Fosta დაიხურა, სანამ ეს წერილი გასაგზავნად მზად იქნებოდა, და ის არ გაიგზავნა. დაიბრუნეთ და თავიდან გაგზავნეთ."},
     {"This letter was to be signed or encrypted, and that did not happen. It was not sent.", "წერილს ხელმოწერა ან დაშიფვრა სჭირდებოდა და ეს ვერ მოხერხდა. ის არ გაიგზავნა."},
     {"The attachment %.120s is no longer there. Attach it again.", "დანართი %.120s აღარ არსებობს. ხელახლა მიამაგრეთ."},

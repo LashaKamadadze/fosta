@@ -860,7 +860,19 @@ static void test_files_again(void) {
     // The copy that was made when it was sent did not get onto a full disk: it was never on the server, and that is not said
     c->d.files.v[0].error = NULL, buf_free(&c->d.files.v[0].data), free(c->d.files.v[0].blob), c->d.files.v[0].blob = xstrdup("#kept/back/0123456789abcdef/2/0"), c->d.files.v[0].blob_in = 77;
     files_from_elsewhere(c); SOON(c->d.files.v[0].error); SAME(c->d.files.v[0].error, "This file is no longer there.");
-    free(c->d.files.v[0].error), c->d.files.v[0].error = NULL; buf_str(&c->d.files.v[0].data, "low water");
+    free(c->d.files.v[0].error), c->d.files.v[0].error = NULL;
+    put_away();
+    // But the one from the time before did, and is still there: it was brought from that, and sent again (580)
+    demo_blob_put("#kept/back/0123456789abcdef/1/0", "low water", 9);
+    c = fresh();
+    vec_push(&c->d.files, FROM("#kept/back/0123456789abcdef/1/0"));
+    files_from_elsewhere(c); SOON(c->d.files.v[0].data.n == 9 && !c->d.files.v[0].blob);
+    buf_free(&c->d.files.v[0].data);
+    c->d.files.v[0].blob = xstrdup("#kept/back/0123456789abcdef/2/0"), c->d.files.v[0].blob_in = home;
+    draft_to_json(&c->d, &j); CHECK(draft_from_json(j.p, j.n, &again)); buf_free(&j); // as it comes out of the outbox at the next start
+    put_away();
+    c = compose_open(&again);
+    SOON(c->d.files.v[0].data.n == 9 && !c->d.files.v[0].error);
     // An upload that failed goes as well
     free(c->d.files.v[0].blob); c->d.files.v[0].blob = NULL; c->d.files.v[0].error = xstrdup("The connection broke."); c->online = false; compose_redraw(c);
     SOON(!c->d.files.v[0].error && c->d.files.v[0].blob);

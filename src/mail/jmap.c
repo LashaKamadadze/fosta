@@ -764,15 +764,21 @@ static void find_back(const char *key, const char *v, size_t n, void *user) { //
     if (sscanf(s, "%lld %d %d %d %d", &since, &rev, &more, &b.sent, &b.files) == 5 && b.files > 0 && b.files < 10000) b.back = rev < 0, vec_push(all, b);
 }
 static void find_doubt(const char *key, const char *v, size_t n, void *user) { (void)v; (void)n; jmap_strs_add(user, key); }
+static char heard[60]; // the news that model_sent is just telling: it goes in one record with the outbox that has taken it in (engine_save_blob)
+static void tell_sent(const char *key, int temp, Sent how, const char *why) { // by the interface
+    snprintf(heard, sizeof heard, "%s", key);
+    model_sent(temp, how, why);
+    if (*heard) jmap_db_del(local, heard); // nothing in the outbox has changed
+    *heard = 0;
+}
 void jmap_run_sent(Acc *a, Post *p) {
     if (!a) return;
     char key[60];
     jmap_sent_key(a->id, p->num, key);
     if (!jmap_db_has(local, key)) { jmap_unwire_told(a, p->num); return; } // told already, when the files were opened
     if (p->flag) model_partly(p->num, p->b);
-    model_sent(p->num, (Sent)p->kind, p->a);
+    tell_sent(key, p->num, (Sent)p->kind, p->a);
     jmap_unwire_told(a, p->num); // from here on the outbox knows. Before, it had to hear that it is too late (544)
-    jmap_db_del(local, key);
     jmap_db_commit(local, false);
 }
 void jmap_run_begun(Acc *a, Post *p) { if (a) model_begun(p->num); }
@@ -1608,6 +1614,14 @@ static void find_sealed(const char *key, const char *v, size_t n, void *user) {
 void engine_save_blob(const char *key, const char *json) {
     if (engine_is_demo() || !ended(0)) return;
     Db *s = local_db();
+    if (json && *heard && str_eq(key, "outbox")) { // both or neither: the outbox as it was, without the news, would call a letter sent that did not go (578)
+        jmap_db_together(s, true);
+        jmap_db_put(s, key, json, strlen(json));
+        jmap_db_del(s, heard);
+        jmap_db_together(s, false);
+        *heard = 0;
+        return;
+    }
     if (json) jmap_db_put(s, key, json, strlen(json)); else jmap_db_del(s, key);
     jmap_db_commit(s, false);
 }
@@ -1772,6 +1786,27 @@ void jmap_run_unlocked(Acc *none, Post *p) {
         }
         if (known) { jmap_rec_free(found.v[i].rec); vec_del(&found, i); } else i++;
     }
+    for (int i = 0; i < found.n;) { // it did not go, or nobody knows, and the run ended between that news and the forgetting of the order: the order is over. Else the letter goes by itself while the outbox calls it failed, or stands there twice after "Send again" (585)
+        Rec *r = found.v[i].rec;
+        Acc *a = acc_of(found.v[i].account);
+        char key[600];
+        bool over = false;
+        for (int k = 0; k < news.n; k++) over |= news.v[k].temp == r->op->temp && news.v[k].how != SENT_YES;
+        if (!over || !a || (r->op->type != OP_SEND && r->op->type != OP_FILED)) { i++; continue; }
+        r->key = found.v[i].key;
+        jmap_db_together(local, true);
+        if (r->email_jid && *r->email_jid != '#') { // its draft goes, as after every one in doubt, if it still is one
+            litter_key(a->id, r->email_jid, key);
+            jmap_db_put(local, key, "1", 1);
+            vec_push(&subs, ((Sub){a->id, xstrdup(r->email_jid), true}));
+        }
+        snprintf(key, sizeof key, "op/%d/%llu", a->id, (unsigned long long)r->key);
+        jmap_db_del(local, key);
+        jmap_db_together(local, false);
+        jmap_rec_forget(a, r); // and its files
+        jmap_rec_free(r);
+        vec_del(&found, i);
+    }
     if (found.n) qsort(found.v, (size_t)found.n, sizeof *found.v, by_key);
     for (int i = 0; i < found.n; i++) { // every number that still means something, before a new one is given out
         const Rec *r = found.v[i].rec;
@@ -1782,9 +1817,11 @@ void jmap_run_unlocked(Acc *none, Post *p) {
     for (int i = 0; i < news.n; i++) model_temp_used(news.v[i].temp);
     typedef struct { int account, temp; i64 made, when; Draft d; char *answers, *forwards; bool begun; } Going;
     Vec(Going) going = {0}; // copies: the workers have the ops from the next line on
+    Vec(int) off = {0};
     for (int i = 0; i < found.n; i++) {
         const Rec *r = found.v[i].rec;
-        if (r->op->type != OP_SEND || !r->op->draft || r->op->temp <= 0 || called_off(found.v[i].account, r)) continue;
+        if (r->op->type != OP_SEND || !r->op->draft || r->op->temp <= 0) continue;
+        if (called_off(found.v[i].account, r)) { vec_push(&off, r->op->temp); continue; }
         Going g = {found.v[i].account, r->op->temp, r->made, r->send_at, {0}, r->answers ? xstrdup(r->answers) : NULL, r->forwards ? xstrdup(r->forwards) : NULL, jmap_begun(r)};
         JW w = {0};
         jw_obj(&w); draft_put(&w, r->op->draft, false); jw_end_obj(&w);
@@ -1821,6 +1858,9 @@ void jmap_run_unlocked(Acc *none, Post *p) {
         buf_free(&b);
     }
     model_kept_again();
+    // The outbox says so itself, unless the power went before that was certain: it would wait there without an order, and count as sent (578)
+    for (int i = 0; i < off.n; i++) model_called_off(off.v[i]);
+    vec_free(&off);
     for (int i = 0; i < going.n; i++) {
         Going *g = &going.v[i];
         if (account_get(g->account)) model_outgoing(g->account, g->temp, &g->d, g->made, g->when, g->answers, g->forwards);
@@ -1830,9 +1870,8 @@ void jmap_run_unlocked(Acc *none, Post *p) {
     vec_free(&going);
     for (int i = 0; i < news.n; i++) { // now that the outbox is there
         if (news.v[i].partly) model_partly(news.v[i].temp, news.v[i].jid);
-        model_sent(news.v[i].temp, news.v[i].how, news.v[i].why);
+        tell_sent(news.v[i].key, news.v[i].temp, news.v[i].how, news.v[i].why);
         free(news.v[i].jid);
-        jmap_db_del(local, news.v[i].key);
         free(news.v[i].key);
         free(news.v[i].why);
     }

@@ -448,13 +448,16 @@ static int writes_at_home(void) { // the fence: the program's own folders, and e
     write_file(AT(a, other, "theirs"), "theirs", 6, 0600);
     CAN(!symlink(other, AT(a, own, "way-out")));
     write_file(AT(a, own, "mine"), "mine", 4, 0600);
+    // Inside of somebody else's Landlock, as when nix builds, nothing moves from one folder to another, whatever our own fence allows
+    const bool moves = !mkdir(AT(b, own, "first"), 0700) && write_file(AT(a, own, "one"), "x", 1, 0600) && !rename(a, AT(b, own, "first/one"));
+    if (!moves && errno != EXDEV) bad++, puts("behind the fence: nothing moves before there is one");
     self_lock();
     self_fence((const char *const[]){own, "/nowhere/at/all"}, 2);
     if (self_locked) CAN(!self_fenced && write_file(AT(a, other, "before"), "x", 1, 0600)); // a folder that is missing: no fence
     self_fence((const char *const[]){own}, 1);
     if (!self_fenced) return 77;
     CAN(write_file(AT(a, own, "new"), "x", 1, 0600));
-    CAN(!mkdir(AT(b, own, "sub"), 0700) && !rename(a, AT(b, own, "sub/moved")) && !unlink(b) && !rmdir(AT(b, own, "sub")));
+    CAN(!mkdir(AT(b, own, "sub"), 0700) && (moves ? !rename(a, AT(b, own, "sub/moved")) && !unlink(b) : !unlink(a)) && !rmdir(AT(b, own, "sub")));
     CAN(!truncate(AT(a, own, "mine"), 2));
     int fd = open("/dev/null", O_WRONLY);
     CAN(fd >= 0 && !close(fd));

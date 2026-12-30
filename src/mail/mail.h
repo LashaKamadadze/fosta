@@ -231,6 +231,7 @@ int email_elsewhere(const Email *e, int from);  // another mailbox where it lies
 typedef enum { DEED_ARCHIVE, DEED_DELETE, DEED_DESTROY, DEED_JUNK, DEED_NOT_JUNK, DEED_MOVE, DEED_COPY, DEED_SNOOZE, DEED_WAKE, DEED_SEEN, DEED_FLAG, DEED_MUTE, DEED_UNMUTE } Deed; // FLAG: star, pin, label
 typedef enum { MAY, MAY_NOT_LEAVE, MAY_NOT_ENTER, MAY_NOWHERE, MAY_NOT_MARK } May; // NOWHERE: the owner does not share the mailbox it would go to
 typedef struct { int n; May why; int box, account; Role role; } MayNot; // how many letters may not, and why the first of them; role: of the mailbox that is missing
+int act_kinds(const int *emails, int n, int *out); // for looking alone: letters that stand for all of them. Of these some may exactly when of all some may. 0: they are all our own, so all may
 int act_allowed(Deed d, int *emails, int n, int to, int from, MayNot *why); // puts those that may first, in their order, and says how many; to: for DEED_MOVE and DEED_COPY, 0: anywhere. why may be NULL. Changes nothing
 int act_changed(int *emails, int n); // keeps those that the last action has changed, and says how many
 MayNot act_left_alone(void); // by the act_* since the last call; n 0: nothing
@@ -265,7 +266,8 @@ void label_update(int id, const char *name, u32 color);
 void label_delete(int id);
 
 // ── Writing ─────────────────────────────────────────────────────
-typedef struct { char *name, *type, *cid; char *path; Buf data; char *blob; u64 size; float progress; char *error; int blob_in; } OutFile; // blob_in: the account its blob lies in, worthless in another one; 0: nobody has said
+typedef struct { char *name, *type, *cid; char *path; Buf data; char *blob; u64 size; float progress; char *error; int blob_in; char *kept; } OutFile; // blob_in: the account its blob lies in, worthless in another one; 0: nobody has said.
+    // kept: the sealed copy it was fetched from; if the next one never reaches a full disk, this one is still there (580)
 typedef struct {
     int id;                 // of this draft while running
     int account; char *identity;

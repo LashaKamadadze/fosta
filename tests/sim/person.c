@@ -1009,7 +1009,8 @@ static void looks(Letter *l) {
     }
     if (open < 0 && (out || (l->pressed && has_it(l)) || l->be)) return; // it is on its way, or has gone: judged at the end
     if (open < 0 && l->taken) { wrong("\"%s\" was in the outbox, and after the start it is nowhere", l->subject); anew(l); return; }
-    if (open < 0 && was_back && go_of(l)->arrived[0]) { go_of(l)->before[0] = 0; l->state = L_PRESSED, l->pressed = l->pressed_last = W->now, l->rests = false; return; } // it had gone, and was given back all the same; the program knows it by now
+    // Or it was in doubt, taken back and sent once more as it was, and an earlier try had arrived: it lies in Sent, and by that the program knows
+    if (open < 0 && (was_back || go_of(l)->before[0]) && go_of(l)->arrived[0]) { go_of(l)->before[0] = go_of(l)->before[1] = 0; l->state = L_PRESSED, l->pressed = l->pressed_last = W->now, l->rests = false; return; } // it had gone, and was given back all the same; the program knows it by now
     if (open < 0 && l->copied && !was_back) { wrong("\"%s\" had a copy on the disk for certain, and after the start it is nowhere", l->subject); anew(l); return; }
     if (open < 0 && was_back && at_once) { say("person: the power went right after it was taken back"); anew(l); return; }
     if (open < 0 && was_back) { wrong("\"%s\" was taken back, and after the start it is nowhere", l->subject); anew(l); return; }
