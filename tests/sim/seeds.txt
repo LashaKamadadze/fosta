@@ -7,3 +7,4 @@
 106             513, 535: what was sent or taken back is not brought to the disk
 2               528: an older draft stays
 60002920        575: a letter that has gone is deleted by an order that is done late
+72004550 files  576: taken back while the server makes it, and the power goes: a draft stays that nobody finds again

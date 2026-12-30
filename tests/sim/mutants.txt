@@ -53,3 +53,4 @@ a letter that could not go comes forward while another one is written (530) | ap
 the second taking back has the number of the first (548) | mail/draft.c | .number = ++undone_last, | .number = undone_last = 1,
 what was in doubt is deleted from Sent (523) | mail/jmap_send.c | doubt_over(a, r); // the person may | if (r->email_jid) destroy_letter(a, r->email_jid); jmap_rec_done(a, r); // the person may
 a letter is deleted by its id without the state in which it was looked at, so that an order done late deletes one that has gone meanwhile | mail/jmap_send.c | jw_kstr(&q.w, "ifInState", state);\n                jw_key(&q.w, "destroy"); | jw_key(&q.w, "destroy");
+taken back while the server makes the letter: the order to send it goes before anything says how to find that one again (576) | mail/jmap_ops.c | if (old->message_id && !o->n_add) op_word(o, &o->add, &o->n_add, old->message_id), jmap_rec_save(a, r); | ;

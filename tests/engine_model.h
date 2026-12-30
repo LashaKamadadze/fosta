@@ -176,7 +176,8 @@ bool outbox_knows(int temp) { (void)temp; return !forgotten; }
 bool mail_outbox_has(const char *letter) { (void)letter; return false; }
 static int in_doubt;
 static const char *doubt_file; // the letters nobody knows about, over several runs: their numbers
-void model_sent(int outbox, Sent how, const char *err) { here(); M.last_sent = outbox; if (how == SENT_DOUBT && doubt_file) { FILE *f = fopen(doubt_file, "a"); if (f) { fprintf(f, "[%d]", outbox); fclose(f); } } in_doubt += how == SENT_DOUBT; if (how == SENT_YES) M.sent_ok++; else M.sent_bad++; snprintf(M.why, sizeof M.why, "%s", err ? err : ""); }
+static bool outbox_kept; // what the letter comes to is written down here, as the outbox does it
+void model_sent(int outbox, Sent how, const char *err) { here(); M.last_sent = outbox; if (outbox_kept) engine_save_blob("outbox", how == SENT_YES ? "gone" : "failed"); if (how == SENT_DOUBT && doubt_file) { FILE *f = fopen(doubt_file, "a"); if (f) { fprintf(f, "[%d]", outbox); fclose(f); } } in_doubt += how == SENT_DOUBT; if (how == SENT_YES) M.sent_ok++; else M.sent_bad++; snprintf(M.why, sizeof M.why, "%s", err ? err : ""); }
 static struct { int begun, partly; char jid[80]; } in_parts; // letters that leave as several
 void model_begun(int outbox) { here(); in_parts.begun = outbox; }
 void model_partly(int outbox, const char *jid) { here(); in_parts.partly = outbox; if (jid) snprintf(in_parts.jid, sizeof in_parts.jid, "%s", jid); }

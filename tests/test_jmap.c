@@ -2369,6 +2369,85 @@ static void undone_in_time(void) {
     CHECK(!given("you@x.ge Undone at last;") && LOCKED(on_server("Undone at last")) == 0);
     undone_temp = 0;
 }
+// Taken back while the server makes it, the answer comes, and the program ends after any one of the writes that follow: the letter does not go, and nothing of it stays
+// among the drafts. Its Message-ID is that of a letter, without the mark, so nobody would find it again (576)
+static void undone_and_cut(void) {
+    extern atomic_int jmap_settle;
+    const int settle = atomic_exchange(&jmap_settle, 1);
+    int temp = 5600, made = 0, k = 0;
+    for (bool through = false; !through && k < 30; k++) {
+        WAIT(settled(), 20);
+        char subject[40], what[60];
+        snprintf(subject, sizeof subject, "Cut back %d", k);
+        snprintf(what, sizeof what, "you@x.ge %s;", subject);
+        atomic_store(&S.slow_letter, 200);
+        post(++temp, subject, "you@x.ge", NULL, false);
+        wait_ms(80);
+        CHECK(engine_take_back(id, temp) == TAKEN);
+        Op *o = op_new(OP_UNSEND, id);
+        o->temp = temp;
+        engine_push(o);
+        atomic_store(&writes_left, k);
+        for (double end = now_s() + 5; now_s() < end && !dead() && !settled();) loop_step(.001);
+        through = !dead();
+        if (!through) { engine_stop(); model_clear(); loop_step(0); }
+        atomic_store(&writes_left, -1);
+        atomic_store(&S.slow_letter, 0);
+        made += LOCKED(letter_there(subject) != NULL);
+        if (!through) { engine_start(); engine_sync(); }
+        WAIT(settled(), 30);
+        for (double end = now_s() + 12; now_s() < end && LOCKED(on_server(subject));) loop_step(.01);
+        CHECK((!given(what) && !LOCKED(on_server(subject))) || (printf("    ended after write %d: %d went, %d there\n", k, given(what), LOCKED(on_server(subject))), false));
+    }
+    CHECK((k > 3 && k < 30 && made > 2) || (printf("    %d ways, %d made\n", k, made), false));
+    jmap_settle = settle;
+}
+// A letter could not go, and the power goes a moment later. What is not synced yet may be there or not, each record for itself, a later one without an earlier one:
+// whatever is left, the letter still waits, or the outbox has it as failed, or the news of that is there to be told. Else it would count as sent
+static void any_record_lost(void) {
+    char log[1100];
+    int temp = 5700, most = 0;
+    outbox_kept = true;
+    for (int mask = 0, n = 1; mask < 1 << n; mask++) {
+        WAIT(settled(), 20);
+        LOCKED(S.down = 1000000);
+        again(); // without a connection nothing is begun
+        engine_save_blob("outbox", "waits");
+        push_secret(OP_SEND, ++temp, 0, true, NULL); // it cannot go: there is no finished message
+        wait_ms(20);
+        CHECK(mail_to_disk());
+        snprintf(log, sizeof log, "%s/local.log", dir_data());
+        const long from = atomic_load(&log_end);
+        M.sent_ok = M.sent_bad = 0;
+        LOCKED(S.down = 0);
+        engine_sync();
+        WAIT(M.sent_bad, 20);
+        wait_ms(20);
+        const long sure = MAX(from, atomic_load(&log_sure));
+        atomic_store(&writes_left, 0);
+        engine_stop(); model_clear(); loop_step(0);
+        Buf f = {0};
+        CHECK(read_file(log, &f));
+        long at[8];
+        n = 0;
+        for (long p = sure; p + 28 < (long)f.n && !memcmp(f.p + p, "FRAM", 4) && n < 7;) { u32 len; memcpy(&len, f.p + p + 4, 4); at[n++] = p; at[n] = p += 28 + (long)len + 16; }
+        atomic_store(&writes_left, -1);
+        const int fd = open(log, O_RDWR);
+        for (int i = 0; i < n; i++) if (!(mask >> i & 1)) { char *none = xcalloc(1, (size_t)(at[i + 1] - at[i])); CHECK(syscall(SYS_pwrite64, fd, none, (size_t)(at[i + 1] - at[i]), at[i]) == at[i + 1] - at[i]); free(none); }
+        close(fd);
+        buf_free(&f);
+        most = MAX(most, n);
+        M.sent_ok = M.sent_bad = 0;
+        engine_start(); engine_sync();
+        WAIT(settled(), 30);
+        wait_ms(20);
+        char *is = engine_load_blob("outbox");
+        CHECK(str_eq(is, "failed") || (printf("    %d records, of which these stay: %x. The outbox: %s, told %d\n", n, (unsigned)mask, is ? is : "-", M.sent_bad), false));
+        free(is);
+    }
+    outbox_kept = false;
+    CHECK(most > 0 || (printf("    no record\n"), false));
+}
 // "Not now", says the server when an older version or a copy for Bcc is to be deleted: it goes later, also after a restart. The letter does not wait for that (520)
 static void deleted_later(void) {
     WAIT(settled(), 20);
@@ -4774,13 +4853,15 @@ int main(int argc, char **argv) {
     if (argc > 1 && str_eq(argv[1], "full")) { setting_up(); first_sync(); full_disk(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "full: good\n", bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "later")) { setting_up(); first_sync(); made_unnoted(); deleted_later(); sent_elsewhere(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "later: good\n", bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "parts")) { setting_up(); first_sync(); parts_full_and_cut(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "parts: good\n", bad); return bad != 0; }
+    if (argc > 1 && str_eq(argv[1], "cutback")) { setting_up(); first_sync(); undone_and_cut(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "cutback: good\n", bad); return bad != 0; }
+    if (argc > 1 && str_eq(argv[1], "records")) { setting_up(); first_sync(); any_record_lost(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "records: good\n", bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "ends")) { setting_up(); first_sync(); small_ends(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "ends: good\n", bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "last")) { setting_up(); first_sync(); stumbles(); versions_left(); doubt_cut(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "last: good\n", bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "doubt")) { setting_up(); first_sync(); again_anywhere(); full_and_cut(); full_and_lost(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "doubt: good\n", bad); return bad != 0; }
-    if (argc > 1 && str_eq(argv[1], "undone")) { setting_up(); first_sync(); undone_in_time(); refused_drafts(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "undone: good\n", bad); return bad != 0; }
+    if (argc > 1 && str_eq(argv[1], "undone")) { setting_up(); first_sync(); undone_in_time(); undone_and_cut(); refused_drafts(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "undone: good\n", bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "joined")) { setting_up(); first_sync(); answers_to_both(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "joined: good\n", bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "several")) { setting_up(); first_sync(); ended_anywhere(); in_several(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "several: good\n", bad); return bad != 0; }
-    demo(); maps(); groups(); words(); results(); setting_up(); first_sync(); changes(); trouble(); both_or_neither(); filters(); send_once(); packed_quote(); sealed_once(); refused_untold(); busy_letters(); never_open(); swept(); filed_and_moved(); taken_out(); refused_login(); stolen_server(); locked_keyring(); unlocked_elsewhere(); hanging_keyring(); slept(); left_over(); nothing_known(); ended_anywhere(); in_several(); parts_forgotten(); deleted_later(); stumbles(); versions_left(); doubt_cut(); small_ends(); undone_in_time(); refused_drafts(); made_unnoted(); sent_elsewhere(); never_deleted(); drafts_left(); put_off(); taken_back(); hidden_calendars(); strangers(); gate(); full_disk(); again_anywhere(); left_among_drafts(); too_many_notes(); full_and_cut(); parts_full_and_cut(); full_and_lost(); too_much_uploaded(); rights_gone(); hanging_disk(); polling(); comes_in_time(); push_comes_back(); shared_meanwhile(); looked_at(); only_a_calendar(); a_bad_moment(); nobody_to_send(); empty_lists(); counted(); answers_to_both(); made_once(); marked(); named(); by_browser(); token_runs_out(); by_code(); asked_and_gone(); gone_and_not_told(); another_server();
+    demo(); maps(); groups(); words(); results(); setting_up(); first_sync(); changes(); trouble(); both_or_neither(); filters(); send_once(); packed_quote(); sealed_once(); refused_untold(); busy_letters(); never_open(); swept(); filed_and_moved(); taken_out(); refused_login(); stolen_server(); locked_keyring(); unlocked_elsewhere(); hanging_keyring(); slept(); left_over(); nothing_known(); ended_anywhere(); in_several(); parts_forgotten(); deleted_later(); stumbles(); versions_left(); doubt_cut(); small_ends(); undone_in_time(); undone_and_cut(); any_record_lost(); refused_drafts(); made_unnoted(); sent_elsewhere(); never_deleted(); drafts_left(); put_off(); taken_back(); hidden_calendars(); strangers(); gate(); full_disk(); again_anywhere(); left_among_drafts(); too_many_notes(); full_and_cut(); parts_full_and_cut(); full_and_lost(); too_much_uploaded(); rights_gone(); hanging_disk(); polling(); comes_in_time(); push_comes_back(); shared_meanwhile(); looked_at(); only_a_calendar(); a_bad_moment(); nobody_to_send(); empty_lists(); counted(); answers_to_both(); made_once(); marked(); named(); by_browser(); token_runs_out(); by_code(); asked_and_gone(); gone_and_not_told(); another_server();
     engine_remove_account(id);
     engine_stop();
     loop_step(0);

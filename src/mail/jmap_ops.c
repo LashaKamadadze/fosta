@@ -677,9 +677,15 @@ void jmap_ops_take(Acc *a, Rec *r) {
             Rec *old = a->ops.v[i];
             if (old->op->type != OP_SEND || old->op->temp != o->temp || old->tried || old->some || jmap_begun(old)) continue;
             if (old->email_jid) { // it never left, but lies among the drafts: that one goes
-                o->type = OP_DESTROY;
-                op_word(o, &o->jids, &o->n, old->email_jid);
+                // In three steps, for seconds may lie between two writes, and the power may go there. By its Message-ID it can be found until its id is written down,
+                // and as long as the order to send it stands there, so does the one that takes it back (576)
+                char *jid = xstrdup(old->email_jid);
+                if (old->message_id && !o->n_add) op_word(o, &o->add, &o->n_add, old->message_id), jmap_rec_save(a, r);
                 drop_op(a, old);
+                while (o->n_add) free(o->add[--o->n_add]);
+                o->type = OP_DESTROY;
+                op_word(o, &o->jids, &o->n, jid);
+                free(jid);
                 jmap_rec_save(a, r);
                 break;
             }
