@@ -158,7 +158,7 @@ static u64 number_of_it(void) {
     return W->hash;
 }
 static void sleeps_for_ever(void) { pthread_mutex_lock(&mu); pthread_cond_wait(&cv, &mu); }
-static void sneaks_out(void) { syscall(SYS_chmod, "/tmp", 0777); }
+static void sneaks_out(void) { syscall(SYS_fchmodat, AT_FDCWD, "/tmp", 0777); }
 static void takes_time(void) { sleep(1); } // of libc, not one of ours
 static void holds_twice(void) { pthread_mutex_lock(&mu); pthread_mutex_lock(&mu); }
 static void clear(void) { W->failed[0] = 0; }
@@ -187,7 +187,9 @@ int self_test(void) {
     printf("four runs end on purpose now, two of them say so:\n");
     CHECK(in_child(sleeps_for_ever) == END_WRONG && strstr(W->failed, "every thread waits")); clear();
     CHECK(in_child(holds_twice) == END_WRONG && strstr(W->failed, "holds itself")); clear();
-    CHECK(in_child(sneaks_out) == END_BUG && strstr(W->failed, "system call 90")); clear();
+    char call[30];
+    snprintf(call, sizeof call, "system call %d", SYS_fchmodat);
+    CHECK(in_child(sneaks_out) == END_BUG && strstr(W->failed, call)); clear();
     CHECK(in_child(takes_time) == END_BUG && strstr(W->failed, "system call")); clear();
     printf("self: %d good, %d bad\n", good, bad);
     return bad != 0;

@@ -3,6 +3,7 @@
 #include "person.h"
 #include <stdio.h>
 #include "real.h"
+#include <sys/syscall.h>
 
 World *W;
 const char *const FAULTS[F_KINDS] = {"none", "killed", "power cut", "disk full", "disk slow", "no network", "broken before", "broken within", "broken after", "broken, and done later",
@@ -68,7 +69,7 @@ void step(const char *what, i64 a, i64 b) {
     mix(w), mix((u64)W->now), mix((u64)a), mix((u64)b ^ (u64)thread_no() << 56);
     if (W->loud) say("%s %lld %lld", what, (long long)a, (long long)b);
 }
-static void out(const char *s, size_t n) { while (n) { ssize_t r = sim_syscall(1, 1, (long)s, (long)n, 0, 0, 0); if (r <= 0) break; s += r, n -= (size_t)r; } }
+static void out(const char *s, size_t n) { while (n) { ssize_t r = sim_syscall(SYS_write, 1, (long)s, (long)n, 0, 0, 0); if (r <= 0) break; s += r, n -= (size_t)r; } }
 void say(const char *fmt, ...) {
     if (!W->loud) return;
     char line[1400];
