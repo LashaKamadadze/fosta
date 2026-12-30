@@ -55,7 +55,7 @@ TESTS := $(patsubst tests/test_%.c,%,$(wildcard tests/test_*.c))
 test:
 	@$(MAKE) -s -j$(JOBS) -k test-objects || true
 	@mkdir -p $(TO)/log; rm -f $(TO)/log/*; printf '%s\n' $(TESTS) | xargs -P$(PAR) -I% sh -c \
-	  '$(MAKE) -s B=$(B) SAN=$(SAN) T=% test-one >$(TO)/log/% 2>&1 && mv $(TO)/log/% $(TO)/log/%.ok || { mv $(TO)/log/% $(TO)/log/%.bad; echo "FAILED %"; tail -5 $(TO)/log/%.bad; }'
+	  '$(MAKE) -s B=$(B) SAN=$(SAN) T=% test-one >$(TO)/log/% 2>&1 && mv $(TO)/log/% $(TO)/log/%.ok || { mv $(TO)/log/% $(TO)/log/%.bad; echo "FAILED %"; grep -vE "^make" $(TO)/log/%.bad | tail -20; }'
 	@echo "$$(ls $(TO)/log/*.ok 2>/dev/null | wc -l) passed, $$(ls $(TO)/log/*.bad 2>/dev/null | wc -l) failed"; ! ls $(TO)/log/*.bad >/dev/null 2>&1
 test-objects: $(SRC:src/%.c=$(TO)/%.o)
 clean:
