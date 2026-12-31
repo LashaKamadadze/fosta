@@ -97,7 +97,7 @@ void win_activate(Window *w, const char *token); // raise; token may be NULL
 void win_token(Window *w, void (*fn)(const char *token, void *user), void *user);
 void win_set_cursor(Window *w, Cursor c);
 // Where the text cursor is, for the input method; enabled false when no text field has the focus
-void win_text_input(Window *w, bool enabled, Rect caret, const char *around, int cursor, int anchor);
+void win_text_input(Window *w, bool enabled, Rect caret, const char *around, int cursor, int anchor); // around NULL: a password, of which nothing is told
 
 // Clipboard. Several representations of one thing, richest first.
 typedef struct { const char *mime; const void *data; size_t size; } ClipItem;

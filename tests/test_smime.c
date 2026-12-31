@@ -3,6 +3,10 @@
 #include "mail/parts.h"
 #include "pim/pgp_mail.h"
 #include "pim/smime_int.h"
+#include "sys/sys.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 // Letters inside of letters are read in a box (pim/box_text.c, tests/test_box_text.c); here without one
@@ -39,6 +43,12 @@ char *secret_get(const char *a, const char *k) {
     for (int i = n_secrets; !locked && i--;) if (str_eq(secrets[i].name, a)) return xstrdup(secrets[i].value);
     return NULL;
 }
+static bool shy; // the first question is cancelled, the next one answered
+char *secret_read(const char *a, const char *k, SecretStatus *is) {
+    char *s = shy ? NULL : secret_get(a, k);
+    if (is) *is = s ? SECRET_READ : locked || shy ? SECRET_LATER : SECRET_ABSENT;
+    return s;
+}
 bool secret_set(const char *a, const char *k, const char *v) {
     (void)k;
     if (locked || n_secrets == COUNT(secrets)) return false;
@@ -48,6 +58,11 @@ bool secret_set(const char *a, const char *k, const char *v) {
 }
 void secret_del(const char *a, const char *k) { (void)k; for (int i = n_secrets; !locked && i--;) if (str_eq(secrets[i].name, a)) secrets[i] = secrets[--n_secrets]; }
 
+static bool no_p8; // the disk is full, and a private key does not get into its place
+int rename(const char *a, const char *b) {
+    if (no_p8 && str_ends(b, ".p8")) { errno = ENOSPC; return -1; }
+    return (int)syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, 0);
+}
 static int bad;
 #define CHECK(x) do { if (!(x)) { bad++; printf("%s:%d: %s\n", __FILE__, __LINE__, #x); } } while (0)
 
@@ -132,6 +147,33 @@ static void from_others(void) {
     locked = false;
     CHECK(smime_import(lia, sizeof lia, "pw", err) && smime_has("LIA@x.ge", true) && !smime_has("ia@x.ge", false));
     CHECK(smime_import(eka, sizeof eka, "pw", err) && smime_has("eka@x.ge", true)); // Triple DES and SHA-1
+    // Once more: it is sealed with the same key as before, not with a new one in its place. Should the new file not get onto the disk, the old one still opens
+    StoredCerts mine = {0};
+    smime_store_load(&mine);
+    const StoredCert *first = smime_store_find(&mine, "lia@x.ge", true, false);
+    char name[100];
+    snprintf(name, sizeof name, "smime-%s", first ? first->id : "");
+    char *was = secret_get(name, "key");
+    const int sealed = n_secrets;
+    CHECK(was && smime_import(lia, sizeof lia, "pw", err) && n_secrets == sealed + 1); // saved again, for whoever made it may have been killed before it was certain (612)
+    char *is = secret_get(name, "key");
+    CHECK(str_eq(is, was));
+    free(is); free(was);
+    smime_store_free(&mine);
+    smime_store_load(&mine);
+    PrivKey k_;
+    const StoredCert *hers = smime_store_find(&mine, "lia@x.ge", true, false);
+    CHECK(hers && smime_store_unlock(hers, &k_));
+    smime_store_free(&mine);
+    // And with a keyring that was closed when it was asked, and is open a moment later: what it has is not replaced (643)
+    const int then = n_secrets;
+    shy = no_p8 = true;
+    CHECK(!smime_import(lia, sizeof lia, "pw", err) && strstr(err, "keyring") && n_secrets == then);
+    shy = no_p8 = false;
+    smime_store_load(&mine);
+    hers = smime_store_find(&mine, "lia@x.ge", true, false);
+    CHECK(hers && smime_store_unlock(hers, &k_));
+    smime_store_free(&mine);
 
     char *s = changed(signed_, "dear", "evil");
     CHECK(opens(s, false, SIG_BAD, NULL, "changed"));
@@ -175,7 +217,13 @@ static void our_own(void) {
     b.n = 0;
     CHECK(!smime_sign("x", 1, "who@x.ge", &b, err) && !b.n);
     // As a letter it goes in two: each can be opened, and is locked for as many as it says (353)
-    CHECK(pgp_crypt_letters(CRYPT_SMIME, bcc, strlen(bcc), "lia@x.ge", (const char *const[]){"lia@x.ge", "eka@x.ge", NULL}, true, true, NULL, &b, err) && parts_count(b.p) == 2);
+    // Who is in secret is what the letter says, however its header writes him; and whoever stands in To as well, in capitals, is no secret (652)
+    static const char odd[] = "From: lia@x.ge\r\nTo: lia@x.ge\r\nBcc: eka@xn--x-ge\r\nContent-Type: text/plain\r\n\r\nOne\r\n";
+    CHECK(pgp_crypt_letters(CRYPT_SMIME, odd, strlen(odd), "lia@x.ge", (const char *const[]){"lia@x.ge", NULL}, (const char *const[]){"eka@x.ge", NULL}, false, true, NULL, &b, err) && parts_count(b.p) == 2);
+    b.n = 0;
+    CHECK(pgp_crypt_letters(CRYPT_SMIME, open, strlen(open), "lia@x.ge", (const char *const[]){"Eka@x.ge", NULL}, (const char *const[]){"eka@X.GE", NULL}, false, true, NULL, &b, err) && parts_count(b.p) == 1);
+    b.n = 0;
+    CHECK(pgp_crypt_letters(CRYPT_SMIME, bcc, strlen(bcc), "lia@x.ge", (const char *const[]){"lia@x.ge", NULL}, (const char *const[]){"eka@x.ge", NULL}, true, true, NULL, &b, err) && parts_count(b.p) == 2);
     for (int i = 0; i < 2; i++) {
         Piece p;
         CHECK(part_at(b.p, i, &p));

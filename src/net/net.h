@@ -37,7 +37,7 @@ typedef struct {
     // Only for a 2xx; any other answer's body goes to HttpRes as usual. First, when the answer has begun, with n = 0
     bool (*on_data)(const void *p, size_t n, void *user);
     void *user;
-    bool public_only;           // for addresses out of a letter: never this computer or the network at home, whatever the name says
+    bool public_only;           // for addresses out of a letter: never this computer or the network at home, whatever the name says; and nothing goes along by which that host knows us again
 } HttpReq;
 // no_names: nothing answered that looks up names, or no way leads out, so there is no network; no_such: there is no such
 // name (or a cache says so); unsent: no server has the whole of the request, so none can have acted on it
@@ -54,6 +54,8 @@ bool http_do(HttpClient *c, const HttpReq *q, HttpRes *r);
 const char *http_header(const HttpRes *r, const char *name); // NULL if absent; first one
 void http_res_free(HttpRes *r);
 
+bool http_by_proxy(const char *host); // whether https to this host goes through a proxy: then nothing else asks past it either
+
 // DNS over the system resolver's address (/etc/resolv.conf), for SRV
 typedef struct { char target[256]; int port, prio, weight; } Srv;
-int dns_srv(const char *name, Srv *out, int max); // how many, in the order to try them; 0: none, or no answer
+int dns_srv(const char *name, Srv *out, int max); // how many, in the order to try them; 0: none, no answer, or a proxy is set, past which nobody is asked

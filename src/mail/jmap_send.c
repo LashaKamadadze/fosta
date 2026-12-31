@@ -4,6 +4,7 @@
 #include "mail/draft_json.h"
 #include "mail/jmap_ops.h"
 #include "mail/parts.h"
+#include "pim/pim.h"
 #include <math.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -26,36 +27,71 @@ static void id_list(JW *w, const char *key, const char *ids) { // "<a@x> <b@x>" 
 }
 
 // ── Who writes ──────────────────────────────────────────────────
-static const Json *identity_get(Acc *a, Arena *arena, const char *want) { // that one, or the one with the account's address, or any
-    const Json *any = NULL, *own = NULL;
-    if (want && *want && *want != '#' && jmap_set_has(&a->known[T_IDENTITY], want)) return jmap_stored(a, arena, T_IDENTITY, want);
+// Whom the person has chosen, by id, and by address where the server has given him another id. Nobody else takes his place: the letter would show an address
+// that was to stay hidden (653)
+static bool sender_chosen(const Draft *d) { return (d->identity && *d->identity) || (d->from && *d->from); }
+static const Json *speaks_as(Arena *arena, const Json *who, const char *addr) { // one for a whole domain, "*@x.ge", is written out as this address of it (RFC 8621, 6)
+    if (!who || !jmap_for_domain(json_str(who, "email"), addr)) return who;
+    Json *o = arena_alloc(arena, sizeof *o), **tail = &o->child;
+    *o = *who;
+    for (const Json *x = who->child; x; x = x->next, tail = &(*tail)->next) {
+        *tail = arena_alloc(arena, sizeof **tail);
+        **tail = *x;
+        if (str_eq(x->key, "email")) (*tail)->str = arena_strndup(arena, addr, strlen(addr)), (*tail)->len = (int)strlen(addr);
+    }
+    *tail = NULL;
+    return o;
+}
+static const Json *identity_get(Acc *a, Arena *arena, const Draft *d) { // the chosen one, or NULL; where nobody was chosen the one with the account's address, or any
+    const Json *any = NULL, *own = NULL, *that = NULL, *wide = NULL; // wide: for the whole domain
+    const char *want = d->identity, *from = d->from && *d->from ? d->from : NULL;
     const Set *k = &a->known[T_IDENTITY];
+    if (want && *want && *want != '#' && jmap_set_has(k, want)) that = jmap_stored(a, arena, T_IDENTITY, want);
+    const char *addr = from ? from : a->email;
+    if (from ? that && (str_ieq(json_str(that, "email"), from) || jmap_for_domain(json_str(that, "email"), from)) : sender_chosen(d)) return speaks_as(arena, that, addr);
     for (u32 i = 0; i < k->cap && !own; i++) {
         const Json *j = jmap_set_at(k, i) ? jmap_stored(a, arena, T_IDENTITY, jmap_set_at(k, i)) : NULL;
         if (!j) continue;
         if (!any) any = j;
-        if (str_ieq(json_str(j, "email"), a->email)) own = j;
+        if (str_ieq(json_str(j, "email"), addr)) own = j;
+        if (!wide && jmap_for_domain(json_str(j, "email"), addr)) wide = j;
     }
-    return own ? own : any;
+    if (own || wide) return own ? own : speaks_as(arena, wide, addr);
+    return from ? NULL : any;
 }
-static Net identity_need(Acc *a, Arena *arena, const char *want, const Json **out, char why[ERR_TEXT]) {
-    if ((*out = identity_get(a, arena, want))) return NET_OK;
+static Net identity_need(Acc *a, Arena *arena, Rec *r, const Json **out, char why[ERR_TEXT]) {
+    const Draft *d = r->op->draft;
+    r->full = false;
+    if ((*out = identity_get(a, arena, d))) return NET_OK;
     if (!a->ses->account[CAP_SUBMIT]) { snprintf(why, ERR_TEXT, "%s", tr("This server only lets you read mail, not send it.")); return NET_REFUSED; }
-    // None is there: some servers wait for the first program to make one
+    // None is there: some servers wait for the first program to make one. Or the chosen one is not: he may have come a moment ago
     Req q;
     jmap_req_start(&q, a->ses);
-    int c = jmap_req_open(&q, CAP_SUBMIT, "Identity/set"), g;
-    jw_key(&q.w, "create"); jw_obj(&q.w); jw_key(&q.w, "i"); jw_obj(&q.w);
-    jw_kstr(&q.w, "name", ""); jw_kstr(&q.w, "email", a->email);
-    jw_end_obj(&q.w); jw_end_obj(&q.w);
-    jmap_req_close(&q);
+    int c = -1, g;
+    if (!a->known[T_IDENTITY].n) {
+        c = jmap_req_open(&q, CAP_SUBMIT, "Identity/set");
+        jw_key(&q.w, "create"); jw_obj(&q.w); jw_key(&q.w, "i"); jw_obj(&q.w);
+        jw_kstr(&q.w, "name", ""); jw_kstr(&q.w, "email", a->email);
+        jw_end_obj(&q.w); jw_end_obj(&q.w);
+        jmap_req_close(&q);
+    }
     g = jmap_req_get(&q, CAP_SUBMIT, "Identity", NULL, 0, NULL);
     Net n = jmap_call(a, &q);
     const Json *list = json_get(jmap_req_result(&q, g, "Identity/get"), "list");
     for (const Json *j = list ? list->child : NULL; j; j = j->next) jmap_object_take(a, T_IDENTITY, j);
-    if (n == NET_OK && !(*out = identity_get(a, arena, want))) {
+    const char *no = list ? NULL : text_or(jmap_req_error(&q, g), "serverFail");
+    if (n == NET_OK && jmap_is_passing(no) && r->op->type == OP_SEND) { // not knowing is not "nobody there". This letter waits for the answer, and nothing else does (905)
+        snprintf(why, ERR_TEXT, "%s", tr("The server has a problem. Fosta tries again soon."));
+        r->full = true;
         n = NET_REFUSED;
-        jmap_set_error_text(json_path(jmap_req_result(&q, c, "Identity/set"), "notCreated/i"), why);
+    } else if (n == NET_OK && !(*out = identity_get(a, arena, d)) && a->known[T_IDENTITY].n) {
+        const Draft any = {0};
+        if (r->op->type != OP_SEND) *out = identity_get(a, arena, &any); // a draft, or a copy of what has arrived: nobody gets it, and the words are to be kept
+        else if (d->from && *d->from) snprintf(why, ERR_TEXT, tr("You can no longer send as %.200s. Take the letter back and choose another sender."), CLIP(d->from, 200)), n = NET_REFUSED;
+        else snprintf(why, ERR_TEXT, "%s", tr("The sender you chose is no longer there. Take the letter back and choose another.")), n = NET_REFUSED;
+    } else if (n == NET_OK && !*out) {
+        n = NET_REFUSED;
+        jmap_set_error_text(c < 0 ? NULL : json_path(jmap_req_result(&q, c, "Identity/set"), "notCreated/i"), why);
     } else if (n != NET_OK) snprintf(why, ERR_TEXT, "%s", q.err);
     a->want |= 1u << T_IDENTITY;
     jmap_req_free(&q);
@@ -69,6 +105,7 @@ static bool still_goes(size_t done, size_t total, void *user) { // a draft that 
     (void)done; (void)total;
     return !atomic_load(&g->a->stop) && !jmap_withdrawn(g->a, g->r);
 }
+static bool words_go(size_t done, size_t total, void *user) { Going *g = user; return done ? !atomic_load(&g->a->stop) : still_goes(done, total, user); } // once it is on its way the answer is wanted: did it arrive?
 // The words of a draft are saved all the same when one of its files is nowhere any more; the letter then says which
 static bool left_out(const Rec *r, OutFile *f) {
     if (r->op->type != OP_DRAFT && r->op->type != OP_FILED) return false;
@@ -127,6 +164,20 @@ static bool whom_lost(const Rec *r) {
     if (r->part || r->outcome) return !parts_many(r->op->json) || !part_now(r, &p) || !p.to_n;
     return d->encrypt && d->bcc.n && d->to.n + d->cc.n + d->bcc.n > 1 && !finished(r);
 }
+// Our own copy of file i, from when the letter was sent. Where the disk was too full for it, the one from the time before has the same bytes (OutFile.kept), and is still there for that (792)
+static const char *older(const OutFile *f) { return f->kept && str_starts(f->kept, KEPT_BLOB) ? f->kept + strlen(KEPT_BLOB) : NULL; }
+static bool sealed_has(const Acc *a, const Rec *r, int i) {
+    char key[80];
+    const char *was = older(&r->op->draft->files.v[i]);
+    jmap_kept_name(a, r, i, key);
+    return jmap_kept_has(key) || (was && jmap_kept_has(was));
+}
+static bool sealed_get(const Acc *a, const Rec *r, int i, Buf *out) {
+    char key[80];
+    const char *was = older(&r->op->draft->files.v[i]);
+    jmap_kept_name(a, r, i, key);
+    return jmap_kept_get(key, out) || (was && jmap_kept_get(was, out));
+}
 static Net file_up(Acc *a, Rec *r, int i, char why[ERR_TEXT]) { // makes sure files.v[i] has a blob
     OutFile *f = &r->op->draft->files.v[i];
     char key[80];
@@ -138,8 +189,9 @@ static Net file_up(Acc *a, Rec *r, int i, char why[ERR_TEXT]) { // makes sure fi
     jmap_kept_name(a, r, i, key);
     const void *p = f->data.p;
     size_t n = f->data.n;
-    if (!n && jmap_kept_get(key, &b)) p = b.p, n = b.n;
-    if (!n && f->path && read_file(f->path, &b)) p = b.p, n = b.n;
+    if (!n && sealed_get(a, r, i, &b)) p = b.p, n = b.n;
+    if (!n && draft_path(f) && read_file(f->path, &b)) p = b.p, n = b.n;
+    if (!n && !draft_path(f) && draft_photo_get(f, &b)) p = b.p, n = b.n;
     if (!n && f->size && left_out(r, f)) { buf_free(&b); return NET_OK; }
     if (!n && f->size) { snprintf(why, ERR_TEXT, tr("The attachment %.120s is no longer there. Attach it again."), CLIP(text_or(f->name, ""), 120)); buf_free(&b); return NET_REFUSED; }
     char err[ERR_TEXT] = "";
@@ -162,22 +214,20 @@ static Net file_up(Acc *a, Rec *r, int i, char why[ERR_TEXT]) { // makes sure fi
     buf_free(&b);
     return res;
 }
-// The name that file i has in this version of the letter (an Email with FILE_PROPS); NULL: it is not in it
-static const char FILE_PROPS[] = "[\"id\",\"attachments\",\"htmlBody\"]";
+// The name that file i has in this version of the letter (an Email with JMAP_FILE_PROPS); NULL: it is not in it
+const char JMAP_FILE_PROPS[] = "[\"id\",\"subject\",\"attachments\",\"htmlBody\"]";
 static bool is_file(const Json *p) { return json_str(p, "blobId") && (json_str(p, "name") || !str_istarts(text_or(json_str(p, "type"), ""), "text/")); }
-static const char *blob_now(const Json *e, const Draft *d, int i) {
-    const OutFile *f = &d->files.v[i];
+const char *jmap_file_in(const Json *e, const char *called, u64 bytes, int before) {
     const Json *lists[] = {json_get(e, "attachments"), json_get(e, "htmlBody")};
     enum { BOTH, SIZE, NAME, WAYS }; // a server may write a name in another way, or count otherwise: then it has to be the only one
     for (int way = BOTH; way < WAYS; way++) {
         const char *found = NULL;
-        int n = 0, before = 0; // two of the same name and size keep their order
-        for (int k = 0; k < i; k++) before += d->files.v[k].size == f->size && str_eq(d->files.v[k].name, f->name);
+        int n = 0; // two of the same name and size keep their order
         for (int l = 0; l < COUNT(lists); l++)
             for (const Json *p = lists[l] && lists[l]->type == J_ARR ? lists[l]->child : NULL; p; p = p->next) {
                 if (!is_file(p)) continue;
-                bool size = (u64)json_int(p, "size", 0) == f->size, name = false;
-                { char *theirs = str_line(xstrdup(text_or(json_str(p, "name"), ""))); name = str_eq(theirs, text_or(f->name, "")); free(theirs); }
+                bool size = (u64)json_int(p, "size", 0) == bytes, name = false;
+                { char *theirs = str_line(xstrdup(text_or(json_str(p, "name"), ""))); name = str_eq(theirs, text_or(called, "")); free(theirs); }
                 if (way == BOTH ? !size || !name : way == SIZE ? !size : !name) continue;
                 if (n++ == (way == BOTH ? before : 0)) found = json_str(p, "blobId");
             }
@@ -185,6 +235,7 @@ static const char *blob_now(const Json *e, const Draft *d, int i) {
     }
     return NULL;
 }
+static const char *blob_now(const Json *e, const Draft *d, int i) { return jmap_file_in(e, d->files.v[i].name, d->files.v[i].size, draft_twins(d, i)); }
 static Net find_marked(Acc *a, const char *mark, u64 before, Strs *out, Strs *others, bool *here_too, bool *newer);
 // Each version of a draft has its files under new names, and with the version the names go, also when another computer has
 // written the next one: the newest that is there knows them
@@ -196,16 +247,21 @@ static Net files_of_versions(Acc *a, Rec *r, bool *any) { // not NET_OK: nobody 
     if (n != NET_OK) { jmap_strs_free(&ids); jmap_strs_free(&own); return n; }
     for (int i = 0; i < own.n; i++) jmap_strs_add(&ids, own.v[i]);
     for (int i = 0; i < r->replaces.n; i++) if (*r->replaces.v[i] != '#' && !jmap_strs_has(&ids, r->replaces.v[i])) jmap_strs_add(&ids, r->replaces.v[i]);
+    // An earlier try of it that never left has another name, and is about to be deleted: until then it may be the only one that has the file (891)
+    const int its = ids.n;
+    for (int i = 0; i < a->litter.n; i++) if (!jmap_strs_has(&ids, a->litter.v[i])) jmap_strs_add(&ids, a->litter.v[i]);
     Req q;
     jmap_req_start(&q, a->ses);
-    int c = ids.n ? jmap_req_get(&q, CAP_MAIL, "Email", (const char *const *)ids.v, MIN(ids.n, a->ses->max_get), FILE_PROPS) : 0;
+    int c = ids.n ? jmap_req_get(&q, CAP_MAIL, "Email", (const char *const *)ids.v, MIN(ids.n, a->ses->max_get), JMAP_FILE_PROPS) : 0;
     if (ids.n) n = jmap_call(a, &q);
     const Json *list = ids.n && n == NET_OK ? json_get(jmap_req_result(&q, c, "Email/get"), "list") : NULL;
     if (ids.n && n == NET_OK && !list) n = NET_LATER;
     for (int i = 0; i < d->files.n; i++)
         for (const Json *e = list ? list->child : NULL; e && d->files.v[i].blob; e = e->next) {
             const char *now = blob_now(e, d, i);
-            if (!now || str_eq(now, d->files.v[i].blob)) continue;
+            bool sure = false; // of what is left over it is not known whose it was
+            for (int k = 0; k < its; k++) sure |= str_eq(ids.v[k], json_str(e, "id"));
+            if (!now || str_eq(now, d->files.v[i].blob) || (!sure && !str_eq(text_or(json_str(e, "subject"), ""), text_or(d->subject, "")))) continue;
             char *is = xstrdup(now);
             free(d->files.v[i].blob);
             d->files.v[i].blob = is;
@@ -223,15 +279,30 @@ static bool blamed(const Json *bad, const char *blob) { // does the refusal name
     return said && strstr(said, blob);
 }
 static bool files_here(Acc *a, Rec *r);
+static bool lies_there(const OutFile *f) { struct stat st; if (!f->path && f->was) { Buf b = {0}; const bool is = draft_photo_get(f, &b) && b.n == f->size; buf_free(&b); return is; } return f->path && !stat(f->path, &st) && S_ISREG(st.st_mode) && (u64)st.st_size == f->size && !access(f->path, R_OK); }
+// Does this computer have all the bytes that the server has forgotten? Where it does not say which: of every file (588)
+static bool bytes_here(Acc *a, const Rec *r, const Json *bad) {
+    const Draft *d = r->op->draft;
+    bool named = false, any = false;
+    for (int i = 0; i < d->files.n; i++) named |= d->files.v[i].blob && blamed(bad, d->files.v[i].blob);
+    for (int i = 0; i < d->files.n; i++) {
+        const OutFile *f = &d->files.v[i];
+        char cached[300];
+        if (!f->blob || (named && !blamed(bad, f->blob))) continue;
+        snprintf(cached, sizeof cached, "%d/%.120s/blob/%.140s", a->id, a->email, f->blob);
+        if (!f->data.n && !jmap_cache_has(cached) && !sealed_has(a, r, i) && !lies_there(f)) return false;
+        any = true;
+    }
+    return any;
+}
 // One that still lies where it was taken from, as long as it was then, goes up once more
 static bool files_there(Rec *r, const Json *bad, bool found) {
     Draft *d = r->op->draft;
     bool named = false, any = false;
-    struct stat st;
     for (int i = 0; i < d->files.n; i++) named |= d->files.v[i].blob && blamed(bad, d->files.v[i].blob);
     for (int i = 0; i < d->files.n; i++) {
         OutFile *f = &d->files.v[i];
-        if (!f->blob || !f->path || (named ? !blamed(bad, f->blob) : found) || stat(f->path, &st) || !S_ISREG(st.st_mode) || (u64)st.st_size != f->size || access(f->path, R_OK)) continue;
+        if (!f->blob || (named ? !blamed(bad, f->blob) : found) || !lies_there(f)) continue;
         free(f->blob);
         f->blob = NULL;
         any = true;
@@ -239,15 +310,15 @@ static bool files_there(Rec *r, const Json *bad, bool found) {
     return any;
 }
 // The server has forgotten blobs: from our own copies, else by the name they have now. What is nowhere is left out of a
-// draft; a letter does not go out without it
-static bool files_again(Acc *a, Rec *r, const Json *bad, int pass, Net *known, char why[ERR_TEXT]) { // known: not NET_OK: it could not be found out, so all of it is tried again later
+// draft; a letter does not go out without it. ours: see bytes_here
+static bool files_again(Acc *a, Rec *r, const Json *bad, int pass, bool ours, Net *known, char why[ERR_TEXT]) { // known: not NET_OK: it could not be found out, so all of it is tried again later
     jmap_uploads_forget(a);
-    if (!pass) {
+    if (!pass || ours) {
         bool here = files_here(a, r), there = false;
-        *known = files_of_versions(a, r, &there);
+        if (!pass) *known = files_of_versions(a, r, &there);
         if (*known != NET_OK && *known != NET_REFUSED) return false;
         *known = NET_OK;
-        if (files_there(r, bad, here || there) || here || there) return true;
+        if (files_there(r, bad, !pass && (here || there)) || here || there) return true;
     }
     Draft *d = r->op->draft;
     OutFile *lost = NULL;
@@ -270,10 +341,7 @@ static bool files_here(Acc *a, Rec *r) {
         Buf b = {0};
         if (!f->blob) continue;
         snprintf(key, sizeof key, "%d/%.120s/blob/%.140s", a->id, a->email, f->blob);
-        if (!f->data.n && !jmap_cache_get(key, &b)) {
-            jmap_kept_name(a, r, i, key);
-            if (!jmap_kept_get(key, &b)) { buf_free(&b); continue; }
-        }
+        if (!f->data.n && !jmap_cache_get(key, &b) && !sealed_get(a, r, i, &b)) { buf_free(&b); continue; }
         if (!f->data.n) f->data = b;
         free(f->blob);
         f->blob = NULL;
@@ -342,7 +410,8 @@ static void letter(JW *w, const Rec *r, const Json *me, const char *box) { // an
     jw_key(w, "keywords"); jw_obj(w); jw_kbool(w, "$seen", true); if (!filed) jw_kbool(w, "$draft", true); jw_end_obj(w);
     if (filed) went_at(w, r);
     jw_key(w, "from"); jw_arr(w); jw_obj(w);
-    jw_kstr(w, "name", text_or(json_str(me, "name"), NULL)); jw_kstr(w, "email", json_str(me, "email"));
+    const bool lost = r->op->type != OP_SEND && d->from && *d->from && !str_ieq(d->from, json_str(me, "email")); // a draft keeps the sender that was chosen, though nobody of that name is there (653)
+    jw_kstr(w, "name", lost ? NULL : text_or(json_str(me, "name"), NULL)); jw_kstr(w, "email", lost ? d->from : json_str(me, "email"));
     jw_end_obj(w); jw_end_arr(w);
     addresses(w, "to", &d->to); addresses(w, "cc", &d->cc); addresses(w, "bcc", &d->bcc); addresses(w, "replyTo", &d->reply_to);
     jw_kstr(w, "subject", d->subject ? d->subject : "");
@@ -366,8 +435,29 @@ static void letter(JW *w, const Rec *r, const Json *me, const char *box) { // an
     buf_free(&key);
     if (d->priority) { jw_kstr(w, "header:X-Priority:asText", d->priority > 0 ? "1" : "5"); jw_kstr(w, "header:Importance:asText", d->priority > 0 ? "high" : "low"); }
     if (d->ask_receipt) { jw_key(w, "header:Disposition-Notification-To:asAddresses"); jw_arr(w); jw_obj(w); jw_kstr(w, "name", NULL); jw_kstr(w, "email", json_str(me, "email")); jw_end_obj(w); jw_end_arr(w); }
+    if (r->op->type == OP_DRAFT) {
+        Buf wishes = {0};
+        draft_wishes(d, &wishes);
+        if (wishes.n) jw_kstr(w, "header:X-Fosta-Draft:asText", wishes.p);
+        buf_free(&wishes);
+    }
     body(w, d);
     jw_end_obj(w);
+}
+// A letter of one's own says in Sent who had it in secret. It goes along without that: brought here, and up again (654)
+static Net without_bcc(Acc *a, Rec *r, char **blob, i64 *size, char why[ERR_TEXT]) {
+    Buf b = {0};
+    char *there = NULL, at[300];
+    Net n = jmap_download(a, a->http, *blob, "letter.eml", "message/rfc822", &b, why) ? NET_OK : ++r->tries < 6 ? NET_LATER : NET_REFUSED; // the line may have broken: that is no reason to give the letter back (825)
+    if (n == NET_OK) mime_drop_bcc(&b), n = jmap_upload_bytes(a, a->http, b.p, b.n, "message/rfc822", still_goes, &(Going){a, r}, &there, why);
+    if (n == NET_OK && there) {
+        snprintf(at, sizeof at, "%d/%.120s/blob/%.140s", a->id, a->email, there);
+        jmap_cache_put(at, b.p, b.n); // should the server forget it
+        free(*blob);
+        *blob = there, *size = (i64)b.n;
+    } else free(there);
+    buf_free(&b);
+    return n;
 }
 static Net original(Acc *a, Rec *r, char why[ERR_TEXT]) { // forwarded whole, as an attachment
     Draft *d = r->op->draft;
@@ -376,16 +466,27 @@ static Net original(Acc *a, Rec *r, char why[ERR_TEXT]) { // forwarded whole, as
     if (!r->forwards) { snprintf(why, ERR_TEXT, "%s", tr("The letter you are forwarding lies in another account. Save it as a file and attach that.")); return NET_REFUSED; }
     Req q;
     jmap_req_start(&q, a->ses);
-    int c = jmap_req_get(&q, CAP_MAIL, "Email", (const char *const[]){r->forwards}, 1, "[\"blobId\",\"subject\",\"size\"]");
+    int c = jmap_req_get(&q, CAP_MAIL, "Email", (const char *const[]){r->forwards}, 1, "[\"blobId\",\"subject\",\"size\",\"header:Bcc\",\"header:Resent-Bcc\"]");
     Net n = jmap_call(a, &q);
     const Json *e = json_path(jmap_req_result(&q, c, "Email/get"), "list/0");
-    if (n == NET_OK && json_str(e, "blobId")) {
+    const char *no = n == NET_OK && !jmap_req_result(&q, c, "Email/get") ? text_or(jmap_req_error(&q, c), "serverFail") : NULL;
+    if (jmap_is_passing(no)) { // that is not "no longer there"
+        snprintf(why, ERR_TEXT, "%s", tr("The server has a problem. Fosta tries again soon."));
+        jmap_req_free(&q);
+        return ++r->tries < 6 ? NET_LATER : NET_REFUSED;
+    }
+    char *blob = json_str(e, "blobId") ? xstrdup(json_str(e, "blobId")) : NULL;
+    i64 size = json_int(e, "size", 0);
+    if (n == NET_OK && blob && (json_str(e, "header:Bcc") || json_str(e, "header:Resent-Bcc"))) n = without_bcc(a, r, &blob, &size, why);
+    if (n == NET_OK && blob) {
         Buf name = {0};
         buf_fmt(&name, "%.100s.eml", text_or(json_str(e, "subject"), "message"));
         str_line(name.p);
         for (char *s = name.p; *s; s++) if (*s == '/') *s = ' ';
-        vec_push(&d->files, ((OutFile){.name = name.p, .type = xstrdup("message/rfc822"), .blob = xstrdup(json_str(e, "blobId")), .size = (u64)json_int(e, "size", 0)}));
+        vec_push(&d->files, ((OutFile){.name = name.p, .type = xstrdup("message/rfc822"), .blob = blob, .size = (u64)size}));
+        blob = NULL;
     } else if (n == NET_OK) { n = NET_REFUSED; snprintf(why, ERR_TEXT, "%s", tr("The letter you are forwarding is no longer on the server.")); }
+    free(blob);
     jmap_req_free(&q);
     return n;
 }
@@ -456,12 +557,12 @@ static Net versions_find(Acc *a, Rec *r) {
 }
 // Everything a letter needs before it can be created
 static Net make_ready(Acc *a, Rec *r, Arena *arena, const Json **me, char why[ERR_TEXT]) {
-    if (r->part) return identity_need(a, arena, r->op->draft->identity, me, why); // the rest was done for the first
+    if (r->part) return identity_need(a, arena, r, me, why); // the rest was done for the first
     jmap_refs_in(a, r);
     r->full = false;
     Net seen = versions_find(a, r);
     if (seen != NET_OK) return seen;
-    Net n = identity_need(a, arena, r->op->draft->identity, me, why);
+    Net n = identity_need(a, arena, r, me, why);
     if (n == NET_OK) n = original(a, r, why);
     if (r->op->type != OP_DRAFT && (r->op->json || to_be_finished(r))) return n; // its files are inside
     for (int i = 0; n == NET_OK && i < r->op->draft->files.n && !jmap_withdrawn(a, r); i++) n = file_up(a, r, i, why);
@@ -474,26 +575,30 @@ static Net find_letter(Acc *a, Rec *r, bool *still_draft) {
     char bare[300];
     const char *id = r->message_id + (*r->message_id == '<');
     snprintf(bare, sizeof bare, "%.*s", (int)strcspn(id, ">"), id);
-    Req q;
-    jmap_req_start(&q, a->ses);
-    int calls[COUNT(WHERE)];
-    for (int i = 0; i < COUNT(WHERE); i++) {
+    // In as many requests as the server's limit asks for (maxCallsInRequest). The drafts first: a letter only moves on from there, so one of the answers has it in any case
+    Req all[COUNT(WHERE)], *q = NULL;
+    int calls[COUNT(WHERE)], in[COUNT(WHERE)] = {0}, used = 0;
+    Net n = NET_OK;
+    for (int i = COUNT(WHERE); i-- > 0 && n == NET_OK;) {
         const Box *b = jmap_box_by_role(a, WHERE[i]);
         calls[i] = -1;
         if (!b) continue;
-        int c = jmap_req_open(&q, CAP_MAIL, "Email/query");
-        jw_key(&q.w, "filter"); jw_obj(&q.w); jw_kstr(&q.w, "inMailbox", b->jid); jw_end_obj(&q.w);
-        jw_key(&q.w, "sort"); jw_raw(&q.w, "[{\"property\":\"receivedAt\",\"isAscending\":false}]");
-        jw_kint(&q.w, "limit", 50);
-        jmap_req_close(&q);
-        calls[i] = jmap_req_open(&q, CAP_MAIL, "Email/get");
-        jmap_req_ref(&q, "#ids", c, "Email/query", "/ids");
-        jw_key(&q.w, "properties"); jw_raw(&q.w, "[\"id\",\"messageId\",\"keywords\"]");
-        jmap_req_close(&q);
+        if (q && q->n + 2 > a->ses->max_calls) { n = jmap_call(a, q); q = NULL; if (n != NET_OK) break; }
+        if (!q) q = &all[used++], jmap_req_start(q, a->ses);
+        in[i] = used - 1;
+        int c = jmap_req_open(q, CAP_MAIL, "Email/query");
+        jw_key(&q->w, "filter"); jw_obj(&q->w); jw_kstr(&q->w, "inMailbox", b->jid); jw_end_obj(&q->w);
+        jw_key(&q->w, "sort"); jw_raw(&q->w, "[{\"property\":\"receivedAt\",\"isAscending\":false}]");
+        jw_kint(&q->w, "limit", MIN(50, a->ses->max_get)); // more would be refused as a whole, for ever
+        jmap_req_close(q);
+        calls[i] = jmap_req_open(q, CAP_MAIL, "Email/get");
+        jmap_req_ref(q, "#ids", c, "Email/query", "/ids");
+        jw_key(&q->w, "properties"); jw_raw(&q->w, "[\"id\",\"messageId\",\"keywords\"]");
+        jmap_req_close(q);
     }
-    Net n = q.n ? jmap_call(a, &q) : NET_OK;
+    if (q) n = jmap_call(a, q);
     for (int i = 0; n == NET_OK && i < COUNT(WHERE); i++) {
-        const Json *list = calls[i] < 0 ? NULL : json_get(jmap_req_result(&q, calls[i], "Email/get"), "list");
+        const Json *list = calls[i] < 0 ? NULL : json_get(jmap_req_result(&all[in[i]], calls[i], "Email/get"), "list");
         if (calls[i] >= 0 && !list) n = NET_LATER; // not knowing is no reason to send again
         for (const Json *e = list ? list->child : NULL; e; e = e->next) {
             const Json *m = json_at(json_get(e, "messageId"), 0);
@@ -506,20 +611,32 @@ static Net find_letter(Acc *a, Rec *r, bool *still_draft) {
             r->tried |= json_bool(json_get(e, "keywords"), TRIED, false);
         }
     }
-    jmap_req_free(&q);
+    for (int i = 0; i < used; i++) jmap_req_free(&all[i]);
     return n;
 }
-// What became of an order to delete letters. Those that the server only could not delete just now are kept in mind (jmap_litter_add):
-// what is asked for has been done, and nobody waits for this. True: the server has taken a look at it
-static bool deleted(Acc *a, const Req *q, int c, const char *const *ids, int n) {
-    const Json *res = jmap_req_result(q, c, "Email/set"), *bad = json_get(res, "notDestroyed");
-    const char *whole = res ? NULL : jmap_req_error(q, c);
-    if (!res && whole && !jmap_is_passing(whole)) return false; // refused for good
-    for (int i = 0; i < n; i++) {
-        const char *why = res ? json_str(json_get(bad, ids[i]), "type") : "serverFail";
-        if (*ids[i] != '#' && why && jmap_is_passing(why)) jmap_litter_add(a, ids[i]);
+// By their ids alone: letters that the server has taken for sent, so that they are no drafts any more, and that are known to have gone to nobody, or were called off.
+// later: what the server could not do just now
+static Net letters_destroy(Acc *a, const Strs *ids, Strs *later) {
+    Net n = NET_OK;
+    const int most = MAX(MIN(a->ses->max_set, 100), 1);
+    for (int at = 0; at < ids->n && n == NET_OK; at += most) {
+        const int count = MIN(most, ids->n - at);
+        Req q;
+        jmap_req_start(&q, a->ses);
+        int c = jmap_req_open(&q, CAP_MAIL, "Email/set");
+        jw_key(&q.w, "destroy"); jw_arr(&q.w);
+        for (int i = 0; i < count; i++) jw_str(&q.w, ids->v[at + i]);
+        jw_end_arr(&q.w);
+        jmap_req_close(&q);
+        n = jmap_call(a, &q);
+        const Json *res = jmap_req_result(&q, c, "Email/set"), *bad = json_get(res, "notDestroyed");
+        const char *whole = res ? NULL : text_or(jmap_req_error(&q, c), "serverFail");
+        for (int i = 0; n == NET_OK && i < count; i++) if (jmap_is_passing(res ? json_str(json_get(bad, ids->v[at + i]), "type") : whole)) jmap_strs_add(later, ids->v[at + i]);
+        if (n == NET_OK && !res && !jmap_is_passing(whole)) n = NET_REFUSED;
+        jmap_req_free(&q);
+        a->want |= 1u << T_EMAIL | 1u << T_BOX;
     }
-    return res != NULL;
+    return n;
 }
 // Deletes those that still are drafts or copies for Bcc, and only those. Meanwhile one may have become the letter in Sent: the person has said that it arrived,
 // here or on another computer, another program has sent it, or the server after all (538, 539, 541). So it is looked at first, all of them in one request, and
@@ -585,12 +702,13 @@ Net jmap_litter_tidy(Acc *a) {
     enum { MOST = 100 };
     jmap_litter_adopt(a);
     if (!a->litter.n || now_s() < a->litter_at || !a->ses->account[CAP_MAIL]) return NET_OK;
-    Strs now = {0}, later = {0}, refused = {0};
-    for (int i = 0; i < a->litter.n && now.n < MOST; i++) jmap_strs_add(&now, a->litter.v[i]);
-    Net n = drafts_destroy(a, &now, &later, &refused);
+    Strs now = {0}, later = {0}, refused = {0}, drafts = {0}, whole = {0};
+    for (int i = 0; i < a->litter.n && now.n < MOST; i++) jmap_strs_add(&now, a->litter.v[i]), jmap_strs_add(jmap_litter_is_whole(a, a->litter.v[i]) ? &whole : &drafts, a->litter.v[i]);
+    Net n = drafts_destroy(a, &drafts, &later, &refused);
+    if (n == NET_OK && whole.n && (n = letters_destroy(a, &whole, &later)) == NET_REFUSED) n = NET_OK; // it may not be
     int over = 0;
     for (int i = 0; n == NET_OK && i < now.n; i++) if (!jmap_strs_has(&later, now.v[i])) jmap_litter_gone(a, now.v[i]), over++; // gone, no draft any more, or it may not be deleted: nobody asks again
-    jmap_strs_free(&now); jmap_strs_free(&later); jmap_strs_free(&refused);
+    jmap_strs_free(&now); jmap_strs_free(&later); jmap_strs_free(&refused); jmap_strs_free(&drafts); jmap_strs_free(&whole);
     if (over) log_msg("send: %d letters of ours that were left over are dealt with", over), jmap_db_commit(jmap_ops_db(), false);
     a->litter_tries = over ? 0 : a->litter_tries + 1;
     a->litter_at = now_s() + (over ? 0 : MIN(5 << MIN(a->litter_tries - 1, 6), 300));
@@ -616,7 +734,7 @@ static void files_named(Acc *a, const Rec *r, const char *jid) {
     if (!n) return;
     Req q;
     jmap_req_start(&q, a->ses);
-    int c = jmap_req_get(&q, CAP_MAIL, "Email", &jid, 1, FILE_PROPS);
+    int c = jmap_req_get(&q, CAP_MAIL, "Email", &jid, 1, JMAP_FILE_PROPS);
     const Json *e = jmap_call(a, &q) == NET_OK ? json_path(jmap_req_result(&q, c, "Email/get"), "list/0") : NULL;
     Post *p = jmap_post_new(a, jmap_run_draft_files);
     p->num = r->op->temp;
@@ -657,7 +775,7 @@ static bool files_home(Acc *a, const char *const *jids, int n) {
     Req q;
     bool all = true;
     jmap_req_start(&q, a->ses);
-    int c = jmap_req_get(&q, CAP_MAIL, "Email", jids, MIN(n, a->ses->max_get), FILE_PROPS);
+    int c = jmap_req_get(&q, CAP_MAIL, "Email", jids, MIN(n, a->ses->max_get), JMAP_FILE_PROPS);
     const Json *list = jmap_call(a, &q) == NET_OK ? json_get(jmap_req_result(&q, c, "Email/get"), "list") : NULL;
     for (const Json *e = list ? list->child : NULL; e; e = e->next) {
         const Json *lists[] = {json_get(e, "attachments"), json_get(e, "htmlBody")};
@@ -687,6 +805,10 @@ static Net give_up(Acc *a, Rec *r, Net n, const char *why, bool passing) { // NE
 atomic_int jmap_pause = 60, jmap_patience = 2 * 86400; // seconds: the first pause, and when to give up
 static bool patient(const Rec *r) { return time(NULL) < MAX(r->made, r->send_at) + jmap_patience; }
 
+// The server may forget an upload before the letter names it: it goes up again as long as we have it. When that does not help, a letter to be sent waits as for
+// a server that wants a pause, FORGOTTEN times, from a minute to 15, together three quarters of an hour. Then it has failed, and says so; after a new start it may
+// try as often again. A draft waits ever longer, up to an hour, as with any refusal; a copy for Sent is given up after six tries (588)
+enum { FORGOTTEN = 6 };
 // The one way on which a letter gets to the server, as a draft, to be sent, or into Sent: its id goes into r->email_jid
 static Net put_letter(Acc *a, Rec *r, const Json *me, const char *box, char why[ERR_TEXT], bool *passing, bool *limited) {
     const OpType t = r->op->type;
@@ -695,15 +817,17 @@ static Net put_letter(Acc *a, Rec *r, const Json *me, const char *box, char why[
     const int passes = t == OP_SEND ? 2 : 3;
     char *blob = NULL, no[20], yes[20];
     if (!may_go(r, why)) return NET_REFUSED;
+    r->lost = false;
     snprintf(no, sizeof no, "notCreated/%s", key); snprintf(yes, sizeof yes, "created/%s", key);
     Net n = raw ? jmap_upload_bytes(a, a->http, raw, one.n, "message/rfc822", NULL, NULL, &blob, why) : NET_OK;
-    for (int pass = 0; n == NET_OK && !r->email_jid && pass < passes; pass++) {
+    for (int pass = 0; n == NET_OK && !r->email_jid && pass < passes && !jmap_withdrawn(a, r); pass++) {
         Req q;
         bool again = false;
         if (t == OP_DRAFT) r->tried = true; else if (t == OP_SEND) r->drafted = true; else r->tried_at = time(NULL);
         jmap_rec_save(a, r);
         if (t != OP_DRAFT && !jmap_db_commit(jmap_ops_db(), true)) {} // or a power cut could leave it there, and nobody here would remember it. A full disk does not stop the mail
         jmap_req_start(&q, a->ses);
+        q.goes = words_go, q.user = &(Going){a, r};
         int e = jmap_req_open(&q, CAP_MAIL, method);
         jw_key(&q.w, raw ? "emails" : "create"); jw_obj(&q.w); jw_key(&q.w, key);
         if (raw) {
@@ -732,8 +856,16 @@ static Net put_letter(Acc *a, Rec *r, const Json *me, const char *box, char why[
             else if (t == OP_DRAFT) snprintf(why, ERR_TEXT, tr("The draft was not saved: %.200s"), CLIP(text_or(said, tr("the server gave no reason")), 200));
             else snprintf(why, ERR_TEXT, tr("The server did not take the letter: %.200s"), CLIP(text_or(said, tr("it gave no reason")), 200));
             Net known = NET_OK;
-            again = pass < passes - 1 && lost_blobs(bad) && (raw || files_again(a, r, bad, pass, &known, why));
+            const bool last = pass == passes - 1, lost = lost_blobs(bad), ours = lost && (raw || bytes_here(a, r, bad));
+            again = lost && (raw || ((!last || !ours) && files_again(a, r, bad, pass, ours, &known, why))) && !last; // at the last the names stay: by them the next try finds the bytes
             if (again) n = NET_OK;
+            else if (ours && known == NET_OK) {
+                log_msg("send: the server has lost what was uploaded for this letter, the %d. time", r->forgot + 1);
+                snprintf(why, ERR_TEXT, "%s", tr("The server lost what was uploaded for this letter, several times. Try again later."));
+                r->lost = true;
+                a->onward = false; // an upload that is lost is no step further
+                if (t == OP_SEND) *limited = r->forgot++ < FORGOTTEN; else *passing = true;
+            }
             if (known != NET_OK) n = known;
             if (again && raw) { // the finished message goes up once more (571)
                 free(blob);
@@ -776,6 +908,7 @@ Net jmap_run_draft(Acc *a, Rec *r) {
     if (n == NET_OK) n = jmap_box_resolve(a, "#drafts", &box, why);
     if (jmap_withdrawn(a, r)) { free(box); arena_free(&arena); return NET_OK; } // it leaves the queue in the next round
     if (n == NET_OK && !r->email_jid) n = put_letter(a, r, me, box, why, &passing, &limited);
+    if (!r->email_jid && jmap_withdrawn(a, r)) { free(box); arena_free(&arena); return NET_OK; }
     if (r->email_jid) {
         jmap_rec_save(a, r); // from here on it is only tidying up
         if (jmap_withdrawn(a, r)) { free(box); arena_free(&arena); return NET_OK; } // and this one goes again, unseen
@@ -866,9 +999,9 @@ Net jmap_run_withdraw(Acc *a, Rec *r) {
     }
     Req q;
     Strs gone = {0};
-    if (n == NET_OK && ids.n) {
+    for (int at = 0; at < ids.n && n == NET_OK; at += a->ses->max_get) { // there may be more versions than the server lets us ask for at once
         jmap_req_start(&q, a->ses);
-        int c = jmap_req_get(&q, CAP_MAIL, "Email", (const char *const *)ids.v, ids.n, "[\"id\",\"keywords\"]");
+        int c = jmap_req_get(&q, CAP_MAIL, "Email", (const char *const *)ids.v + at, MIN(ids.n - at, a->ses->max_get), "[\"id\",\"keywords\"]");
         n = jmap_call(a, &q);
         const Json *list = json_get(jmap_req_result(&q, c, "Email/get"), "list");
         if (n == NET_OK && !list) n = NET_LATER;
@@ -876,7 +1009,7 @@ Net jmap_run_withdraw(Acc *a, Rec *r) {
         jmap_req_free(&q);
     }
     if (n == NET_OK && gone.n) {
-        files_home(a, (const char *const *)gone.v, gone.n); // the letter goes on with them. An open version is not left there for their sake
+        for (int at = 0; at < gone.n; at += a->ses->max_get) files_home(a, (const char *const *)gone.v + at, gone.n - at); // the letter goes on with them. An open version is not left there for their sake
         Strs later = {0}, refused = {0};
         n = drafts_destroy(a, &gone, &later, &refused); // looked at once more: the files may have taken long
         if (n == NET_OK && (later.n || refused.n)) n = NET_LATER;
@@ -938,7 +1071,7 @@ static int refusals(const Json *status, int *of, Strs *later, char why[ERR_TEXT]
         if (later && reply && *reply == '4') { jmap_strs_add(later, d->key); continue; }
         if (no++) continue;
         if (reply) reply += strspn(reply, "0123456789. "); // "550 5.1.2 Mailbox does not exist."
-        snprintf(why, ERR_TEXT, tr("It did not go to %.100s: %.120s"), d->key, CLIP(text_or(reply, tr("the server refused the address")), 120));
+        snprintf(why, ERR_TEXT, tr("It did not go to %.100s: %s"), d->key, CLIP_SAID(text_or(reply, tr("the server refused the address")), 400));
     }
     if (no > 1) { size_t n = strlen(why); snprintf(why + n, ERR_TEXT - n, tr(" (and %d more)"), no - 1); }
     return no;
@@ -953,35 +1086,82 @@ static void held_save(Acc *a, const Held *h) {
     jmap_db_put(a->store, key, w.b.p, w.b.n);
     buf_free(&w.b);
 }
+// Which one of the outbox it is stands with the ops, not only in the store: that one is a memory of the server, and may be lost, by a power cut or as a whole. Then "Take back"
+// would find nothing, and the letter would go at its time (591)
+static void held_key(const Acc *a, const char *email, char out[600]) { snprintf(out, 600, "op-held/%d/%.500s", a->id, email); }
+static void held_note(const Acc *a, const Held *h) {
+    char key[600];
+    JW w = {0};
+    jw_obj(&w); jw_kstr(&w, "id", h->id); jw_kint(&w, "temp", h->temp); jw_kint(&w, "at", h->at); if (h->mid) jw_kstr(&w, "mid", h->mid); jw_end_obj(&w);
+    held_key(a, h->email, key);
+    jmap_db_put(jmap_ops_db(), key, w.b.p, w.b.n);
+    buf_free(&w.b);
+}
 static double held_when(i64 at) { return now_s() + (double)MAX(at - (i64)time(NULL), 0) + 3; } // give the server a moment
-static void held_add(Acc *a, const char *email, const char *id, int temp, i64 at) {
-    vec_push(&a->held, ((Held){xstrdup(email), xstrdup(id), temp, at, held_when(at)}));
+static void held_add(Acc *a, const char *email, const char *id, int temp, i64 at, const char *mid) {
+    vec_push(&a->held, ((Held){xstrdup(email), xstrdup(id), temp, at, held_when(at), mid ? xstrdup(mid) : NULL}));
 }
 static void held_remove(Acc *a, int i) {
     char key[600];
     snprintf(key, sizeof key, "U%.590s", a->held.v[i].email);
     jmap_db_del(a->store, key);
+    held_key(a, a->held.v[i].email, key);
+    jmap_db_del(jmap_ops_db(), key); // with the next op that is written or forgotten
     free(a->held.v[i].email);
     free(a->held.v[i].id);
+    free(a->held.v[i].mid);
     vec_del(&a->held, i);
 }
 void jmap_held_load(Acc *a, const char *email, const char *json, size_t n) {
     Arena arena = {0};
     const Json *j = json_parse(&arena, json, n);
-    if (json_str(j, "id")) held_add(a, email, json_str(j, "id"), (int)json_int(j, "temp", 0), json_int(j, "at", 0));
+    if (json_str(j, "id") && !jmap_held_at(a, email)) held_add(a, email, json_str(j, "id"), (int)json_int(j, "temp", 0), json_int(j, "at", 0), NULL);
     arena_free(&arena);
 }
 i64 jmap_held_at(const Acc *a, const char *email) {
     for (int i = 0; i < a->held.n; i++) if (str_eq(a->held.v[i].email, email)) return a->held.v[i].at;
     return 0;
 }
+void jmap_held_known(Acc *a) {
+    Vec(Held) late = {0};
+    pthread_mutex_lock(&a->mu);
+    for (int i = 0; i < a->held_late.n; i++) vec_push(&late, a->held_late.v[i]);
+    a->held_late.n = 0;
+    pthread_mutex_unlock(&a->mu);
+    for (int i = 0; i < late.n; i++) {
+        Held *h = &late.v[i];
+        int at = -1;
+        for (int k = 0; k < a->held.n; k++) if (str_eq(a->held.v[k].email, h->email)) at = k;
+        if (at >= 0) { Held *k = &a->held.v[at]; k->temp = h->temp; if (h->mid) free(k->mid), k->mid = xstrdup(h->mid); } else held_add(a, h->email, h->id, h->temp, h->at, h->mid);
+        free(h->email); free(h->id); free(h->mid);
+    }
+    vec_free(&late);
+    if (a->held_read || jmap_db_in_memory(jmap_ops_db())) return;
+    a->held_read = true;
+    for (int i = 0; i < a->held.n; i++) { // scheduled by an earlier version of the program
+        char key[600];
+        held_key(a, a->held.v[i].email, key);
+        if (a->held.v[i].temp && !jmap_db_has(jmap_ops_db(), key)) held_note(a, &a->held.v[i]), jmap_db_commit(jmap_ops_db(), false);
+    }
+}
 void jmap_held_adopt(Acc *a, const Json *s) { // scheduled by another program, or before our memory was lost
     const char *id = json_str(s, "id"), *email = json_str(s, "emailId");
     i64 at = time_parse_iso(json_str(s, "sendAt"));
+    jmap_held_known(a);
     if (!id || !email || at <= time(NULL) || jmap_held_at(a, email) || !str_eq(json_str(s, "undoStatus"), "pending")) return;
-    held_add(a, email, id, 0, at);
+    held_add(a, email, id, 0, at, NULL);
     held_save(a, &a->held.v[a->held.n - 1]);
     if (jmap_set_has(&a->known[T_EMAIL], email)) jmap_sync_refresh(a, &email, 1);
+}
+void jmap_held_only(Acc *a, const Set *orders) { // one of ours (temp) is dealt with at its time, for somebody has to hear of it (jmap_held_check)
+    for (int i = a->held.n; i-- > 0;) {
+        const Held *h = &a->held.v[i];
+        if (h->temp || h->at <= time(NULL) || jmap_set_has(orders, h->id)) continue;
+        char *email = xstrdup(h->email);
+        held_remove(a, i);
+        if (jmap_set_has(&a->known[T_EMAIL], email)) jmap_sync_refresh(a, &(const char *){email}, 1);
+        free(email);
+    }
 }
 static void from_to(JW *w, const char *from, const char *to) { // a letter of ours, which lies in this one mailbox
     char key[600];
@@ -1013,13 +1193,102 @@ static Net move_letter(Acc *a, const char *email, const char *from, const char *
     free(x); free(y);
     return n == NET_REFUSED ? NET_OK : n;
 }
+// The server may have been set back to an older copy of its data, and gives the same names to others then: a number alone says nothing (611). OURS: the submission is of that
+// letter, by its Message-ID, or by the time where that is not known (a note of an earlier version, or the letter is gone). LOST: it is of another one, or neither is there
+typedef enum { HELD_OURS, HELD_LOST, HELD_UNSAID } HeldIs;
+static Net name_of(Acc *a, const char *email, char **mid) { // NULL: there is no such letter, or it does not say
+    Req q;
+    *mid = NULL;
+    if (!email) return NET_OK;
+    jmap_req_start(&q, a->ses);
+    int c = jmap_req_get(&q, CAP_MAIL, "Email", &email, 1, "[\"id\",\"messageId\"]");
+    Net n = jmap_call(a, &q);
+    const Json *m = json_at(json_get(json_path(jmap_req_result(&q, c, "Email/get"), "list/0"), "messageId"), 0);
+    if (n == NET_OK && m && m->type == J_STR) *mid = xstrdup(m->str);
+    jmap_req_free(&q);
+    return n;
+}
+static bool same_mid(const char *now, const char *was) { was += *was == '<'; const size_t n = strcspn(was, ">"); return !strncmp(now, was, n) && !now[n]; }
+enum { DEAF = 6 }; // so often in a row a question may be answered with an error before something else is done about it
+// All of them are HELD_UNSAID, and *deaf, where the server answers with an error: sending may be down there while the mail goes on (822)
+static Net held_ask(Acc *a, int from, int n, HeldIs *out, bool *deaf) {
+    enum { CLOCKS = 900 }; // seconds: ours and the server's may differ by so much, for it counts from the moment when the letter comes
+    Strs subs = {0}, mails = {0};
+    for (int i = from; i < from + n; i++) jmap_strs_add(&subs, a->held.v[i].id), jmap_strs_add(&mails, a->held.v[i].email);
+    Req q;
+    jmap_req_start(&q, a->ses);
+    int s_ = jmap_req_get(&q, CAP_SUBMIT, "EmailSubmission", (const char *const *)subs.v, n, "[\"id\",\"emailId\",\"sendAt\",\"undoStatus\"]");
+    int e_ = jmap_req_get(&q, CAP_MAIL, "Email", (const char *const *)mails.v, n, "[\"id\",\"messageId\"]");
+    Net r = jmap_call(a, &q);
+    const Json *sr = r == NET_OK ? jmap_req_result(&q, s_, "EmailSubmission/get") : NULL, *er = r == NET_OK ? jmap_req_result(&q, e_, "Email/get") : NULL;
+    *deaf = false;
+    if (r == NET_REFUSED || (r == NET_OK && (!json_get(sr, "list") || !json_get(er, "list")))) {
+        *deaf = r == NET_REFUSED || !jmap_no_access(a, jmap_req_error(&q, json_get(sr, "list") ? e_ : s_)); // else we may not ask: nobody knows
+        r = NET_OK;
+        for (int i = 0; i < n; i++) out[i] = HELD_UNSAID;
+        jmap_req_free(&q);
+        jmap_strs_free(&subs); jmap_strs_free(&mails);
+        return r;
+    }
+    for (int i = 0; r == NET_OK && i < n; i++) {
+        const Held *h = &a->held.v[from + i];
+        const Json *s = json_get(sr, "list")->child, *e = json_get(er, "list")->child;
+        while (s && !str_eq(json_str(s, "id"), h->id)) s = s->next;
+        while (e && !str_eq(json_str(e, "id"), h->email)) e = e->next;
+        const Json *mid = json_at(json_get(e, "messageId"), 0);
+        const char *now = mid && mid->type == J_STR ? mid->str : NULL, *was = h->mid;
+        const bool both = now && was, letter = both && same_mid(now, was);
+        const bool of = s && str_eq(json_str(s, "emailId"), h->email), then = s && llabs(time_parse_iso(json_str(s, "sendAt") ? json_str(s, "sendAt") : "") - h->at) < CLOCKS;
+        if (s && !of && was) { // the letter may have got another name, as Stalwart 0.15 gives them: what is it that goes then?
+            char *goes;
+            r = name_of(a, json_str(s, "emailId"), &goes);
+            out[i] = goes ? same_mid(goes, was) ? HELD_OURS : HELD_LOST : both && !letter ? HELD_LOST : HELD_UNSAID;
+            free(goes);
+        } else if (s) out[i] = of && (both ? letter : then) ? HELD_OURS : HELD_LOST;
+        else if (!jmap_said_gone(sr, h->id) || (e ? !both || letter : !jmap_said_gone(er, h->email))) out[i] = HELD_UNSAID; // where the letter is there, only the server's note of it is gone
+        else out[i] = HELD_LOST;
+    }
+    jmap_req_free(&q);
+    jmap_strs_free(&subs); jmap_strs_free(&mails);
+    return r;
+}
+static void held_lost(Acc *a, int i) { // back to the outbox. Never "sent", and never sent again by itself
+    const Held *h = &a->held.v[i];
+    const bool over = h->at <= time(NULL);
+    log_msg("send: the server does not have a letter for later any more");
+    if (h->temp && over && h->mid) { char key[80]; jmap_doubt_key(a->id, h->temp, key); jmap_db_put(jmap_ops_db(), key, h->mid, strlen(h->mid)); }
+    if (h->temp) jmap_post_sent(a, h->temp, over ? SENT_DOUBT : SENT_NO, over ? tr("The mail server no longer has this letter, and its time has passed. Fosta cannot tell whether it was sent. Ask the recipient before you send it again.") : tr("The mail server no longer has this letter, so it will not be sent at its time. Try again."));
+    held_remove(a, i);
+    jmap_db_commit(a->store, false);
+}
+Net jmap_held_sure(Acc *a, bool news, bool *ours) {
+    jmap_held_known(a);
+    if (!a->held.n || !a->ses->account[CAP_SUBMIT]) return NET_OK;
+    const int step = MAX(MIN(a->ses->max_get, 100), 1);
+    for (int at = (a->held.n - 1) / step * step; at >= 0; at -= step) { // from the end: those that are lost leave the list
+        HeldIs what[100];
+        const int n = MIN(a->held.n - at, step);
+        bool deaf;
+        Net r = held_ask(a, at, n, what, &deaf);
+        if (r != NET_OK) return r;
+        for (int i = n; i-- > 0;) if (what[i] == HELD_OURS) *ours = true; else if (what[i] == HELD_LOST && news) held_lost(a, at + i);
+    }
+    return NET_OK;
+}
 Net jmap_held_check(Acc *a) { // has their time come?
     char why[ERR_TEXT];
+    jmap_held_known(a);
     for (int i = 0; i < a->held.n; i++) if (a->held.v[i].temp) jmap_wire(a, a->held.v[i].temp, a->held.v[i].at);
     for (int i = a->held.n; i-- > 0;) {
         Held *h = &a->held.v[i];
         if (h->check > now_s()) continue;
         if (!a->ses->account[CAP_SUBMIT]) { h->check = now_s() + 60; continue; }
+        HeldIs what;
+        bool deaf;
+        Net known = held_ask(a, i, 1, &what, &deaf);
+        if (known != NET_OK) return known;
+        if (deaf) { h->check = now_s() + 60; continue; }
+        if (what == HELD_LOST) { held_lost(a, i); continue; }
         Req q;
         jmap_req_start(&q, a->ses);
         int c = jmap_req_get(&q, CAP_SUBMIT, "EmailSubmission", (const char *const[]){h->id}, 1, "[\"id\",\"undoStatus\",\"sendAt\",\"deliveryStatus\"]");
@@ -1027,19 +1296,28 @@ Net jmap_held_check(Acc *a) { // has their time come?
         const Json *res = jmap_req_result(&q, c, "EmailSubmission/get"), *s = json_path(res, "list/0");
         const char *st = json_str(s, "undoStatus");
         bool pending = str_eq(st, "pending"), canceled = str_eq(st, "canceled");
-        if (n == NET_OK && (!res || (!s && !jmap_said_gone(res, h->id)))) n = NET_LATER;
+        if (n == NET_REFUSED || (n == NET_OK && (!res || (!s && !jmap_said_gone(res, h->id))))) { h->check = now_s() + 60; jmap_req_free(&q); continue; } // nobody knows yet, and nothing else waits for that
         if (n == NET_OK && pending) h->check = now_s() + 20;
         else if (n == NET_OK) { // servers forget submissions after a while: absent means it went out
             char *email = xstrdup(h->email), *id = xstrdup(h->id);
             int temp = h->temp, of, no = refusals(json_get(s, "deliveryStatus"), &of, NULL, why);
             bool nobody = no && no == of;
-            held_remove(a, i);
-            if (temp) jmap_sub_over(a, id);
-            free(id);
             if (temp) {
                 n = move_letter(a, email, "#scheduled", canceled || nobody ? "#drafts" : "#sent");
-                jmap_post_sent(a, temp, !canceled && !nobody, canceled ? tr("Another program stopped this letter before it was sent.") : *why ? why : NULL);
+                if (n == NET_OFFLINE || n == NET_AUTH || (n == NET_LATER && ++h->tries < 6)) { // nobody would move it any more, and it would lie among those that wait (901)
+                    h->check = now_s() + (n == NET_LATER ? 20 : 0);
+                    free(email); free(id);
+                    jmap_req_free(&q);
+                    if (n != NET_LATER) return n;
+                    continue;
+                }
+                if (n == NET_LATER) n = NET_OK;
+                if (!canceled && !nobody && *why) jmap_post_partly(a, temp, SENT_NO, why, true, email); // it went out, and why says who has not got it (593)
+                else jmap_post_sent(a, temp, !canceled && !nobody, canceled ? tr("Another program stopped this letter before it was sent.") : *why ? why : NULL);
             }
+            held_remove(a, i); // after the news: a run that ends in between looks once more
+            if (temp) jmap_sub_over(a, id);
+            free(id);
             if (n == NET_OK && jmap_set_has(&a->known[T_EMAIL], email)) n = jmap_sync_refresh(a, (const char *const[]){email}, 1);
             free(email);
         }
@@ -1049,38 +1327,77 @@ Net jmap_held_check(Acc *a) { // has their time come?
     }
     return NET_OK;
 }
-static Net call_off(Acc *a, int i, bool *ok, char why[ERR_TEXT]) { // false: too late
+// The server has no word about it but an error. Tried again, but not for ever: every other order waits behind this one
+static Net call_deaf(Acc *a, Sent *is, bool *lost, bool *holds, char why[ERR_TEXT]) {
+    if (++a->off_deaf < DEAF) return NET_LATER;
+    a->off_deaf = 0;
+    *is = SENT_DOUBT, *lost = false, *holds = true;
+    snprintf(why, ERR_TEXT, "%s", tr("The server may still send this letter at its time. Look in Scheduled, and delete it there."));
+    return NET_OK;
+}
+// is: SENT_NO, it will not go; SENT_YES, too late; SENT_DOUBT, the server does not let it be called off, and nobody knows what comes of it. lost: it is not there any more, and what
+// has its names now is another letter, to which nothing is done. holds: in doubt because the server has it, and does not give it back
+static Net call_off(Acc *a, int i, Sent *is, bool *lost, bool *holds, char why[ERR_TEXT]) {
+    *holds = false;
+    HeldIs what;
+    bool deaf;
+    Net known = held_ask(a, i, 1, &what, &deaf);
+    if (known != NET_OK) return known;
+    if (deaf) return call_deaf(a, is, lost, holds, why);
+    *lost = what == HELD_LOST;
+    if (*lost) {
+        const bool over = a->held.v[i].at <= time(NULL);
+        *is = over ? SENT_DOUBT : SENT_NO;
+        snprintf(why, ERR_TEXT, "%s", over ? tr("The mail server no longer has this letter, and its time has passed. Fosta cannot tell whether it was sent. Ask the recipient before you send it again.") : tr("The mail server no longer has this letter, so it will not be sent at its time. Try again."));
+        return NET_OK;
+    }
     Req q;
     const char *id = a->held.v[i].id;
     jmap_req_start(&q, a->ses);
     int c = jmap_req_open(&q, CAP_SUBMIT, "EmailSubmission/set");
     jw_key(&q.w, "update"); jw_obj(&q.w); jw_key(&q.w, id); jw_obj(&q.w); jw_kstr(&q.w, "undoStatus", "canceled"); jw_end_obj(&q.w); jw_end_obj(&q.w);
     jmap_req_close(&q);
+    int g = jmap_req_get(&q, CAP_SUBMIT, "EmailSubmission", (const char *const[]){id}, 1, "[\"id\",\"undoStatus\"]");
     Net n = jmap_call(a, &q);
     const Json *res = jmap_req_result(&q, c, "EmailSubmission/set"), *bad = json_get(json_get(res, "notUpdated"), id);
-    *ok = res && !bad;
-    if (n == NET_OK && !res) n = NET_LATER;
-    if (bad) jmap_set_error_text(bad, why);
+    const char *st = json_str(json_path(jmap_req_result(&q, g, "EmailSubmission/get"), "list/0"), "undoStatus");
+    if (n == NET_REFUSED || (n == NET_OK && !res)) { jmap_req_free(&q); return call_deaf(a, is, lost, holds, why); }
+    a->off_deaf = 0;
+    // Refused because it is called off already: the answer to that was lost, or the run ended. It did not go, and nobody is told that it did
+    *is = !bad || str_eq(st, "canceled") ? SENT_NO : str_eq(st, "final") || a->held.v[i].at <= time(NULL) ? SENT_YES : SENT_DOUBT;
+    if (*is == SENT_YES) snprintf(why, ERR_TEXT, "%s", tr("It has already been sent."));
+    *holds = *is == SENT_DOUBT && !str_eq(json_str(bad, "type"), "notFound");
+    if (*is == SENT_DOUBT) snprintf(why, ERR_TEXT, "%s", *holds ? tr("The server does not let this letter be called off. It lies in Scheduled, and may still go at its time.") : tr("The server may still send this letter at its time. Look in Scheduled, and delete it there."));
     jmap_req_free(&q);
     return n;
 }
+static bool takes_away(const Rec *r, const Box *from, const char *email) {
+    const Op *o = r->op;
+    bool away = o->type == OP_DESTROY, named = false;
+    for (int i = 0; o->type == OP_BOXES && i < o->n_remove && !away; i++) away = from && str_eq(o->remove[i], from->jid);
+    for (int i = r->done; i < o->n && away && !named; i++) named = str_eq(email, o->jids[i]);
+    return named;
+}
 Net jmap_held_touch(Acc *a) {
+    jmap_held_known(a);
     const Box *in = jmap_box_by_role(a, ROLE_SCHEDULED);
-    for (int k = 0; a->held.n && k < a->ops.n; k++) {
-        const Op *o = a->ops.v[k]->op;
-        if (o->type != OP_DESTROY && o->type != OP_BOXES) continue;
-        bool away = o->type == OP_DESTROY;
-        for (int i = 0; i < o->n_remove && !away; i++) away = in && str_eq(o->remove[i], in->jid);
-        for (int i = 0; i < o->n && away; i++)
-            for (int h = a->held.n; h-- > 0;) {
-                char why[ERR_TEXT];
-                bool ok;
-                if (!str_eq(a->held.v[h].email, o->jids[i])) continue;
-                Net n = call_off(a, h, &ok, why);
-                if (n != NET_OK) return n;
-                if (a->held.v[h].temp) jmap_post_sent(a, a->held.v[h].temp, !ok, ok ? tr("Not sent: you took it out of the scheduled letters.") : NULL);
-                held_remove(a, h);
-            }
+    for (int h = a->held.n; h-- > 0;) {
+        bool any = false;
+        for (int k = 0; k < a->ops.n && !any; k++) any = takes_away(a->ops.v[k], in, a->held.v[h].email);
+        if (!any) continue;
+        char why[ERR_TEXT], *email = xstrdup(a->held.v[h].email);
+        Sent is;
+        bool lost, holds;
+        Net n = call_off(a, h, &is, &lost, &holds, why);
+        // Not called off: it stays where it is, and in the outbox. Deleted, nobody could see any more that it may still go (677). Lost: what has that name now is another letter
+        for (int k = a->ops.n; n == NET_OK && (lost || holds) && k-- > 0;) if (takes_away(a->ops.v[k], in, email)) jmap_op_without(a, a->ops.v[k], email, any && !lost ? why : NULL), any = false;
+        if (n == NET_OK && lost) held_lost(a, h);
+        else if (n == NET_OK && !holds) {
+            if (a->held.v[h].temp) jmap_post_sent(a, a->held.v[h].temp, is, is == SENT_NO ? tr("Not sent: you took it out of the scheduled letters.") : is == SENT_DOUBT ? tr("You have deleted this letter, but the server did not say that it is called off. It may still go at its time.") : NULL);
+            held_remove(a, h);
+        }
+        free(email);
+        if (n != NET_OK) return n;
     }
     return NET_OK;
 }
@@ -1133,7 +1450,7 @@ static int submit(Req *q, const Rec *r, const Json *me, const char *email, const
     jmap_req_close(q);
     return c;
 }
-static Net was_sent(Acc *a, Rec *r, bool *draft, bool *gone) { // is there a submission of this letter? Its id goes into r. draft: it still is one
+static Net was_sent(Acc *a, Rec *r, bool *draft, bool *gone, bool *deaf) { // deaf: the server answers, and has nothing but an error for that; is there a submission of this letter? Its id goes into r. draft: it still is one
     Req q;
     jmap_req_start(&q, a->ses);
     int c = jmap_req_open(&q, CAP_SUBMIT, "EmailSubmission/query"), g;
@@ -1147,10 +1464,12 @@ static Net was_sent(Acc *a, Rec *r, bool *draft, bool *gone) { // is there a sub
         for (int i = 0; i < r->before.n && !old; i++) old = str_eq(r->before.v[i], x->str);
         if (!old) id = x;
     }
-    if (n == NET_OK && (!ids || !list)) n = NET_LATER; // not knowing is no reason to send again
+    *deaf = n == NET_OK && !ids && list; // sending is down there, and the mail goes on
+    if (n == NET_OK && !*deaf && (!ids || !list)) n = NET_LATER; // not knowing is no reason to send again
     if (id) r->submission = xstrdup(id->str);
     *gone = list && !list->len;
     *draft = json_bool(json_path(list, "0/keywords"), "$draft", false);
+    r->tried |= json_bool(json_path(list, "0/keywords"), TRIED, false);
     jmap_req_free(&q);
     return n;
 }
@@ -1168,7 +1487,9 @@ static Net tried_mark(Acc *a, const char *id, bool on) {
     jmap_req_start(&q, a->ses);
     mark_as(&q, id, TRIED, on);
     Net n = jmap_call(a, &q);
-    if (n == NET_OK && !jmap_req_result(&q, 0, "Email/set")) n = NET_LATER;
+    const Json *res = jmap_req_result(&q, 0, "Email/set"), *no = json_get(json_get(res, "notUpdated"), id);
+    if (n == NET_OK && !res) n = NET_LATER;
+    if (n == NET_OK && no && !str_eq(json_str(no, "type"), "notFound")) n = NET_REFUSED; // it takes no such keyword: nobody would know. One that is not there does not go either
     jmap_req_free(&q);
     return n;
 }
@@ -1181,18 +1502,13 @@ static Net destroy_draft(Acc *a, const char *jid) { // one that has not gone, or
     jmap_strs_free(&one); jmap_strs_free(&later); jmap_strs_free(&refused);
     return n;
 }
-// By its id alone: one that the server has taken for sent, so that it is no draft any more, and that is known to have gone to nobody, or was called off
-static Net destroy_letter(Acc *a, const char *jid) { // NET_OK: it is gone, or will be
+static Net destroy_letter(Acc *a, const char *jid) { // see letters_destroy. NET_OK: it is gone, or will be
     if (!jid) return NET_OK;
-    Req q;
-    jmap_req_start(&q, a->ses);
-    int c = jmap_req_open(&q, CAP_MAIL, "Email/set");
-    jw_key(&q.w, "destroy"); jw_arr(&q.w); jw_str(&q.w, jid); jw_end_arr(&q.w);
-    jmap_req_close(&q);
-    Net n = jmap_call(a, &q);
-    if (n == NET_OK && !deleted(a, &q, c, &jid, 1)) n = NET_REFUSED;
-    jmap_req_free(&q);
-    a->want |= 1u << T_EMAIL | 1u << T_BOX;
+    Strs one = {0}, later = {0};
+    jmap_strs_add(&one, jid);
+    Net n = letters_destroy(a, &one, &later);
+    if (n == NET_OK && later.n) jmap_litter_whole(a, jid);
+    jmap_strs_free(&one); jmap_strs_free(&later);
     return n;
 }
 // ── The server's notes of what was sent ─────────────────────────
@@ -1337,8 +1653,8 @@ static Net part_over(Acc *a, Rec *r, char how) { // and on to the next: in one s
 }
 static Net part_refused(Acc *a, Rec *r, const char *why) {
     Piece p;
-    char said[ERR_TEXT], *who = part_now(r, &p) ? part_to(&p, 0) : NULL;
-    snprintf(said, sizeof said, tr("It did not go to %.100s: %.120s"), text_or(who, ""), CLIP(why, 120));
+    char said[ERR_TEXT + 200], *who = part_now(r, &p) ? part_to(&p, 0) : NULL;
+    snprintf(said, sizeof said, tr("It did not go to %.100s: %s"), text_or(who, ""), CLIP_SAID(why, 600));
     free(who);
     bad_add(r, said);
     return part_over(a, r, 'x');
@@ -1356,8 +1672,7 @@ static bool quote_opens(Acc *a, Rec *r, bool wait) {
     if (raw_clean(html)) { jmap_rec_save(a, r); return true; }
     if (!wait) return false;
     if (++r->asked <= 6) { r->packed = true; r->again = time(NULL) + MIN(jmap_pause, 5); return false; }
-    jmap_post_sent(a, r->op->temp, SENT_NO, tr("The letter you quote could not be read, so nothing was sent. Take yours back and send it again in a moment, or take the quotation out."));
-    jmap_rec_done(a, r);
+    jmap_post_unsent(a, r, SENT_NO, tr("The letter you quote could not be read, so nothing was sent. Take yours back and send it again in a moment, or take the quotation out."));
     return false;
 }
 static void whose(const Rec *r, char how, char *out, size_t n) { // "beka@x.ge (and 2 more)"
@@ -1384,7 +1699,6 @@ static void from_before(const Rec *r, char why[ERR_TEXT]) { // To and Cc are ref
 // stay, and the op with its finished messages. By them the next run finds who has it, if all this should be forgotten
 static Net whole_end(Acc *a, Rec *r, bool noted) {
     if (noted) { jmap_rec_done(a, r); return NET_OK; }
-    r->said = true;
     r->again = time(NULL) + MIN(jmap_pause, 30);
     jmap_post_done(a, r->uid); // nobody waits for it
     return NET_OK;
@@ -1397,6 +1711,7 @@ static Net whole_done(Acc *a, Rec *r) {
     if (r->said) return whole_end(a, r, true);
     log_msg("send: letter %d is through: %s", r->op->temp, r->outcome);
     if (!strchr(r->outcome, 'd')) {
+        r->said = !noted;
         jmap_post_sent(a, r->op->temp, SENT_YES, r->bad);
         return whole_end(a, r, noted);
     }
@@ -1422,15 +1737,23 @@ static Net whole_done(Acc *a, Rec *r) {
         if (*who) buf_ch(&why, ' '), buf_fmt(&why, tr("It has gone to %.160s, so it cannot be taken back."), who);
     }
     if (r->bad) buf_fmt(&why, " %s", r->bad);
+    r->said = !noted;
     jmap_post_partly(a, r->op->temp, SENT_DOUBT, why.p, partly, r->main_jid);
     buf_free(&why);
     return whole_end(a, r, noted);
 }
-static Net the_rest_failed(Acc *a, Rec *r, const char *why) { // the others have it: calling it failed would make people send it to them twice
+static Net the_rest_failed(Acc *a, Rec *r, const char *why) { // the others have it: calling it failed would make people send it to them twice. why NULL: nobody can tell
     Buf b = {0};
     if (r->bad) buf_fmt(&b, "%s ", r->bad);
-    if (r->left.n) buf_fmt(&b, tr("It did not go to %.100s: %.120s"), r->left.v[0], CLIP(why, 120));
-    if (r->left.n > 1) buf_fmt(&b, tr(" (and %d more)"), r->left.n - 1);
+    if (r->left.n && !why) {
+        char who[200];
+        int n = snprintf(who, sizeof who, "%s", CLIP(r->left.v[0], 120));
+        if (r->left.n > 1) snprintf(who + n, sizeof who - (size_t)n, tr(" (and %d more)"), r->left.n - 1);
+        buf_fmt(&b, tr("The connection broke while the letter for %.160s was being sent, and Fosta cannot tell whether it arrived. Ask whether it came before you send it again."), who);
+    } else {
+        if (r->left.n) buf_fmt(&b, tr("It did not go to %.100s: %s"), r->left.v[0], CLIP_SAID(text_or(why, ""), 600));
+        if (r->left.n > 1) buf_fmt(&b, tr(" (and %d more)"), r->left.n - 1);
+    }
     if (r->outcome) { free(r->bad); r->bad = b.p; return part_over(a, r, 's'); }
     jmap_post_sent(a, r->op->temp, true, b.p);
     buf_free(&b);
@@ -1450,9 +1773,14 @@ static Net tidy(Acc *a, Rec *r) { // what goes with a letter that has reached so
     return n == NET_REFUSED ? NET_OK : n;
 }
 static Net withdraw(Acc *a, Rec *r, bool *ok) { // what the server holds of it already
-    char why[ERR_TEXT];
-    held_add(a, r->email_jid, r->submission, 0, r->send_at);
-    Net n = call_off(a, a->held.n - 1, ok, why);
+    char why[ERR_TEXT], *mid;
+    name_of(a, r->email_jid, &mid);
+    held_add(a, r->email_jid, r->submission, 0, r->send_at, mid);
+    free(mid);
+    Sent is = SENT_DOUBT;
+    bool lost = false, holds;
+    Net n = call_off(a, a->held.n - 1, &is, &lost, &holds, why);
+    *ok = is == SENT_NO && !lost;
     held_remove(a, a->held.n - 1);
     return n;
 }
@@ -1488,6 +1816,14 @@ static Net sent(Acc *a, Rec *r, i64 hold) { // tidying up; may be done again aft
         int c = jmap_req_get(&q, CAP_SUBMIT, "EmailSubmission", (const char *const[]){r->submission}, 1, "[\"id\",\"undoStatus\",\"deliveryStatus\"]"), of;
         int left = r->part || !r->email_jid ? -1 : jmap_req_get(&q, CAP_MAIL, "Email", (const char *const[]){r->email_jid}, 1, "[\"id\",\"keywords\"]");
         n = jmap_call(a, &q);
+        // The server has it, and does not say just now to whom it did not go: asked again before anybody reads that it has gone (902). One for later is asked about at its time
+        const char *silent = n == NET_OK && hold <= 0 && !jmap_req_result(&q, c, "EmailSubmission/get") ? text_or(jmap_req_error(&q, c), "serverFail") : NULL;
+        if (silent && jmap_is_passing(silent) && r->asked++ < 5) {
+            jmap_req_free(&q);
+            r->again = time(NULL) + MIN(jmap_pause, 20);
+            return NET_OK;
+        }
+        r->again = 0, r->asked = 0;
         bool draft = left >= 0 && json_bool(json_path(jmap_req_result(&q, left, "Email/get"), "list/0/keywords"), "$draft", false);
         const Json *s = json_path(jmap_req_result(&q, c, "EmailSubmission/get"), "list/0");
         bool off = str_eq(json_str(s, "undoStatus"), "canceled"); // by us, before a crash
@@ -1530,12 +1866,24 @@ static Net sent(Acc *a, Rec *r, i64 hold) { // tidying up; may be done again aft
         part_over(a, r, 's');
         return n == NET_REFUSED ? NET_OK : n;
     }
-    if (hold > 0 && !jmap_held_at(a, r->email_jid)) {
-        held_add(a, r->email_jid, r->submission, r->op->temp, r->send_at);
-        held_save(a, &a->held.v[a->held.n - 1]);
-        jmap_db_commit(a->store, false); // before the op is forgotten
+    if (hold > 0) {
+        int at = -1; // the answer was lost, and the look at all that waits there has found it since, as a letter of somebody else's program: it is ours, and this is its number (675)
+        for (int i = 0; i < a->held.n; i++) if (str_eq(a->held.v[i].email, r->email_jid)) at = i;
+        if (at < 0) held_add(a, r->email_jid, r->submission, r->op->temp, r->send_at, NULL), at = a->held.n - 1;
+        Held *h = &a->held.v[at];
+        h->temp = r->op->temp;
+        free(h->mid);
+        name_of(a, r->email_jid, &h->mid); // as the server says it: some give a letter a name of their own, and by ours it would be somebody else's at the next look
+        held_save(a, h);
+        jmap_db_commit(a->store, false);
+        char key[60];
+        snprintf(key, sizeof key, "op/%d/%llu", a->id, (unsigned long long)r->key);
+        jmap_db_together(jmap_ops_db(), true); // in one: from here on nothing else says which letter that is
+        held_note(a, h);
+        jmap_db_del(jmap_ops_db(), key);
+        jmap_db_together(jmap_ops_db(), false);
         files_named(a, r, r->email_jid); // it can still be taken back
-    } else if (hold <= 0) jmap_post_sent(a, r->op->temp, true, r->bad);
+    } else jmap_post_sent(a, r->op->temp, true, r->bad);
     const char *id = r->email_jid;
     n = jmap_sync_fetch_full(a, &id, 1, false);
     jmap_rec_done(a, r); // that the copy is not here yet is no reason to do all this again: the next sync brings it
@@ -1605,7 +1953,7 @@ static void doubt_over(Acc *a, Rec *r) {
 static Net cannot_tell(Acc *a, Rec *r) {
     const char *why = tr("The connection broke while this letter was being sent, and Fosta cannot tell whether it arrived. Ask the recipient before you send it again.");
     log_msg("send: nobody knows whether a letter went out");
-    if (r->some) return the_rest_failed(a, r, why);
+    if (r->some) return the_rest_failed(a, r, NULL);
     if (r->outcome) return part_over(a, r, 'd');
     // It is in the outbox: no second one among the drafts. But as long as the disk has not taken down that it was tried, that one
     // is all that would keep the next run from sending it again (TRIED)
@@ -1617,9 +1965,9 @@ static Net cannot_tell(Acc *a, Rec *r) {
         jmap_finished_name(a->id, r->op->temp, key); // its copy goes with the op, and only the plain words would be left
         if (r->op->json && !jmap_kept_put(key, r->op->json, strlen(r->op->json))) log_msg("send: the finished letter could not be kept");
     }
+    r->said = !noted;
     jmap_post_sent(a, r->op->temp, SENT_DOUBT, why);
     if (noted) { doubt_over(a, r); return NET_OK; }
-    r->said = true;
     r->again = time(NULL) + 30;
     jmap_post_done(a, r->uid); // nobody waits for it
     return NET_OK;
@@ -1652,10 +2000,15 @@ static Net send_one(Acc *a, Rec *r) { // the letter, or the part whose turn it i
     const bool rest_lost = r->op->parent && !r->op->json && !r->tried && r->op->draft && r->op->draft->encrypt && r->op->draft->bcc.n;
     if (!rest_lost && (r->drafted || r->late) && r->message_id && !r->email_jid && (n = find_letter(a, r, &still)) != NET_OK) return n;
     if (r->email_jid && !still) r->tried = true;
-    if (r->tried && !r->submission) { // the answer to an earlier try never came: the server knows
-        bool gone = false;
-        n = was_sent(a, r, &still, &gone);
-        if (n != NET_OK) return n;
+    // Of an earlier run the disk says for certain only that it was tried. That it was not may be older than a try that the full disk could not write down: the letter on the server has the
+    // mark of that (TRIED), or is no draft any more, or was handed in. So it is asked before anything goes, and a letter that is gone tells nothing
+    bool asks = (r->tried || (r->late && r->email_jid)) && !r->submission, gone = false, deaf = false;
+    if (asks) {
+        if ((n = was_sent(a, r, &still, &gone, &deaf)) != NET_OK) return n;
+        asks = r->tried || r->submission || gone || (!still && !r->some); // else it never was. some: they have it, and so it is no draft
+    }
+    if (asks) { // the answer to an earlier try never came: the server knows
+        if (deaf) { r->again = time(NULL) + MIN(jmap_pause, 30); return NET_OK; } // this letter waits for the answer, and nothing else does (826)
         if (!r->submission && (still || gone) && jmap_settling(r)) { r->look = time(NULL) + MIN(jmap_settling(r), 3); return NET_OK; } // not there yet, which says nothing so soon
         if (!r->submission && gone && r->some) return the_rest_failed(a, r, tr("This letter is no longer on the server."));
         if (!r->submission && gone) return cannot_tell(a, r);
@@ -1678,8 +2031,7 @@ static Net send_one(Acc *a, Rec *r) { // the letter, or the part whose turn it i
     if (nobody || (!r->email_jid && !may_go(r, why))) {
         if (r->email_jid && (n = destroy_draft(a, r->email_jid)) != NET_OK && n != NET_REFUSED) return n;
         may_go(r, why);
-        jmap_post_sent(a, r->op->temp, SENT_NO, why); // whether an earlier try arrived the outbox knows (model_sent)
-        jmap_rec_done(a, r);
+        jmap_post_unsent(a, r, SENT_NO, why); // whether an earlier try arrived the outbox knows (model_sent)
         return NET_OK;
     }
     if (!quote_opens(a, r, true)) return NET_OK;
@@ -1691,7 +2043,7 @@ static Net send_one(Acc *a, Rec *r) { // the letter, or the part whose turn it i
     // a draft is there twice. Then it is sent by its id: of that one the server can say
     // for certain whether it went out, so a lost answer never leads to a second letter.
     if (n == NET_OK && !r->email_jid) n = put_letter(a, r, me, drafts, why, &passing, &limited);
-    if (n == NET_OK && r->email_jid && !jmap_wire(a, r->op->temp, 0)) { // from here on it cannot be taken back
+    if ((!r->email_jid && jmap_withdrawn(a, r)) || (n == NET_OK && r->email_jid && !jmap_wire(a, r->op->temp, 0))) { // from here on it cannot be taken back
         free(drafts); free(target);
         arena_free(&arena);
         return NET_OK;
@@ -1733,7 +2085,7 @@ static Net send_one(Acc *a, Rec *r) { // the letter, or the part whose turn it i
             if (no) jmap_set_error_text(no, why);
             else snprintf(why, sizeof why, tr("The server did not send it: %.200s"), CLIP(text_or(jmap_req_error_text(&q, s), tr("it gave no reason")), 200));
             // Only a refusal of this very submission says for certain that nothing left
-            if (no || (type && !str_eq(type, "serverPartialFail") && !str_eq(type, "serverFail"))) r->tried = false;
+            if (no || (type && !str_eq(type, "serverPartialFail") && !str_eq(type, "serverFail"))) r->tried = false, jmap_rec_save(a, r); // written down as well: else a run that is killed now leaves a letter in doubt that nobody has let go, and Undo comes to nothing (1110)
         }
         jmap_req_free(&q);
         if (marked && !r->tried) tried_mark(a, r->email_jid, false); // it did not go
@@ -1754,7 +2106,7 @@ static Net send_one(Acc *a, Rec *r) { // the letter, or the part whose turn it i
     if (n == NET_REFUSED && r->some && !(passing && ++r->tries < 6)) return the_rest_failed(a, r, why);
     if (n == NET_REFUSED && r->some) return NET_LATER;
     if (n == NET_REFUSED && r->part) return passing && (++r->tries < 6 || r->tried) ? NET_LATER : part_refused(a, r, why);
-    if (n == NET_REFUSED && r->email_jid && !r->tried && !passing) { // the letter goes back to the outbox: no second one among the drafts
+    if (n == NET_REFUSED && r->email_jid && !r->tried && (!passing || r->tries >= 5)) { // the letter goes back to the outbox, now or because this was the last try (give_up): no second one among the drafts (586)
         Net m = destroy_draft(a, r->email_jid);
         if (m != NET_OK && m != NET_REFUSED) jmap_litter_add(a, r->email_jid);
     }
@@ -1766,8 +2118,10 @@ static Net send_one(Acc *a, Rec *r) { // the letter, or the part whose turn it i
 bool jmap_letter_elsewhere(Acc *a, Rec *r) {
     Draft *d = r->op->draft;
     const bool taken = r->op->type == OP_SEND && r->submission, doubt = r->op->type == OP_SEND && r->tried && !taken;
+    const bool nameless = d->identity && *d->identity && !d->from; // of an earlier version: who that was only the old server knows, and nobody guesses
     char **ids[] = {&r->answers, &r->forwards, &r->main_jid, &r->email_jid, &r->submission, &r->since, &d->identity};
     for (int i = 0; i < COUNT(ids); i++) free(*ids[i]), *ids[i] = NULL;
+    if (nameless) d->identity = xstrdup("?");
     jmap_strs_free(&r->replaces); jmap_strs_free(&r->before);
     for (int i = 0; i < r->op->n; i++) free(r->op->jids[i]);
     r->op->n = 0;
@@ -1838,6 +2192,7 @@ Net jmap_run_filed(Acc *a, Rec *r) {
     return n == NET_REFUSED ? NET_OK : n;
 }
 Net jmap_run_unsend(Acc *a, Rec *r) {
+    jmap_held_known(a);
     char why[ERR_TEXT];
     snprintf(why, sizeof why, "%s", tr("It has already been sent."));
     bool ok = false, late = false; // late: the server says that it has gone, or it is on its way just now
@@ -1858,18 +2213,43 @@ Net jmap_run_unsend(Acc *a, Rec *r) {
     }
     for (int i = 0; i < a->held.n; i++) {
         if (a->held.v[i].temp != r->op->temp || !r->op->temp) continue;
-        n = call_off(a, i, &ok, why);
+        Sent is;
+        bool lost, holds;
+        n = call_off(a, i, &is, &lost, &holds, why);
         if (n != NET_OK) return n;
-        if (!ok) { late = true; break; }
+        ok = is == SENT_NO;
+        if (lost) held_remove(a, i); // the person has it again, and what lies there is not his
+        if (!ok) late = true;
+        if (!ok || lost) break;
         // The composer has the letter again; this copy is not needed, unless its files are nowhere else
-        n = files_home(a, (const char *const[]){a->held.v[i].email}, 1) ? destroy_letter(a, a->held.v[i].email) : move_letter(a, a->held.v[i].email, "#scheduled", "#drafts");
+        const bool home = files_home(a, (const char *const[]){a->held.v[i].email}, 1);
+        n = home ? destroy_letter(a, a->held.v[i].email) : move_letter(a, a->held.v[i].email, "#scheduled", "#drafts");
+        if (home && n != NET_OK && n != NET_REFUSED) jmap_litter_whole(a, a->held.v[i].email); // the line has just gone: it must not go on lying there as if it would be sent (900)
+        else if (!home && (n == NET_OFFLINE || (n == NET_LATER && ++r->tries < 6))) return n; // called off it is; the rest once more
         char *id = xstrdup(a->held.v[i].id);
         held_remove(a, i);
         jmap_sub_over(a, id);
         free(id);
         break;
     }
-    for (int i = 0; i < a->ops.n; i++) late |= a->ops.v[i]->op->type == OP_SEND && a->ops.v[i]->op->temp == r->op->temp;
+    for (int i = 0; i < a->ops.n; i++) {
+        const Rec *s = a->ops.v[i];
+        if (s->op->type != OP_SEND || s->op->temp != r->op->temp) continue;
+        late = true;
+        if (s->tried && !s->submission) snprintf(why, sizeof why, "%s", tr("The connection broke while this letter was being sent, and Fosta cannot tell whether it arrived. Ask the recipient before you send it again.")); // nobody has said that it went (587)
+    }
+    if (!ok && !late) { // the order has come to its end already, with nobody knowing: it was taken back in the very moment before that (623)
+        char key[80];
+        Buf b = {0};
+        jmap_doubt_key(a->id, r->op->temp, key);
+        if (jmap_db_get(jmap_ops_db(), key, &b)) late = true, snprintf(why, sizeof why, "%s", tr("The connection broke while this letter was being sent, and Fosta cannot tell whether it arrived. Ask the recipient before you send it again."));
+        buf_free(&b);
+    }
+    if (!ok && !late && str_eq(r->op->name, "later") && a->ses->account[CAP_SUBMIT]) { // it was for later, and nobody knows any more which one it is: as long as the server holds any it may go, and that is said
+        int waiting;
+        if ((n = jmap_held_look(a, &waiting)) != NET_OK) return n;
+        if (waiting) { jmap_rec_failed(a, r, tr("The server may still send this letter at its time. Look in Scheduled, and delete it there.")); return NET_OK; }
+    }
     if (ok || !late) { jmap_rec_done(a, r); return n == NET_REFUSED ? NET_OK : n; } // !late: nothing of it is anywhere, it had been taken out before the last run ended (559)
     jmap_rec_failed(a, r, why);
     return NET_OK;

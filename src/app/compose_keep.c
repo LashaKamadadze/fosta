@@ -25,6 +25,7 @@ typedef struct { int num; char *json; int seal; char *old; bool after; } Job; //
 enum { WHY_LOCKED = 0, WHY_GONE = -1, WHY_CHIP = -2, WHY_HANGS = -3 }; // chip: no keyring, and what seals the file of secrets does not answer just now
 // seal: how often Encrypt was switched on since a copy that says so was written; while it is not 0 a file beside the copy says it
 typedef struct { int num; KeepState is; int why; char *old; int seal; } Standing;
+typedef struct { int num; char *name; Buf b; } Aside; // a file too large for the letter's copy: it is written first, sealed, under a name that the copy says (mail_file_aside)
 static void push_job(int num, char *json, char *old, bool after);
 static void push(int num, char *json);
 static void gone(const char *path);
@@ -33,6 +34,7 @@ static struct {
     pthread_cond_t more, idle;
     Vec(Job) jobs;
     Vec(Standing) notes;
+    Vec(Aside) asides;
     bool running, busy;
     u32 session;
     char dir[1100];
@@ -48,16 +50,11 @@ static KeyState key_is;
 static double ask_again;
 static atomic_bool asking; // the keyring has been asked, and may be waiting for somebody to type its password
 
-static bool has_files(const Composer *c) { // a copy that was written now has all of them, or the path to them
-    for (int i = 0; i < c->d.files.n; i++) if ((c->d.files.v[i].blob && *c->d.files.v[i].blob == '#') || c->d.files.v[i].data.n > DRAFT_DATA) return false;
-    return !c->dirty;
-}
 static void show_state(void *user) {
     (void)user;
     for (int i = 0; i < app.composers.n; i++) {
         Composer *c = app.composers.v[i];
         if (c->taken_back && keep_state(c->num) == KEEP_DONE) mail_have_again(c->taken_back), c->taken_back = 0;
-        if (c->files_back && keep_state(c->num) == KEEP_DONE && has_files(c)) mail_back_gone(c->d.letter), c->files_back = false;
         compose_redraw(c);
     }
 }
@@ -211,7 +208,7 @@ static bool have_key(void) {
 static void path_of(int num, char *out, int n) { snprintf(out, (size_t)n, "%.1000s/%08x-%d", k.dir, k.session, num); }
 
 // What a letter answers, forwards and was saved as is kept by its name on the server: our own numbers are new in each run
-typedef struct { Draft d; char *path, *links[LINKS]; int links_in[LINKS]; Vec(Was) was; i64 at; bool over; } Kept; // at: when it was written, for those of an earlier version, which are not counted; over: there is a later one of the same letter
+typedef struct { Draft d; char *path, *links[LINKS]; int links_in[LINKS]; Vec(Was) was; i64 at; bool over, unsent; int taken_back; } Kept; // taken_back: see Composer. at: when it was written, for those of an earlier version, which are not counted; over: there is a later one of the same letter
 static const char *const link_keys[LINKS] = {"answers", "forwards", "saved"}, *const link_in_keys[LINKS] = {"answersIn", "forwardsIn", "savedIn"};
 static int *link_of(Draft *d, int i) { return i == LINK_ANSWERS ? &d->reply_to_email : i == LINK_FORWARDS ? &d->forward_email : &d->draft_email; }
 static const char *link_name(const Composer *c, int i, int *in) {
@@ -281,7 +278,12 @@ static void one_of_each(Found *f) {
             old = NULL;
             break;
         }
-        if (!old || (!goes && !mail_posted(&old->d))) continue;
+        if (!old) continue;
+        const int said = goes ? -1 : mail_unsent(&old->d);
+        char *mark = goes || !old->d.mark ? NULL : xstrdup(old->d.mark);
+        if (!goes && (old->taken_back = mail_posted_join(&old->d)) && mark && !str_eq(mark, old->d.mark)) vec_push(&old->was, ((Was){mark, old->d.account})), mark = NULL;
+        free(mark);
+        if (!goes && (old->taken_back || !mail_posted(&old->d))) { if (said >= 0) old->unsent = said; continue; } // it was sent, by all that the person saw, and lies open again
         push_job(JOB_REMOVE, NULL, old->path, false), old->path = NULL;
         kept_free(old);
         vec_del(&f->v, i);
@@ -305,7 +307,8 @@ static void bring_back(void *user) {
         const bool pressed = app.locked || (window_presses() && window_still() < 1); // right after the first sign-in: the next key may still be meant for that, so it lies open, and the keyboard is not in it
         Composer *c = busy || pressed ? compose_aside(&k_->d) : compose_open(&k_->d);
         c->nameless = nameless;
-        c->files_back = true;
+        if (k_->unsent) c->unsent = UNSENT_SAY;
+        c->taken_back = k_->taken_back;
         for (int l = 0; l < LINKS; l++) { free(c->links[l]); c->links[l] = k_->links[l]; c->links_in[l] = k_->links_in[l]; }
         c->links_since = now_s();
         links_find(c, false);
@@ -316,8 +319,8 @@ static void bring_back(void *user) {
         }
         vec_free(&k_->was);
         if (c->d.encrypt) open_take_back(c); // the end may have come before the server had done it
-        // Those to be encrypted were put aside on purpose; the others were open when the program went away
-        if (c->d.encrypt || n++ || busy) c->place = PLACE_TAB, c->back = PLACE_DOCK;
+        // Those to be encrypted were put aside on purpose, if they were not to be sent; the others were open when the program went away
+        if ((c->d.encrypt && !c->unsent) || n++ || busy) c->place = PLACE_TAB, c->back = PLACE_DOCK;
         else if (!c->win) c->place = PLACE_DOCK;
         keep_instead(c->num, f->v.v[i].path);
         compose_save(c);
@@ -357,6 +360,7 @@ static void read_back(void) {
                 got.path = xstrdup(path);
                 struct stat st;
                 got.at = stat(path, &st) ? 0 : (i64)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
+                got.unsent = json_bool(o, "unsent", false);
                 const Json *was = json_get(o, "was");
                 for (const Json *w = was && was->type == J_ARR ? was->child : NULL; w; w = w->next) if (json_str(w, "mark")) vec_push(&got.was, ((Was){xstrdup(json_str(w, "mark")), (int)json_int(w, "in", 0)}));
                 arena_free(&a);
@@ -385,11 +389,26 @@ static void all_again(void *user) { // the key is back: what lived in memory is 
     write_again(user);
     keep_restore();
 }
+static int asides_put(int num) { // errno, or 0
+    int why = 0;
+    pthread_mutex_lock(&k.lock);
+    for (int i = 0; i < k.asides.n;) {
+        if (k.asides.v[i].num != num) { i++; continue; }
+        Aside a = k.asides.v[i];
+        vec_del(&k.asides, i);
+        pthread_mutex_unlock(&k.lock);
+        if (!mail_aside_put(a.name, a.b.p, a.b.n)) why = errno ? errno : EIO; // keep_write gives it again
+        free(a.name), buf_free(&a.b);
+        pthread_mutex_lock(&k.lock);
+    }
+    pthread_mutex_unlock(&k.lock);
+    return why;
+}
 static bool sure; // what opens the copies, and the directory they lie in, are on the disk for certain: asked once for each run and each key
 static void do_job(const Job *j) {
     char path[1200];
     if (j->num == JOB_RESTORE) { read_back(); return; }
-    if (j->num == JOB_REMOVE) { if (mail_to_disk()) gone(j->old); return; }
+    if (j->num == JOB_REMOVE) { if (mail_to_disk() && sync_path(k.dir)) gone(j->old); return; } // the later copy may have its name only in the kernel's memory: that run was killed right then
     if (j->num < 0) {
         if (key_is == KEY_HERE || (j->num == JOB_LOOK && !waiting_files() && keep_works())) return; // nobody is asked for a password for nothing
         ask_again = 0;
@@ -410,6 +429,7 @@ static void do_job(const Job *j) {
         return;
     }
     if (!here) { tell(j->num, false, key_why); return; }
+    const int short_ = asides_put(j->num);
     size_t n = strlen(j->json);
     u8 *b = xmalloc(n + 28);
     random_bytes(b, 12);
@@ -428,10 +448,12 @@ static void do_job(const Job *j) {
         }
         pthread_mutex_unlock(&k.lock);
     }
+    if (ok && short_) ok = false, errno = short_; // the words are there, and the letter is not whole
     tell(j->num, ok, ok ? 0 : errno ? errno : EIO);
     free(b);
 }
 static void *run(void *unused) {
+    dirs_stay(NULL); // nothing of the demo comes here, but it may look for its key again while that is on
     pthread_mutex_lock(&k.lock);
     for (;;) {
         while (!k.jobs.n) {
@@ -500,6 +522,7 @@ static void push_job(int num, char *json, char *old, bool after) {
         old = his;
     }
     for (int i = k.jobs.n - 1; i >= 0; i--) if (num > 0 && k.jobs.v[i].num == num) { after |= k.jobs.v[i].after; free(k.jobs.v[i].json); vec_del(&k.jobs, i); } // only the newest counts
+    for (int i = k.asides.n; num > 0 && !json && i-- > 0;) if (k.asides.v[i].num == num) free(k.asides.v[i].name), buf_free(&k.asides.v[i].b), vec_del(&k.asides, i);
     if (k.running) vec_push(&k.jobs, ((Job){num, json, num > 0 && json ? n->seal : 0, old, after}));
     else free(json), free(old);
     pthread_cond_signal(&k.more);
@@ -511,7 +534,16 @@ void keep_write(Composer *c) {
     JW w = {0};
     jw_obj(&w);
     c->d.rev++;
+    for (int i = 0; i < c->d.files.n; i++) {
+        const char *name = mail_file_aside(&c->d, i);
+        bool waits = false;
+        pthread_mutex_lock(&k.lock);
+        for (int x = 0; name && x < k.asides.n; x++) waits |= k.asides.v[x].num == c->num && str_eq(k.asides.v[x].name, name);
+        if (name && !waits) { Aside a = {c->num, xstrdup(name), {0}}; buf_add(&a.b, c->d.files.v[i].data.p, c->d.files.v[i].data.n), vec_push(&k.asides, a); }
+        pthread_mutex_unlock(&k.lock);
+    }
     draft_put(&w, &c->d, true);
+    if (c->sends || (c->unsent && c->unsent != UNSENT_SAID)) jw_kbool(&w, "unsent", true); // Send was pressed, and this copy is still needed
     if (c->was.n) {
         jw_key(&w, "was"); jw_arr(&w);
         for (int i = 0; i < c->was.n; i++) { jw_obj(&w); jw_kstr(&w, "mark", c->was.v[i].mark); jw_kint(&w, "in", c->was.v[i].account); jw_end_obj(&w); }
@@ -535,7 +567,7 @@ void keep_instead(int num, char *old) { // the file is needed until this letter 
 }
 u64 keep_name(const Composer *c) { int in; const char *jid = c->d.encrypt ? NULL : link_name(c, LINK_SAVED, &in); return jid ? hash_str(jid) : 0; }
 // Letters that are open no more, and whose copies still have to stay: what took their place is not written yet, or its pasted files are not
-typedef struct { int num; bool files, sent; char letter[17]; int taken_back; } Leaving; // taken_back: see Composer
+typedef struct { int num; bool files, sent, over; char letter[17]; int taken_back; } Leaving; // taken_back: see Composer. over: nobody has the letter after this, and the sealed copies of its files go as well
 static Vec(Leaving) leaving;
 static int leaving_timer;
 static void leaving_look(void *user) {
@@ -544,10 +576,18 @@ static void leaving_look(void *user) {
         Leaving *l = &leaving.v[i];
         // On a full disk nobody can write down that it was sent. When it has gone, and is not open again, there is nothing left to be written
         bool gone_ = l->sent && !mail_outbox_has(l->letter);
-        for (int c = 0; c < app.composers.n; c++) gone_ &= app.composers.v[c]->dead || !str_eq(app.composers.v[c]->d.letter, l->letter);
+        bool open = false, alone = false; // it was taken back, and what is open now is not on the disk yet: this may be the last copy that has the files (589)
+        for (int c = 0; c < app.composers.n; c++) {
+            const Composer *o = app.composers.v[c];
+            if (o->dead || !str_eq(o->d.letter, l->letter)) continue;
+            gone_ = false, open |= o->num != l->num;
+            alone |= l->sent && o->num != l->num && !mail_outbox_has(l->letter) && keep_state(o->num) != KEEP_DONE;
+        }
+        if (alone) continue;
         if (!gone_ && l->files && mail_kept()) l->files = false, mail_posted_whole(l->letter); // and that has to be written, too
         if (!gone_ && (l->files || !mail_kept())) continue;
         push(l->num, NULL);
+        if (l->over && !open) mail_back_gone(l->letter);
         if (l->taken_back) mail_have_again(l->taken_back);
         vec_del(&leaving, i);
         i--;
@@ -563,7 +603,7 @@ void keep_drop(int num) {
     for (int i = 0; i < app.composers.n; i++) if (app.composers.v[i] == c) l.taken_back = c->taken_back, app.composers.v[i]->taken_back = 0;
     bool asks = false; // it still waits for one of these files: whoever has the letter now looks for it
     for (int i = 0; c && i < c->d.files.n; i++) asks |= c->d.files.v[i].blob && *c->d.files.v[i].blob == '#';
-    if (c && !l.sent && !asks) mail_back_gone(l.letter);
+    l.over = c && !l.sent && !asks;
     vec_push(&leaving, l);
     leaving_look(NULL);
 }

@@ -25,7 +25,7 @@ struct Tls {
     TlsIo io;
     char host[256], where[280], err[768];
     State state;
-    bool dead, ended, hello_sent, retried, ccs_sent, cert_wanted, resumed;
+    bool dead, ended, hello_sent, retried, ccs_sent, cert_wanted, resumed, apart; // apart: see tls_apart
     int suite, kind; // cipher suite and the size of its hash
     // Records
     u8 in[2 * (5 + REC_CIPHER)], plain[REC_CIPHER];
@@ -597,7 +597,7 @@ static void handshake_secrets(Tls *t, const u8 *dhe, size_t dn) {
 }
 static bool on_server_hello(Tls *t, const Msg *m) {
     Rd b = m->body;
-    int legacy = (int)rd(&b, 2);
+    rd(&b, 2); // the old version number, to be ignored
     Rd random = rd_bytes(&b, 32), session = rd_vec(&b, 1);
     int suite = (int)rd(&b, 2), compression = (int)rd(&b, 1);
     Rd exts = {.p = b.p};
@@ -618,7 +618,7 @@ static bool on_server_hello(Tls *t, const Msg *m) {
             return fail(t, AL_ILLEGAL, tr("Something between this computer and %.120s is weakening the encryption. Do not use this network for mail."), t->host);
         return too_old(t, AL_VERSION);
     }
-    if (legacy != 0x0303 || compression) return broken(t, AL_ILLEGAL, "bad ServerHello");
+    if (compression) return broken(t, AL_ILLEGAL, "bad ServerHello");
     if (session.n != 32 || memcmp(session.p, t->session, 32)) return broken(t, AL_ILLEGAL, "wrong session id");
     bool retry = !memcmp(random.p, RETRY, 32);
     Ext ex[3] = {0};
@@ -660,6 +660,7 @@ static bool on_exts(Tls *t, const Msg *m) {
     Ext ex[3] = {0};
     if (b.bad || b.n) return broken(t, AL_DECODE, "malformed EncryptedExtensions");
     if (!read_exts(t, list, (const int[]){EX_NAME, EX_GROUPS, EX_ALPN, -1}, ex)) return false;
+    if (ex[0].body.p && host_address(t->host, (u8[16]){0})) return broken(t, AL_UNSUPPORTED_EXT, "extension nobody asked for");
     if (ex[0].body.p && ex[0].body.n) return broken(t, AL_DECODE, "malformed name");
     Rd alpn = ex[2].body;
     if (alpn.p) {
@@ -807,7 +808,8 @@ static bool on_ticket(Tls *t, const Msg *m) {
     size_t n = (size_t)hash_len(t->kind);
     expand_label(t->kind, t->res_master, "resumption", nonce.p, nonce.n, k.secret, n);
     buf_add(&k.id, id.p, id.n);
-    ticket_keep(t->where, &k);
+    if (t->apart) ticket_free(&k); else ticket_keep(t->where, &k);
+    wipe(&k, sizeof k);
     return true;
 }
 static void send_key_update(Tls *t, bool ask) {
@@ -855,7 +857,7 @@ static bool on_msg(Tls *t, const Msg *m) {
 bool tls_handshake(Tls *t) {
     random_bytes(t->random, 32);
     random_bytes(t->session, 32);
-    if (ticket_take(t->where, &t->psk)) log_msg("tls: %s: offering a ticket", t->host);
+    if (!t->apart && ticket_take(t->where, &t->psk)) log_msg("tls: %s: offering a ticket", t->host);
     if (!send_hello(t, 0)) return false;
     while (t->state != OPEN) {
         Msg m;
@@ -922,6 +924,7 @@ Tls *tls_new(const char *host, int port, TlsIo io) {
     snprintf(t->where, sizeof t->where, "%s, port %d,", host, port);
     return t;
 }
+void tls_apart(Tls *t) { t->apart = true; }
 void tls_free(Tls *t, bool say_goodbye) {
     if (!t) return;
     if (say_goodbye && !t->dead && t->state == OPEN) send_alert(t, 1, AL_CLOSE);

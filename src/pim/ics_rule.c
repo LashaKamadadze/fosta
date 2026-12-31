@@ -6,6 +6,7 @@
 
 typedef enum { SECONDLY, MINUTELY, HOURLY, DAILY, WEEKLY, MONTHLY, YEARLY } Freq;
 enum { MAX_LIST = 64, MAX_STEPS = 1000000, LAST_YEAR = 2600 };
+typedef struct { i8 day; i16 n; } Nth;
 typedef struct {
     Freq freq;
     i64 interval, count;            // count 0: no end
@@ -19,7 +20,7 @@ typedef struct {
     u8 year_days[47], year_days_back[47];
     bool by_year_day;
     u8 weekdays;                    // without a number
-    int n_nth; struct { i8 day; i16 n; } nth[MAX_LIST];
+    int n_nth; Nth nth[MAX_LIST];
     int n_pos; int pos[MAX_LIST];
 } Repeat;
 
@@ -215,15 +216,12 @@ static void run_clock(Run *u, i64 wall_start, i64 wall_from, i64 wall_to) { // h
         t += step;
     }
 }
-static void run_rule(Repeat *r, const CalEvent *e, const Zone *z, i64 from, i64 to, int max, Times *out) {
-    Run u = {.r = r, .z = z, .utc = e->all_day, .start = e->start, .from = from, .to = to, .until = INT64_MAX, .count = 1, .max = max, .out = out};
-    if (r->count == 1) return;
-    i64 wall = e->start + (e->all_day ? 0 : zone_offset(z, e->start, NULL, NULL));
-    if (r->has_until) {
-        if (r->until_date) u.until = e->all_day ? r->until : to_utc(&u, r->until + 86399);
-        else u.until = r->until_utc || e->all_day ? r->until : to_utc(&u, r->until);
-    }
-    // What the rule leaves open comes from the start
+static i64 until_of(const Repeat *r, const Run *u) { // the last moment
+    if (!r->has_until) return INT64_MAX;
+    if (r->until_date) return u->utc ? r->until : to_utc(u, r->until + 86399);
+    return r->until_utc || u->utc ? r->until : to_utc(u, r->until);
+}
+static void open_ends(Repeat *r, i64 wall, bool all_day) { // what the rule leaves open comes from the start
     int y, m, d;
     civil_from(floor_div(wall, 86400), &y, &m, &d);
     int wd = civil_weekday(floor_div(wall, 86400));
@@ -233,7 +231,14 @@ static void run_rule(Repeat *r, const CalEvent *e, const Zone *z, i64 from, i64 
         else if (r->freq == MONTHLY) r->days = 1u << d;
         else if (r->freq == YEARLY) { r->days = 1u << d; if (!r->months) r->months = 1u << m; }
     }
-    if (e->all_day) r->hours = 0, r->minutes = r->seconds = 0;
+    if (all_day) r->hours = 0, r->minutes = r->seconds = 0;
+}
+static void run_rule(Repeat *r, const CalEvent *e, const Zone *z, i64 from, i64 to, int max, Times *out) {
+    Run u = {.r = r, .z = z, .utc = e->all_day, .start = e->start, .from = from, .to = to, .count = 1, .max = max, .out = out};
+    if (r->count == 1) return;
+    i64 wall = e->start + (e->all_day ? 0 : zone_offset(z, e->start, NULL, NULL));
+    u.until = until_of(r, &u);
+    open_ends(r, wall, e->all_day);
     i64 lo = from - 2 * 86400, hi = MIN(MIN(to, u.until), (i64)1 << 40) + 2 * 86400;
     if (r->freq >= DAILY) run_days(&u, wall, lo, hi);
     else if (!e->all_day) run_clock(&u, wall, lo, hi);
@@ -277,6 +282,162 @@ int rrule_expand(const CalEvent *e, i64 from, i64 to, i64 *out, int max) {
     }
     vec_free(&t);
     return n;
+}
+
+// ── Moving, and comparing ───────────────────────────────────────
+static const Zone *zone_here(const CalEvent *e) { const Zone *z = zone_find(e->zone); return z ? z : zone_find(NULL); }
+i64 event_wall(const CalEvent *e, i64 t) { return e->all_day ? t : t + zone_offset(zone_here(e), t, NULL, NULL); }
+i64 event_unwall(const CalEvent *e, i64 wall) { return e->all_day ? floor_div(wall, 86400) * 86400 : zone_wall(zone_here(e), wall); }
+static bool same_clock(const CalEvent *a, const CalEvent *b) { return a->all_day == b->all_day && (a->all_day || str_eq(a->zone ? a->zone : "", b->zone ? b->zone : "")); }
+i64 event_shifted(const CalEvent *from, i64 was, const CalEvent *to, i64 is, i64 t) {
+    if (was == is && same_clock(from, to)) return t;
+    const i64 w = event_wall(from, was), i = event_wall(to, is), day = floor_div(event_wall(from, t), 86400);
+    i64 clock = event_wall(from, t) - day * 86400, usual = w - floor_div(w, 86400) * 86400;
+    if (event_unwall(from, day * 86400 + usual) == t) clock = usual; // put forward by a gap that day, it is at its usual time all the same
+    const i64 there = (day + floor_div(i, 86400) - floor_div(w, 86400)) * 86400;
+    return to->all_day ? there : event_unwall(to, there + clock + (i - floor_div(i, 86400) * 86400) - usual);
+}
+static void put_until(Buf *b, i64 t, bool date) {
+    int y, m, d, sec = (int)(t - floor_div(t, 86400) * 86400);
+    civil_from(floor_div(t, 86400), &y, &m, &d);
+    buf_fmt(b, "%04d%02d%02d", CLAMP(y, 0, 9999), m, d);
+    if (!date) buf_fmt(b, "T%02d%02d%02dZ", sec / 3600, sec / 60 % 60, sec % 60);
+}
+static bool between(i64 x, i64 least, i64 most) { return x >= least && x <= most; }
+char *rrule_moved(const CalEvent *from, i64 was, const CalEvent *to, i64 is) {
+    if (!from->rrule || (was == is && same_clock(from, to))) return from->rrule ? xstrdup(from->rrule) : NULL;
+    const i64 days = floor_div(event_wall(to, is), 86400) - floor_div(event_wall(from, was), 86400), first = event_wall(from, from->start), clock = first - floor_div(first, 86400) * 86400;
+    const i64 day = floor_div(first, 86400), then = event_wall(to, event_shifted(from, was, to, is, from->start));
+    const int turned = (int)(then - floor_div(then, 86400) * 86400);
+    const int by = (int)((days % 7 + 7) % 7), wd = civil_weekday(day);
+    int y, m, d, y2, m2, d2;
+    civil_from(day, &y, &m, &d);
+    civil_from(day + days, &y2, &m2, &d2);
+    Buf b = {0};
+    buf_add(&b, "", 0);
+    for (const char *s = from->rrule; *s;) {
+        const char *end = s + strcspn(s, "\r\n");
+        if (b.n) buf_ch(&b, '\n');
+        if (str_istarts(s, "RDATE:")) {
+            buf_str(&b, "RDATE:");
+            bool any = false;
+            for (const char *p = s + 6; p < end; p += strcspn(p, ",\r\n") + 1) {
+                int o[6] = {0};
+                if (sscanf(p, "%4d%2d%2dT%2d%2d%2d", o, o + 1, o + 2, o + 3, o + 4, o + 5) < 3 || o[1] < 1 || o[1] > 12) continue;
+                if (any) buf_ch(&b, ',');
+                put_until(&b, event_shifted(from, was, to, is, civil_days(o[0], o[1], o[2]) * 86400 + o[3] * 3600 + o[4] * 60 + o[5]), false);
+                any = true;
+            }
+            s = end + strspn(end, "\r\n");
+            continue;
+        }
+        Repeat r;
+        const bool rule = repeat_parse(s, &r);
+        const Run u = {.z = zone_here(from), .utc = from->all_day};
+        if (str_istarts(s, "RRULE:")) s += 6;
+        bool begun = false, week = false;
+        // By a weekday with a number, "the second Tuesday" or "the last one", in either way of writing it: in every month, or in one month of the year (833)
+        const bool in_month = rule && (r.freq == MONTHLY || (r.freq == YEARLY && r.months == 1u << m && !r.weeks && !r.weeks_back)), pos = in_month && !r.n_nth && r.n_pos == 1 && r.weekdays == 1u << wd;
+        const bool lone = rule && !r.days && !r.days_back && !r.by_year_day && !r.weeks && !r.weeks_back, numbered = in_month && lone && !r.weekdays && !r.n_pos && r.n_nth;
+        const int nth = (d - 1) / 7 + 1, more = (d2 - 1) / 7 + 1 - nth; // which Tuesday of the month it is, and by how many that changes
+        bool ours = pos && lone && (r.pos[0] == -1 || r.pos[0] == nth), all = numbered;
+        for (int i = 0; numbered && i < r.n_nth; i++) ours |= r.nth[i].day == wd && (r.nth[i].n == -1 || r.nth[i].n == nth), all &= r.nth[i].day == wd && (r.nth[i].n == -1 || (r.nth[i].n > 0 && between(r.nth[i].n + more, 1, 5)));
+        const bool turn = ours && (pos || all);
+        #define TURNED(x) ((x) == -1 ? -1 : (x) + more)
+        // Days of the month: all of them are put on as many days, as long as each month has every one of them; the last day of it counts from its end
+        const int length = month_days(y, m);
+        bool dated = rule && r.freq >= MONTHLY && r.days >> d & 1 && !r.days_back && !r.weekdays && !r.n_nth && !r.n_pos && __builtin_popcount(r.days) > 1;
+        for (int k = 1; dated && k < 32; k++) if (r.days >> k & 1) dated = between(k + days, 1, 28);
+        const bool from_end = rule && r.freq == MONTHLY && !r.days && !r.weekdays && !r.n_nth && !r.n_pos && length - d + 1 < 28 && r.days_back == 1u << (length - d + 1) && between(days, -20, 20);
+        while (s < end) {
+            const size_t n = strcspn(s, ";\r\n");
+            if (begun) buf_ch(&b, ';');
+            begun = true;
+            if (rule && str_istarts(s, "UNTIL=") && r.has_until) { // the last one moves as they all do
+                const i64 last = r.until_date ? floor_div(r.until, 86400) * 86400 + 86399 : from->all_day ? r.until : event_wall(from, until_of(&r, &u));
+                const i64 on = floor_div(last, 86400) - (!from->all_day && last - floor_div(last, 86400) * 86400 < clock) + days, wall = last + event_wall(to, is) - event_wall(from, was); // the date of the last there can be
+                i64 t = to->all_day ? on * 86400 : event_unwall(to, from->all_day ? on * 86400 + 86399 : wall);
+                if (!to->all_day && !from->all_day && event_wall(to, t) != wall) t = event_unwall(to, on * 86400 + turned); // there is no such time that night, and the next one may be nearer than that
+                buf_str(&b, "UNTIL=");
+                put_until(&b, t, to->all_day);
+            } else if (rule && days && str_istarts(s, "BYDAY=") && (r.freq == WEEKLY || r.freq == DAILY || (lone && !r.n_nth && !r.n_pos))) {
+                const char *sep = "BYDAY=";
+                for (int k = 1; k < 8; k++) { // from Monday on
+                    int from_day = (k - by + 7) % 7, on = r.weekdays >> from_day & 1;
+                    for (int i = 0; i < r.n_nth; i++) on |= r.nth[i].day == from_day;
+                    if (on) buf_fmt(&b, "%s%s", sep, day_names[k % 7]), sep = ",";
+                }
+            } else if (rule && days && str_istarts(s, "BYDAY=") && turn) {
+                if (pos) buf_fmt(&b, "BYDAY=%s", day_names[(wd + by) % 7]);
+                for (int i = 0; i < r.n_nth; i++) buf_fmt(&b, "%s%d%s", i ? "," : "BYDAY=", TURNED(r.nth[i].n), day_names[(wd + by) % 7]);
+            } else if (rule && days && str_istarts(s, "BYSETPOS=") && turn && pos) buf_fmt(&b, "BYSETPOS=%d", TURNED(r.pos[0]));
+            else if (rule && days && str_istarts(s, "BYMONTHDAY=") && dated) { const char *sep = "BYMONTHDAY="; for (int k = 1; k < 32; k++) if (r.days >> k & 1) buf_fmt(&b, "%s%d", sep, (int)(k + days)), sep = ","; }
+            else if (rule && days && str_istarts(s, "BYMONTHDAY=") && from_end) { const int k = (int)days - (length - d + 1); buf_fmt(&b, "BYMONTHDAY=%d", k < 0 ? k : k + 1); }
+            else if (rule && days && str_istarts(s, "BYMONTH=") && turn && r.freq == YEARLY) buf_fmt(&b, "BYMONTH=%d", m2);
+            else if (rule && days && str_istarts(s, "BYMONTHDAY=") && r.days == 1u << d && !r.days_back && r.freq >= MONTHLY) buf_fmt(&b, "BYMONTHDAY=%d", d2);
+            else if (rule && days && str_istarts(s, "BYMONTH=") && r.months == 1u << m && r.freq == YEARLY) buf_fmt(&b, "BYMONTH=%d", m2);
+            else if (rule && !to->all_day && !from->all_day && str_istarts(s, "BYHOUR=") && r.hours == 1u << clock / 3600) buf_fmt(&b, "BYHOUR=%d", turned / 3600);
+            else if (rule && !to->all_day && !from->all_day && str_istarts(s, "BYMINUTE=") && r.minutes == 1ull << clock / 60 % 60) buf_fmt(&b, "BYMINUTE=%d", turned / 60 % 60);
+            else if (rule && str_istarts(s, "WKST=")) week = true, buf_fmt(&b, "WKST=%s", day_names[(r.wkst + (r.freq == WEEKLY ? by : 0)) % 7]);
+            else buf_add(&b, s, n);
+            s += n + (s + n < end);
+        }
+        if (rule && !week && by && r.freq == WEEKLY && r.interval > 1) buf_fmt(&b, ";WKST=%s", day_names[(r.wkst + by) % 7]); // every other week: which days are of one
+        s = end + strspn(end, "\r\n");
+    }
+    return b.p;
+}
+static bool has_start(const CalEvent *e, i64 t) { i64 any; return rrule_expand(e, t, t + 1, &any, 1) == 1; }
+bool rrule_follows(const CalEvent *from, i64 was, const CalEvent *to, i64 is) {
+    const i64 w = event_wall(from, was), i = event_wall(to, is), days = floor_div(i, 86400) - floor_div(w, 86400), after = MAX(was, is) + 86400;
+    if (!days || !from->rrule) return true;
+    CalEvent old = *from, now = *to; // they borrow
+    memset(&old.exdates, 0, sizeof old.exdates); memset(&now.exdates, 0, sizeof now.exdates);
+    char *rule = now.rrule = rrule_moved(from, was, to, is);
+    now.start = event_shifted(from, was, to, is, from->start);
+    i64 next[4];
+    const int n = rrule_expand(&old, after, after + 20 * 366 * (i64)86400, next, COUNT(next));
+    bool stays = n > 0, follows = true;
+    for (int k = 0; k < n; k++) {
+        const i64 there = event_shifted(from, was, to, is, next[k]), date = floor_div(event_wall(to, there), 86400) - days;
+        follows &= has_start(&now, there);
+        stays &= has_start(&now, event_unwall(to, date * 86400 + i - floor_div(i, 86400) * 86400));
+    }
+    free(rule);
+    return follows || !stays;
+}
+static int by_nth(const void *a, const void *b) { const Nth *x = a, *y = b; return x->n != y->n ? x->n - y->n : x->day - y->day; }
+static int by_number(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+static bool rule_eq(const char *s, const CalEvent *a, const char *t, const CalEvent *b) {
+    Repeat r[2];
+    i64 until[2];
+    if (!repeat_parse(s, &r[0]) || !repeat_parse(t, &r[1])) return !strncmp(s, t, MAX(strcspn(s, "\n"), strcspn(t, "\n")));
+    for (int i = 0; i < 2; i++) {
+        const CalEvent *e = i ? b : a;
+        const Run u = {.z = zone_here(e), .utc = e->all_day};
+        open_ends(&r[i], event_wall(e, e->start), e->all_day);
+        until[i] = until_of(&r[i], &u);
+        if ((r[i].freq != WEEKLY || r[i].interval == 1) && !r[i].weeks && !r[i].weeks_back) r[i].wkst = 1; // says nothing here
+        qsort(r[i].nth, (size_t)r[i].n_nth, sizeof r[i].nth[0], by_nth);
+        qsort(r[i].pos, (size_t)r[i].n_pos, sizeof r[i].pos[0], by_number);
+    }
+    const Repeat *x = &r[0], *y = &r[1];
+    bool same = x->freq == y->freq && x->interval == y->interval && x->count == y->count && until[0] == until[1] && x->wkst == y->wkst && x->seconds == y->seconds && x->minutes == y->minutes && x->hours == y->hours &&
+                x->months == y->months && x->days == y->days && x->days_back == y->days_back && x->weeks == y->weeks && x->weeks_back == y->weeks_back && x->weekdays == y->weekdays && x->n_nth == y->n_nth && x->n_pos == y->n_pos &&
+                !memcmp(x->year_days, y->year_days, sizeof x->year_days) && !memcmp(x->year_days_back, y->year_days_back, sizeof x->year_days_back);
+    for (int i = 0; same && i < x->n_nth; i++) same = x->nth[i].day == y->nth[i].day && x->nth[i].n == y->nth[i].n;
+    for (int i = 0; same && i < x->n_pos; i++) same = x->pos[i] == y->pos[i];
+    return same;
+}
+bool rrule_same(const CalEvent *a, const CalEvent *b) {
+    const char *s = a->rrule ? a->rrule : "", *t = b->rrule ? b->rrule : "";
+    if (!strcmp(s, t)) return true;
+    while (*s && *t) {
+        if (str_istarts(s, "RDATE:") != str_istarts(t, "RDATE:") || !(str_istarts(s, "RDATE:") ? strcspn(s, "\n") == strcspn(t, "\n") && !strncmp(s, t, strcspn(s, "\n")) : rule_eq(s, a, t, b))) return false;
+        s += strcspn(s, "\n"), t += strcspn(t, "\n");
+        s += *s == '\n', t += *t == '\n';
+    }
+    return !*s && !*t;
 }
 
 // ── In words ────────────────────────────────────────────────────

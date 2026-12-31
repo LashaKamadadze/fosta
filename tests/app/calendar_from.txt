@@ -1,0 +1,102 @@
+# With several accounts the form says from which address the invitations go, and the calendar goes with it, the other way round as well
+size 1280 960 1
+wait 300
+cmd go-calendar
+wait 300
+key d
+key c
+wait 200
+type Regatta 4 march 2031 14:00
+click "More details"
+wait 400
+never "Invitations from"
+click "Guests" text
+type nino@example.com,
+wait 300
+expect "Invitations from" combobox
+click "Invitations from" combobox
+wait 200
+click "mariam@kvali.example" menuitem
+wait 300
+expect "Invitations from" combobox
+scroll 640 600 0 2000
+wait 400
+expect "Kvali Studio" combobox
+click "Send invitations" button
+wait 500
+check undo Added Regatta
+# It lies there and is told from there: the form says who asks, and there is nothing to choose any more
+click "Regatta" event
+wait 300
+expect "Kvali Studio"
+click "Edit" button
+wait 400
+never "Invitations from"
+expect "You, mariam@kvali.example"
+click "Cancel" button
+wait 300
+key esc
+wait 200
+
+# By the calendar, by keys; and an event that is there already goes over before anybody is asked
+key c
+wait 200
+type Picnic 4 march 2031 16:00
+key enter
+wait 500
+click "Picnic" event
+wait 300
+click "Edit" button
+wait 400
+click "Guests" text
+type nino@example.com,
+wait 300
+expect "Send invitations" button
+click "Invitations from" combobox
+wait 200
+never "mariam@kvali.example"
+key esc
+wait 200
+scroll 640 600 0 2000
+wait 400
+click "Mariam" combobox
+wait 200
+click "Kvali Studio" menuitem
+wait 300
+expect "Save" button
+never "Send invitations"
+expect "The event goes to another account first. When it is there, you can invite the guests."
+click "Save" button
+wait 500
+click "Picnic" event
+wait 300
+click "Edit" button
+wait 400
+expect "These guests have not been invited yet."
+expect "Send invitations" button
+click "Cancel" button
+wait 200
+
+# New events go to the other account from now on, and so does whoever invites
+rclick "Kvali Studio" checkbox
+wait 200
+click "New events go here" menuitem
+wait 300
+rclick "Kvali Studio" checkbox
+wait 200
+never "New events go here"
+key esc
+wait 200
+key c
+wait 200
+type Tasting 4 march 2031 18:00
+click "More details"
+wait 400
+click "Guests" text
+type nino@example.com,
+wait 300
+expect "Invitations from" combobox
+scroll 640 600 0 2000
+wait 300
+expect "Kvali Studio" combobox
+quit

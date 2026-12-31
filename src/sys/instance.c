@@ -328,7 +328,8 @@ void instance_end(void) {
 // ── Start at login ──────────────────────────────────────────────
 static void autostart_path(char out[1200], const char *file) {
     const char *config = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
-    if (config && *config == '/') snprintf(out, 1200, "%.1000s/autostart%s", config, file);
+    if (dirs_here()) snprintf(out, 1200, "%.1000s/autostart%s", dir_config(), file); // the demo's: nobody reads it
+    else if (config && *config == '/') snprintf(out, 1200, "%.1000s/autostart%s", config, file);
     else snprintf(out, 1200, "%.1000s/.config/autostart%s", home && *home ? home : "/tmp", file);
 }
 // By name where that finds us: the path of a Nix build is gone after the next update

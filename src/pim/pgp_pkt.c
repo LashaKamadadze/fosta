@@ -73,7 +73,7 @@ bool pgp_armor_next(const char **pp, const char *end, char kind[40], Buf *out) {
             if (!n) { p = MIN(e + 1, end); break; }
             if (!memchr(p, ':', n)) break;
         }
-        Buf text = {0};
+        Buf text = {.secret = true}; // it may be a private key
         bool closed = false;
         while (p < end) {
             e = line_end(p, end);

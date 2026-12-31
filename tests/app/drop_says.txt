@@ -3,10 +3,11 @@ size 1280 1400 1
 wait 300
 key j e
 check undo Archived
-# Into another account: the line does not take it, and a word says why
+# Into a mailbox of another account it goes over, and comes back
 drag "Amélie, me, The labels, round three" "House" treeitem
-expect "Letters can only be moved within their own account." alert
-check undo Archived
+check undo Moved 1 conversation to House (Personal)
+absent "Amélie, me, The labels, round three" listitem
+key ctrl+z
 expect "Amélie, me, The labels, round three" listitem
 # Archive and trash: whichever one meets, the letter goes into that of its own account
 drag "Amélie, me, The labels, round three" 100 448

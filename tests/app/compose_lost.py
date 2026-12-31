@@ -321,7 +321,7 @@ def after_a_crash(name, offline_too):
     if offline_too:
         net(False); offline(h)
     h.do("type , more words", "wait 1500")
-    if not offline_too: until(lambda: "more words" in str(mine()[0]["bodyValues"]), 5)
+    if not offline_too: until(lambda: "more words" in str([d["bodyValues"] for d in mine()]), 5) # it may be replaced just between two questions
     h.do("wait 500")
     h.kill()
     h = Home("crash-" + name)

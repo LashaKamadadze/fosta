@@ -4,16 +4,21 @@
 #include "app/compose.h"
 #include "html/serve.h"
 #include "sys/box.h"
+#include "app/reader.h"
 #include "app/shell.h"
 #include "base/loop.h"
 #include "mail/draft_json.h"
 #include "mail/engine.h"
+#include "crypto/crypto.h"
 #include "pim/mime_code.h"
 #include "pim/pim.h"
 #include "ui/ui_impl.h"
 #define OWN_APP
 #include "steady.h"
 #include "app_alone.h" // app.c is not linked in: this is what the rest asks of it
+void demo_blob_put(const char *id, const void *p, size_t n); // mail/model.h
+#include <dlfcn.h>
+#include <errno.h>
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -29,9 +34,11 @@ static int quits; // that went through
 void app_quit(void) { quits += compose_close_all(); }
 void app_quit_sure(bool nobody) { (void)nobody; app_quit(); }
 void script_run(const char *path) { (void)path; }
+static bool reads; // the open conversation is drawn, too
 void frame_draw(void) {
     ui_begin(app.ui);
     dl_rect(app.ui->d, rect(0, 0, app.ui->w, app.ui->h), app.ui->t->ink, 0);
+    if (reads) view_reader(rect(0, 0, app.ui->w, app.ui->h));
     compose_views(rect(0, 0, app.ui->w, app.ui->h));
     ui_end(app.ui);
     win_present(app.win, app.ui->d);
@@ -296,6 +303,258 @@ static void test_there_and_back(void) {
         settle(.1);
         SAME(letter_of(c), "Mine"); CHECK(editor_empty(c->sig) && strstr(c->quote_raw, "HERS") && strstr(c->quote_raw, i == 2 ? "Eve wrote:" : "From: Eve"));
         letter_collect(c); CHECK(strstr(c->d.text, "HERS"));
+        put_away();
+    }
+}
+// Who said what stays so, on every way between the two kinds of letter (752)
+static void test_whose(void) {
+    char *h = quote_to_html("On 3 May Ana wrote:\n> One?\nYes.\n>> older\n> Two?\n\nNo.");
+    SAME(h, "<div class=\"fosta-quote\"><div>On 3 May Ana wrote:</div><blockquote type=\"cite\"><div>One?</div></blockquote><div>Yes.</div><blockquote type=\"cite\"><blockquote type=\"cite\"><div>older</div></blockquote>"
+            "<div>Two?</div></blockquote><div><br></div><div>No.</div></div>"); free(h);
+    h = quote_to_html("Forwarded message\nFrom: Ana\n\nFirst\n\nSecond"); CHECK(strstr(h, "<div>First</div><div><br></div><div>Second</div>")); free(h); // its empty lines as well
+    char *b, *s, *q; // an answer right under the line that says whose the letter was
+    letter_split_text("Mine\n\n-- \nMe\n\nOn 3 May Ana wrote:\nYes.\n> One?\nNo.", &b, &s, &q);
+    SAME(b, "Mine"); SAME(s, "Me"); SAME(q, "On 3 May Ana wrote:\nYes.\n> One?\nNo."); free(b), free(s), free(q);
+    // Somebody has taken signs away, and written: theirs get them again, ours do not
+    q = quote_sure_own(xstrdup("Ana said\nOne?\nYes.\n> Two?"), "On 3 May Ana wrote:\n> One?\n> Two?"); SAME(q, "Ana said\n> One?\nYes.\n> Two?"); free(q);
+    // An answer in the same words as a line of theirs is still the answer: only a line that is gone from under its sign can be one that has lost it (852)
+    q = quote_sure_own(xstrdup("Ana said\n> Yes.\nYes.\n> Two?"), "On 3 May Ana wrote:\n> Yes.\n> Two?"); SAME(q, "Ana said\n> Yes.\nYes.\n> Two?"); free(q);
+    q = quote_sure_own(xstrdup("Ana said\nYes.\n> Two?\nYes."), "On 3 May Ana wrote:\n> Yes.\n> Two?"); SAME(q, "Ana said\n> Yes.\n> Two?\nYes."); free(q);
+    q = quote_sure_own(xstrdup("a\n> Yes.\n Yes.\nYes."), "x\n> Yes.\n>> Yes."); SAME(q, "a\n> Yes.\n> Yes.\nYes."); free(q);
+    q = quote_sure_own(xstrdup("From: Ana\n\nYes.\nMine\nYes."), "Forwarded message\nFrom: Ana\n\nYes."); SAME(q, "> From: Ana\n\n> Yes.\nMine\nYes."); free(q);
+    // As a person does it: an answer in plain text, written between the lines, then "Plain text" off
+    Draft d = {.account = account_at(0)->id, .plain = true, .text = xstrdup("On 3 May 2026 at 10:00, Ana wrote:\n> Can you come?\n> Will you sign?\n"), .subject = xstrdup("Re: x")};
+    win = app.win;
+    Composer *c = compose_open(&d);
+    settle(.1); letter_unfold(c);
+    Buf t = {0}; editor_text(c->quote, &t);
+    int at = (int)(strstr(t.p, "come?") - t.p) + 5; buf_free(&t);
+    editor_select(c->quote, at, at); editor_insert_text(c->quote, "\nNo, never.", -1);
+    letter_plain(c, false); SOON(!editor_late(c->ed)); letter_collect(c);
+    CHECK(strstr(c->d.html, "come?</div></blockquote><div>No, never.</div><blockquote")); CHECK(strstr(c->d.text, "\nNo, never.\n") && strstr(c->d.text, "\n> Will you sign?"));
+    letter_plain(c, true); letter_collect(c); CHECK(strstr(c->d.text, "\nNo, never.\n") && strstr(c->d.text, "\n> Will you sign?"));
+    put_away();
+}
+// ── Whose words they are ────────────────────────────────────────
+// Random letters of others with everything they may be made of, answered or passed on, answered between the lines, saved, opened, to plain text and back. Each word is
+// there once: "theirsN" of the other person, "mineN" of the writer. All of them stay, in their order, and whoever said one stays the one who said it
+static u32 toss = 1;
+static int R(int n) { toss = toss * 1103515245u + 12345u; return (int)((toss >> 8) % (u32)n); }
+static int wordno, wrong;
+static void w_(Buf *b) { static const char *const more[] = {"", "", "", " შვიდობა", " שלום", " 😀", " &amp; &lt;b&gt;", " a\xC2\xA0 b"}; buf_fmt(b, "theirs%d%s", ++wordno, more[R(COUNT(more))]); }
+static void inline_(Buf *b) {
+    static const char *const t[][2] = {{"<b>", "</b>"}, {"<i>", "</i>"}, {"<sup>", "</sup>"}, {"<sub>", "</sub>"}, {"<a href=\"https://x.example/a?b=1&amp;c=2\">", "</a>"}, {"<span style=\"color:#ffffff;background-color:#003366\">", "</span>"},
+        {"<font color=\"red\" face=\"Georgia\">", "</font>"}, {"<span style=\"vertical-align:super;font-size:70%\">", "</span>"}, {"<span style=\"white-space:pre-wrap\">", "</span>"}, {"<s>", "</s>"}, {"<code>", "</code>"}};
+    for (int k = 1 + R(3); k > 0; k--) { int i = R(COUNT(t) + 4); if (i < COUNT(t)) buf_str(b, t[i][0]); w_(b); if (i < COUNT(t)) buf_str(b, t[i][1]); buf_str(b, R(4) ? " " : "<br>"); }
+}
+static void blocks_(Buf *b, int deep) {
+    for (int k = 1 + R(3); k > 0; k--) switch (deep > 3 ? 0 : R(11)) {
+    case 0: buf_str(b, "<p>"), inline_(b), buf_str(b, "</p>"); break;
+    case 1: buf_str(b, R(2) ? "<div dir=\"rtl\">" : "<div>"), inline_(b), buf_str(b, "</div>"); break;
+    case 2: case 3: { bool o = R(2); buf_str(b, o ? R(2) ? "<ol type=\"a\">" : "<ol start=\"3\">" : "<ul>"); for (int n = 1 + R(3); n > 0; n--) { buf_str(b, R(5) ? "<li>" : "<li value=\"7\">"); inline_(b); if (!R(3)) blocks_(b, deep + 1); buf_str(b, "</li>"); } buf_str(b, o ? "</ol>" : "</ul>"); break; }
+    case 4: buf_str(b, "<table border=\"1\"><tr><td rowspan=\"2\">"), inline_(b), buf_str(b, "</td><td>"), inline_(b), buf_str(b, "</td><td bgcolor=\"#003366\" style=\"color:#fff\">"), inline_(b), buf_str(b, "</td></tr><tr><td colspan=\"2\">"), inline_(b), buf_str(b, "</td></tr></table>"); break;
+    case 5: buf_str(b, "<table cellpadding=\"8\"><tr><td bgcolor=\"#0b5394\" style=\"color:#ffffff\">"), blocks_(b, deep + 1), buf_str(b, "</td></tr></table>"); break;
+    case 6: buf_str(b, "<div style=\"white-space:pre-wrap\">"), w_(b), buf_str(b, "\n   "), w_(b), buf_str(b, "\n\n"), w_(b), buf_str(b, "</div>"); break;
+    case 7: buf_str(b, "<pre>"), w_(b), buf_str(b, "\n  "), w_(b), buf_str(b, "</pre>"); break;
+    case 8: buf_str(b, "<blockquote>"), blocks_(b, deep + 1), buf_str(b, "</blockquote>"); break;
+    case 9: buf_str(b, "<h2 style=\"background:#222;color:#eee\">"), inline_(b), buf_str(b, "</h2>"); break;
+    default: buf_str(b, "<div style=\"margin-left:40px\">"), inline_(b), buf_str(b, "</div><hr>");
+    }
+}
+typedef struct { Vec(int) v; } Said; // n: mine, -n: theirs
+static void words_in(const char *s, Said *out) {
+    for (const char *p = s; p && *p; p++) {
+        const bool mine = str_starts(p, "mine"), hers = str_starts(p, "theirs");
+        if (!mine && !hers) continue;
+        const char *d = p + (mine ? 4 : 6);
+        if (*d < '0' || *d > '9') continue;
+        int n = atoi(d);
+        vec_push(&out->v, mine ? n : -n);
+        p = d;
+    }
+}
+static bool said_same(const Said *a, const Said *b) { return a->v.n == b->v.n && !memcmp(a->v.v, b->v.v, (size_t)a->v.n * sizeof *a->v.v); }
+// Whether no word of mine stands in what other programs take for a quotation, and none of theirs outside of one
+static const char *owners_html(const char *h) {
+    static char why[80];
+    const bool passed = strstr(h, "Forwarded message") != NULL;
+    int quoted = 0;
+    for (const char *p = h; *p; p++) {
+        if (str_starts(p, "<blockquote")) quoted++;
+        else if (str_starts(p, "</blockquote")) quoted--;
+        const bool mine = str_starts(p, "mine") && p[4] >= '0' && p[4] <= '9', hers = str_starts(p, "theirs") && p[6] >= '0' && p[6] <= '9';
+        if (mine && quoted) { snprintf(why, sizeof why, "mine%d in a quotation", atoi(p + 4)); return why; }
+        if (hers && !quoted && !passed) { snprintf(why, sizeof why, "theirs%d outside of a quotation", atoi(p + 6)); return why; }
+    }
+    return NULL;
+}
+static const char *owners_text(const char *t) {
+    static char why[200];
+    const bool fwd = strstr(t, "Forwarded message") != NULL;
+    for (const char *l = t, *e; *l; l = *e ? e + 1 : e) {
+        e = strchrnul(l, '\n');
+        const char *m = memmem(l, (size_t)(e - l), "mine", 4), *h = memmem(l, (size_t)(e - l), "theirs", 6);
+        if (m && m[4] >= '0' && m[4] <= '9' && *l == '>') { snprintf(why, sizeof why, "mine%d with a sign", atoi(m + 4)); return why; }
+        if (h && *l != '>' && !fwd) { snprintf(why, sizeof why, "theirs%d without a sign", atoi(h + 6)); return why; }
+    }
+    return NULL;
+}
+static void inspect(Composer *c, u32 seed, const char *step, Said *want, const char *src) {
+    letter_collect(c);
+    Said t = {0}, h = {0};
+    words_in(c->d.text, &t);
+    const char *why = !said_same(want, &t) ? "words of the text part" : owners_text(c->d.text);
+    if (!why && c->d.html) { words_in(c->d.html, &h); why = !said_same(want, &h) ? "words of the HTML" : owners_html(c->d.html); }
+    if (why && ++wrong <= 12) { printf("## seed %u, %s: %s\n", seed, step, why); if (getenv("LOG")) printf("── source\n%s\n── html\n%s\n── text\n%s\n", src, c->d.html ? c->d.html : "", c->d.text); }
+    vec_free(&t.v), vec_free(&h.v);
+}
+static void arrived(Composer *c, u32 seed, const Said *want) { // the other side: read by whatever reads it, quoted, passed on
+    if (!c->d.html) return;
+    Buf clean = {0}, words = {0}, seen = {0};
+    html_sanitize(c->d.html, strlen(c->d.html), &clean), html_to_text(c->d.html, strlen(c->d.html), &words);
+    Doc *d = doc_html(c->d.html, strlen(c->d.html), &(DocOptions){.body = ui_type(app.ui, T_READ), .text = 0xFF17202C, .sheet = 0xFFFFFFFF});
+    SOON((doc_layout(d, 700, 1), !doc_waits(d))); if (doc_has_quote(d)) doc_toggle_quote(d); SOON((doc_layout(d, 700, 1), !doc_waits(d)));
+    doc_plain(d, &seen); SOON(!doc_waits(d)); seen.n = 0; doc_plain(d, &seen);
+    const char *what[] = {"quoted by others", "as text by others", "read by others"}; Buf *b[] = {&clean, &words, &seen};
+    for (int i = 0; i < 3; i++) { Said x = {0}; words_in(b[i]->p, &x); if (!said_same(want, &x) && ++wrong <= 12) { printf("## seed %u, %s\n", seed, what[i]); if (getenv("LOG")) printf("%s\n── %s\n", c->d.html, b[i]->p); } vec_free(&x.v); }
+    doc_free(d); buf_free(&clean), buf_free(&words), buf_free(&seen);
+}
+static Composer *again(Composer *c) { // closed, and opened as another computer would have it from the server
+    Draft d = {.account = account_at(0)->id, .html = c->d.html ? xstrdup(c->d.html) : NULL, .text = xstrdup(c->d.text), .plain = c->d.plain, .subject = xstrdup("x"), .draft_email = 1};
+    compose_leave(c, false); settle(.002);
+    c = compose_open(&d); settle(.01); SOON(!editor_late(c->ed));
+    return c;
+}
+void cmd_enter(Editor *e, bool soft);
+static void press_enter(Editor *e) { cmd_enter(e, false); }
+static void between(Composer *c, Said *want) { // some answers between the lines: behind a line of theirs that is not in a table
+    letter_unfold(c); SOON(!editor_late(c->quote));
+    for (int k = 1 + R(3); k > 0; k--) {
+        Buf t = {0}; editor_text(c->quote, &t);
+        int lines = 0; for (size_t i = 0; i < t.n; i++) lines += t.p[i] == '\n';
+        int pick = 1 + R(MAX(lines, 1)), at = 0;
+        for (; at < (int)t.n && pick; at++) pick -= t.p[at] == '\n';
+        at = at < (int)t.n ? at - 1 : (int)t.n;
+        editor_select(c->quote, at, at);
+        // a line end inside of a paragraph is no place where one gets out of the bar
+        editor_select(c->quote, MAX(at - 1, 0), MIN(at + 2, (int)t.n)); Buf cut = {0}; editor_selected_html(c->quote, &cut); const bool soft = !c->d.plain && cut.n && strstr(cut.p, "<br>");
+        buf_free(&cut); editor_select(c->quote, at, at);
+        if (!editor_in_table(c->quote) && !soft && editor_para(c->quote).kind != P_CODE) {
+            char w[40]; snprintf(w, sizeof w, "mine%d", ++wordno);
+            press_enter(c->quote);
+            if (!c->d.plain) for (int n = 0; n < 12 && editor_para(c->quote).kind != P_BODY; n++) press_enter(c->quote); // out of the list and of the bar
+            editor_clear_format(c->quote); editor_insert_text(c->quote, w, -1);
+        }
+        buf_free(&t);
+    }
+    Buf t = {0}; editor_text(c->ed, &t); if (!editor_empty(c->sig)) editor_text(c->sig, &t); editor_text(c->quote, &t);
+    want->v.n = 0; words_in(t.p, want); buf_free(&t);
+}
+static void test_whose_random(void) { // ROUNDS=n more letters, SEED=n begins there, LOG=1 prints what went wrong
+    const int rounds = getenv("ROUNDS") ? atoi(getenv("ROUNDS")) : 30;
+    const u32 from = getenv("SEED") ? (u32)atoi(getenv("SEED")) : 1;
+    win = app.win;
+    for (int r = 0; r < rounds; r++) {
+        u32 seed = from + (u32)r; toss = seed * 7919u + 13; wordno = 0;
+        Buf src = {0}, sent = {0}, text = {0}; blocks_(&src, 0);
+        const bool plain = !R(4), fwd = !R(3);
+        html_sanitize(src.p, src.n, &sent); html_to_text(src.p, src.n, &text);
+        Buf h = {0}, t = {0};
+        if (fwd) { buf_fmt(&h, "<div class=\"fosta-quote\"><p>Forwarded message</p><p><b>From:</b> Ana</p><blockquote>%s</blockquote></div>", sent.p); buf_fmt(&t, "Forwarded message\nFrom: Ana\n\n%s", text.p); }
+        else { char *q = xstrdup(text.p); buf_fmt(&h, "<div class=\"fosta-quote\"><p>On 3 May 2026 at 10:00, Ana wrote:</p><blockquote>%s</blockquote></div>", sent.p); buf_str(&t, "On 3 May 2026 at 10:00, Ana wrote:\n"); for (char *l = q; *l;) { char *e = strchrnul(l, '\n'); buf_fmt(&t, "%s%.*s\n", *l == '>' ? ">" : "> ", (int)(e - l), l); l = *e ? e + 1 : e; } free(q); }
+        Draft d = {.account = account_at(0)->id, .html = plain ? NULL : xstrdup(h.p), .text = xstrdup(t.p), .plain = plain, .subject = xstrdup("Re: x")};
+        Composer *c = compose_open(&d); settle(.01); SOON(!editor_late(c->ed));
+        Said want = {0}; words_in(plain ? t.p : sent.p, &want);
+        const char *S = src.p;
+        inspect(c, seed, "untouched", &want, S);
+        editor_insert_text(c->ed, "mine9001", -1);
+        Said w2 = {0}; vec_push(&w2.v, 9001); for (int i = 0; i < want.v.n; i++) vec_push(&w2.v, want.v.v[i]); vec_free(&want.v); want = w2;
+        inspect(c, seed, "written above", &want, S);
+        c = again(c); inspect(c, seed, "opened again", &want, S);
+        const bool answered = R(4) != 0;
+        if (answered) { between(c, &want); inspect(c, seed, "between the lines", &want, S); c = again(c); inspect(c, seed, "between, opened again", &want, S); }
+        for (int k = 0; k < 2; k++) {
+            letter_plain(c, !c->d.plain); settle(.005); SOON(!editor_late(c->ed)); inspect(c, seed, k ? "and back" : "the other kind", &want, S);
+            c = again(c); inspect(c, seed, k ? "and back, opened again" : "the other kind, opened again", &want, S);
+        }
+        arrived(c, seed, &want);
+        compose_leave(c, false); settle(.002);
+        buf_free(&src), buf_free(&sent), buf_free(&text), buf_free(&h), buf_free(&t), vec_free(&want.v);
+    }
+    checks += rounds, failed += wrong;
+}
+// A draft that another program has written, and of which only the subject is changed (756)
+static void test_theirs_untouched(void) {
+    static const char kept[] = "<div style=\"white-space:pre-wrap;font-family:Georgia\">a   b\n  c</div><ol type=\"a\"><li>x<sup>2</sup></li></ol><table border=\"0\" cellpadding=\"8\" bgcolor=\"#ffeecc\"><tbody><tr><td>in<table><tbody><tr><td>in</td></tr></tbody></table></td></tr></tbody></table>";
+    Draft d = {.account = account_at(0)->id, .html = xstrdup(kept), .subject = xstrdup("x"), .draft_email = 1};
+    win = app.win;
+    Composer *c = compose_open(&d);
+    settle(.1); SOON(!editor_late(c->ed));
+    CHECK(!letter_rough(c) && !showing("Only the words of this letter can be shown here")); // nothing is missing that one would have to be told of
+    buf_str(&c->subject, "y"); compose_touch(c); letter_collect(c);
+    CHECK(str_starts(c->d.html, kept)); CHECK(strstr(c->d.text, "x²"));
+    for (int i = 0; i < 3; i++) { // closed and opened again it stays so
+        Draft again = {.account = account_at(0)->id, .html = xstrdup(c->d.html), .subject = xstrdup("x"), .draft_email = 1};
+        put_away(); c = compose_open(&again); settle(.05); SOON(!editor_late(c->ed)); letter_collect(c);
+        CHECK(str_starts(c->d.html, kept));
+    }
+    editor_insert_text(c->ed, " more", 5); letter_collect(c); // now it is the editor's
+    CHECK(strstr(c->d.html, "<sup>2</sup>") && strstr(c->d.html, " more") && strstr(c->d.html, "a &nbsp; b<br>&nbsp; c"));
+    put_away();
+    // With a sheet: its looks go into the elements, and it is as good as before
+    Draft sheet = {.account = account_at(0)->id, .html = xstrdup("<html><head><style>.big{font-size:20px;color:#a00}</style></head><body><p class=\"big\">Red</p></body></html>"), .subject = xstrdup("x"), .draft_email = 1};
+    c = compose_open(&sheet); settle(.1); SOON(!editor_late(c->ed)); letter_collect(c);
+    CHECK(strstr(c->d.html, "font-size:20px") && strstr(c->d.html, "Red"));
+    put_away();
+}
+// Whoever answers between the lines has his signature behind them in the text, or programs take his answers for a part of it (761)
+static void test_behind(void) {
+    Draft d = {.account = account_at(0)->id, .html = xstrdup("<div>Below.</div><div class=\"fosta-signature\"><div>Me</div></div><div class=\"fosta-quote\"><div>On 3 May Ana wrote:</div><blockquote>One?</blockquote><div>Yes.</div><blockquote>Two?</blockquote></div>"), .subject = xstrdup("x"), .draft_email = 1};
+    win = app.win;
+    Composer *c = compose_open(&d);
+    settle(.1); SOON(!editor_late(c->ed)); letter_collect(c);
+    SAME(c->d.text, "Below.\n\nOn 3 May Ana wrote:\n> One?\n\nYes.\n\n> Two?\n\n-- \nMe");
+    letter_plain(c, true); letter_collect(c); SAME(c->d.text, "Below.\n\nOn 3 May Ana wrote:\n> One?\n\nYes.\n\n> Two?\n\n-- \nMe");
+    char *kept = xstrdup(c->d.text), *b, *s, *q;
+    put_away();
+    letter_split_text(kept, &b, &s, &q); SAME(b, "Below."); SAME(s, "Me"); SAME(q, "On 3 May Ana wrote:\n> One?\n\nYes.\n\n> Two?"); free(b), free(s), free(q), free(kept); // and it is his again
+    letter_split_text("Mine\n\nForwarded message\nFrom: Ana\n\nHers\n> old\nHers\n\n-- \nAna", &b, &s, &q); CHECK(!s && str_ends(q, "-- \nAna")); free(b), free(s), free(q); // hers is not
+    CHECK(quote_answered("On 3 May Ana wrote:\nYes.\n> One?") && quote_answered("> a\nb") && !quote_answered("On 3 May Ana wrote:\n> One?\n>\n> Two?\n") && !quote_answered("On 3 May Ana wrote:\n\n> One?"));
+}
+// A picture that comes with other words becomes a file of the letter (764); one that only the quotation shows goes with it (758)
+static void test_pictures_along(void) {
+    static const char png[] = "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAFUlEQVR42mNk+M9Qz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC";
+    Composer *c = fresh();
+    c->focus_next = 3; compose_redraw(c); settle(.1);
+    Buf h = {0}; buf_fmt(&h, "<p>x</p><img src=\"data:image/png;base64,%s\">", png);
+    letter_collect(c); // it was saved before
+    clip_set(&(ClipItem){"text/html", h.p, h.n}, 1); buf_free(&h);
+    key('v', MOD_CTRL, NULL); SOON(c->d.files.n == 1);
+    files_images(c); letter_collect(c); files_images(c);
+    CHECK(c->d.files.n == 1 && c->d.files.v[0].cid && str_eq(c->d.files.v[0].type, "image/png") && !strstr(c->d.html, "data:") && strstr(c->d.html, c->d.files.v[0].cid));
+    put_away();
+    Draft d = {.account = account_at(0)->id, .html = xstrdup("<div>a<img src=\"cid:mine\"></div><div class=\"fosta-quote\"><p>Ana wrote:</p><blockquote><img src=\"cid:hers\"></blockquote></div>"), .subject = xstrdup("x"), .draft_email = 1};
+    for (int i = 0; i < 2; i++) vec_push(&d.files, ((OutFile){.name = xstrdup("a.png"), .type = xstrdup("image/png"), .cid = xstrdup(i ? "hers" : "mine"), .blob = xstrdup(i ? "b1" : "b0"), .size = 9, .progress = 1}));
+    c = compose_open(&d); settle(.1); SOON(!editor_late(c->ed));
+    letter_unquoted(c); CHECK(c->d.files.n == 1 && str_eq(c->d.files.v[0].cid, "mine") && !strstr(c->d.html, "hers"));
+    put_away();
+}
+// Kept as it came is what the writer has been able to see: what is hidden in it, or counts readers, goes to nobody (851)
+static void test_theirs_hidden(void) {
+    static const char *const bits[] = {"<div style=\"display:none\">SECRET</div>", "<div style=\"font-size:0\">SECRET</div>", "<div style=\"height:0;overflow:hidden\">SECRET</div>",
+        "<img src=\"https://SECRET.example/a.png\" width=\"1\" height=\"1\">", "<img src=\"https://SECRET.example/a.png\" style=\"display:none\">", "<b onclick=\"SECRET()\">b</b>", "<a href=\"javascript:SECRET\">c</a>", "<form action=\"https://SECRET.example\">d</form>",
+        "<img src=\"file:///SECRET\">", "<p style=\"background:url(https://SECRET.example)\">e</p>", "<input value=\"SECRET\">"};
+    static const char *const at[] = {"<div>Mine</div>%s<div>end</div>", "<div>Mine</div><div class=\"fosta-signature\"><b>Me</b>%s</div>", "<div>Mine</div><div class=\"gmail_quote\">On 1 May Ana wrote:<blockquote type=\"cite\">theirs%s</blockquote></div>"};
+    win = app.win;
+    for (int k = 0; k < COUNT(at); k++) for (int i = 0; i < COUNT(bits); i++) {
+        Buf h = {0}; buf_fmt(&h, at[k], bits[i]);
+        Draft d = {.account = account_at(0)->id, .html = h.p, .subject = xstrdup("x"), .draft_email = 1};
+        Composer *c = compose_open(&d); settle(.02); SOON(!editor_late(c->ed)); letter_collect(c);
+        for (int turn = 0; turn < 2; turn++) { // also when one has looked at the quotation
+            checks++; if (strstr(c->d.html, "SECRET") || strstr(c->d.text, "SECRET") || !strstr(c->d.html, "Mine")) { failed++; printf("goes out: %s\n  %s\n  %s\n", bits[i], c->d.html, c->d.text); }
+            letter_unfold(c); if (c->quote) editor_insert_text(c->quote, "X", 1);
+            letter_collect(c);
+        }
         put_away();
     }
 }
@@ -661,7 +920,7 @@ static void test_signature(void) {
     settle(.25);
     letter_collect(c);
     CHECK(strstr(c->d.text, "Best wishes, One"));
-    free(c->d.identity); c->d.identity = xstrdup("t2");
+    free(c->d.from), c->d.from = NULL; free(c->d.identity); c->d.identity = xstrdup("t2");
     letter_signature(c); letter_signature(c);
     letter_collect(c);
     CHECK(strstr(c->d.text, "Cheers, Two") && !strstr(c->d.text, "One"));
@@ -674,11 +933,29 @@ static void test_signature(void) {
     CHECK(p && !strstr(p + 1, "Cheers, Two"));
     // Changed by hand it stays when the sender changes
     editor_insert_text(c->sig, "PS ", 3);
-    free(c->d.identity); c->d.identity = xstrdup("t1");
+    free(c->d.from), c->d.from = NULL; free(c->d.identity); c->d.identity = xstrdup("t1");
     letter_signature(c); letter_collect(c);
     CHECK(strstr(c->d.text, "PS ") && strstr(c->d.text, "Cheers, Two"));
     put_away();
     a->identities.n -= 2;
+}
+static void test_another_letter(void) { // two letters that name the same draft are still two: what is opened as one of them does not vanish behind the other (622)
+    const int account = account_at(0)->id;
+    Draft one = {.account = account, .subject = xstrdup("The first"), .html = xstrdup("one")}, two = {.account = account, .subject = xstrdup("The second"), .html = xstrdup("two")}, same = {.account = account};
+    snprintf(one.letter, sizeof one.letter, "aaaaaaaaaaaaaaaa"), snprintf(two.letter, sizeof two.letter, "bbbbbbbbbbbbbbbb"), snprintf(same.letter, sizeof same.letter, "aaaaaaaaaaaaaaaa");
+    draft_save(&one);
+    CHECK(one.draft_email);
+    two.draft_email = same.draft_email = one.draft_email;
+    win = app.win;
+    Composer *a = compose_open(&one), *b = compose_open(&two);
+    CHECK(a && b && a != b);
+    SAME(b->subject.p, "The second");
+    CHECK(b->d.draft_email != a->d.draft_email || a == b);
+    CHECK(compose_open(&same) == a); // the same letter once more
+    settle(.1);
+    if (b != a) compose_drop(b);
+    compose_drop(a);
+    settle(.1);
 }
 static void test_spelling(void) {
     CHECK(spell_load("en_US"));
@@ -827,6 +1104,29 @@ static bool problem_with(Composer *c, const char *words) {
 }
 void demo_blob_put(const char *id, const void *p, size_t n);
 // What lies in somebody else's account comes here first, and what has failed is tried again (437)
+static void test_file_empty(void) { // an empty file has come when nothing has come: it does not hold the letter (1006). One that should have something in it does
+    const double undo = cfg.undo_send;
+    cfg.undo_send = 60;
+    win = app.win;
+    demo_blob_put("fe-1", "", 0);
+    for (int way = 0; way < 3; way++) { // from another account; encrypted; one that has shrunk to nothing
+        KeyInfo k; char err[CRYPT_ERR];
+        if (way == 1 && !pgp_find("zaza@example.org", &k)) CHECK(pgp_generate("Zaza", "zaza@example.org", "", err));
+        Draft d = {.account = account_at(0)->id, .html = xstrdup("<p>Hers</p>"), .subject = xstrdup("Empty")};
+        addr_add(&d.to, "", "zaza@example.org");
+        vec_push(&d.files, ((OutFile){.name = xstrdup("empty.txt"), .type = xstrdup("text/plain"), .blob = xstrdup("fe-1"), .size = way == 2 ? 9 : 0, .progress = 1, .blob_in = way == 1 ? 0 : 77}));
+        Composer *c = compose_open(&d); settle(.1);
+        if (way == 1) encrypt_set(c, true);
+        if (way == 2) { SOON(c->d.files.v[0].error); put_away(); continue; }
+        SOON(!files_waiting(c)); CHECK(c->d.files.n == 1 && !c->d.files.v[0].error && !c->d.files.v[0].size && (way ? !c->d.files.v[0].blob : c->d.files.v[0].blob && !str_eq(c->d.files.v[0].blob, "fe-1")));
+        if (way == 1 && !pgp_find(letter_identity(c)->email, &k)) CHECK(pgp_generate("Me", letter_identity(c)->email, "", err));
+        send_try(c, 0); CHECK(!c->checking); SOON(!alive());
+        Draft back = {0};
+        CHECK(outbox_count() && mail_unsend(outbox_at(outbox_count() - 1).id, &back) && back.files.n == 1 && str_eq(back.files.v[0].name, "empty.txt") && !back.files.v[0].size);
+        draft_free(&back); sent_check(); put_away(); // no "Undo" is left for the next case
+    }
+    cfg.undo_send = undo;
+}
 static void test_files_again(void) {
     #define FROM(id) ((OutFile){.name = xstrdup("tide.txt"), .type = xstrdup("text/plain"), .blob = xstrdup(id), .size = 9, .progress = 1, .blob_in = 77})
     const int home = account_at(0)->id;
@@ -873,12 +1173,39 @@ static void test_files_again(void) {
     put_away();
     c = compose_open(&again);
     SOON(c->d.files.v[0].data.n == 9 && !c->d.files.v[0].error);
+    // The server could not be reached for a moment, and the older copy has gone: the name that the server has for it is not lost over that (636)
+    put_away();
+    d = (Draft){.account = home, .html = xstrdup("<p>Hers</p>"), .subject = xstrdup("Moment")};
+    vec_push(&d.files, FROM("fa-5"));
+    d.files.v[0].kept = xstrdup("#kept/back/0123456789abcdef/9/0");
+    c = compose_open(&d);
+    SOON(c->d.files.v[0].error); SAME(c->d.files.v[0].blob, "fa-5");
+    demo_blob_put("fa-5", "low water", 9); files_again(c);
+    SOON(c->d.files.v[0].data.n == 9 && !c->d.files.v[0].error);
     // An upload that failed goes as well
     free(c->d.files.v[0].blob); c->d.files.v[0].blob = NULL; c->d.files.v[0].error = xstrdup("The connection broke."); c->online = false; compose_redraw(c);
     SOON(!c->d.files.v[0].error && c->d.files.v[0].blob);
     // A picture has no card: taken out of the text it holds nothing up
     c->d.files.v[0].cid = xstrdup("pic@x"); c->d.files.v[0].error = xstrdup("The connection broke."); letter_collect(c); CHECK(!file_failed(c, 0));
     free(c->d.html), c->d.html = xstrdup("<img src=\"cid:pic@x\">"); CHECK(file_failed(c, 0));
+    put_away();
+}
+// Thrown away with a file that is too large for the copy on the disk, and Undo: it has the file (634)
+static void test_large_again(void) {
+    static char z[13 << 20];
+    z[0] = 1;
+    Draft d = {.account = account_at(0)->id, .html = xstrdup("<p>x</p>"), .subject = xstrdup("Large")};
+    OutFile f = {.name = xstrdup("scan.pdf"), .type = xstrdup("application/pdf"), .size = sizeof z};
+    buf_add(&f.data, z, sizeof z);
+    vec_push(&d.files, f);
+    Composer *c = compose_open(&d);
+    c->touched = true;
+    compose_drop(c); settle(.1);
+    click("Undo");
+    settle(.2);
+    int found = 0;
+    for (int i = 0; i < app.composers.n; i++) if (!app.composers.v[i]->dead && str_eq(app.composers.v[i]->d.subject, "Large")) found += app.composers.v[i]->d.files.n == 1 && app.composers.v[i]->d.files.v[0].data.n == sizeof z;
+    CHECK(found == 1);
     put_away();
 }
 // Who writes is not known before the account has been connected once: Send of an encrypted letter says that, and not something about a key of nobody (562)
@@ -889,10 +1216,22 @@ static void test_not_ready(void) {
     addr_add(&c->d.to, "", "ana@example.org");
     encrypt_set(c, true);
     a->identities.n = 0;
-    CHECK(!seal_letter(c) && c->seal_ask && !c->sealing && !c->d.sealed && strstr(c->seal_error, "not ready yet"));
+    CHECK(!seal_letter(c) && c->seal_ask && !c->sealing && !c->d.sealed && strstr(c->seal_error, "still connecting"));
+    const AccState was = a->state;
+    a->state = ACC_ERROR; c->seal_ask = false;
+    CHECK(!seal_letter(c) && c->seal_ask && strstr(c->seal_error, "The mail server has a problem just now")); // not the same thing (681)
+    a->state = was;
+    for (int way = 0; way < 2; way++) { // Enter is the yellow button, whether the hand is on the keyboard or on the mouse
+        c->seal_ask = true; compose_redraw(c); settle(.3);
+        CHECK(showing("The letter was not sent"));
+        if (way) motion(5, 5), button(5, 5, BTN_RIGHT, true, 1), button(5, 5, BTN_RIGHT, false, 1);
+        key(KEY_ENTER, 0, NULL);
+        SOON(!c->seal_ask && !showing("The letter was not sent") && alive() == 1);
+        key(KEY_TAB, 0, NULL); // the hand is on the keyboard again
+    }
     a->identities.n = n;
     c->seal_ask = false;
-    CHECK(!seal_letter(c) && !strstr(c->seal_error, "not ready yet"));
+    CHECK(!seal_letter(c) && !strstr(c->seal_error, "still connecting"));
     for (double end = now_s() + STEADY; c->sealing && now_s() < end;) loop_step(.001);
     CHECK(!c->sealing);
     put_away();
@@ -922,6 +1261,7 @@ static void test_files_inside(void) {
     vec_push(&c->d.files, ((OutFile){.name = xstrdup("tide.txt"), .path = xstrdup(here), .size = 9, .progress = 1}));
     encrypt_set(c, true);
     CHECK(c->d.files.v[0].error && file_failed(c, 0));
+    SAME(c->d.files.v[0].error, "This file is no longer there."); // and not only that it cannot be read
     put_away();
 }
 // Sent, and a file is still on its way: written down at once, not only with the next rest (448)
@@ -1017,12 +1357,12 @@ static void test_turns(void) {
     CHECK(a->hushed && a->place == PLACE_TAB && b->place == PLACE_DOCK && compose_front(b) && !showing("Open your key")); CHECK(showing("“Asks” was not sent yet."));
     SAME(letter_of(b), "one two three four"); SAME(letter_of(a), "Awords"); CHECK(!a->seal_pass.n);
     settle(2.3); CHECK(a->hushed && !showing("Open your key")); type("!"); SAME(letter_of(b), "one two three four!"); // B lies open, however long nothing is typed
-    click("Open"); settle(.2); CHECK(!a->hushed && showing("Open your key") && !b->seal_ask); type("secret"); SAME(a->seal_pass.p, "secret"); // asked for: it takes every key
+    click("Open"); settle(.2); CHECK(!a->hushed && showing("Open your key") && !b->seal_ask); type("secret"); SAME(a->seal_pass.p, "secret"); CHECK(a->seal_pass.secret); // asked for: it takes every key
     click("Keep writing"); settle(.1); CHECK(!a->seal_ask); type("+"); CHECK(strstr(letter_of(a), "+") && !strstr(letter_of(b), "+"));
     // With B gone it comes by itself when all is still, and a word that is on its way just then goes nowhere, not into the passphrase
     button(b->body.x + b->body.w / 2, b->body.y + b->body.h - 20, BTN_LEFT, true, 1), button(b->body.x + b->body.w / 2, b->body.y + b->body.h - 20, BTN_LEFT, false, 1); settle(.1); type("?"); CHECK(strstr(letter_of(b), "?")); a->pressed = 0; speaks(a, PASS); settle(.2); CHECK(a->hushed); compose_leave(b, false); SOON(!a->hushed);
     headless_event(win, &(Event){.type = EV_KEY, .key = 'q', .down = true}); headless_event(win, &(Event){.type = EV_TEXT, .text = "q"}); settle(.1); CHECK(a->seal_ask && showing("Open your key") && !a->seal_pass.n);
-    settle(1.2); type("now"); SAME(a->seal_pass.p, "now"); click("Keep writing"); settle(.1);
+    settle(1.2); type("now"); SAME(a->seal_pass.p, "now"); click("Keep writing"); settle(.1); CHECK(a->seal_pass.secret); // the next one as well (776)
     // Nothing was pressed since it was sent: at once, as ever
     a->pressed = window_presses(); speaks(a, "Broken."); CHECK(!a->hushed); settle(.1); CHECK(showing("The letter was not sent")); click("Keep writing"); settle(.1); put_away();
     // A in a window of its own, B in the main one: A's question stands in A's window, and B goes on
@@ -1111,13 +1451,183 @@ static void test_sealed(void) {
     CHECK(stops); CHECK(!can_encrypt(c, NULL));
     put_away();
 }
-static bool run_child(const char *what) {
+static bool no_threads;
+int pthread_create(pthread_t *t, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
+    static int (*real)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+    if (!real) real = (typeof(real))dlsym(RTLD_NEXT, "pthread_create");
+    return no_threads ? EAGAIN : real(t, attr, fn, arg);
+}
+static char *opened(const char *finished) {
+    Mime *m = mime_parse(finished, strlen(finished));
+    CryptoResult r = {0};
+    pgp_open(m, "", &r);
+    mime_free(m);
+    return r.plain.p ? r.plain.p : xstrdup("");
+}
+static const Email *waits_as(const char *subject) { for (int i = 0; i < outbox_count(); i++) if (str_eq(outbox_at(i).subject, subject)) return email_get(outbox_at(i).email); return NULL; }
+// Somebody goes on writing after Send, while the letter is encrypted or the postmark lands: what goes is what stands on the sheet at the end, and the outbox has the same. The passphrase is not
+// asked for twice (704). A file that cannot be read by then, or has become another, does not go along empty (705); and when no thread is to be had that is said (708)
+static void test_goes_on(void) {
+    enum { NOTHING, WORDS, SIGNED, PEOPLE, FILE_OUT, OFF, LANDING, LANDING_OPEN, LANDING_PEOPLE, HALF_NAME, FOLDER, LONGER, NO_THREAD, WAYS };
+    static const char *const NAMES[] = {"nothing", "words", "signed", "people", "a file out", "Encrypt off", "while the postmark lands", "the same, open", "people while it lands", "half a name", "a folder", "longer", "no thread"};
+    char err[CRYPT_ERR], file[120];
+    snprintf(file, sizeof file, "%s/plan.pdf", dir);
+    KeyInfo k;
+    Composer *c = fresh();
+    const Identity *me = letter_identity(c);
+    if (!pgp_find(me->email, &k)) CHECK(pgp_generate(me->name, me->email, "open sesame", err));
+    if (!pgp_find("zaza@example.org", &k)) CHECK(pgp_generate("Zaza", "zaza@example.org", "", err));
+    CHECK(pgp_generate("Nino", "nino@example.org", "", err));
+    put_away();
+    for (int way = 0; way < WAYS; way++) {
+        const bool open_ = way == LANDING_OPEN, lands = way >= LANDING && way <= LANDING_PEOPLE;
+        c = fresh();
+        field_paste(c, FL_TO, "zaza@example.org");
+        char subject[20];
+        snprintf(subject, sizeof subject, "Goes on %d", way);
+        buf_str(&c->subject, subject); editor_insert_text(c->ed, "Meet at noon", 12);
+        if (!open_) encrypt_set(c, true);
+        if (way == SIGNED) c->d.sign = true, buf_str(&c->seal_pass, "open sesame");
+        CHECK(write_file(file, "%PDF the plan", 13, 0600));
+        if (way == FILE_OUT || way >= FOLDER) file_add_path(c, file, false);
+        settle(.1);
+        if (way == FOLDER) CHECK(!unlink(file) && !mkdir(file, 0700));
+        if (way == LONGER) CHECK(write_file(file, "%PDF the plan, and more", 23, 0600));
+        const int num = c->num;
+        no_threads = way == NO_THREAD;
+        send_try(c, 0);
+        no_threads = false;
+        if (way >= FOLDER) {
+            const char *const says[] = {"plan.pdf: This file cannot be read.", "“plan.pdf” has changed since it was attached. Attach it once more.", "The computer is short of memory. Close some programs and try again."};
+            CHECK(c->seal_ask && !c->sealing && !c->d.sealed && c->sent_at <= 0);
+            SAME(c->seal_error, says[way - FOLDER]);
+            settle(.6); CHECK(compose_by_num(num) && !waits_as(subject));
+            c->seal_ask = false;
+            put_away();
+            if (way == FOLDER) rmdir(file);
+            continue;
+        }
+        CHECK(open_ || c->sealing);
+        for (double end = now_s() + STEADY; lands && c->sent_at <= 0 && now_s() < end;) loop_step(.001);
+        if (way == WORDS || way == SIGNED || way == LANDING || open_) editor_insert_text(c->ed, ", no: at three", 14);
+        if (way == PEOPLE || way == LANDING_PEOPLE) addr_add(&c->d.cc, "", "nino@example.org");
+        if (way == HALF_NAME) buf_str(&c->f[FL_TO].in, "nin");
+        if (way == FILE_OUT) file_remove(c, 0);
+        if (way == OFF) encrypt_set(c, false);
+        compose_touch(c), c->dirty = true, compose_save(c); // as a second later by itself
+        char *last = NULL;
+        int seals = 0;
+        for (double end = now_s() + STEADY; compose_by_num(num) && !c->seal_ask && !c->checking && now_s() < end; loop_step(.001))
+            if (c->d.sealed && !str_eq(c->d.sealed, last)) free(last), last = xstrdup(c->d.sealed), seals++;
+        if (way == HALF_NAME) { // it is looked at as at Send: that is no address
+            CHECK(compose_by_num(num) && c->checking && !waits_as(subject) && problem_with(c, "nin"));
+            c->checking = false;
+            put_away();
+            free(last);
+            continue;
+        }
+        const Email *e = waits_as(subject);
+        CHECK((e && !compose_by_num(num)) || (printf("    %s: asks %d %s\n", NAMES[way], c->seal_ask, c->seal_error), false));
+        char *in = way == SIGNED || !last ? NULL : opened(last);
+        const bool more = way == WORDS || way == SIGNED || way == LANDING || open_, plain = open_ || way == OFF;
+        CHECK((last != NULL) == !plain || (printf("    %s: finished %d\n", NAMES[way], last != NULL), false));
+        CHECK(e && (strstr(e->html, "at three") != NULL) == more && strstr(e->html, "at noon"));
+        if (in) CHECK((strstr(in, "at three") != NULL) == more || (printf("    %s: %.300s\n", NAMES[way], in), false));
+        if (in) CHECK((strstr(in, "plan.pdf") != NULL) == false);
+        if (way == PEOPLE || way == LANDING_PEOPLE) CHECK(e && e->cc.n == 1 && last && strstr(last, "nino@example.org"));
+        CHECK(way != NOTHING || seals == 1); // and not over and over
+        free(last), free(in);
+        settle(.1);
+    }
+    // While it waits for a file somebody is named in half, too: it does not go without him, and without a word
+    c = fresh();
+    field_paste(c, FL_TO, "zaza@example.org");
+    buf_str(&c->subject, "Waits"); editor_insert_text(c->ed, "Meet at noon", 12);
+    file_add_path(c, file, false);
+    send_try(c, 0);
+    CHECK(c->wait_files);
+    buf_str(&c->f[FL_CC].in, "nin");
+    const int num = c->num;
+    SOON(!compose_by_num(num) || c->checking);
+    CHECK(compose_by_num(num) && problem_with(c, "nin") && !waits_as("Waits"));
+    if (compose_by_num(num)) c->checking = false;
+    put_away();
+    unlink(file);
+}
+// After Send somebody goes on writing, and it is looked at once more: a question comes, and the person goes back to the letter. Then it waits for nobody, says nothing else, and the
+// next Send is one (790)
+static void test_asked_and_back(void) {
+    for (int way = 0; way < 2; way++) { // the postmark lands; it waits for a file
+        const char *subject = way ? "Asked while it waits" : "Asked while it lands";
+        Composer *c = fresh();
+        field_paste(c, FL_TO, "zaza@example.org");
+        buf_str(&c->subject, subject); editor_insert_text(c->ed, "Meet at noon", 12);
+        if (way) file_add_path(c, file_a, false);
+        send_try(c, 0);
+        CHECK(way ? c->wait_files : c->sent_at > 0);
+        buf_str(&c->f[FL_CC].in, "nin");
+        const int num = c->num;
+        SOON(!compose_by_num(num) || c->checking);
+        CHECK(compose_by_num(num) && c->checking && problem_with(c, "nin"));
+        if (!compose_by_num(num)) continue;
+        settle(.2);
+        key(KEY_ESC, 0, NULL); // back to the letter
+        settle(.3);
+        CHECK(!c->checking && !c->wait_files);
+        addrs_free(&c->d.cc); c->f[FL_CC].in.n = 0, c->f[FL_CC].in.p[0] = 0;
+        settle(.1);
+        send_try(c, 0);
+        SOON(!compose_by_num(num));
+        CHECK(!compose_by_num(num) && waits_as(subject));
+        if (compose_by_num(num)) c->wait_files = c->checking = false;
+        put_away();
+    }
+}
+// "Send anyway" was said, and then the letter waits for a file that is still being fetched. It comes, and is not as long as was thought, as a letter of one's own that goes along without
+// the line of who had it in secret: that is no reason to ask the same thing again (791)
+static void test_asked_once(void) {
+    Composer *c = fresh();
+    field_paste(c, FL_TO, "zaza@example.org");
+    editor_insert_text(c->ed, "Asked once", 10); // it has no subject
+    send_try(c, 0);
+    SOON(c->checking && problem_with(c, "subject"));
+    vec_push(&c->d.files, ((OutFile){.name = xstrdup("tide.eml"), .type = xstrdup("message/rfc822"), .size = 20, .progress = -1})); // under way
+    const int num = c->num;
+    CHECK(!waits_as("(no subject)"));
+    settle(.2);
+    click("Send anyway");
+    CHECK(c->wait_files && !c->checking);
+    OutFile *f = &c->d.files.v[0]; // now it is here (fetched)
+    buf_add(&f->data, "low water", 9), f->size = 9, f->progress = 0;
+    files_upload(c);
+    int asked = 0;
+    for (double end = now_s() + STEADY; compose_by_num(num) && !asked && now_s() < end; settle(.02)) asked += c->checking;
+    CHECK((!asked && !compose_by_num(num) && waits_as("(no subject)")) || (printf("    asked %d, open %d, waiting %d: %s\n", asked, compose_by_num(num) != NULL, outbox_count(), asked && c->problems.n ? c->problems.v[0].title : c->seal_error), false));
+    if (compose_by_num(num)) c->checking = c->wait_files = false;
+    put_away();
+}
+// An answer to an invitation is taken back: no letter opens, for its words would tell no calendar anything, and the event asks again (707)
+static void test_answer_back(void) {
+    int in = 0;
+    for (int i = 1; i < 2000 && !in; i++) { const CalEvent *e = event_get(i); if (e && !e->recurrence && event_foreign(e) && event_me(e) && event_answer(i, 2, "Another day?") && outbox_message(outbox_at(outbox_count() - 1).id)) in = i; }
+    CHECK(in);
+    if (!in) return;
+    const int box = outbox_at(outbox_count() - 1).id, before = alive(), many = outbox_count();
+    CHECK(event_get(in)->my_status == 2);
+    model_sent(box, SENT_NO, "Too busy");
+    sent_take_back(box);
+    settle(.2);
+    CHECK(alive() == before && outbox_count() == many - 1 && event_get(in)->my_status == 0);
+    CHECK(showing("The answer was not sent. The invitation asks you again."));
+}
+static int child_code(const char *what) {
     pid_t p = fork();
     if (!p) { execl("/proc/self/exe", "test_compose", what, dir, NULL); _exit(9); }
     int status = 0;
     waitpid(p, &status, 0);
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
+static bool run_child(const char *what) { return child_code(what) == 0; }
 static void leaves(void); // quits in good order with such a letter open
 // ── A letter to be encrypted is never saved in the open ─────────
 static const char secret[] = "Quetzalcoatlus at midnight";
@@ -1464,6 +1974,85 @@ static char *went(void) { // what lies in the outbox, taken back from there
     draft_free(&d);
     return html;
 }
+static void test_left_where(void) { // the unencrypted copy is being removed only while the server that has it can be reached (1052)
+    Composer *c = fresh();
+    Account *one = account_at(0), *other = account_at(1);
+    CHECK(one && other && one->state == ACC_OK && other->state == ACC_OK && open_reached(c));
+    vec_push(&c->was, ((Was){xstrdup("x"), one->id}));
+    CHECK(open_reached(c));
+    one->state = ACC_OFFLINE; CHECK(!open_reached(c));
+    one->state = ACC_OK, other->state = ACC_OFFLINE; CHECK(open_reached(c));
+    other->state = ACC_OK;
+    put_away();
+}
+// The line "-- " that Gmail and Thunderbird write themselves stands once in the text, and in the HTML as it came (929)
+static void test_dashes(void) {
+    static const struct { const char *html, *text; } ALL[] = {
+        {"<div dir=\"ltr\">Mine<div><br></div><div>end</div></div><span class=\"gmail_signature_prefix\">-- </span><br><div dir=\"ltr\" class=\"gmail_signature\"><b>Me</b><div>Tbilisi</div></div>", "Mine\n\nend\n\n-- \nMe\nTbilisi"},
+        {"<p>Mine</p><div class=\"moz-signature\">-- <br><b>Me</b></div>", "Mine\n\n-- \nMe"},
+        {"<p>Mine</p><div>--&nbsp;</div><div class=\"moz-signature\">--<br>Me</div>", "Mine\n\n-- \nMe"},
+        {"<p>Mine</p><div>-- a list</div><div class=\"moz-signature\">--- Me</div>", "Mine\n\n-- a list\n\n-- \n--- Me"},
+        {"<div>--</div><div class=\"fosta-signature\">Me</div>", "\n\n-- \nMe"},
+        {"<div>Mine</div><div>--</div>", "Mine\n--"}};
+    win = app.win;
+    for (int i = 0; i < COUNT(ALL); i++) for (int plain = 0; plain < 2; plain++) {
+        Draft d = {.account = account_at(0)->id, .html = xstrdup(ALL[i].html), .subject = xstrdup("x"), .draft_email = 1};
+        Composer *c = compose_open(&d); settle(.02); SOON(!editor_late(c->ed) && !editor_late(c->sig));
+        letter_collect(c); SAME(c->d.text, ALL[i].text); CHECK(strstr(c->d.html, "--"));
+        if (plain) { letter_plain(c, true); letter_collect(c); SAME(c->d.text, ALL[i].text); }
+        put_away();
+    }
+}
+// The box hangs when a draft of another program is opened, and still when it is sent. It stays and says why: what nobody has cleaned goes to nobody (857)
+static void test_unread(void) {
+    enum { LETTER, SIGNATURE, WRITTEN_ON, GIVEN_UP, SIGNED, OWN_SIGNATURE, WAYS };
+    static const char bad[] = "<div style=\"display:none\">SECRET</div><img src=\"https://SECRET.example/a.png\" width=\"1\" height=\"1\">";
+    const double undo = cfg.undo_send;
+    char err[CRYPT_ERR];
+    KeyInfo k;
+    const Identity *me = letter_identity(fresh());
+    if (!pgp_find(me->email, &k)) CHECK(pgp_generate(me->name, me->email, "open sesame", err));
+    put_away();
+    cfg.undo_send = 60;
+    for (int way = 0; way < WAYS; way++) {
+        Buf h = {0};
+        if (way == OWN_SIGNATURE) buf_str(&h, "");
+        else buf_fmt(&h, "<div>Mine <b>heavy</b></div>%s<div class=\"fosta-signature\"><i>Me</i>%s</div>", way == SIGNATURE ? "" : bad, way == SIGNATURE ? bad : "");
+        Draft d = {.account = account_at(0)->id, .html = h.p, .subject = xstrdup("Unread"), .draft_email = way == OWN_SIGNATURE ? 0 : 1, .sign = way == SIGNED};
+        addr_add(&d.to, NULL, "zaza@example.org");
+        doc_box_test(&(BoxCalls){.job = no_box}); letter_lost = 0;
+        no_threads = true; // nobody reads it for the editor either
+        Composer *c = compose_open(&d);
+        no_threads = false;
+        settle(.2);
+        CHECK(editor_late(c->ed) == (way != OWN_SIGNATURE) && letter_unread(c) == (way != OWN_SIGNATURE));
+        letter_collect(c); CHECK(way == OWN_SIGNATURE || strstr(c->d.html, "SECRET")); // it is kept as it came
+        if (way == OWN_SIGNATURE) editor_insert_text(c->ed, "Mine", 4);
+        const int had = outbox_count();
+        send_try(c, 0);
+        if (way != OWN_SIGNATURE) { // nothing foreign is in it: it does not wait for a box
+            SOON(c->seal_ask);
+            CHECK(alive() == 1 && outbox_count() == had && !c->sends && strstr(c->seal_error, "could not be checked"));
+            click("Keep writing"); CHECK(!c->seal_ask && letter_unread(c));
+            if (way == WRITTEN_ON || way == GIVEN_UP) click("Remove them and edit");
+            if (way == WRITTEN_ON) editor_insert_text(c->ed, "More ", 5);
+            if (way != GIVEN_UP && way != WRITTEN_ON) doc_box_test(NULL), letter_lost = now_s() + 1e6; // it is back, and only the thread asks
+            send_try(c, 0);
+        }
+        if (way == SIGNED) { SOON(c->seal_ask); CHECK(crypt_asks_pass(c->seal_error) && !letter_unread(c)); type("open sesame\n"); }
+        SOON(!alive());
+        doc_box_test(NULL); letter_lost = 0;
+        if (alive()) { printf("way %d stays: %s\n", way, c->seal_error); c->seal_ask = false; put_away(); continue; }
+        char *html = went();
+        sent_check(); // no "Undo" is left for the next case
+        CHECK(html && !strstr(html, way == WRITTEN_ON || way == GIVEN_UP ? "SECRET." : "SECRET") && strstr(html, "Mine")); // where the words were taken alone, one has seen them all
+        if (way == LETTER || way == SIGNATURE || way == SIGNED) CHECK(html && strstr(html, "<b>heavy</b>"));
+        if (html && strstr(html, "SECRET.")) printf("way %d: %s\n", way, html);
+        free(html);
+        settle(.2); put_away();
+    }
+    cfg.undo_send = undo;
+}
 static void test_long_quote(void) {
     const double undo = cfg.undo_send;
     cfg.undo_send = 60;
@@ -1728,6 +2317,83 @@ static void dies(void) { // in a process of its own
     for (double end = now_s() + STEADY; keep_state(c->num) != KEEP_DONE && now_s() < end;) settle(.02);
     _exit(0); // without a word
 }
+// Send, and in the next moment the program ends. It waits for the letter; where that is not enough the letter is kept, and the next start says at it that it was not sent, once (778)
+enum { END_SEALING, END_FILE, END_QUESTION, END_SEEN, END_SESSION, END_FILE_SESSION, END_KILLED, END_UNSENT, END_WORDS, END_ASKS, END_ASKED, ENDS };
+static const char UNSENT[] = "This letter was not sent: Fosta closed before it could go.";
+static void ends(int way) { // in a process of its own. 0: it went; 3: it was kept
+    app.demo = false;
+    Composer *c = fresh();
+    field_paste(c, FL_TO, "zaza@example.org");
+    buf_str(&c->subject, "At the end"); editor_insert_text(c->ed, "Meet at noon", 12);
+    const bool file = way == END_FILE || way == END_FILE_SESSION;
+    if (!file) encrypt_set(c, true);
+    if (way == END_QUESTION || way == END_SEEN || way >= END_ASKS) c->d.sign = true; // the key has a passphrase
+    if (file) vec_push(&c->d.files, ((OutFile){.name = xstrdup("slow.txt"), .type = xstrdup("text/plain"), .path = xstrdup(file_a), .size = 9, .progress = .5f})); // it goes up, and never gets there
+    c->touched = c->dirty = true;
+    settle(.2);
+    const int num = c->num;
+    if (way != END_UNSENT) send_try(c, 0);
+    if (way == END_SEEN) { for (double end = now_s() + STEADY; !c->seal_ask && now_s() < end;) settle(.02); settle(.3); }
+    if (way == END_WORDS) { for (double end = now_s() + STEADY; c->sent_at <= 0 && now_s() < end;) loop_step(.001); editor_insert_text(c->ed, ", no: at three", 14); }
+    if (way >= END_ASKS) { // its question comes while another letter is written, and waits. Killed then, or when it has been seen
+        c->pressed--;
+        fresh();
+        for (double end = now_s() + STEADY; !c->seal_ask && now_s() < end;) settle(.02);
+        if (!c->hushed) _exit(9);
+        if (way == END_ASKED) { compose_step_up(c); settle(.3); }
+        compose_leave(app.composers.v[app.composers.n - 1], false);
+        settle(.1);
+    }
+    if (way == END_KILLED || way >= END_ASKS) { keep_flush(STEADY); _exit(3); }
+    const double since = now_s();
+    if (way == END_SESSION || way == END_FILE_SESSION) {
+        CHECK(compose_send_rest(false)); // nobody waits any more
+        if (now_s() - since > 3) _exit(8);
+        if ((c = compose_by_num(num))) compose_save(c);
+        keep_flush(STEADY);
+        _exit(!c && waits_as("At the end") ? 0 : 3);
+    }
+    app_quit();
+    if (way == END_FILE && quits) _exit(7);
+    for (double end = now_s() + STEADY; !quits && now_s() < end;) settle(.02);
+    if (!quits) _exit(1);
+    if (way == END_FILE && (now_s() - since < 4 || now_s() - since > 4 + STEADY)) _exit(8);
+    const Email *e = waits_as("At the end");
+    if (e && way == END_WORDS && !strstr(e->html, "at three")) _exit(6);
+    _exit(e ? 0 : 3);
+}
+static void comes_back(double looks) { // so long it is looked at. 4: not there, 5: with the word, 6: without
+    app.demo = false;
+    keep_restore();
+    for (double end = now_s() + STEADY; !alive() && now_s() < end;) settle(.02);
+    const bool said = showing(UNSENT);
+    settle(looks);
+    keep_flush(STEADY);
+    const Composer *c = only();
+    _exit(!c || !str_eq(c->subject.p, "At the end") ? 4 : said ? 5 : 6);
+}
+static void test_ends(void) {
+    static const char *const NAMES[] = {"while it is sealed", "waits for a file", "a question that came later", "a question that was seen", "the session, sealing", "the session, a file", "killed", "never sent", "a word more", "a question that waits, killed", "a question that was seen, killed"};
+    static const int GOES[] = {0, 3, 3, 3, 3, 3, 3, 3, 0, 3, 3}, SAYS[] = {4, 5, 5, 6, 5, 5, 5, 6, 4, 5, 6};
+    char err[CRYPT_ERR], what[20], cmd[300];
+    KeyInfo k;
+    const Identity *me = letter_identity(fresh());
+    if (!pgp_find(me->email, &k)) CHECK(pgp_generate(me->name, me->email, "open sesame", err));
+    if (!pgp_find("zaza@example.org", &k)) CHECK(pgp_generate("Zaza", "zaza@example.org", "", err));
+    put_away();
+    for (int way = 0; way < ENDS; way++) {
+        snprintf(cmd, sizeof cmd, "rm -rf '%s/letters'", dir_data()); CHECK(!system(cmd));
+        snprintf(what, sizeof what, "ends%d", way);
+        const int is = child_code(what);
+        CHECK(is == GOES[way] || (printf("    %s: %d\n", NAMES[way], is), false));
+        if (GOES[way] == 0) { CHECK(!kept_files()); continue; }
+        for (int start = 0; start < 3; start++) { // killed at once, read, and the one after that
+            const int said = child_code(start == 1 ? "read" : "back");
+            CHECK(said == (start == 2 ? 6 : SAYS[way]) || (printf("    %s, start %d: %d\n", NAMES[way], start, said), false));
+        }
+    }
+    snprintf(cmd, sizeof cmd, "rm -rf '%s/letters'", dir_data()); CHECK(!system(cmd));
+}
 static void test_crash(void) {
     CHECK(run_child("dies"));
     app.demo = false;
@@ -1745,6 +2411,496 @@ static void test_crash(void) {
     SOON(alive() == 0);
     app.demo = true;
 }
+
+// ── The right people, the right sender, the right file ──────────
+const Buf *demo_data(const char *id);
+static int brought(const char *text, Role role) { // a letter, by its number
+    static int n;
+    char p[200], err[256] = "";
+    int last = 0;
+    for (int i = 1; i < 5000; i++) if (email_get(i)) last = i;
+    snprintf(p, sizeof p, "%s/brought%d.eml", dir, ++n);
+    write_file(p, text, strlen(text), 0600);
+    CHECK(mail_import(p, box_role(account_at(0)->id, role)->id, err));
+    settle(.1);
+    for (int i = last + 1; i < last + 50; i++) if (email_get(i)) return i;
+    CHECK(!"it came");
+    return 0;
+}
+#define HEAD(id) "Message-ID: <" id "@far.example>\r\nDate: Mon, 28 Dec 2026 10:00:00 +0400\r\n"
+#define PLAIN "Content-Type: text/plain\r\n\r\nWell?\r\n"
+static bool lists(const Addrs *a, const char *want) { // "a@x b@y"
+    Buf b = {0};
+    buf_str(&b, "");
+    for (int i = 0; i < a->n; i++) buf_fmt(&b, "%s%s", i ? " " : "", a->v[i].email);
+    const bool same = str_eq(b.p, want);
+    if (!same) printf("  is %s\n", b.p);
+    buf_free(&b);
+    return same;
+}
+// The field under a letter shows no line To: its words are all that says who reads what is typed there (651)
+static void answered(int id, const char *button, const char *choice, bool all, const char *to, const char *cc) {
+    app.view = VIEW_MAIL, app.thread = email_get(id)->thread, reads = true;
+    ui_repaint(app.ui); settle(.4);
+    if (!showing(button)) { failed++; printf("no \"%s\"\n", button); }
+    CHECK(showing("Reply to all") == (choice != NULL));
+    click(button); settle(.1);
+    type("Between us"); settle(.1);
+    if (choice) CHECK(showing(choice) && showing("Everyone")); else CHECK(!showing("Everyone"));
+    if (all) click("Everyone"), settle(.1);
+    Composer *q = compose_under_of(app.thread);
+    CHECK(q && lists(&q->d.to, to) && lists(&q->d.cc, cc));
+    if (q && !all) { // as a sheet of its own its title says the same
+        compose_show(q); settle(.3);
+        CHECK(showing(button));
+    }
+    if (q) compose_leave(q, false);
+    reads = false, app.thread = 0; settle(.2);
+}
+static void test_whom(void) {
+    win = app.win;
+    answered(brought("From: Lado Far <lado@far.example>\r\nTo: hill@list.example\r\nReply-To: Lado Far <hill@list.example>\r\nSubject: [hill] Ropes\r\n" HEAD("w1") PLAIN, ROLE_INBOX),
+             "Reply to hill@list.example", NULL, false, "hill@list.example", "");
+    answered(brought("From: Mariam <mariam@kobalia.example>\r\nTo: Zina <zina@far.example>, Vano <vano@far.example>\r\nSubject: Rent of the shed\r\n" HEAD("w2") PLAIN, ROLE_SENT),
+             "Reply to Zina and 1 more", NULL, false, "zina@far.example vano@far.example", "");
+    const char *three = "From: Lado Far <lado@far.example>\r\nTo: mariam@kobalia.example, vano@far.example\r\nSubject: Three of us\r\n" HEAD("w3") PLAIN;
+    const int id = brought(three, ROLE_INBOX);
+    answered(id, "Reply to Lado Far", "Lado Far", false, "lado@far.example", "");
+    answered(id, "Reply to Lado Far", "Lado Far", true, "lado@far.example", "vano@far.example");
+    // A link in a letter to the second of one's addresses is written to as that one (661)
+    const int to_press = brought("From: Lado Far <lado@far.example>\r\nTo: press@kobalia.example\r\nSubject: Paper samples\r\n" HEAD("w4") PLAIN, ROLE_INBOX);
+    app.view = VIEW_MAIL, app.thread = email_get(to_press)->thread, reads = true;
+    ui_repaint(app.ui); settle(.3);
+    reader_follow(&(DocHit){.href = "mailto:desk@far.example"}); settle(.2);
+    Composer *w = only();
+    CHECK(w && lists(&w->d.to, "desk@far.example")); if (w) SAME(letter_identity(w)->email, "press@kobalia.example");
+    reads = false, app.thread = 0;
+    put_away();
+    char words[400];
+    const Email *e = email_get(id);
+    SAME(answer_words(e, &(Addrs){&(Addr){"Nino Beridze", "evil@far.example"}, 1, 1}, &(Addrs){0}, &(Addrs){0}, words), "Nino Beridze"); // whom the person wrote there himself
+    CHECK(!*answer_words(e, &(Addrs){0}, &(Addrs){0}, &(Addrs){0}, words));
+}
+static void test_same_again(void) { // 656: by hand
+    static const char *const who[][2] = {{"nino@old.example", "nino@new.example"}, {"Beridze, Nino", "nino@new.example"}, {"a \"b\" <c@d.example>", "nino@new.example"}, {"", "\"odd one\"@new.example"}};
+    for (int i = 0; i < COUNT(who); i++) {
+        Composer *c = fresh();
+        addr_add(&c->d.to, who[i][0], who[i][1]); compose_redraw(c); settle(.1);
+        const char *shown = *who[i][0] ? who[i][0] : who[i][1];
+        click(shown); key('c', MOD_CTRL, NULL); settle(.05);
+        key('c', MOD_CTRL | MOD_SHIFT, NULL); settle(.05); key('v', MOD_CTRL, NULL); settle(.05); key(KEY_ENTER, 0, NULL); settle(.05);
+        CHECK(lists(&c->d.cc, who[i][1])); if (c->d.cc.n) SAME(c->d.cc.v[0].name ? c->d.cc.v[0].name : "", who[i][0]);
+        while (c->d.cc.n) addr_remove(&c->d.cc, 0);
+        compose_redraw(c); settle(.05);
+        click_as(shown, BTN_LEFT, 2); settle(.05);
+        CHECK(!c->d.to.n && c->f[FL_TO].in.n);
+        type("x"); key(KEY_BACKSPACE, 0, NULL); // the first key does not end it
+        CHECK(!c->d.to.n);
+        ui_focus(app.ui, comp_id(c, "subject")); settle(.1);
+        CHECK(lists(&c->d.to, who[i][1])); if (c->d.to.n) SAME(c->d.to.v[0].name ? c->d.to.v[0].name : "", who[i][0]);
+        put_away();
+    }
+    Composer *c = fresh();
+    type("nino@new.example\xC2\xA0"); ui_focus(app.ui, comp_id(c, "subject")); settle(.1); // the wide blank of some keyboards (661)
+    CHECK(lists(&c->d.to, "nino@new.example"));
+    put_away();
+}
+static void test_right_file(void) {
+    // Taken out while it goes up, and another one of its name and size put in its place (655)
+    char p[200], q[200];
+    snprintf(p, sizeof p, "%s/old", dir), mkdir(p, 0700), snprintf(q, sizeof q, "%s/new", dir), mkdir(q, 0700);
+    strcat(p, "/offer.txt"), strcat(q, "/offer.txt");
+    write_file(p, "price 900", 9, 0600), write_file(q, "price 100", 9, 0600);
+    Composer *c = fresh();
+    file_add_path(c, p, false); settle(.15);
+    CHECK(!c->d.files.v[0].blob); // under way
+    file_remove(c, 0);
+    file_add_path(c, q, false);
+    for (int i = 0; i < 100 && files_waiting(c); i++) settle(.05);
+    settle(.6);
+    const Buf *got = c->d.files.n == 1 ? demo_data(c->d.files.v[0].blob) : NULL;
+    CHECK(got && got->n == 9 && !memcmp(got->p, "price 100", 9));
+    put_away();
+    // The same for two that are fetched
+    demo_blob_put("fetch-a", "price 900", 9), demo_blob_put("fetch-b", "price 100", 9);
+    Draft d = {.account = account_at(0)->id, .encrypt = true};
+    for (int i = 0; i < 2; i++) vec_push(&d.files, ((OutFile){.name = xstrdup("offer.txt"), .type = xstrdup("text/plain"), .blob = xstrdup(i ? "fetch-b" : "fetch-a"), .size = 9, .progress = 1, .blob_in = account_at(0)->id}));
+    c = compose_open(&d);
+    CHECK(c->d.files.n == 2 && c->d.files.v[0].progress < 0);
+    file_remove(c, 0);
+    settle(.4);
+    CHECK(c->d.files.n == 1 && c->d.files.v[0].data.n == 9 && !memcmp(c->d.files.v[0].data.p, "price 100", 9));
+    put_away();
+    // A letter of mere text, whose file has a name for the inside of a letter: it is a file, to be seen, and it goes along (657)
+    #define PAPER "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nHere it is.\r\n--b\r\nContent-Type: application/pdf; name=paper.pdf\r\nContent-Disposition: attachment; filename=paper.pdf\r\nContent-ID: <f_1>\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b--\r\n"
+    const int id = brought("From: Mariam <mariam@kobalia.example>\r\nTo: zaza@example.org\r\nSubject: Paper from elsewhere\r\n" HEAD("f1") PAPER, ROLE_DRAFTS);
+    Draft far = {0};
+    CHECK(draft_from_email(id, &far) && far.plain && far.files.n == 1 && far.files.v[0].cid);
+    c = compose_open(&far); settle(.2);
+    CHECK(showing("paper.pdf"));
+    const int before = outbox_count();
+    send_try(c, 0);
+    SOON(outbox_count() == before + 1);
+    for (int i = 0; i < outbox_count(); i++) {
+        OutItem o = outbox_at(i);
+        Draft back = {0};
+        if (!str_eq(o.subject, "Paper from elsewhere")) continue;
+        CHECK(mail_unsend(o.id, &back) && back.files.n == 1);
+        draft_free(&back);
+        break;
+    }
+    put_away();
+    // Whom one's own letter went to in secret stays one's own affair when it goes along whole (654)
+    const int own = brought("From: Mariam <mariam@kobalia.example>\r\nTo: ana@far.example\r\nBcc: Lawyer\r\n <lawyer@secret.example>\r\nSubject: My offer\r\n" HEAD("o1") PLAIN, ROLE_SENT);
+    Draft whole = {0};
+    draft_forward(own, true, &whole);
+    c = compose_open(&whole);
+    encrypt_set(c, true);
+    for (int i = 0; i < 60 && files_waiting(c); i++) settle(.05);
+    CHECK(c->d.files.n == 1 && c->d.files.v[0].data.n > 40 && c->d.files.v[0].size == c->d.files.v[0].data.n);
+    if (c->d.files.n) { Buf *b = &c->d.files.v[0].data; CHECK(memmem(b->p, b->n, "ana@far.example", 15) && memmem(b->p, b->n, "Well?", 5) && !memmem(b->p, b->n, "awyer", 5)); }
+    put_away();
+}
+static void test_sender(void) {
+    Account *a = account_at(0);
+    const int home = a->id;
+    // Made in the letter, and named by the server a moment later: it stays the sender (653)
+    Composer *c = fresh();
+    Identity made = {.name = "Mariam", .email = "mariam+shop@kobalia.example", .signature_html = "", .id = NULL};
+    vec_push(&made.reply_to, ((Addr){NULL, "desk@kobalia.example"}));
+    account_save_identity(home, &made);
+    vec_free(&made.reply_to);
+    a = account_get(home);
+    const char *made_as = a->identities.v[a->identities.n - 1].id;
+    CHECK(*made_as == '#');
+    compose_sender(c, home, made_as);
+    settle(1.5); // the demo gives it another id
+    CHECK(*a->identities.v[a->identities.n - 1].id != '#' && !letter_nobody(c)); SAME(letter_identity(c)->email, "mariam+shop@kobalia.example");
+    // What the server knows of him: where the answers go. One can see it, and it goes with him; what the person wrote stays (661)
+    CHECK(lists(&c->d.reply_to, "desk@kobalia.example") && c->f[FL_REPLY].shown);
+    compose_sender(c, home, a->identities.v[0].id); CHECK(!c->d.reply_to.n && !c->f[FL_REPLY].shown);
+    addr_add(&c->d.reply_to, NULL, "me@else.example");
+    compose_sender(c, home, a->identities.v[a->identities.n - 1].id); CHECK(lists(&c->d.reply_to, "me@else.example"));
+    // He goes, here or on another computer: nothing is sent as somebody else, and it is said
+    addr_add(&c->d.to, NULL, "zaza@example.org"); buf_str(&c->subject, "x"); editor_insert_text(c->ed, "x", 1);
+    account_delete_identity(home, a->identities.v[a->identities.n - 1].id);
+    a = account_get(home);
+    CHECK(letter_nobody(c));
+    const int before = outbox_count();
+    send_try(c, 0); settle(.2);
+    CHECK(c->checking && problem_with(c, "You can no longer send as mariam+shop@kobalia.example") && c->problems.v[0].stops && outbox_count() == before && c->show_from);
+    c->checking = false;
+    compose_redraw(c); settle(.1);
+    CHECK(showing("From"));
+    compose_sender(c, home, a->identities.v[0].id);
+    send_check(c);
+    CHECK(!letter_nobody(c) && !c->problems.n);
+    put_away();
+    // The account has been signed in to anew and has another number: the letter lies in it, with its sender, and not in the first one, where nobody has that address (793)
+    Account *second = account_at(1);
+    CHECK(second && second->identities.n);
+    for (int way = 0; way < 3; way++) { // by its sender, by its own address before the senders have come, and nobody knows it
+        const int senders = second->identities.n;
+        const char *who = way == 0 ? second->identities.v[0].email : way == 1 ? second->email : "gone@nowhere.example";
+        if (way == 1) second->identities.n = 0;
+        Draft old = {.account = 9999, .from = xstrdup(who), .subject = xstrdup("Number"), .html = xstrdup("<p>x</p>")};
+        addr_add(&old.to, NULL, "zaza@example.org");
+        c = compose_open(&old); settle(.1);
+        second->identities.n = senders;
+        CHECK(way == 2 ? c->d.account == home && letter_nobody(c) : c->d.account == second->id && !letter_nobody(c));
+        SAME(c->d.from, who);
+        put_away();
+    }
+    // It came to levan+shop@, and nobody here is called that: the answer shows another address, so the line From is there
+    const int id = brought("From: Shop <shop@far.example>\r\nTo: mariam+books@kobalia.example\r\nSubject: Your books\r\n" HEAD("s1") PLAIN, ROLE_INBOX);
+    Vec(Identity) kept = {0};
+    while (a->identities.n > 1) { vec_push(&kept, a->identities.v[a->identities.n - 1]); a->identities.n--; }
+    Account *w = account_at(1); // of the made-up mailbox the second one has a sender, too: then the line is there anyway
+    const int theirs = w->identities.n;
+    w->identities.n = 0;
+    Draft d = {0};
+    draft_reply(id, false, NULL, &d);
+    c = compose_open(&d); settle(.1);
+    w->identities.n = theirs;
+    CHECK(c->show_from);
+    while (kept.n) vec_push(&a->identities, kept.v[--kept.n]);
+    vec_free(&kept);
+    put_away();
+}
+// The chosen sender goes while the letter waits for a file, or just before it is finished: it does not go out, and is not signed, as the first one, who only stands in for looks (794)
+static void test_sender_gone_late(void) {
+    char err[CRYPT_ERR];
+    KeyInfo k;
+    Account *a = account_at(0);
+    const int home = a->id;
+    if (!pgp_find(a->identities.v[0].email, &k)) CHECK(pgp_generate("Mariam", a->identities.v[0].email, "", err));
+    for (int way = 0; way < 3; way++) { // signed, waits for a file; the same, not signed; signed, and it is finished at that very moment
+        Identity made = {.name = "Mariam", .email = "mariam+late@kobalia.example", .signature_html = "", .id = NULL};
+        account_save_identity(home, &made);
+        settle(1.5);
+        a = account_get(home);
+        char *late = xstrdup(a->identities.v[a->identities.n - 1].id), subject[20];
+        snprintf(subject, sizeof subject, "Late %d", way);
+        Composer *c = fresh();
+        compose_sender(c, home, late);
+        field_paste(c, FL_TO, "zaza@example.org");
+        buf_str(&c->subject, subject); editor_insert_text(c->ed, "Meet at noon", 12);
+        c->d.sign = way != 1;
+        const int num = c->num;
+        if (way < 2) {
+            vec_push(&c->d.files, ((OutFile){.name = xstrdup("tide.txt"), .type = xstrdup("text/plain"), .size = 9, .progress = -1}));
+            send_try(c, 0);
+            CHECK(c->wait_files && !c->checking);
+        }
+        account_delete_identity(home, late);
+        free(late);
+        CHECK(letter_nobody(c));
+        if (way < 2) {
+            OutFile *f = &c->d.files.v[0];
+            buf_add(&f->data, "low water", 9), f->progress = 0;
+            files_upload(c);
+        } else if (seal_letter(c)) seal_done(c);
+        SOON(!compose_by_num(num) || c->checking || c->seal_ask || c->d.sealed);
+        CHECK(compose_by_num(num) && !c->d.sealed && !waits_as(subject));
+        if (compose_by_num(num)) {
+            CHECK(way < 2 ? c->checking && problem_with(c, "You can no longer send as mariam+late@kobalia.example") : c->seal_ask && strstr(c->seal_error, "You can no longer send as mariam+late@kobalia.example"));
+            c->checking = c->seal_ask = false;
+        }
+        put_away();
+    }
+}
+static void test_group_gaps(void) { // 660
+    Contact none = {.account = account_at(0)->id, .name = "Lado Letterless"}, some = {.account = account_at(0)->id, .name = "Sopho Board"}, g = {.account = account_at(0)->id, .name = "Boardroom", .is_group = true};
+    vec_push(&some.emails, ((Field){"home", "sopho@post.example"}));
+    vec_push(&g.members, contact_save(&none)); vec_push(&g.members, contact_save(&some));
+    contact_save(&g);
+    Composer *c = fresh();
+    type("Boardroom"); key(KEY_ENTER, 0, NULL); settle(.1);
+    CHECK(lists(&c->d.to, "sopho@post.example") && showing("Lado Letterless has no address, and does not get this letter."));
+    put_away();
+    vec_free(&some.emails); vec_free(&g.members);
+}
+// The account of an open letter is removed: it does not go out as the first one, also not when Send was pressed before and a file held it up (920)
+static void test_account_gone(void) {
+    win = app.win;
+    for (int way = 0; way < 2; way++) {
+        Account *a = model_account(77, "work@firm.example");
+        a->demo = true;
+        vec_push(&a->identities, ((Identity){.id = xstrdup("w1"), .name = xstrdup("At work"), .email = xstrdup("work@firm.example"), .signature_html = xstrdup("<div>The firm</div>")}));
+        Draft d = {.account = 77, .subject = xstrdup("Offer")};
+        Composer *c = compose_open(&d); settle(.2);
+        field_paste(c, FL_TO, "zaza@example.org"); editor_insert_text(c->ed, "Our price", -1); settle(.1);
+        SAME(letter_identity(c)->email, "work@firm.example");
+        const int num = c->num;
+        if (way) { vec_push(&c->d.files, ((OutFile){.name = xstrdup("tide.txt"), .type = xstrdup("text/plain"), .size = 9, .progress = -1})); send_try(c, 0); CHECK(c->wait_files); }
+        account_remove(77); settle(.3);
+        CHECK(account_get(c->d.account) && letter_nobody(c) && c->show_from); SAME(c->d.from, "work@firm.example");
+        if (way) { OutFile *f = &c->d.files.v[0]; buf_add(&f->data, "low water", 9), f->progress = 0; files_upload(c); } else send_try(c, 0);
+        SOON(!compose_by_num(num) || c->checking);
+        CHECK(compose_by_num(num) && problem_with(c, "You can no longer send as work@firm.example") && !waits_as("Offer"));
+        if (compose_by_num(num)) c->checking = false;
+        put_away();
+    }
+}
+// Sent, and closed while it waits for a file: it goes on as a tab, and goes (1001). Signed, it brings here what only the server has (1002). Redirected it bears no signature, whoever sends it (1004)
+static void test_goes_aside(void) {
+    const int home = account_at(0)->id;
+    for (int way = 0; way < 2; way++) { // on the main window, and in one of its own
+        const char *subject = way ? "Window shut" : "Closed early";
+        Composer *c = fresh();
+        field_paste(c, FL_TO, "zaza@example.org"); buf_str(&c->subject, subject); editor_insert_text(c->ed, "Meet at noon", 12); settle(.1);
+        if (way) { click("Open in a new window"); settle(.3); win = c->win; CHECK(win != NULL); }
+        vec_push(&c->d.files, ((OutFile){.name = xstrdup("tide.txt"), .type = xstrdup("text/plain"), .size = 9, .progress = -1}));
+        const int num = c->num;
+        send_try(c, 0); CHECK(c->wait_files); settle(.1);
+        if (way) headless_event(win, &(Event){.type = EV_CLOSE}); else key(KEY_ESC, 0, NULL);
+        settle(.3);
+        win = app.win;
+        CHECK(compose_by_num(num) && c->sends && !c->win && c->place == PLACE_TAB && showing("It goes as soon as its files are there."));
+        if (!compose_by_num(num)) continue;
+        OutFile *f = &c->d.files.v[0]; buf_add(&f->data, "low water", 9), f->progress = 0; files_upload(c);
+        SOON(!compose_by_num(num)); CHECK(waits_as(subject));
+        ui_toasts_clear(app.ui);
+    }
+    Composer *c;
+
+    demo_blob_put("fs-1", "low water", 9);
+    Draft d = {.account = home, .html = xstrdup("<p>Hers</p>"), .subject = xstrdup("Passed on")};
+    addr_add(&d.to, "", "ana@example.org");
+    vec_push(&d.files, ((OutFile){.name = xstrdup("tide.txt"), .type = xstrdup("text/plain"), .blob = xstrdup("fs-1"), .size = 9, .progress = 1, .blob_in = home}));
+    c = compose_open(&d); settle(.1); CHECK(!c->d.files.v[0].data.n);
+    c->d.sign = true;
+    const int signed_ = c->num;
+    send_try(c, 0); SOON(c->d.files.v[0].data.n == 9);
+    SOON(!compose_by_num(signed_) || c->seal_ask); // it goes, or asks for something else
+    if (compose_by_num(signed_)) { CHECK(!strstr(c->seal_error, "is not on this computer")); settle(.1); click("Keep writing"); settle(.2); }
+    put_away(); ui_toasts_clear(app.ui);
+
+    Identity made = {.name = "Desk", .email = "mariam+desk@kobalia.example", .signature_html = "<p>The desk</p>"};
+    account_save_identity(home, &made); settle(1.5);
+    d = (Draft){.account = home, .html = xstrdup("<p>Hers</p>"), .subject = xstrdup("On"), .redirect = true};
+    c = compose_open(&d); settle(.1);
+    compose_sender(c, home, account_get(home)->identities.v[account_get(home)->identities.n - 1].id); letter_collect(c);
+    CHECK(editor_empty(c->sig)); SAME(c->d.html, "<p>Hers</p>");
+    put_away();
+    account_delete_identity(home, account_get(home)->identities.v[account_get(home)->identities.n - 1].id); settle(.1);
+    fresh(); settle(.2); motion(5, 5); put_away(); // the next one that is clicked in stands where it is drawn
+}
+// Out of the outbox, the bin or the disk it comes as it was
+static void test_as_it_was(void) {
+    win = app.win;
+    static const char *const T[] = {"Mine alone", "a\n\n> b\nc\n\n-- \nS\n\nOn 3 May 2026 Ana wrote:\n> d", "a\n\nOn 3 May 2026 Ana wrote:\n> d", "a\n\n-- \nMe"}; // the signature was taken out: it is not put back (921)
+    for (int i = 0; i < COUNT(T); i++) {
+        Draft d = {.account = account_at(0)->id, .plain = true, .text = xstrdup(T[i]), .subject = xstrdup("x"), .mark = xstrdup("0123456789abcdef01234567")};
+        Composer *c = compose_open(&d); settle(.05); letter_collect(c); SAME(c->d.text, T[i]);
+        put_away();
+    }
+    Draft fresh_ = {.account = account_at(0)->id, .plain = true, .text = xstrdup("a"), .subject = xstrdup("x")};
+    Composer *c = compose_open(&fresh_); settle(.05); CHECK(!editor_empty(c->sig)); put_away(); // a new one gets it
+    // What the sender has brought into the line for answers goes with him, also then (924)
+    const int home = account_at(0)->id;
+    Identity made = {.name = "Desk", .email = "mariam+desk@kobalia.example", .signature_html = "", .id = NULL};
+    vec_push(&made.reply_to, ((Addr){NULL, "desk@kobalia.example"}));
+    account_save_identity(home, &made), vec_free(&made.reply_to); settle(1.5);
+    c = fresh();
+    compose_sender(c, home, account_get(home)->identities.v[account_get(home)->identities.n - 1].id); CHECK(lists(&c->d.reply_to, "desk@kobalia.example"));
+    Draft d; draft_copy(&d, &c->d); put_away();
+    c = compose_open(&d); settle(.05); CHECK(lists(&c->d.reply_to, "desk@kobalia.example"));
+    compose_sender(c, home, account_get(home)->identities.v[0].id); CHECK(!c->d.reply_to.n);
+    put_away();
+    account_delete_identity(home, account_get(home)->identities.v[account_get(home)->identities.n - 1].id); settle(.1);
+    // An answer below the quotation, or in it, is seen at once: else one takes it for lost, writes it again, and both go (925)
+    static const char *const A[] = {
+        "<div class=\"moz-cite-prefix\">On 03/05/2026 10:00, Ana wrote:<br></div><blockquote type=\"cite\" cite=\"mid:x@y\"><p>One?</p></blockquote><p>Below</p>",
+        "<body dir=\"auto\"><div dir=\"ltr\"></div><blockquote type=\"cite\"><div>On 3 May 2026, at 10:00, Ana wrote:</div><br><div>One?</div></blockquote><div>Below</div></body>",
+        "<div class=\"gmail_quote\"><div dir=\"ltr\" class=\"gmail_attr\">3 мая 2026 г., Ana:<br></div><blockquote class=\"gmail_quote\" style=\"margin:0 0 0 .8ex\"><div>One?</div></blockquote><div>Below</div></div>",
+        "<div></div><div class=\"fosta-signature\"></div><div class=\"fosta-quote\"><p>On 3 May 2026 at 10:00, Ana wrote:</p><blockquote>One?</blockquote><div>Below</div><blockquote>Two?</blockquote></div>",
+        "<div>Mine</div><div class=\"fosta-signature\"></div><div class=\"fosta-quote\"><p>On 3 May 2026 at 10:00, Ana wrote:</p><blockquote>One?</blockquote></div>"};
+    for (int i = 0; i < COUNT(A); i++) {
+        Draft x = {.account = home, .html = xstrdup(A[i]), .subject = xstrdup("Re: x"), .draft_email = 1};
+        c = compose_open(&x); settle(.05); SOON(!editor_late(c->ed));
+        CHECK(c->quote_open == (i < 4));
+        put_away();
+    }
+}
+// To plain text: a letter that is passed on has its looks and pictures as well, and they do not go without a question (922)
+static void test_passed_on_plain(void) {
+    win = app.win;
+    Draft d = {.account = account_at(0)->id, .html = xstrdup("<div class=\"fosta-quote\"><p>Forwarded message</p><blockquote>See<img src=\"cid:hers\" alt=\"The house\"></blockquote></div>"), .subject = xstrdup("Fwd: x"), .forward_email = 3};
+    vec_push(&d.files, ((OutFile){.name = xstrdup("a.png"), .type = xstrdup("image/png"), .cid = xstrdup("hers"), .blob = xstrdup("b1"), .size = 9, .progress = 1}));
+    Composer *c = compose_open(&d); settle(.1); CHECK(letter_has_format(c)); put_away();
+    c = fresh(); editor_insert_text(c->ed, "Only words", -1); CHECK(!letter_has_format(c)); put_away();
+}
+// Send twice in a hurry, by a double click or by Ctrl+Enter held too long: nobody has read the question yet, and nobody has changed his mind (923)
+static void test_twice(void) {
+    win = app.win;
+    for (int way = 0; way < 5; way++) { // the question of a letter without a subject: held, clicked, pressed twice; a file is on its way: held, clicked
+        Composer *c = fresh();
+        field_paste(c, FL_TO, "zaza@example.org"); editor_insert_text(c->ed, "Our price", -1);
+        if (way > 2) { buf_str(&c->subject, "Twice"); vec_push(&c->d.files, ((OutFile){.name = xstrdup("tide.txt"), .type = xstrdup("text/plain"), .size = 9, .progress = -1})); }
+        c->focus_next = 3; compose_redraw(c); settle(.3);
+        const int num = c->num;
+        if (way == 1 || way == 4) click_as("Send", BTN_LEFT, 2);
+        else if (way == 2) key(KEY_ENTER, MOD_CTRL, NULL), key(KEY_ENTER, MOD_CTRL, NULL);
+        else for (int i = 0; i < 6; i++) { headless_event(win, &(Event){.type = EV_KEY, .key = KEY_ENTER, .mods = MOD_CTRL, .down = true, .repeat = i > 0}); settle(i ? .033 : .6); }
+        settle(.1);
+        CHECK(compose_by_num(num) && (way < 3 ? c->checking : c->wait_files));
+        if (way == 0 && compose_by_num(num)) { settle(.6); key(KEY_ENTER, MOD_CTRL, NULL); SOON(!compose_by_num(num)); } // read, and pressed once more: that is an answer
+        if (compose_by_num(num)) c->checking = c->wait_files = false;
+        put_away();
+    }
+    Composer *c = fresh(); // a bracket before the one that a template has left (926)
+    field_paste(c, FL_TO, "zaza@example.org"); buf_str(&c->subject, "x"); editor_insert_text(c->ed, "f = {x}. Yours, {my name}", -1);
+    send_check(c); CHECK(problem_with(c, "“{my name}” is still in the text"));
+    put_away();
+}
+// A template goes to the server too: a photo in it says no more than one in a letter where it was taken, looked at or not; put back, it stays as it was
+static void into_here(Buf *html, bool whole, void *user) { Buf *to = user; CHECK(whole); *to = *html, *html = (Buf){0}; }
+static void test_photo_in_template(void) {
+    win = app.win;
+    Buf raw = {0}, clean = {0}, a = {0}, b = {0};
+    CHECK(read_file("tests/data/photo/little.jpg", &raw) && read_file("tests/data/photo/little.jpg", &clean) && photo_place_out(&clean, false) == PHOTO_PLACE_GONE);
+    base64_encode(raw.p, raw.n, false, &a), base64_encode(clean.p, clean.n, false, &b);
+    for (int way = 0; way < 4; way++) { // by its path, not looked at; pasted, not looked at; it was looked at and only its file is there; put back
+        Composer *c = fresh();
+        OutFile f = {.name = xstrdup("sea.jpg"), .type = xstrdup("image/jpeg"), .cid = xstrdup("sea"), .size = way == 2 ? clean.n : raw.n, .spot = way == 2 ? SPOT_TAKEN : way == 3 ? SPOT_STAYS : SPOT_LOOK, .progress = -1};
+        if (way == 1) buf_add(&f.data, raw.p, raw.n); else if (way == 2) f.was = xstrdup("tests/data/photo/little.jpg"); else f.path = xstrdup("tests/data/photo/little.jpg");
+        vec_push(&c->d.files, f);
+        Buf html = {0}, out = {0};
+        buf_str(&html, "<p><img src=\"cid:sea\"></p>");
+        files_into(c, &html, into_here, &out);
+        CHECK(out.p && !strstr(out.p, "cid:") && !strstr(out.p, a.p) == (way != 3) && !strstr(out.p, b.p) == (way == 3));
+        buf_free(&out);
+        put_away();
+    }
+    buf_free(&raw), buf_free(&clean), buf_free(&a), buf_free(&b);
+}
+// A logo in the signature, or a picture in a draft of another program, goes along as a file: as a data: address hardly anybody sees it (927). In a template it is
+// the other way round: a name means something only in the letter that it was written in (928)
+static void test_logo(void) {
+    static const char png[] = "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAFUlEQVR42mNk+M9Qz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC";
+    const int home = account_at(0)->id;
+    const double undo = cfg.undo_send;
+    cfg.undo_send = 5;
+    win = app.win;
+    Buf logo = {0}; buf_fmt(&logo, "<div>Mariam</div><div><img src=\"data:image/png;base64,%s\"></div>", png);
+    account_save_identity(home, &(Identity){.name = "Logo", .email = "mariam+logo@kobalia.example", .signature_html = logo.p}); settle(1.5);
+    for (int way = 0; way < 3; way++) { // open; signed; a draft of another program, untouched
+        Draft d = {.account = home, .subject = xstrdup("Logo"), .html = way == 2 ? xstrdup(logo.p) : NULL, .draft_email = way == 2};
+        Composer *c = compose_open(&d); settle(.1); SOON(!editor_late(c->ed));
+        if (way < 2) compose_sender(c, home, account_get(home)->identities.v[account_get(home)->identities.n - 1].id), editor_insert_text(c->ed, "Hello", -1);
+        field_paste(c, FL_TO, "zaza@example.org");
+        KeyInfo k; char err[CRYPT_ERR];
+        if (way == 1 && !pgp_find("mariam+logo@kobalia.example", &k)) CHECK(pgp_generate("Mariam", "mariam+logo@kobalia.example", "", err));
+        c->d.sign = way == 1;
+        const int num = c->num;
+        char *sealed = NULL;
+        send_try(c, 0); CHECK(!c->checking);
+        for (double end = now_s() + STEADY; compose_by_num(num) && now_s() < end; loop_step(.002)) if (c->d.sealed && !sealed) sealed = xstrdup(c->d.sealed);
+        const Email *e = waits_as("Logo"); Draft back = {0};
+        CHECK(e && e->html && !strstr(e->html, "data:") && e->files.n == 1 && e->files.v[0].cid && strstr(e->html, e->files.v[0].cid) && strstr(e->html, "Mariam"));
+        if (sealed) CHECK(strstr(sealed, "Content-ID: <") && strstr(sealed, "multipart/related")); else CHECK(way != 1);
+        for (int i = outbox_count(); i-- > 0;) if (str_eq(outbox_at(i).subject, "Logo")) { CHECK(mail_unsend(outbox_at(i).id, &back) && back.files.n == 1 && back.files.v[0].size > 50); draft_free(&back); }
+        free(sealed);
+        put_away();
+    }
+    account_delete_identity(home, account_get(home)->identities.v[account_get(home)->identities.n - 1].id); settle(.1);
+    Composer *c = fresh(); c->focus_next = 3; compose_redraw(c); settle(.1);
+    clip_set(&(ClipItem){"text/html", logo.p, logo.n}, 1); key('v', MOD_CTRL, NULL); SOON(c->d.files.n == 1);
+    buf_str(&c->tpl_name, "With logo"), c->tpl_naming = true;
+    ui_popup_open(c->ui, comp_id(c, "templates"), (Rect){600, 300, 10, 10}); settle(.2);
+    click("Save"); settle(.2);
+    const Template *t = template_at(template_count() - 1);
+    for (int i = 0; i < template_count(); i++) if (str_eq(template_at(i)->name, "With logo")) t = template_at(i);
+    CHECK(str_eq(t->name, "With logo") && !strstr(t->html, "cid:") && strstr(t->html, png));
+    template_delete(t->id);
+    // The same out of a draft that was opened again: its picture lies on the server and has to be fetched (930). When it does not come nothing is saved, and that is said
+    Buf raw = {0};
+    CHECK(base64_decode(png, strlen(png), &raw));
+    demo_blob_put("tpl-1", raw.p, raw.n);
+    for (int way = 0; way < 2; way++) {
+        put_away();
+        Draft d = {.account = home, .subject = xstrdup("From a draft"), .draft_email = 1, .html = xstrdup("<div>Mariam</div><div><img src=\"cid:a@fosta\"> <img src=\"cid:b@fosta\"></div>")};
+        for (int i = 0; i < 2; i++) vec_push(&d.files, ((OutFile){.name = xstrdup("a.png"), .type = xstrdup("image/png"), .cid = xstrdup(i ? "b@fosta" : "a@fosta"), .blob = xstrdup(way && i ? "tpl-gone" : "tpl-1"), .size = raw.n, .progress = 1}));
+        c = compose_open(&d); settle(.2); SOON(!editor_late(c->ed));
+        const int had = template_count();
+        buf_str(&c->tpl_name, "From a draft"), c->tpl_naming = true;
+        ui_popup_open(c->ui, comp_id(c, "templates"), (Rect){600, 300, 10, 10}); settle(.2);
+        click("Save");
+        if (way) { SOON(showing("The template was not saved")); CHECK(template_count() == had); continue; }
+        SOON(template_count() == had + 1);
+        for (int i = 0; i < template_count(); i++) if (str_eq(template_at(i)->name, "From a draft")) t = template_at(i);
+        const char *one = strstr(t->html, png);
+        CHECK(str_eq(t->name, "From a draft") && !strstr(t->html, "cid:") && one && strstr(one + 1, png));
+        CHECK(c->d.files.n == 2 && str_eq(c->d.files.v[0].blob, "tpl-1") && !c->d.files.v[0].data.n); // and the letter is as it was
+        template_delete(t->id);
+    }
+    buf_free(&raw), buf_free(&logo);
+    cfg.undo_send = undo;
+    put_away();
+}
+
+#include "writing_wild.h"
 
 static void prepare(void) {
     static const char dic[] = "4\nletter\nwrite\nthe\nslowly\n", aff[] = "SET UTF-8\nTRY abcdefghijklmnopqrstuvwxyz\n";
@@ -1785,7 +2941,7 @@ static void prepare(void) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    bool child = argc > 2 && (!strcmp(argv[1], "dies") || !strcmp(argv[1], "leaves"));
+    bool child = argc > 2 && (!strcmp(argv[1], "dies") || !strcmp(argv[1], "leaves") || !strcmp(argv[1], "back") || !strcmp(argv[1], "read") || !strncmp(argv[1], "ends", 4));
     if (child) snprintf(dir, sizeof dir, "%s", argv[2]);
     else if (!mkdtemp(dir)) return 2;
     setenv("HOME", dir, 1);
@@ -1813,6 +2969,8 @@ int main(int argc, char **argv) {
     win = app.win;
     headless_set_size(app.win, 1280, 800, 1);
     settle(.2);
+    if (child && argv[1][0] == 'e') ends(atoi(argv[1] + 4));
+    if (child && (argv[1][0] == 'b' || argv[1][0] == 'r')) comes_back(!strcmp(argv[1], "read") ? 2.3 : .2);
     if (child) argv[1][0] == 'd' ? dies() : leaves();
     prepare();
     if (argc > 2 && !strcmp(argv[1], "shots")) {
@@ -1827,6 +2985,12 @@ int main(int argc, char **argv) {
 #define RUN(t) do { if (argc < 2 || strstr(#t, argv[1])) { double t0 = now_s(); int was = failed; t(); if (getenv("VERBOSE") || failed != was) printf("%s %.1f s\n", #t, now_s() - t0); } } while (0)
     RUN(test_split);
     RUN(test_there_and_back);
+    RUN(test_whose);
+    RUN(test_whose_random);
+    RUN(test_theirs_untouched);
+    RUN(test_theirs_hidden);
+    RUN(test_behind);
+    RUN(test_pictures_along);
     RUN(test_join);
     RUN(test_words);
     RUN(test_emoji);
@@ -1834,15 +2998,33 @@ int main(int argc, char **argv) {
     RUN(test_recipients);
     RUN(test_long_paste);
     RUN(test_typed_address);
+    RUN(test_whom);
+    RUN(test_same_again);
+    RUN(test_right_file);
+    RUN(test_sender);
+    RUN(test_sender_gone_late);
+    RUN(test_account_gone);
+    RUN(test_goes_aside);
+    RUN(test_as_it_was);
+    RUN(test_passed_on_plain);
+    RUN(test_twice);
+    RUN(test_logo);
+    RUN(test_photo_in_template);
+    RUN(test_wild);
+    RUN(test_stories);
+    RUN(test_group_gaps);
     RUN(test_writing);
     RUN(test_one_frame);
     RUN(test_order);
     RUN(test_signature);
+    RUN(test_another_letter);
     RUN(test_spelling);
     RUN(test_quote);
     RUN(test_redirect);
     RUN(test_files);
+    RUN(test_file_empty);
     RUN(test_files_again);
+    RUN(test_large_again);
     RUN(test_files_inside);
     RUN(test_not_ready);
     RUN(test_waits_kept);
@@ -1851,12 +3033,20 @@ int main(int argc, char **argv) {
     RUN(test_turns);
     RUN(test_templates);
     RUN(test_sealed);
+    RUN(test_goes_on);
+    RUN(test_asked_and_back);
+    RUN(test_asked_once);
+    RUN(test_answer_back);
     RUN(test_never_open);
     RUN(test_about);
+    RUN(test_left_where);
+    RUN(test_dashes);
+    RUN(test_unread);
     RUN(test_long_quote);
     RUN(test_lost);
     RUN(test_no_room);
     RUN(test_locked);
+    RUN(test_ends);
     RUN(test_crash);
 
     CHECK(compose_close_all());

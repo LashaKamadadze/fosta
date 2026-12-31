@@ -1,7 +1,6 @@
 // People as data: finding, comparing and merging them.
 #include "app/contacts.h"
 #include "app/calendar.h"
-#include <strings.h>
 
 typedef Vec(Field) Fields;
 
@@ -77,35 +76,69 @@ void phone_plain(const char *s, char *out, int n) {
     for (; s && *s && k < n - 1; s++) if ((*s >= '0' && *s <= '9') || (*s == '+' && k == 0)) out[k++] = *s;
     out[k] = 0;
 }
-static bool in_fields(const void *fields, const char *word, bool phones) {
-    const Fields *f = fields;
-    char digits[40], number[64];
-    phone_plain(word, digits, sizeof digits);
-    for (int i = 0; i < f->n; i++) {
-        if (str_ifind(f->v[i].value, word)) return true;
-        if (!phones || strlen(digits) < 3 || strlen(digits) != strlen(word)) continue;
-        phone_plain(f->v[i].value, number, sizeof number);
-        if (strstr(number, digits)) return true;
-    }
-    return false;
+static void hay_line(const char *s, Buf *out) {
+    for (const char *end = s ? s + strlen(s) : s; s && s < end;) if ((u8)*s < 0x80) buf_ch(out, *s >= 'A' && *s <= 'Z' ? (char)(*s + 32) : *s), s++; else buf_utf8(out, cp_lower(utf8_next(&s, end)));
+    buf_ch(out, '\n');
 }
-int contact_matches(const Contact *c, const char *words) {
-    char w[128];
-    int how = 1;
+void contact_hay(const Contact *c, Buf *out) { // three texts, each with its NUL: all that stands in it, in small letters; the digits of its numbers; the words of its names, folded
+    const char *lines[] = {c->name, c->nickname, c->company, c->title, c->notes};
+    for (int i = 0; i < COUNT(lines); i++) hay_line(lines[i], out);
+    for (int i = 0; i < c->emails.n; i++) hay_line(c->emails.v[i].value, out);
+    for (int i = 0; i < c->phones.n; i++) hay_line(c->phones.v[i].value, out);
+    for (int i = 0; i < c->addresses.n; i++) hay_line(c->addresses.v[i].value, out);
+    buf_ch(out, 0);
+    for (int i = 0; i < c->phones.n; i++) { char number[64]; phone_plain(c->phones.v[i].value, number, sizeof number); buf_str(out, number); buf_ch(out, '\n'); }
+    buf_ch(out, 0);
+    for (int i = 0; i < 3; i++) words_folded(lines[i], out);
+    buf_ch(out, 0);
+}
+void sought_begin(const char *words, Sought *out) {
+    *out = (Sought){0};
     for (const char *p = words ? words : ""; *(p += strspn(p, " "));) {
-        size_t n = strcspn(p, " ");
+        const size_t n = strcspn(p, " ");
+        char w[128], digits[40];
+        Buf low = {0}, folded = {0};
         snprintf(w, sizeof w, "%.*s", (int)MIN(n, sizeof w - 1), p);
         p += n;
-        if (str_ifind(c->name, w) || str_ifind(c->nickname, w) || str_ifind(c->company, w) || str_ifind(c->title, w) || str_ifind(c->notes, w) ||
-            in_fields(&c->emails, w, false) || in_fields(&c->phones, w, true) || in_fields(&c->addresses, w, false)) continue;
-        if (!name_spelt(c->name, w) && !name_spelt(c->nickname, w) && !name_spelt(c->company, w)) return 0;
+        hay_line(w, &low);
+        low.p[--low.n] = 0; // without the end of the line
+        phone_plain(w, digits, sizeof digits);
+        words_folded(w, &folded);
+        const char *first = folded.n ? folded.p + 1 : "";
+        vec_push(out, ((SoughtWord){.low = low.p, .digits = strlen(digits) >= 3 && strlen(digits) == strlen(w) ? xstrdup(digits) : NULL, .folded = xstrndup(first, strcspn(first, " "))}));
+        buf_free(&folded);
+    }
+}
+void sought_end(Sought *s) {
+    for (int i = 0; i < s->n; i++) free(s->v[i].low), free(s->v[i].digits), free(s->v[i].folded);
+    vec_free(s);
+}
+int hay_matches(const char *hay, const Sought *s) {
+    const char *digits = NULL, *names = NULL;
+    int how = 1;
+    for (int i = 0; i < s->n; i++) {
+        const SoughtWord *w = &s->v[i];
+        if (strstr(hay, w->low)) continue;
+        if (!digits) digits = hay + strlen(hay) + 1, names = digits + strlen(digits) + 1;
+        if (w->digits && strstr(digits, w->digits)) continue;
+        if (!*w->folded || !words_begin(names, w->folded)) return 0;
         how = 2;
     }
     return how;
 }
+int contact_matches(const Contact *c, const char *words) {
+    Sought s;
+    Buf hay = {0};
+    sought_begin(words, &s);
+    contact_hay(c, &hay);
+    const int how = hay_matches(hay.p, &s);
+    sought_end(&s);
+    buf_free(&hay);
+    return how;
+}
 const char *contact_label(const char *label, const char *fallback) {
     static const struct { const char *raw, *shown; } known[] = {
-        {"home", "Home"}, {"work", "Work"}, {"cell", "Mobile"}, {"mobile", "Mobile"}, {"private", "Home"}, {"personal", "Home"}, {"fax", "Fax"}, {"other", "Other"}, {"main", "Main"}, {"voice", "Phone"}};
+        {"home", "Home"}, {"work", "Work"}, {"cell", "Mobile"}, {"mobile", "Mobile"}, {"private", "Home"}, {"personal", "Home"}, {"fax", "Fax"}, {"workfax", "Work fax"}, {"homefax", "Home fax"}, {"other", "Other"}, {"main", "Main"}, {"voice", "Phone"}};
     if (!label || !*label) return tr(fallback);
     for (int i = 0; i < COUNT(known); i++) if (str_ieq(label, known[i].raw)) return tr(known[i].shown);
     return label;
@@ -150,22 +183,7 @@ int birthday_days(int b, int y, int m, int d) {
 }
 
 // ── One person, twice ───────────────────────────────────────────
-static bool share(const void *fa, const void *fb, bool phone) {
-    const Fields *a = fa, *b = fb;
-    for (int i = 0; i < a->n; i++)
-        for (int k = 0; k < b->n; k++) {
-            if (!phone) { if (a->v[i].value && *a->v[i].value && str_ieq(a->v[i].value, b->v[k].value)) return true; continue; }
-            char x[40], y[40];
-            phone_plain(a->v[i].value, x, sizeof x);
-            phone_plain(b->v[k].value, y, sizeof y);
-            // +995 599 12 34 56 and 599 12 34 56 are the same line
-            size_t nx = strlen(x), ny = strlen(y), n = MIN(nx, ny);
-            if (n >= 7 && !strcmp(x + nx - MIN(n, 9), y + ny - MIN(n, 9))) return true;
-        }
-    return false;
-}
-// Lower case words in order of the alphabet: "Beridze, Nino" is "nino beridze"
-static void name_key(const char *s, char *out, size_t n) {
+static void name_key(const char *s, char *out, size_t n) { // the words of a name in order of the alphabet: "Beridze, Nino" is "beridze nino". Nothing for one word alone, it says too little
     char words[6][48];
     int k = 0;
     out[0] = 0;
@@ -184,82 +202,71 @@ static void name_key(const char *s, char *out, size_t n) {
         char t[48];
         memcpy(t, words[i], 48); memcpy(words[i], words[j], 48); memcpy(words[j], t, 48);
     }
-    if (k < 2) return; // one name alone says too little
+    if (k < 2) return;
     for (int i = 0; i < k; i++) snprintf(out + strlen(out), n - strlen(out), "%s ", words[i]);
 }
-bool contacts_alike(const Contact *a, const Contact *b) {
-    if (a->is_group || b->is_group) return false;
-    if (share(&a->emails, &b->emails, false)) return true;
+bool contacts_alike(const Contact *a, const Contact *b) { // a shared address may be that of a family, a shared phone that of an office: the names decide
+    if (a->is_group || b->is_group || !contacts_agree(a, b)) return false;
+    if (fields_share(&a->emails, &b->emails, false) || fields_share(&a->phones, &b->phones, true)) return true;
     char x[320], y[320];
     name_key(a->name, x, sizeof x);
     name_key(b->name, y, sizeof y);
-    if (*x && !strcmp(x, y)) return true;
-    // A shared phone alone may be an office: the first names must agree
-    size_t n = a->name ? strcspn(a->name, " ") : 0;
-    return n && b->name && strcspn(b->name, " ") == n && !strncasecmp(a->name, b->name, n) && share(&a->phones, &b->phones, true);
+    return *x && !strcmp(x, y);
 }
+// By address, number and name, so that not everybody has to be compared with everybody
+typedef struct { u64 key; int at; } Sign;
+static int by_sign(const void *a, const void *b) { const Sign *x = a, *y = b; return x->key != y->key ? x->key < y->key ? -1 : 1 : x->at - y->at; }
+static u64 text_sign(const char *s, u64 kind) { u64 h = kind; for (; s && *s; s++) h = (h ^ (u8)(*s >= 'A' && *s <= 'Z' ? *s + 32 : *s)) * 0x100000001b3ull; return h; }
 int contacts_twins(const Contact *const *c, int n, Twins *out, int max, Arena *a) {
-    int *root = arena_alloc(a, (size_t)(n + 1) * sizeof *root), found = 0;
-    for (int i = 0; i < n; i++) root[i] = i;
-    for (int i = 0; i < n; i++)
-        for (int k = i + 1; k < n; k++) {
-            if (root[k] != k || !contacts_alike(c[i], c[k])) continue;
-            int to = root[i];
-            for (int j = 0; j < n; j++) if (root[j] == k) root[j] = to;
+    enum { LOOK_BACK = 200 }; // of thousands who share one number everybody is compared with so many before
+    Vec(Sign) signs = {0};
+    typedef struct { int next, last, n; } Heap; // of each: the next one of its heap; of the first of a heap: the last, and how many
+    Heap *heap = xmalloc((size_t)MAX(n, 1) * sizeof *heap);
+    int *root = xmalloc((size_t)MAX(n, 1) * sizeof *root), found = 0;
+    for (int i = 0; i < n; i++) {
+        root[i] = i, heap[i] = (Heap){-1, i, 1};
+        if (c[i]->is_group) continue;
+        char t[320];
+        for (int k = 0; k < c[i]->emails.n; k++) if (c[i]->emails.v[k].value && *c[i]->emails.v[k].value) vec_push(&signs, ((Sign){text_sign(c[i]->emails.v[k].value, 1), i}));
+        for (int k = 0; k < c[i]->phones.n; k++) {
+            phone_plain(c[i]->phones.v[k].value, t, 40);
+            const size_t len = strlen(t);
+            if (len >= 7) vec_push(&signs, ((Sign){text_sign(t + len - 7, 2), i}));
         }
+        name_key(c[i]->name, t, sizeof t);
+        if (*t) vec_push(&signs, ((Sign){text_sign(t, 3), i}));
+    }
+    if (signs.n) qsort(signs.v, (size_t)signs.n, sizeof *signs.v, by_sign);
+    for (int i = 0, from = 0; i < signs.n; i++) {
+        if (signs.v[i].key != signs.v[from].key) from = i;
+        for (int k = MAX(from, i - LOOK_BACK); k < i; k++) {
+            int x = root[signs.v[k].at], y = root[signs.v[i].at];
+            if (x == y || heap[x].n + heap[y].n > 50) continue;
+            if (x > y) { int t = x; x = y; y = t; }
+            bool all = true; // everybody in a heap has to be like everybody else: a friend of a friend is a stranger
+            for (int p = x; p >= 0 && all; p = heap[p].next) for (int q = y; q >= 0 && all; q = heap[q].next) all = contacts_alike(c[p], c[q]);
+            if (!all) continue;
+            for (int q = y; q >= 0; q = heap[q].next) root[q] = x;
+            heap[heap[x].last].next = y;
+            heap[x].last = heap[y].last, heap[x].n += heap[y].n;
+        }
+    }
+    vec_free(&signs);
     for (int i = 0; i < n && found < max; i++) {
-        int count = 0;
-        for (int k = i; k < n; k++) count += root[k] == i;
-        if (root[i] != i || count < 2) continue;
+        if (root[i] != i || heap[i].n < 2) continue;
         Twins *t = &out[found++];
-        t->v = arena_alloc(a, (size_t)count * sizeof *t->v);
+        t->v = arena_alloc(a, (size_t)heap[i].n * sizeof *t->v);
         t->n = 0;
-        for (int k = i; k < n; k++) if (root[k] == i) t->v[t->n++] = c[k]->id;
+        for (int k = i; k >= 0; k = heap[k].next) t->v[t->n++] = c[k]->id;
     }
+    free(heap); free(root);
     return found;
-}
-static void fields_union(void *to, const void *from, bool phone) {
-    Fields *a = to;
-    const Fields *b = from;
-    for (int i = 0; i < b->n; i++) {
-        bool have = false;
-        for (int k = 0; k < a->n && !have; k++) {
-            Fields x = {.v = &a->v[k], .n = 1}, y = {.v = &b->v[i], .n = 1};
-            have = share(&x, &y, phone);
-            // Of two ways to write a number keep the one with the country
-            if (have && phone && b->v[i].value[0] == '+' && a->v[k].value[0] != '+') free(a->v[k].value), a->v[k].value = xstrdup(b->v[i].value);
-        }
-        if (!have) field_add(a, b->v[i].label, b->v[i].value);
-    }
-}
-static void keep_longer(char **to, const char *from) {
-    if (from && strlen(from) > (*to ? strlen(*to) : 0)) free(*to), *to = xstrdup(from);
-}
-static void keep_first(char **to, const char *from) {
-    if (from && *from && (!*to || !**to)) free(*to), *to = xstrdup(from);
 }
 Contact *contacts_merged(const Contact *const *c, int n) {
     Contact *m = contact_copy(n ? c[0] : NULL);
     for (int i = 1; i < n; i++) {
-        const Contact *o = c[i];
-        keep_longer(&m->name, o->name);
-        keep_first(&m->company, o->company);
-        keep_first(&m->title, o->title);
-        keep_first(&m->nickname, o->nickname);
-        if (o->notes && *o->notes && !(m->notes && strstr(m->notes, o->notes))) {
-            Buf b = {0};
-            if (m->notes && *m->notes) buf_fmt(&b, "%s\n", m->notes);
-            buf_str(&b, o->notes);
-            free(m->notes);
-            m->notes = b.p;
-        }
-        fields_union(&m->emails, &o->emails, false);
-        fields_union(&m->phones, &o->phones, true);
-        fields_union(&m->addresses, &o->addresses, false);
-        fields_union(&m->links, &o->links, false);
-        if (!m->birthday || (m->birthday < 10000 && o->birthday % 10000 == m->birthday)) m->birthday = o->birthday ? o->birthday : m->birthday;
-        if (!m->photo && !m->photo_there) m->photo = o->photo;
-        m->favorite |= o->favorite;
+        contact_join(m, c[i]);
+        if (!m->photo && !m->photo_there) m->photo = c[i]->photo;
     }
     return m;
 }

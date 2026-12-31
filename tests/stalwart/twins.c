@@ -264,8 +264,6 @@ static void answering(void) {
     WAIT(calm(), 10);
     act_junk(&star, 1, false);
     act_flag(&star, 1, F_SEEN, true); act_flag(&star, 1, F_SEEN, false); act_flag(&star, 1, F_IMPORTANT, true);
-    act_copy(&star, 1, box_role(beka, ROLE_SENT)->id); // into a mailbox of the other account: not possible
-    act_move(&star, 1, box_role(beka, ROLE_SENT)->id);
     act_read_receipt(star, false);
     let(1);
     WAIT(calm() && lies_in(ana, "weekly", ROLE_INBOX), 10);
@@ -480,7 +478,7 @@ static void files(void) {
         Json one = file ? *file : (Json){.type = J_NULL};
         one.next = NULL;
         one.key = (char *)"it";
-        CHECK(days && days->len == 1 && on && str_eq(json_str(on, "title"), "With files, elsewhere") && same_file(&(Json){.type = J_OBJ, .child = &one}, "it", "href", day, sizeof day));
+        CHECK(days && days->len == 1 && on && str_eq(json_str(on, "title"), "With files, elsewhere") && same_file(&(Json){.type = J_OBJ, .child = &one}, "it", "href", day, sizeof day) || ({ Buf is_ = {0}; json_write(days, &is_); printf("        way %d, its days: %.600s\n", back, is_.p ? is_.p : "none"); buf_free(&is_); false; }));
         CHECK(same_file(c, "media/p", "uri", photo, sizeof photo));
     }
     buf_free(&a); buf_free(&d); buf_free(&p); buf_free(&args);
@@ -519,7 +517,7 @@ static void on_shares(const Share *s, int n, const char *err, void *user) {
 }
 static bool share(int cal, const char *who, int may) {
     int before = told.calls;
-    cal_share(cal, who, may, on_shares, &told);
+    share_set(SHARE_CALENDAR, cal, who, may, on_shares, &told);
     return WAIT(told.calls == before + 1, 20) && !*told.err;
 }
 static int may_of(const char *email) { for (int i = 0; i < told.n; i++) if (str_eq(told.s[i].email, email)) return told.s[i].may; return -1; }
@@ -531,14 +529,14 @@ static void sharing(void) {
     jmap_poll = 2; // Stalwart 0.15 does not push for shared accounts
     WAIT(calm(), 30);
     int cal = calendar_of(ana);
-    CHECK(cal_may_share(cal));
+    CHECK(may_share(SHARE_CALENDAR, cal));
     CHECK(share(cal, NULL, 0) && told.n == 0);
     new_event(ana, "For both");
     CHECK(share(cal, "BEKA@example.org", SHARE_READ) && told.n == 1 && may_of("beka@example.org") == SHARE_READ && str_eq(told.s[0].name, "Beka Test"));
     char beka_id[40];
     snprintf(beka_id, sizeof beka_id, "%s", told.s[0].id);
     WAIT(of_ana() && event_in(beside(), "For both"), 60);
-    CHECK(of_ana() && of_ana()->readonly && !cal_may_share(of_ana()->id));
+    CHECK(of_ana() && of_ana()->readonly && !may_share(SHARE_CALENDAR, of_ana()->id));
     // Somebody the server does not know: nobody else gets it instead
     CHECK(!share(cal, "nobody@example.org", SHARE_WRITE) && strstr(told.err, "nobody@example.org"));
     CHECK(!share(cal, "ana@example.org", SHARE_READ) && *told.err);
@@ -549,7 +547,7 @@ static void sharing(void) {
     WAIT(of_ana() && !of_ana()->readonly, 60);
     if (of_ana()) new_event(beside(), "From beka");
     WAIT(events("ana", "From beka") == 1 && event_in(ana, "From beka"), 30);
-    CHECK(!of_ana() || !cal_may_share(of_ana()->id));
+    CHECK(!of_ana() || !may_share(SHARE_CALENDAR, of_ana()->id));
     // And taken back
     CHECK(share(cal, beka_id, SHARE_NONE) && told.n == 1 && may_of("beka@example.org") == -1);
     WAIT(!of_ana(), 60);

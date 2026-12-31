@@ -17,17 +17,18 @@ typedef enum {
     OP_DESTROY,       // jids: emails; remove: the mailboxes in which the person saw them. Destroyed is only what lies nowhere else
     OP_BOX_NEW,       // name, parent; temp: our id until the server gives one
     OP_BOX_SET,       // jids[0]: mailbox; json: the properties to patch
-    OP_BOX_DEL,
+    OP_BOX_DEL,       // kind FOR_GOOD: the person was told that its letters are deleted with it. Else they go into the trash
     OP_DRAFT,         // draft: save to the drafts mailbox, replacing draft->draft_email
     OP_SEND,          // draft; temp: outbox id; json: the finished message (RFC 5322) of a letter that is signed or encrypted; parent: the number under which it came into doubt before, whose finished message the engine has kept
-    OP_UNSEND,        // temp: outbox id
+    OP_UNSEND,        // temp: outbox id; name "later": it was for a certain time, so the server may hold it
     OP_PUT,           // kind, temp or jids[0], json: create or patch a CalendarEvent, Calendar, ContactCard, Identity
-    OP_DEL,           // kind, jids
-    OP_SIEVE,         // json: the script text; name: its name
+    OP_DEL,           // kind, jids; json: of a contact that was merged into another one: its card, as far as the other one has it
+    OP_SIEVE,         // json: the script text; name: its name; parent: a fingerprint of the one it was built from
     OP_VACATION,      // json: VacationResponse properties
     OP_ANSWER,        // jids[0]: event; json: participation patch, sent to the organiser
     OP_WITHDRAW,      // draft_id: Draft.id; name: its mark; jids: its email, if it has one. No version of this draft may stay on the server or still go there. temp: for engine_withdrawing
     OP_FILED,         // draft (send_at: when it went), json as for OP_SEND, temp: outbox id; jids: the draft it was written from. Into Sent it goes, and never to anybody: a letter in doubt that has arrived
+    OP_BRING,         // a letter of another account comes here (op_moves says which), into add[0]. temp: its name until it has an id. json: by what it is known ("mid", "subject", "size", "date"), the mailboxes it leaves there ("boxes"), and keywords that it gets or loses on the way ("on", "off"). copy: it stays there as well
 } OpType;
 typedef struct Op {
     OpType type;
@@ -38,10 +39,13 @@ typedef struct Op {
     char *kind, *name, *parent, *json;
     Draft *draft;     // owned
     int whose;        // how many of the ids somebody has vouched for (op_id); foreign: one was of another account
-    bool foreign, quiet, back; // quiet: guests hear nothing of it; of an OP_KEYWORDS: read by being opened, so a refusal is no news to anybody. back: an OP_DEL that calls off the move of what it names
+    bool foreign, quiet, back, copy; // copy: see OP_BRING. back, of an OP_DESTROY: a letter that was to come here is not to come, or to go again; temp: that of the OP_BRING, for by then the letter may have an id.
+                      // quiet: guests hear nothing of it; of an OP_KEYWORDS: read by being opened, so a refusal is no news to anybody. back: an OP_DEL that calls off the move of what it names
     int draft_id;
-    u32 group;        // of an OP_KEYWORDS or OP_BOXES: one gesture, as "spam" is a mailbox and a keyword. They go together, and where one of them is refused for a letter, so is the other. 0: it stands alone
+    u32 group;        // of an OP_KEYWORDS or OP_BOXES: one gesture, as "spam" is a mailbox and a keyword. They go together, and where one of them is refused for a letter, so is the other. 0: it stands alone. Of a ContactCard: one was merged with others. The first of them has to be done before the rest, and if it is refused, so are they
     int from; char *from_jid;  // an OP_PUT that makes something which lies in another account now (op_moves)
+    bool fresh;       // an OP_PUT that makes an event whose uid was invented here for it: nobody else can have one. Not so in a file or an invitation, which have their own (674)
+    bool apart;       // goes by itself, and not joined with what the same gesture orders for the same event
 } Op;
 Op *op_new(OpType t, int account);
 // An id is a few characters, and the same ones name other things in other accounts. So whoever puts one into an op
@@ -55,12 +59,15 @@ void op_moves(Op *o, int account, const char *jid);
 bool engine_photo(u64 image, Buf *out); // the file behind a picture that came with a contact, as somebody else made it; false: there is none, or it is no longer here
 char *engine_object(int account, const char *kind, const char *jid); // as the server last told it, JSON; NULL: not known
 // What is on its way from `to` into `account` under the name `jid` ("#17") is called off; the jid it still has in `to`, or NULL: too late, or never
-char *engine_move_back(int account, const char *kind, const char *jid, int to);
+char *engine_move_back(int account, const char *kind, const char *jid, int to); // kind "Email": a letter (OP_BRING)
+bool engine_comes(int account, const char *jid); // is this a letter on its way from another account?
+int engine_bringing(int *to, int *all, bool *slow); // slow: they wait, since a server takes only so many in an hour. so many letters are still on their way from one account into another; to: into which, 0: several. all: so many were on their way together
 void op_free(Op *o);
 
 void engine_start(void);                    // reads accounts and the cache, calls model_* for what it finds, connects
 void engine_stop(void);                     // sends what it can within a second, saves
 void engine_push(Op *o);                    // takes ownership
+void engine_push_all(Op *const *ops, int n); // those of one gesture, in one record: after a crash all of them are there, or none. A series that is cut in two loses all days that follow if only the first half of that is
 void engine_sync(void);                     // also tries a locked keyring again
 void engine_start_afresh(void);             // the key of our files is lost for good, says the person: new files; the old ones are kept aside
 bool engine_key_lost(void);                 // engine_locked, and waiting does not help: offer engine_start_afresh
@@ -76,6 +83,8 @@ void engine_remove_account(int id);
 void engine_save_account(const Account *a); // name, colour
 void engine_want_body(const Email *e);
 void engine_blob(int account, const char *email_jid, const char *blob, const char *name, const char *type, BlobFn fn, void *user);
+// The same of file i of a draft, whose saved version is email_jid. The version that made this name may be gone, and nobody was there to hear the new one: then it is asked for
+void engine_draft_blob(int account, const char *email_jid, const char *blob, const Draft *d, int i, BlobFn fn, void *user);
 bool engine_blob_begin(int account, const char *blob, const void **p, size_t *n); // of a picture that lay on the disk when its letter was read from there. Never waits
 void engine_source(int account, const char *email_jid, BlobFn fn, void *user);
 void engine_upload(int account, const void *p, size_t n, const char *type, void (*fn)(const char *blob, const char *err, float progress, void *user), void *user);
@@ -83,10 +92,14 @@ void engine_upload(int account, const void *p, size_t n, const char *type, void 
 // Their name is a blob id like that of a file that waits to be uploaded. letter, rev: those of its Draft
 #define KEPT_BACK "back/"
 static inline void kept_back_name(const char *letter, int rev, int file, char out[80]) { snprintf(out, 80, KEPT_BACK "%.16s/%d/%d", letter, rev, file); }
-void engine_back_gone(const char *letter, int rev, int files); // it has arrived, or nobody wants it back
+bool engine_back_has(const char *letter, int rev, int file);  // is that sealed copy on the disk?
+void engine_back_gone(const char *letter, int rev, int files); // it has arrived, or nobody wants it back: those of this version go, and all others that there are of the letter
+void engine_back_list(const Draft *d, bool sent);            // before a copy is made: which ones there are. sent: those of this version are to come, and earlier ones go that no file of d names any more
+bool engine_back_put(const char *blob, const void *p, size_t n); // writes one, "#kept/back/..."; false: it is not on the disk. Waits for the disk: not on the interface thread
 bool engine_goes_by(int account, int temp, const char *message_id); // is this the name of the letter that waits, or came into doubt, under this number?
 void engine_finished_gone(int account, int temp); // a letter that was in doubt has left the outbox: its finished message is not needed any more
-void engine_sealed(const char *mark);        // written down before the OP_WITHDRAW that goes with it
+#define SEALED_KEY "op-sealed/" // and a mark: see engine_sealed. With an OP_WITHDRAW it goes in one record (engine_push_with)
+void engine_sealed(const char *mark);        // the same where there is no order to be given
 bool engine_was_sealed(const char *mark);
 // The person wants a letter of the outbox back, whatever the account says of itself. TAKEN: it will not go, and OP_UNSEND has to follow.
 // Else nobody can stop it any more: it is on the wire, or the server has it for its time, and we have no line to it. That is decided here, for good
@@ -100,10 +113,12 @@ void engine_unsure(int account, const char *jid); // another letter looks like t
 void engine_older(int account, const char *box_jid); // fetch further back; NULL: everywhere
 void engine_search(int account, const char *query, int token); // on the server; answers with model_search_result
 typedef void (*ImportFn)(const char *jid, const char *err, void *user); // jid: its id on the server now, "" when it was there already; NULL: it is not there
-void engine_import(int account, const void *rfc822, size_t n, const char *box_jid, ImportFn fn, void *user);
+typedef struct { u32 flags; i64 date; const char *mid; bool look, sure; } ImportAs; // flags: F_SEEN, F_STAR, F_ANSWERED, F_FORWARDED. date: where its header has none, 0: nothing known. mid: its Message-ID, NULL: none. look: it may lie there already, and only the server can tell. sure: date counts, whatever the header says
+void engine_import(int account, const void *rfc822, size_t n, const char *box_jid, const ImportAs *as, ImportFn fn, void *user); // waits for a connection as long as it takes, and tries again
 void engine_imports_stop(bool (*unwanted)(void *user)); // those that have not set out yet: their fn is not called any more
 void engine_remote(const char *url, BlobFn fn, void *user);
 void engine_post(const char *url, const char *body, void (*fn)(bool ok, const char *err, void *user), void *user); // one-click unsubscribe
+#define FOR_GOOD "for-good"
 // Small things kept locally, per key: labels, rules, templates, recent searches, people written to, blocked, snoozed
 bool engine_waiting(Email *e);              // lays over a letter that the server does not have yet what is still to be done with it (an earlier run). False: it is to be destroyed
 void engine_save_blob(const char *key, const char *json);
@@ -114,17 +129,23 @@ char *engine_load_blob(const char *key);    // malloc'd or NULL
 Account *model_account(int id, const char *email); // finds or creates
 Mailbox *model_box(int account, const char *jid);  // finds or creates; fill it in, then model_changed(CH_BOXES)
 void model_box_gone(int account, const char *jid);
+void model_box_called(int id);                      // its name or its place is another one now, and not by us: rules name it
+Email *email_known(int id); // as email_get, but also one that is hidden: the draft of a letter in the outbox
 int model_box_id(int account, const char *jid);
+Mailbox *act_box_held(int account, const char *jid); // one that was deleted here while the server has not heard of it, as Undo would bring it back; NULL: it is none
 Email *model_email(int account, const char *jid, const char *thread_jid); // finds or creates
 void model_email_ready(Email *e, bool is_new);     // after filling it in: rebuilds its thread, indexes it; is_new: arrived now, notify
 void model_email_gone(int account, const char *jid);
 Email *model_find(int account, const char *jid);
+const Email *model_draft_was(const Draft *d);      // the draft that this letter was, NULL: there was none
 void model_body(Email *e, BodyState state);        // html, text, files, headers have been set
 void model_keywords(Email *e, const char *const *kw, int n); // sets flags and labels, minding ops still waiting
 Calendar *model_calendar(int account, const char *jid);
 CalEvent *model_event(int account, const char *jid);
 void model_event_gone(int account, const char *jid);
 void model_calendar_gone(int account, const char *jid);
+AddressBook *model_book(int account, const char *jid);
+void model_book_gone(int account, const char *jid);
 Contact *model_contact(int account, const char *jid);
 void model_contact_gone(int account, const char *jid);
 typedef enum { SENT_NO, SENT_YES, SENT_DOUBT } Sent; // the last: the connection broke, and nobody can tell whether it went out
@@ -137,17 +158,26 @@ void model_temp_used(int temp); // this number names something of an earlier run
 // A letter of an earlier run that still waits. The outbox may not know it: it is written a moment later than the op, and the
 // program can end in between. Before anything is said about it with model_sent. answers, forwards: ids, or NULL
 bool model_undone(int temp); // an earlier run has written down that this letter was taken back
+void model_account_gone(int id); // it was removed, and an earlier run could not clear everything away: what stands of it beside its letters
+void outbox_account_gone(int id); // the letters that wait in it go with it; said again for one that an earlier run could not clear away
+void model_no_account(int temp); // the account that this letter was written in is not here any more: it goes out through no other one by itself
 void model_called_off(int temp); // an earlier run has ordered that: when the outbox does not know it, it is written down there now
 void model_outgoing(int account, int temp, const Draft *d, i64 made, i64 when, const char *answers, const char *forwards);
 bool outbox_knows(int temp);                       // a letter with this number waits, or is in doubt
 void model_op_failed(const Op *o, const char *why); // shows why, in plain words
+void model_letters_twice(int account, int n, const char *why); // they have come into the other account, and could not go from this one
 // Not failed: a draft that the server refuses stays among the ops and is tried again until it is saved or thrown away
 typedef enum { DRAFT_DROPPED, DRAFT_REFUSED, DRAFT_LACKS } DraftNews; // a newer version goes in its place; refused, and why; saved, but not with all its files
 void model_draft_files(int account, int temp, const char *const *names, int n); // saved, or on the server for later: its files are called otherwise there. Old and new in turn; before model_put_made
 void model_draft_news(int account, int temp, DraftNews what, const char *why);
 void model_box_made(int temp, const char *jid);
-void model_put_made(const char *kind, int temp, const char *jid);
-void model_search_result(int token, int account, const char *const *jids, int n, bool done);
+void model_put_made(const char *kind, int temp, const char *jid); // kind "Letter": one of another account is here now; "LetterThere": it had been here before
+typedef enum { SEARCH_GOES_ON, SEARCH_DONE, SEARCH_CUT, SEARCH_OFFLINE, SEARCH_FAILED, SEARCH_MOST } SearchEnd; // whole; another one came in between: ask again when it is wanted; no connection; the server did not answer; it has more than SEARCH_FULL
+enum { SEARCH_FULL = 1000 };
+void model_search_result(int token, int account, const char *const *jids, int n, SearchEnd end); // every search that was asked for hears its end, once
+static inline void account_unsay(Account *a, const char *text) { // it need not be shown any more; NULL: nothing need
+    for (int i = a->says.n; i-- > 0;) if (!text || str_eq(a->says.v[i].text, text)) { free(a->says.v[i].text); vec_del(&a->says, i); }
+}
 void model_changed(u32 what);                      // tells the interface, once per loop turn
 void model_kept_again(void);                       // the locked files have opened: what they hold joins in
 

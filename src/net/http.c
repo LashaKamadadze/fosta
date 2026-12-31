@@ -148,6 +148,10 @@ static const char *proxy_for(const Url *u) {
     }
     return NULL;
 }
+bool http_by_proxy(const char *host) {
+    char ascii[256];
+    return host_ascii(host, ascii) && proxy_for(&(Url){.scheme = (char *)"https", .host = ascii, .port = 443});
+}
 // A tunnel, for https. Without encryption the proxy itself gets the request, with *login in its head
 static Conn *through_proxy(const char *proxy, const Url *to, double timeout, Cancel *stop, char **login, char err[ERR_TEXT]) {
     Buf req = {0}, line = {0};
@@ -257,6 +261,7 @@ static Link *link_open(Run *x, const char *where) {
     const char *proxy = proxy_for(&x->url);
     char *err = x->r->err, *login = NULL;
     Conn *c = proxy ? through_proxy(proxy, &x->url, timeout, &x->c->stop, &login, err) : (x->q->public_only ? net_open_public : net_open)(x->url.host, x->url.port, timeout, &x->c->stop, err);
+    if (c && x->q->public_only) net_apart(c);
     if (c && str_eq(x->url.scheme, "https") && !net_start_tls(c, x->url.host, x->url.port, timeout, err)) {
         net_close(c);
         c = NULL;
@@ -299,7 +304,8 @@ static void write_head(const Run *x, const Link *l, Buf *b) {
         enc |= is_header(*h, "Accept-Encoding");
         buf_fmt(b, "%s\r\n", *h);
     }
-    if (!agent) buf_str(b, "User-Agent: " APP_NAME "\r\n");
+    // A picture's host learns no more than it must: few people use this program, and its name would tell them apart like a cookie
+    if (!agent && !x->q->public_only) buf_str(b, "User-Agent: " APP_NAME "\r\n");
     if (!accept) buf_str(b, "Accept: */*\r\n");
     if (!enc) buf_str(b, x->q->on_data ? "Accept-Encoding: identity\r\n" : "Accept-Encoding: gzip, deflate\r\n");
     size_t n = x->send_body ? x->q->body_n : 0;
@@ -313,6 +319,8 @@ static bool send_request(Run *x, Link *l, bool *cancelled) { // false: the conne
     Buf b = {0};
     const char *body = x->q->body;
     size_t total = x->send_body ? x->q->body_n : 0, sent = MIN(total, (size_t)8192);
+    // Every body goes by here, also one that is sent again on a new connection or to another address: asked before the first byte (583)
+    if (total && !tell(x, 0, total)) { *cancelled = true; return false; }
     size_t head = 1024 + strlen(x->url.path) + sent + (l->login ? strlen(l->login) + strlen(x->url.host) : 0);
     for (const char *const *h = x->q->headers; h && *h; h++) head += strlen(*h) + 2;
     secret_room(&b, head);

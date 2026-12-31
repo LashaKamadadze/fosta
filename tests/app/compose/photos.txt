@@ -1,0 +1,79 @@
+# A photo says where it was taken. That goes out of it before anything leaves; the composer says so beside it, and puts it back when it is wanted
+wait 400
+cmd compose
+wait 300
+click "To" text
+type nino.beridze@post.example
+key enter
+click "Subject" text
+type Without a place
+click "Letter"
+type One photo from yesterday.
+drop "Send" TMP/walk.jpg
+expect "walk.jpg" file
+expect "The location was removed from one photo."
+wait 200
+shot TMP/photos.png
+drop "Send" TMP/plain.jpg
+expect "plain.jpg" file
+expect "The location was removed from one photo."
+click "Send"
+wait 11500
+click "Sent" treeitem
+wait 500
+click "To Nino Beridze, Without a place" listitem
+wait 600
+source TMP/without.eml
+key esc
+# Put back, and taken out once more, and put back
+cmd compose
+wait 300
+click "To" text
+type nino.beridze@post.example
+key enter
+click "Subject" text
+type With its place
+click "Letter"
+type One photo from yesterday, and where it was.
+drop "Send" TMP/walk.jpg
+expect "The location was removed from one photo."
+click "Put it back"
+expect "One photo shows where it was taken."
+click "Remove the location"
+expect "The location was removed from one photo."
+click "Put it back"
+expect "One photo shows where it was taken."
+click "Send"
+wait 11500
+click "Sent" treeitem
+wait 500
+click "To Nino Beridze, With its place" listitem
+wait 600
+source TMP/with.eml
+key esc
+# One with a signature beside it stays as it is, and that is said
+cmd compose
+wait 300
+drop "Send" TMP/walk.jpg.asc
+drop "Send" TMP/walk.jpg
+expect "One photo shows where it was taken."
+click "Throw away"
+# In the text it is said as well, although there is no card
+cmd compose
+wait 300
+drop "Letter" TMP/walk.jpg
+expect "The location was removed from one photo."
+click "Throw away"
+# Turned off nothing is looked at
+cmd settings
+click "Writing" tab
+click "Remove the location from attached photos" switch
+key esc
+cmd compose
+wait 300
+drop "Send" TMP/walk.jpg
+expect "walk.jpg" file
+wait 400
+never "One photo shows where it was taken."
+click "Throw away"
+quit

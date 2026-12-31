@@ -203,23 +203,21 @@ static void say(Pen *p, const char *text) { // a few words of ours about it, in 
     }
     p->y += r.h + 8;
 }
-static float card(UI *ui, const CalEvent *e, Rect r, bool draw) {
+static void card_head(Pen *p, const CalEvent *e, bool off, bool leads) { // the leaf, what it is and when
+    UI *ui = p->ui;
     const Theme *t = ui->t;
-    Pen p = {ui, r, r.y, draw};
-    Span s = span_of(e->start, e->end, e->all_day, NULL);
-    Color pen = cal_pen(e, 0);
-    char text[256], when[160];
-    const bool off = e->cancelled && !(e != c.e && event_version(e) < 0);
-    bool in_letter = e != c.e, leads = in_letter && e->calendar; // in an open file there is no calendar yet, and it would lie over ours
-
-    // The leaf, what it is and when
+    const Rect r = p->r;
+    const bool draw = p->draw;
+    const Span s = span_of(e->start, e->end, e->all_day, NULL);
+    const Color pen = cal_pen(e, 0);
+    char when[160];
     const float side = 28; // the button to the calendar; only the title gives way to it
     float in = leaf_w(ui) + 14, tx = r.x + in, tw = r.w - in - (leads ? side + 8 : 0);
     TextStyle head = ui_type(ui, T_HEAD), body = ui_type(ui, T_BODY);
     const char *title = event_title(e);
-    float lh = head.size * 1.35f, th = title_view(draw ? ui->d : NULL, head, rect(tx, p.y, r.w - in, 0), tw, side - 4, lh, off ? t->text2 : t->text, title);
-    if (draw) leaf(ui, r.x, p.y + 1, s.first, pen);
-    if (draw && leads && ui_icon_button(ui, ID("show-day"), rect(r.x + r.w - side, p.y - 4, side, side), IC_CALENDAR, tr("Show in the calendar"), BTN_SMALL)) {
+    float lh = head.size * 1.35f, th = title_view(draw ? ui->d : NULL, head, rect(tx, p->y, r.w - in, 0), tw, side - 4, lh, off ? t->text2 : t->text, title);
+    if (draw) leaf(ui, r.x, p->y + 1, s.first, pen);
+    if (draw && leads && ui_icon_button(ui, ID("show-day"), rect(r.x + r.w - side, p->y - 4, side, side), IC_CALENDAR, tr("Show in the calendar"), BTN_SMALL)) {
         calendar_show_event(event_known(e), e->start, e->all_day);
         if (app.ui != ui) app_raise(NULL); // from a letter in a window of its own
     }
@@ -227,8 +225,8 @@ static float card(UI *ui, const CalEvent *e, Rect r, bool draw) {
     float title_w = tw;
     if (th + 3 >= side - 4) tw = r.w - in;
     const char *lines = when_lines(ui, when, !s.all_day && s.first == s.last);
-    float wh = dl_paragraph(draw ? ui->d : NULL, body, rect(tx, p.y + th + 3, tw, 0), line_of(body, 20), 3, t->text, lines, (int)strlen(lines));
-    float y2 = p.y + th + 3 + wh;
+    float wh = dl_paragraph(draw ? ui->d : NULL, body, rect(tx, p->y + th + 3, tw, 0), line_of(body, 20), 3, t->text, lines, (int)strlen(lines));
+    float y2 = p->y + th + 3 + wh;
     char len[48], rel[64];
     length_text(len, sizeof len, (e->end - e->start) / 60);
     time_relative(rel, sizeof rel, e->start);
@@ -238,11 +236,38 @@ static float card(UI *ui, const CalEvent *e, Rect r, bool draw) {
     float sub_h = line_of(ui_type(ui, T_SMALL), 18);
     if (draw) dl_label(ui->d, ui_type(ui, T_SMALL), rect(tx, y2, tw, sub_h), -1, off ? t->danger : t->text2, sub, (int)strlen(sub));
     if (draw) {
-        ui_access(ui, ID("card-title"), rect(tx, p.y, title_w, th), "heading", title, NULL);
-        ui_access(ui, ID("card-when"), rect(tx, p.y + th + 3, tw, wh), "label", when, NULL);
+        ui_access(ui, ID("card-title"), rect(tx, p->y, title_w, th), "heading", title, NULL);
+        ui_access(ui, ID("card-when"), rect(tx, p->y + th + 3, tw, wh), "label", when, NULL);
         ui_access(ui, ID("card-sub"), rect(tx, y2, tw, sub_h), "label", sub, NULL);
     }
-    p.y = MAX(p.y + leaf_h(ui) + 2, y2 + sub_h) + 14;
+    p->y = MAX(p->y + leaf_h(ui) + 2, y2 + sub_h) + 14;
+}
+static const char *said_words(int said) { return tr(said == 1 ? "Yes" : said == 2 ? "No" : said == 3 ? "Maybe" : "No answer yet"); }
+static void guest_row(Pen *p, Id id, const Guest *g, const char *name, const char *state, int said) {
+    UI *ui = p->ui;
+    const Theme *t = ui->t;
+    Addr who = {g->name, g->email};
+    Rect gr = rect(p->r.x + 24, p->y, p->r.w - 24, 30);
+    Hit h = ui_hit(ui, id, gr);
+    if (h.hover) dl_rect(ui->d, gr, t->hover, 6);
+    if (ui_focus_visible(ui, id)) ui_focus_ring(ui, gr, 6);
+    stamp_view(rect(gr.x + 4, gr.y + 3, 20, 24), &who, 0, 0);
+    TextStyle st = ui_type(ui, T_SMALL);
+    float sw = text_width_l(ui->d, st, state, (int)strlen(state));
+    label_struck(ui, ui_type(ui, T_BODY), rect(gr.x + 34, gr.y, gr.w - 34 - sw - 20, gr.h), said == 2 ? t->text2 : t->text, name, said == 2);
+    dl_label(ui->d, st, rect(gr.x + gr.w - sw - 8, gr.y, sw + 8, gr.h), -1, said == 1 ? t->ok : t->text2, state, (int)strlen(state));
+    ui_access(ui, id, gr, "button", name, state);
+    if (h.clicked) contact_card_open(g->email, g->name, gr);
+}
+static float card(UI *ui, const CalEvent *e, Rect r, bool draw) {
+    const Theme *t = ui->t;
+    Pen p = {ui, r, r.y, draw};
+    Span s = span_of(e->start, e->end, e->all_day, NULL);
+    char text[256];
+    const bool off = e->cancelled && !(e != c.e && event_version(e) < 0);
+    bool in_letter = e != c.e, leads = in_letter && e->calendar; // in an open file there is no calendar yet, and it would lie over ours
+
+    card_head(&p, e, off, leads);
 
     if (e->zone && strchr(e->zone, '/') && !str_istarts(e->zone, "Etc/") && !e->all_day) { // UTC is how it was stored, not where it is
         // Elsewhere the clock shows something else
@@ -276,6 +301,8 @@ static float card(UI *ui, const CalEvent *e, Rect r, bool draw) {
         repeat_text(&rep, from, text, sizeof text);
         row(&p, IC_REPEAT, text, 2, t->text2, NULL);
     }
+    const int days = in_letter ? event_letter_days(e) : 0;
+    if (days) row(&p, IC_CALENDAR, days == 1 ? tr("This letter also changes 1 other day") : arena_printf(&ui->frame, tr("This letter also changes %d other days"), days), 2, t->text2, NULL);
     if (e->alarms.n && !in_letter) {
         Buf b = {0};
         for (int i = 0; i < e->alarms.n && i < 4; i++) {
@@ -306,21 +333,7 @@ static float card(UI *ui, const CalEvent *e, Rect r, bool draw) {
             if (!draw) continue;
             const Guest *g = &e->guests.v[i];
             int said = guest_answer(e, g);
-            Addr who = {g->name, g->email};
-            Rect gr = rect(r.x + 24, p.y, r.w - 24, 30);
-            Id id = ID("guest%d", i);
-            Hit h = ui_hit(ui, id, gr);
-            if (h.hover) dl_rect(ui->d, gr, t->hover, 6);
-            if (ui_focus_visible(ui, id)) ui_focus_ring(ui, gr, 6);
-            stamp_view(rect(gr.x + 4, gr.y + 3, 20, 24), &who, 0, 0);
-            const char *state = g->organizer ? tr("Organiser") : tr(said == 1 ? "Yes" : said == 2 ? "No" : said == 3 ? "Maybe" : "No answer yet");
-            TextStyle st = ui_type(ui, T_SMALL);
-            float sw = text_width_l(ui->d, st, state, (int)strlen(state));
-            const char *name = event_me(e) == g || (g->organizer && !event_invited(e)) ? tr("You") : person_name(g->email, g->name);
-            label_struck(ui, body, rect(gr.x + 34, gr.y, gr.w - 34 - sw - 20, gr.h), said == 2 ? t->text2 : t->text, name, said == 2);
-            dl_label(ui->d, st, rect(gr.x + gr.w - sw - 8, gr.y, sw + 8, gr.h), -1, said == 1 && !g->organizer ? t->ok : t->text2, state, (int)strlen(state));
-            ui_access(ui, id, gr, "button", name, state);
-            if (h.clicked) contact_card_open(g->email, g->name, gr);
+            guest_row(&p, ID("guest%d", i), g, event_me(e) == g || (g->organizer && !event_invited(e)) ? tr("You") : person_name(g->email, g->name), g->organizer ? tr("Organiser") : said_words(said), g->organizer ? 0 : said);
         }
         if (e->guests.n > shown) {
             if (draw) ui_textf(ui, rect(r.x + 58, p.y, r.w - 58, 22), T_SMALL, t->text2, -1, tr("and %d more"), e->guests.n - shown);
@@ -364,13 +377,13 @@ static float card(UI *ui, const CalEvent *e, Rect r, bool draw) {
         if (version == SAYS_KEPT) say(&p, arena_printf(&ui->frame, tr("You keep what your calendar says: %.420s."), calendar_says(ui, e)));
         if (version == SAYS_UNCLEAR) say(&p, arena_printf(&ui->frame, tr("Your calendar says: %.420s. The letter does not tell which of the two is newer."), calendar_says(ui, e)));
         OutItem out = event_reply(e);
-        if (out.id && out.state == 2) say(&p, arena_printf(&ui->frame, tr("Your answer could not be sent. It lies in Sent: %.300s"), out.error ? out.error : ""));
+        if (out.id && out.state == 2) say(&p, arena_printf(&ui->frame, out.doubt ? tr("Your answer may not have arrived. It lies in Sent: %.300s") : tr("Your answer could not be sent. It lies in Sent: %.300s"), out.error ? out.error : ""));
         else if (out.id && out.offline) say(&p, tr("Your answer goes out when you are online."));
         if (from && !e->calendar) say(&p, tr("This account has no calendar. Your answer goes out, but the event stands in this letter only."));
         // What else is planned then
         const char *other = NULL;
         Item *it;
-        int n = e->busy && e->end > now ? items_between(s.first, s.last, &it) : 0;
+        int n = e->busy && e->end > time(NULL) ? items_between(s.first, s.last, &it) : 0;
         for (int i = 0; i < n && !other; i++)
             if (it[i].e->id != id && !(e->uid && str_eq(it[i].e->uid, e->uid)) && it[i].e->busy && it[i].start < e->end && it[i].end > e->start && event_look(it[i].e) != LOOK_DECLINED)
                 other = event_title(it[i].e);
@@ -421,16 +434,56 @@ static float card(UI *ui, const CalEvent *e, Rect r, bool draw) {
     }
     return p.y - r.y;
 }
-float event_card_height(const CalEvent *e, float w) {
-    if (!app.ui) return 0;
-    return card(app.ui, e, rect(0, 0, w - 32, 0), false) + 28;
+
+// ── What a guest has said, in his letter ────────────────────────
+static float said_card(UI *ui, const CalEvent *e, Rect r, bool draw) {
+    GuestSaid s;
+    if (!event_said(e, &s)) return 0;
+    Pen p = {ui, r, r.y, draw};
+    CalEvent *here = s.event ? in_calendar(e) : NULL;
+    const Email *from = email_get(e->letter);
+    const char *email = s.who->email, *sent = from && from->from.n ? from->from.v[0].email : NULL;
+    char when[160];
+    card_head(&p, here ? here : e, false, here);
+    if (draw) guest_row(&p, ID("said"), s.who, person_name(email, s.who->name), said_words(s.said), s.said);
+    p.y += 36;
+    const int days = event_letter_days(e);
+    if (days) row(&p, IC_CALENDAR, days == 1 ? tr("This letter also answers for 1 other day") : arena_printf(&ui->frame, tr("This letter also answers for %d other days"), days), 2, ui->t->text2, NULL);
+    if (sent && !str_ieq(sent, email)) row(&p, IC_INFO, arena_printf(&ui->frame, tr("Sent by %.200s."), sent), 3, ui->t->text, NULL);
+    const Span then = span_of(e->start, e->end, e->all_day, NULL);
+    span_text(when, sizeof when, then);
+    const bool there = s.has == s.said, other = s.old && e->start && s.has >= 0;
+    if (other) say(&p, arena_printf(&ui->frame, tr("The answer was given for another time: %s."), when_lines(ui, when, !then.all_day && then.first == then.last)));
+    else if (s.old && s.has >= 0) say(&p, tr("The answer was given for an earlier version."));
+    say(&p, !s.event ? tr("This event is not in your calendar.") : s.has < 0 ? arena_printf(&ui->frame, tr("%.200s is not on the list of guests."), email)
+            : there && s.old ? tr("Your calendar counts it all the same.") : there && !s.more ? tr("Your calendar has this answer.")
+            : s.has && !there ? arena_printf(&ui->frame, tr("Your calendar has another answer: %s."), said_words(s.has)) : tr("Your calendar does not have this answer yet."));
+    const Calendar *in = here ? cal_get(here->calendar) : NULL;
+    const bool enter = !there || s.more, out = there && s.old;
+    if (s.has >= 0 && in && !in->readonly && (enter || out)) {
+        if (enter && from && from->judged && from->dmarc != 1) say(&p, arena_printf(&ui->frame, tr("It is not certain that it comes from %.200s."), email)); // else the server had entered it
+        const char *label = enter ? tr("Enter the answer") : tr("Take the answer out");
+        p.y += 6;
+        if (draw && ui_button(ui, ID("said-enter"), rect(r.x, p.y, ui_button_width(ui, IC_NONE, label, BTN_PLAIN), 32), IC_NONE, label, enter && !s.old && !s.has ? BTN_PRIMARY : BTN_PLAIN)) {
+            event_said_enter(e, enter);
+            toast_undo();
+        }
+        p.y += 38;
+    }
+    if (here) event_free(here);
+    return p.y - r.y;
 }
-void view_event_card(const CalEvent *e, Rect r) {
+
+float event_card_height(const CalEvent *e, bool said, float w) {
+    if (!app.ui) return 0;
+    return (said ? said_card : card)(app.ui, e, rect(0, 0, w - 32, 0), false) + 28;
+}
+void view_event_card(const CalEvent *e, bool said, Rect r) {
     UI *ui = app.ui;
     if (!e || !ui) return;
     dl_border(ui->d, r, ui->t->line, 10, 1);
     ui_push_id(ui, ID("event-card-in-%s", e->uid ? e->uid : ""));
-    card(ui, e, rect(r.x + 16, r.y + 16, r.w - 32, r.h - 28), true);
+    (said ? said_card : card)(ui, e, rect(r.x + 16, r.y + 16, r.w - 32, r.h - 28), true);
     ui_pop_id(ui);
 }
 
@@ -439,11 +492,11 @@ enum { CARD_W = 376, CARD_FOOT = 48 };
 static float card_full(UI *ui) { return 16 + card(ui, c.e, rect(0, 0, CARD_W - 32, 0), false) + 6 + CARD_FOOT; }
 // A card that is too tall for the room above and below stands beside its event, not on it: a popup hangs from the
 // lower left corner of what it is given
-static Rect beside(UI *ui, Rect r, float h) {
+Rect cal_aside(UI *ui, Rect r, float w, float h) { // in the narrow column beside the mail always: the day is to be seen meanwhile
     const float gap = 6, edge = 8;
-    if (h <= ui->h - edge - (r.y + r.h + gap) || h <= r.y - gap - edge) return r;
-    float left = r.x - gap - CARD_W, right = r.x + r.w + gap, y = MAX(edge, MIN(r.y, ui->h - edge - h));
-    bool on_right = right + CARD_W <= ui->w - edge;
+    if (!cal.beside && (h <= ui->h - edge - (r.y + r.h + gap) || h <= r.y - gap - edge)) return r;
+    float left = (cal.beside ? cal.new_at.x : r.x) - gap - w, right = r.x + r.w + gap, y = MAX(edge, MIN(r.y, ui->h - edge - h));
+    bool on_right = right + w <= ui->w - edge;
     if (!on_right && left < edge) return r;
     return rect(on_right ? right : left, y - gap, 0, 0);
 }
@@ -456,7 +509,7 @@ void cal_open_card(const Item *it, Rect anchor) {
     c.occurrence = it->start;
     c.noting = 0;
     if (anchor.w <= 0) anchor = cal.chosen_at;
-    c.anchor = anchor = beside(app.ui, anchor, card_full(app.ui));
+    c.anchor = anchor = cal_aside(app.ui, anchor, CARD_W, card_full(app.ui));
     ui_popup_open(app.ui, fixed_id("event-card"), anchor);
     ui_repaint(app.ui);
 }
@@ -516,7 +569,7 @@ static int event_items(const CalEvent *e, MenuItem *items, bool in_card) {
 static struct { int event; i64 occurrence; } menu;
 static void event_menu_do(int got, const CalEvent *e, i64 occurrence) {
     if (got >= EM_CAL) {
-        CalEvent *n = event_copy(e);
+        CalEvent *n = event_copy(e); // a changed day takes its series along: it cannot lie anywhere else
         n->calendar = got - EM_CAL;
         event_save(n, 0, 0);
         event_free(n);

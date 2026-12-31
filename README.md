@@ -26,7 +26,22 @@ GCC 15 or newer (C23 with `#embed`) and GNU make:
     build/fosta --demo   # a made-up mailbox: no account, no network
     make release && sudo make install
 
-With Nix: `nix run` starts it, `nix develop` gives the compiler and tools.
+## Nix
+
+    nix run github:LashaKamadadze/fosta -- --demo
+
+In a flake, with your own nixpkgs (it needs GCC 15 or newer, so nixos-26.05 or later):
+
+    inputs.fosta.url = "github:LashaKamadadze/fosta";
+    inputs.fosta.inputs.nixpkgs.follows = "nixpkgs";
+
+NixOS, in a module that gets `inputs`:
+
+    environment.systemPackages = [ inputs.fosta.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+    xdg.mime.defaultApplications."x-scheme-handler/mailto" = "ge.fosta.Mail.desktop";
+
+or `nixpkgs.overlays = [ inputs.fosta.overlays.default ];`, then `pkgs.fosta`. `nix develop` gives the compiler and tools, `nix flake check`
+runs every unit test. There is no binary cache; it compiles in a minute or two.
 
 ## Test
 

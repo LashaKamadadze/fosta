@@ -7,6 +7,7 @@
 #include "pim/pgp_mail.h"
 #include "pim/pim.h"
 #include <pthread.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static void forget(Buf *b) {
@@ -25,26 +26,30 @@ typedef struct {
     CryptKind kind;
     bool sign, encrypt, ok;
     Buf open, out, pass;
-    char *from, **to, error[768];
+    char *from, **to, **bcc, error[768];
 } Job;
+static void names_free(char **v) { for (int i = 0; v[i]; i++) free(v[i]); free(v); }
 static void job_free(Job *j) {
     forget(&j->open), forget(&j->pass);
     buf_free(&j->out);
-    for (int i = 0; j->to[i]; i++) free(j->to[i]);
-    free(j->to), free(j->from), free(j);
+    names_free(j->to), names_free(j->bcc);
+    free(j->from), free(j);
 }
 static void sealed(void *user) {
     Job *j = user;
     Composer *c = compose_by_num(j->num);
     if (c && c->sealing) {
         c->sealing = false;
-        if (j->ok) {
+        if (j->ok && !c->seal_pass.n) c->seal_pass = j->pass, j->pass = (Buf){.secret = true}; // until it has gone: it may have to be sealed once more
+        if (j->ok && send_anew(c)) {} // this one is of what it was before
+        else if (j->ok) {
             free(c->d.sealed);
             c->d.sealed = j->out.p;
             j->out = (Buf){0};
             seal_done(c);
         } else {
             snprintf(c->seal_error, sizeof c->seal_error, "%s", j->error);
+            send_stays(c, true);
             c->seal_ask = c->seal_new = true;
             compose_speaks(c);
         }
@@ -54,66 +59,109 @@ static void sealed(void *user) {
 }
 static void *seal_thread(void *user) { // a passphrase is slow to try, on purpose
     Job *j = user;
-    j->ok = pgp_crypt_letters(j->kind, j->open.p, j->open.n, j->from, (const char *const *)j->to, j->sign, j->encrypt, j->pass.n ? j->pass.p : NULL, &j->out, j->error);
+    j->ok = pgp_crypt_letters(j->kind, j->open.p, j->open.n, j->from, (const char *const *)j->to, (const char *const *)j->bcc, j->sign, j->encrypt, j->pass.n ? j->pass.p : NULL, &j->out, j->error);
     loop_post(sealed, j);
     return NULL;
 }
-static char **everybody(const Draft *d) { // copies, ending with NULL
+enum { IN_TO = 1, IN_CC = 2, IN_BCC = 4 };
+static char **people_in(const Draft *d, int lines) { // copies, ending with NULL
     const Addrs *all[] = {&d->to, &d->cc, &d->bcc};
     Vec(char *) to = {0};
-    for (int f = 0; f < 3; f++) for (int i = 0; i < all[f]->n; i++) vec_push(&to, xstrdup(all[f]->v[i].email));
+    for (int f = 0; f < 3; f++) if (lines >> f & 1) for (int i = 0; i < all[f]->n; i++) vec_push(&to, xstrdup(all[f]->v[i].email));
     vec_push(&to, NULL);
     return to.v;
 }
+static char **everybody(const Draft *d) { return people_in(d, IN_TO | IN_CC | IN_BCC); }
 // The quotation is packed, because the box hung when it was taken over (400). A finished message is not opened again before it goes, so it is
-// cleaned here. By a thread, for it may take seconds; then everything from the beginning
-typedef struct { int num; char *html; bool ok; } Cleaning;
+// cleaned here. By a thread, for it may take seconds; then everything from the beginning. The same for the letter of a draft and its signature,
+// also when nothing is sealed: only a quotation is cleaned by whoever sends it (857)
+enum { OF_QUOTE, OF_LETTER, OF_SIGN, PIECES };
+typedef struct { int num; char *was[PIECES], *html[PIECES]; bool ok[PIECES]; } Cleaning; // was: as it was given; html: what became of it
+static void cleaning_free(Cleaning *j) {
+    for (int i = 0; i < PIECES; i++) for (int k = 0; k < 2; k++) {
+        char *s = k ? j->was[i] : j->html[i];
+        if (s) explicit_bzero(s, strlen(s)), free(s); // it may be to be encrypted
+    }
+    free(j);
+}
+static bool quote_packed(const Draft *d) { return (d->sign || d->encrypt) && !d->plain && !d->redirect && raw_packed(d->html); }
 static void cleaned(void *user) {
     Cleaning *j = user;
     Composer *c = compose_by_num(j->num);
     if (c && c->sealing) {
         c->sealing = false;
-        if (j->ok) {
-            free(c->quote_raw);
-            c->quote_raw = j->html;
-            j->html = NULL;
-            letter_collect(c);
-        }
-        if (j->ok && !raw_packed(c->d.html)) { if (seal_letter(c)) seal_done(c); }
-        else {
-            snprintf(c->seal_error, sizeof c->seal_error, "%s", tr("The letter you quote could not be read just now, so nothing was sent. Send it again in a moment, or take the quotation out."));
-            c->seal_ask = c->seal_new = true;
-            compose_speaks(c);
+        if (j->html[OF_QUOTE] && j->ok[OF_QUOTE]) free(c->quote_raw), c->quote_raw = j->html[OF_QUOTE], j->html[OF_QUOTE] = NULL;
+        for (int i = OF_LETTER; i <= OF_SIGN; i++) if (j->html[i] && j->ok[i]) letter_cleaned(c, i == OF_SIGN, j->was[i], j->html[i]), j->html[i] = NULL;
+        const bool good = j->ok[OF_QUOTE] && j->ok[OF_LETTER] && j->ok[OF_SIGN];
+        if (!good || !send_anew(c)) {
+            if (good) letter_collect(c);
+            if (good && !quote_packed(&c->d) && !letter_unread(c)) send_goes_on(c);
+            else {
+                snprintf(c->seal_error, sizeof c->seal_error, "%s", j->ok[OF_QUOTE] && !quote_packed(&c->d) ? tr("The formatting and the pictures of this letter could not be checked just now, so nothing was sent. Send it again in a moment, or remove them.")
+                                                                         : tr("The letter you quote could not be read just now, so nothing was sent. Send it again in a moment, or take the quotation out."));
+                send_stays(c, true);
+                c->seal_ask = c->seal_new = true;
+                compose_speaks(c);
+            }
         }
         compose_redraw(c);
     }
-    if (j->html) explicit_bzero(j->html, strlen(j->html)); // it is to be encrypted
-    free(j->html), free(j);
+    cleaning_free(j);
 }
 static void *clean_thread(void *user) {
     Cleaning *j = user;
-    j->ok = raw_clean(&j->html);
+    bool here = true; // each may take seconds: when the box hangs for one, the others are not tried as well
+    for (int i = 0; i < PIECES; i++) j->ok[i] = !j->html[i] || (here = here && raw_clean(&j->html[i]));
     loop_post(cleaned, j);
     return NULL;
 }
+void pass_forget(Composer *c) { forget(&c->seal_pass); }
+static bool no_thread(Composer *c) { // false, for seal_letter
+    snprintf(c->seal_error, sizeof c->seal_error, "%s", tr("The computer is short of memory. Close some programs and try again."));
+    c->seal_ask = c->seal_new = true;
+    return false;
+}
+const char *not_yet_words(const Composer *c) { // it is not sent, and nothing is wrong with it
+    const Account *a = account_get(c->d.account);
+    bool trouble = a && a->state == ACC_ERROR;
+    for (int i = 0; !a && i < account_count(); i++) trouble |= account_at(i)->state == ACC_ERROR;
+    return trouble ? tr("The mail server has a problem just now, so the letter was not sent. Try again in a moment.") : tr("Fosta is still connecting, so the letter was not sent. Try again in a moment.");
+}
 bool seal_letter(Composer *c) {
     Draft *d = &c->d;
+    goes_note(c);
     free(d->sealed);
     d->sealed = NULL;
-    if (!d->sign && !d->encrypt) return true;
+    const bool seals = d->sign || d->encrypt;
+    if (!seals && !letter_unread(c)) return true;
     const Identity *me = letter_identity(c);
     c->seal_error[0] = 0;
-    if (!me) { // who writes stands inside of the finished letter, and is not known before the account has been connected once (562)
-        snprintf(c->seal_error, sizeof c->seal_error, "%s", account_count() ? tr("Your account is not ready yet, so the letter could not be finished. Try again in a moment.")
+    if (seals && !me) { // who writes stands inside of the finished letter, and is not known before the account has been connected once (562)
+        snprintf(c->seal_error, sizeof c->seal_error, "%s", account_count() ? not_yet_words(c)
                                                                            : tr("There is no account to send it with. Add one, then send the letter."));
         c->seal_ask = c->seal_new = true;
         return false;
     }
-    if (!d->plain && !d->redirect && raw_packed(d->html) && c->quote_raw) {
+    if (seals && letter_nobody(c)) { // he has gone since Send, and the first one only stands in for looks: the finished letter would bear a name that nobody has chosen (794)
+        char gone[300];
+        if (d->from) snprintf(gone, sizeof gone, tr("You can no longer send as %.200s"), d->from); else snprintf(gone, sizeof gone, "%s", tr("The sender you chose is no longer there"));
+        snprintf(c->seal_error, sizeof c->seal_error, "%s. %s", gone, tr("Choose another one in the line From."));
+        c->show_from = true;
+        c->seal_ask = c->seal_new = true;
+        return false;
+    }
+    const bool quote = quote_packed(d) && c->quote_raw;
+    if (quote || letter_unread(c)) {
         Cleaning *j = xcalloc(1, sizeof *j);
-        *j = (Cleaning){.num = c->num, .html = xstrdup(c->quote_raw)};
+        j->num = c->num;
+        if (quote) j->html[OF_QUOTE] = xstrdup(c->quote_raw);
+        for (int i = OF_LETTER; i <= OF_SIGN; i++) if ((j->was[i] = letter_unread_part(c, i == OF_SIGN))) {
+            Buf b = {0};
+            raw_pack(j->was[i], &b);
+            j->html[i] = b.p;
+        }
         pthread_t t;
-        if (pthread_create(&t, NULL, clean_thread, j)) { free(j->html), free(j); return false; }
+        if (pthread_create(&t, NULL, clean_thread, j)) { cleaning_free(j); return no_thread(c); }
         pthread_detach(t);
         c->sealing = true;
         return false;
@@ -131,16 +179,29 @@ bool seal_letter(Composer *c) {
     Job *j = xcalloc(1, sizeof *j);
     j->num = c->num;
     j->from = xstrdup(me->email);
-    j->to = everybody(d);
-    j->kind = kind_for(d, j->from, (const char *const *)j->to);
+    j->to = people_in(d, IN_TO | IN_CC), j->bcc = people_in(d, IN_BCC);
+    char **all = everybody(d);
+    j->kind = kind_for(d, j->from, (const char *const *)all);
+    names_free(all);
     j->sign = d->sign, j->encrypt = d->encrypt;
     j->pass = c->seal_pass;
-    c->seal_pass = (Buf){0};
-    mime_build(d, me, &j->open);
+    c->seal_pass = (Buf){.secret = true};
+    const int bad = mime_build(d, me, &j->open);
+    if (bad >= 0) { // it would go along empty, or as something else than what was attached, and nobody would hear of it (705)
+        const OutFile *f = &d->files.v[bad];
+        struct stat st;
+        char why[256];
+        file_unread(f->path, why);
+        if (!stat(f->path, &st) && S_ISREG(st.st_mode) && (u64)st.st_size != f->size) snprintf(c->seal_error, sizeof c->seal_error, tr("“%.120s” has changed since it was attached. Attach it once more."), f->name);
+        else snprintf(c->seal_error, sizeof c->seal_error, "%.120s: %s", f->name, why);
+        c->seal_ask = c->seal_new = true;
+        job_free(j);
+        return false;
+    }
     pthread_t t;
     if (pthread_create(&t, NULL, seal_thread, j)) {
         job_free(j);
-        return false;
+        return no_thread(c);
     }
     pthread_detach(t);
     c->sealing = true;
@@ -455,6 +516,7 @@ const char *compose_secret_note(const Composer *c) {
     const char *what = about_words(c);
     char then[600];
     if (me_not) snprintf(then, sizeof then, "%s", on ? tr("You have no key: add one in the settings, or turn Encrypt off.") : tr("You have no key yet, so this one goes out unencrypted."));
+    else if (missing && c->advice < AC_DOUBTFUL && key_withdrawn(missing->email)) snprintf(then, sizeof then, on ? tr("The certificate of %s was withdrawn: ask for a new one, or turn Encrypt off.") : tr("The certificate of %s was withdrawn, so this one goes out unencrypted."), person_name(missing->email, missing->name));
     else if (missing && c->advice < AC_DOUBTFUL) snprintf(then, sizeof then, on ? tr("%s has no key: ask for it, or turn Encrypt off.") : tr("%s has no key, so this one goes out unencrypted."), person_name(missing->email, missing->name));
     else if (!all && !missing) snprintf(then, sizeof then, "%s", on ? tr("Some use OpenPGP, others S/MIME: write to them separately, or turn Encrypt off.") : tr("Some use OpenPGP, others S/MIME, so this one goes out unencrypted."));
     else snprintf(then, sizeof then, "%s", tr("This one goes out unencrypted."));
@@ -484,6 +546,14 @@ void open_take_back(Composer *c) {
     free(c->links[LINK_SAVED]);
     c->links[LINK_SAVED] = NULL;
 }
+bool open_reached(const Composer *c) { // the servers that such copies are still on answer: that another account has a connection helps none of them (1052)
+    bool all = mail_online();
+    for (int i = 0; i < c->was.n; i++) {
+        const Account *a = account_get(c->was.v[i].account);
+        all &= !a || a->state == ACC_OK;
+    }
+    return all;
+}
 const char *open_left(Composer *c) {
     bool refused = false;
     for (int i = c->taking.n - 1; i >= 0; i--) {
@@ -494,7 +564,7 @@ const char *open_left(Composer *c) {
     if (c->maybe_open) return tr("An unencrypted copy of this letter may be in Drafts. Look there, and delete it.");
     if (!c->taking.n) return NULL;
     return refused ? tr("An unencrypted copy of this letter is still in Drafts. Delete it there.")
-         : mail_online() ? tr("Removing the unencrypted copy from the server")
+         : open_reached(c) ? tr("Removing the unencrypted copy from the server")
                          : tr("An unencrypted copy may still be on the server. It will be removed as soon as there is a connection.");
 }
 void encrypt_set(Composer *c, bool on) {
@@ -545,7 +615,7 @@ void off_view(Composer *c, UI *ui) {
         dl_paragraph(ui->d, ui_type(ui, T_BODY), said, lh, 0, t->text2, text, -1);
         ui_access(ui, comp_id(c, "off-text"), said, "label", text, NULL);
         int said_ = ui_answers(ui, v, 2, cut_bottom(&r, ah), bh);
-        keep = !said_ || ui_key(ui, KEY_ENTER, 0);
+        keep = !said_;
         off = said_ == 1;
         ui_modal_end(ui);
     }
@@ -596,14 +666,14 @@ void seal_view(Composer *c, UI *ui) {
         }
         int got = ui_answers(ui, v, n, cut_top(&r, ah), 36);
         if (got == 1) go = true;
+        question_end(c, ui, &open);
         if (!got) open = false;
-        ui_modal_end(ui);
     }
     if (go && c->seal_pass.n) {
-        c->seal_ask = false;
+        c->seal_ask = false, c->ask_since = 0;
         send_try(c, c->check_at);
     } else if (!open) {
-        c->seal_ask = false;
+        c->seal_ask = false, c->ask_since = 0;
         forget(&c->seal_pass);
         c->focus_next = 3;
     }

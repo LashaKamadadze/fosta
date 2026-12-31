@@ -219,17 +219,20 @@ static void shared_page(Account *a) {
 }
 const char *account_lost(int id) { // (446)
     UI *ui = app.ui;
-    int letters = 0, changes = 0, *open = arena_alloc(&ui->frame, (size_t)(app.composers.n + 1) * sizeof(int));
+    int letters = 0, changes = 0, later = 0, *open = arena_alloc(&ui->frame, (size_t)(app.composers.n + 1) * sizeof(int));
     for (int i = 0; i < app.composers.n; i++) open[i] = app.composers.v[i]->d.draft_email; // these stay open, unless everything goes
     for (int i = 0; i < account_count(); i++) {
         const Account *a = account_at(i);
-        if (id ? a->id == id : !a->parent) letters += account_unsent(a->id, open, id ? app.composers.n : 0), changes += account_waiting(a->id);
+        if (id ? a->id == id : !a->parent) letters += account_unsent(a->id, open, id ? app.composers.n : 0), changes += account_waiting(a->id), later += account_held(a->id);
     }
     const char *one = !letters ? "" : letters == 1 ? tr("1 letter has not been sent yet and will be lost.") : arena_printf(&ui->frame, tr("%d letters have not been sent yet and will be lost."), letters);
     const char *file = (id ? exports_from(id) : exports_busy()) ? tr("The export is not finished. What was written so far will be thrown away.") : "";
     if (*file) one = *one ? arena_printf(&ui->frame, "%s %s", one, file) : file;
-    if (!changes) return one;
-    const char *two = changes == 1 ? tr("1 change is not on the server yet and will be lost.") : arena_printf(&ui->frame, tr("%d changes are not on the server yet and will be lost."), changes);
+    const char *two = !changes ? "" : changes == 1 ? tr("1 change is not on the server yet and will be lost.") : arena_printf(&ui->frame, tr("%d changes are not on the server yet and will be lost."), changes);
+    if (*two) one = *one ? arena_printf(&ui->frame, "%s %s", one, two) : two;
+    if (!later) return one;
+    two = later == 1 ? tr("1 scheduled letter is on the server and will still be sent at its time. If you do not want that, take it back first.")
+        : arena_printf(&ui->frame, tr("%d scheduled letters are on the server and will still be sent at their time. If you do not want that, take them back first."), later);
     return *one ? arena_printf(&ui->frame, "%s %s", one, two) : two;
 }
 static void account_page(Account *a) {

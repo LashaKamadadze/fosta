@@ -12,7 +12,7 @@ void __wrap_box_warm(void); void __wrap_box_warm(void) {}
 Box *__wrap_box_take(BoxKind kind); Box *__wrap_box_take(BoxKind kind) { (void)kind; return NULL; }
 bool __wrap_box_job(BoxJob job, const void *p, size_t n, const bool *stop, double seconds, Buf *out, double *cpu);
 bool __wrap_box_job(BoxJob job, const void *p, size_t n, const bool *stop, double seconds, Buf *out, double *cpu) {
-    static void (*const jobs[JOB_KINDS])(const u8 *, size_t, Buf *) = {box_do_image, box_do_image, box_do_mime, box_do_ics, NULL, box_do_paste, box_do_html_clean, box_do_html_text, box_do_table};
+    static void (*const jobs[JOB_KINDS])(const u8 *, size_t, Buf *) = {box_do_image, box_do_image, box_do_mime, box_do_ics, NULL, box_do_paste, box_do_html_clean, box_do_html_text, box_do_table, box_do_crl};
     (void)stop, (void)seconds;
     if (cpu) *cpu = 0;
     out->n = 0;

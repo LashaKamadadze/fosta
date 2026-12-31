@@ -181,17 +181,19 @@ const char *emoji_short(int e) {
 enum { RECENT = 24 };
 static int recent[RECENT], n_recent, tone_now;
 static bool recent_loaded;
+static const void *recent_in; // the demo has its own
 static const char *recent_path(void) {
     static char p[1100];
     snprintf(p, sizeof p, "%s/emoji", dir_data());
     return p;
 }
 static void recent_load(void) {
-    if (recent_loaded) return;
-    recent_loaded = true;
+    if (recent_loaded && recent_in == dirs_here()) return;
+    recent_loaded = true, recent_in = dirs_here();
+    n_recent = tone_now = 0;
     load();
     Buf b = {0};
-    if (!app.demo && read_file(recent_path(), &b)) {
+    if (read_file(recent_path(), &b)) {
         char *save, *line = strtok_r(b.p, "\n", &save);
         if (line) tone_now = CLAMP(atoi(line), 0, 5);
         while ((line = strtok_r(NULL, "\n", &save)) && n_recent < RECENT)
@@ -200,7 +202,6 @@ static void recent_load(void) {
     buf_free(&b);
 }
 static void recent_save(void) {
-    if (app.demo) return;
     Buf b = {0};
     buf_fmt(&b, "%d\n", tone_now);
     for (int i = 0; i < n_recent; i++) { buf_add(&b, all[recent[i]].s, all[recent[i]].n); buf_ch(&b, '\n'); }
@@ -329,7 +330,7 @@ bool emoji_picker(UI *ui, Id id, char out[64], bool *more) {
     else {
         if (n_lately) titles[secs] = tr("Recent"), firsts[secs] = 0, ns[secs++] = n_lately;
         for (int g = 0; g < n_groups; g++) {
-            int f, n;
+            int f = 0, n = 0;
             titles[secs] = tr(emoji_group(g, &f, &n));
             firsts[secs] = n_lately + f, ns[secs++] = n;
         }

@@ -74,6 +74,9 @@ static const Entry table[CMD_COUNT] = {
     C(CMD_RULE_FROM, "rule", "Make a rule for this sender", IC_RULES, "", NULL, NULL, NEEDS_MAIL | ONE, "filter sieve"),
     C(CMD_TO_INBOX, "to-inbox", "Move to the inbox", IC_INBOX, "shift+e", NULL, NULL, NEEDS_MAIL | LEAVES, "put back restore unarchive undelete"),
     C(CMD_COPY, "copy", "Copy to a mailbox", IC_COPY, "shift+v", NULL, NULL, NEEDS_MAIL, "duplicate folder both"),
+    C(CMD_SHARE, "share", "Share with others", IC_PEOPLE, "", NULL, NULL, 0, "give access rights permission mailbox calendar address book people"),
+    C(CMD_BESIDE, "calendar-beside", "Day beside the mail", IC_CALENDAR, "ctrl+shift+\\", NULL, NULL, 0, "calendar show hide column agenda today"),
+    C(CMD_LETTER_EVENT, "letter-event", "Make an event from this letter", IC_CALENDAR, "", NULL, NULL, NEEDS_MAIL | ONE, "appointment meeting plan"),
     C(CMD_QUIT, "quit", "Quit", IC_LOGOUT, "ctrl+q", NULL, NULL, 0, "exit close leave"),
 #undef C
 };
@@ -376,12 +379,14 @@ static int targets_anew(Cmd c, int **emails) {
     int single[1] = {only_row ? only_row : row_here()};
     const int *rows = !only_row && app.selected.n ? app.selected.v : single;
     int count = !only_row && app.selected.n ? app.selected.n : single[0] ? 1 : 0, max = 0, n = 0;
+    const bool threads = by_thread();
     for (int i = 0; i < count; i++) {
-        Thread *t = by_thread() ? thread_get(rows[i]) : NULL;
+        rows_ahead(rows, i, count, threads);
+        Thread *t = threads ? thread_get(rows[i]) : NULL;
         max += t ? t->emails.n : 1;
     }
     *emails = arena_alloc(&app.ui->frame, (size_t)(max + 1) * sizeof(int));
-    for (int i = 0; i < count; i++) add_row(rows[i], c, *emails, &n, max);
+    for (int i = 0; i < count; i++) rows_ahead(rows, i, count, threads), add_row(rows[i], c, *emails, &n, max);
     return c == CMD_TRASH ? whole_targets(n, emails) : n;
 }
 int row_targets(int row, int **emails) {
@@ -509,9 +514,8 @@ static int may_do(Cmd c, const int *v, int n, int **out, MayNot *why) {
     if (e && c == CMD_MUTE && any_has(v, n, F_MUTED)) d = DEED_UNMUTE;
     int to = 0;
     if (e && lent_account(e->account) && c == CMD_TO_INBOX && d == DEED_MOVE) {
-        const Mailbox *in = box_role(e->account, ROLE_INBOX);
-        if (!in) { *why = (MayNot){n, MAY_NOWHERE, 0, e->account, ROLE_INBOX}; return 0; }
-        to = in->id;
+        if (!box_role(e->account, ROLE_INBOX)) { *why = (MayNot){n, MAY_NOWHERE, 0, e->account, ROLE_INBOX}; return 0; }
+        to = SMART_ALL_INBOXES;
     }
     if (e && lent_account(e->account) && c == CMD_COPY) { // is there any that takes one?
         const Mailbox *no = NULL;
@@ -632,6 +636,7 @@ const char *cmd_label(Cmd c) {
     if (!known[c].label) looking = true, known[c].label = label_now(c), looking = false;
     return known[c].label;
 }
+static const Query *shown_query(void) { app.query.search = app.search[0] ? app.search : NULL; return &app.query; }
 static bool too_many(void) { return !only_row && app.selected.n > 1; }
 static bool enabled_now(Cmd c) {
     if (c <= CMD_NONE || c >= CMD_COUNT) return false;
@@ -641,6 +646,7 @@ static bool enabled_now(Cmd c) {
         Email *e = target_email();
         if (table[c].flags & ONE && too_many()) return false;
         if (c == CMD_UNSUBSCRIBE) return e && e->list_unsub;
+        if (c == CMD_BLOCK) return e && e->from.n && !email_is_mine(e->from.v[0].email); // act_block would not, and "Blocked" would be said
         if (c == CMD_ARCHIVE && here_is(ROLE_ARCHIVE)) return false;
         if (c == CMD_TO_INBOX && !(e && !in_role(e, ROLE_INBOX) && !(e->flags & F_DRAFT) && !here_is(ROLE_SENT) && box_role(e->account, ROLE_INBOX))) return false;
         return !why_not(c);
@@ -649,7 +655,8 @@ static bool enabled_now(Cmd c) {
     case CMD_UNDO: return act_last() != NULL;
     case CMD_OPEN: case CMD_SELECT: return app.view == VIEW_MAIL && app.cursor;
     case CMD_FIND: case CMD_ZOOM_IN: case CMD_ZOOM_OUT: case CMD_ZOOM_RESET: return app.view == VIEW_MAIL && app.thread;
-    case CMD_MARK_ALL_READ: return app.view == VIEW_MAIL && box_unread(app.query.box) > 0 && !why_not(c);
+    case CMD_SHARE: return share_here(&(ShareKind){0}) != 0;
+    case CMD_MARK_ALL_READ: return app.view == VIEW_MAIL && mail_unread(shown_query()) && !why_not(c);
     default: return true;
     }
 }
@@ -756,18 +763,35 @@ static const char *and_then(const char *one, const char *next) { // two sentence
 static struct { const char *name; char text[400]; } saids[32];
 static int next_said;
 static const char *said_of(const char *name) {
-    for (int i = 0; name && i < COUNT(saids); i++) if (saids[i].name == name) return saids[i].text;
+    for (int i = 0; name && i < COUNT(saids); i++) if (saids[i].name == name) return *saids[i].text ? saids[i].text : name;
     return NULL;
 }
 static void go_through_time(bool back);
+static int came; // so many actions were taken back by it
+static NotBack lost; // of what the last button or key was to bring back
+static const char *and_lost(const char *said) { // and what of it did not come
+    Arena *a = &app.ui->frame;
+    const char *all[8] = {said};
+    int n = said != NULL;
+    if (lost.gone) all[n++] = lost.gone == 1 ? tr("One letter is no longer there.") : arena_printf(a, tr("%d letters are no longer there."), lost.gone);
+    if (lost.stay) all[n++] = lost.stay == 1 ? tr("One letter stays where it is: it would lie in no mailbox.") : arena_printf(a, tr("%d letters stay where they are: they would lie in no mailbox."), lost.stay);
+    if (lost.moved) all[n++] = lost.moved == 1 ? tr("One letter stays where it was moved meanwhile.") : arena_printf(a, tr("%d letters stay where they were moved meanwhile."), lost.moved);
+    if (lost.events) all[n++] = lost.events == 1 ? tr("One event is no longer there.") : arena_printf(a, tr("%d events are no longer there."), lost.events);
+    if (lost.people) all[n++] = lost.people == 1 ? tr("One contact is no longer there.") : arena_printf(a, tr("%d contacts are no longer there."), lost.people);
+    if (lost.groups) all[n++] = lost.groups == 1 ? tr("One group of contacts is no longer there.") : arena_printf(a, tr("%d groups of contacts are no longer there."), lost.groups);
+    if (lost.things) all[n++] = tr("It is no longer there.");
+    for (int i = 1; i < n; i++) all[0] = i == 1 && said ? and_then(all[0], all[i]) : arena_printf(a, "%s %s", all[0], all[i]);
+    return all[0];
+}
 static void undone_shown(void *user) { (void)user; }
 static void undo_shown(void *user) {
     (void)user;
     int n = 0;
+    lost = (NotBack){0}, came = 0;
     for (; run_of.names.n && act_last() == run_of.names.v[run_of.names.n - 1]; n++) run_of.names.n--, go_through_time(true);
-    if (n > 1 && !run_of.names.n) { // one sentence for all that came back
-        toasts_gone(undone_shown);
-        ui_toast(app.ui, arena_printf(&app.ui->frame, tr("Undone: %s"), run_of.text), NULL, undone_shown, NULL);
+    if (n > 1 && came && !run_of.names.n) { // one sentence for all that came back
+        toasts_gone(undone_shown), toasts_gone(why_shown);
+        ui_toast(app.ui, and_lost(arena_printf(&app.ui->frame, tr("Undone: %s"), run_of.text)), NULL, undone_shown, NULL);
     }
     run_of.names.n = 0;
 }
@@ -815,14 +839,15 @@ static void said_and(Cmd c, int rows, const char *one, const char *many, const c
     ui_toast(cmd_leaves(c) && main_ui() ? main_ui() : app.ui, and ? and_then(text, and) : text, tr("Undo"), undo_shown, NULL); // a letter's own window closes with it
 }
 static void said(Cmd c, int rows, const char *one, const char *many) { said_and(c, rows, one, many, NULL); }
-static void said_as(const char *words) { // when it is undone or done again it is called this
+static void said_as(const char *words) { // when it is undone or done again it is called this; "": by its name, as that is then
     for (int i = 0; i < COUNT(saids); i++) if (saids[i].name && saids[i].name == act_last()) snprintf(saids[i].text, sizeof saids[i].text, "%s", words);
 }
 void toast_undo(void) { if (app.ui && act_last()) said(CMD_NONE, 0, act_last(), NULL); }
+void toast_undo_and(const char *and) { if (app.ui && act_last()) said_and(CMD_NONE, 0, act_last(), NULL, and); }
 void toast_undo_as(const char *words) { // while it is still going on; once it is taken back it is called by its name
     if (!app.ui || !act_last()) return;
     said(CMD_NONE, 0, words, NULL);
-    said_as(act_last());
+    said_as(""); // of an import fewer letters may come (act_imported)
 }
 void deed_said(const char *before) { if (act_last() != before) toast_undo(); else deed_refused(); }
 
@@ -838,24 +863,63 @@ bool held_gone(void) {
     for (int i = 0; i < held.n; i++) if (email_get(held.v[i])) return false;
     return held.n > 0;
 }
+static int held_account(void) { // whose mailboxes are offered: of the letters it was opened for, not of the one where the cursor stands
+    for (int i = 0; i < held.n; i++) if (email_get(held.v[i])) return email_get(held.v[i])->account;
+    return 0;
+}
+// Drafts do not go into the mailbox of another account by themselves. Trash and spam each account has for itself
+static int strangers(int box, int **v) {
+    const Mailbox *b = box_get(box);
+    int n = 0;
+    *v = arena_alloc(&app.ui->frame, (size_t)(held.n + 1) * sizeof(int));
+    if (b->role == ROLE_TRASH || b->role == ROLE_JUNK) return 0;
+    for (int i = 0; i < held.n; i++) if (email_get(held.v[i]) && email_get(held.v[i])->account != b->account && !act_crosses(held.v[i], box)) (*v)[n++] = held.v[i];
+    return n;
+}
+const char *drafts_stay_text(void) { return tr("A draft goes to another account when you choose another sender in it."); }
+static const char *strangers_text(int n) {
+    return !n ? NULL : arena_printf(&app.ui->frame, "%s %s", n == 1 ? tr("One letter stays.") : arena_printf(&app.ui->frame, tr("%d letters stay."), n), drafts_stay_text());
+}
+static const char *place_text(int box) { // its name, and that of its account where some of the letters are of another one
+    const Mailbox *b = box_get(box);
+    const Account *a = account_get(b->account);
+    bool cross = false;
+    for (int i = 0; i < held.n; i++) cross |= act_crosses(held.v[i], box);
+    const char *name = short_text(box_title(box));
+    return !cross || !a ? name : arena_printf(&app.ui->frame, "%s (%s)", name, a->parent ? sharer_name(a) : a->name && *a->name ? a->name : a->email);
+}
+static void choose_rows(const int *v, int n) { // the rows of these letters, added to what is chosen
+    for (int i = 0; i < n; i++) {
+        const Email *e = email_get(v[i]);
+        const int row = !e ? 0 : by_thread() ? e->thread : e->id;
+        if (row && (!app.selected.n || app.selected.v[app.selected.n - 1] != row)) vec_push(&app.selected, row);
+    }
+}
 static void picked_box(int box, void *user) {
     (void)user;
     if (!held.n || !box_get(box)) return;
     const char *before = act_last();
+    int *v = NULL;
+    const int n = strangers(box, &v);
+    const char *place = place_text(box);
     act_move_from(held.v, held.n, box, held_from);
-    if (act_last() == before) { deed_refused(); return; } // it lies there already, or may not go
+    if (act_last() == before) { if (!deed_refused() && n) ui_toast(app.ui, strangers_text(n), NULL, NULL, NULL); return; } // it lies there already, or may not go
     note_left(held_after);
-    const char *place = short_text(box_title(box));
-    said(CMD_MOVE, 0, arena_printf(&app.ui->frame, tr("Moved to %s"), place), NULL);
+    said_and(CMD_MOVE, 0, arena_printf(&app.ui->frame, tr("Moved to %s"), place), NULL, strangers_text(n));
     after_leaving(held_after);
+    if (!app_lent()) choose_rows(v, n);
 }
 static void picked_copy(int box, void *user) {
     (void)user;
     if (!held.n || !box_get(box)) return;
     const char *before = act_last();
+    int *v;
+    const int n = strangers(box, &v);
+    const char *place = place_text(box);
     act_copy(held.v, held.n, box);
-    if (act_last() == before) deed_refused();
-    else said(CMD_COPY, 0, arena_printf(&app.ui->frame, tr("Copied to %s"), short_text(box_title(box))), NULL);
+    if (act_last() == before) { if (!deed_refused() && n) ui_toast(app.ui, strangers_text(n), NULL, NULL, NULL); return; }
+    said_and(CMD_COPY, 0, arena_printf(&app.ui->frame, tr("Copied to %s"), place), NULL, strangers_text(n));
+    if (n && !app_lent()) clear_selection(), choose_rows(v, n);
 }
 static void picked_time(i64 t, void *user) {
     (void)user;
@@ -920,7 +984,11 @@ static void answer_here(int email, bool ok, int what, bool beside) {
     Draft d = {0};
     if (e->flags & F_DRAFT) { // one goes on writing it; answered it cannot be
         if (ok && draft_from_email(email, &d)) compose_there(&d, beside);
-        else shell_error(tr("This draft could not be loaded. Try again in a moment."));
+        else shell_error(e->cut ? tr("This draft is very long and could not be loaded whole. It stays as it is.") : tr("This draft could not be loaded. Try again in a moment."));
+        return;
+    }
+    if (ok && e->cut && c == CMD_REDIRECT) {
+        shell_error(tr("This letter is very long and could not be loaded whole, so it cannot be forwarded like this. Forward it as an attachment."));
         return;
     }
     if (!ok && (c == CMD_FORWARD || c == CMD_REDIRECT)) { // cut short and without its files it would not be the letter
@@ -990,6 +1058,7 @@ static void go_to(Cmd c) {
 
 static void go_back(void) {
     if (shell_drawer()) shell_drawer_set(false);
+    else if (beside_shut()) return;
     else if (app.selected.n) clear_selection();
     else if (app.view != VIEW_MAIL) app.view = VIEW_MAIL;
     else if (app.search[0] && app.thread && app.thread == search_letter) search_close();
@@ -1086,6 +1155,23 @@ static const char *swipe_hint(void) {
     if (fingers == 2) return NULL; // that was a swipe
     return left ? tr("Two fingers to the left do this too.") : tr("Two fingers to the right do this too.");
 }
+// Of each conversation the one letter that shows it as unread: the newest that lies here and came from somebody else. One's own
+// answer in Sent would make the row bold, and no number in the sidebar says so
+static int newest_here(int *v, int n) {
+    int k = 0;
+    for (int i = 0; i < n;) {
+        const Email *e = email_get(v[i]);
+        const int thread = e ? e->thread : 0;
+        int best = 0, most = -1;
+        for (; i < n && (e = email_get(v[i])) && e->thread == thread; i++) {
+            const bool sent = in_role(e, ROLE_SENT) || in_role(e, ROLE_DRAFTS), here = app.query.box > 0 ? in_box(e, app.query.box) : !sent && !in_role(e, ROLE_TRASH);
+            const int worth = here * 4 + !sent * 2 + !(e->from.n && email_is_mine(e->from.v[0].email));
+            if (worth >= most) best = v[i], most = worth;
+        }
+        if (best) v[k++] = best; else i++;
+    }
+    return k;
+}
 static void run_mail(Cmd c) {
     int *v, n = cmd_targets(c, &v);
     if (!n || letters_wait(v, n)) return;
@@ -1094,7 +1180,7 @@ static void run_mail(Cmd c) {
     const int may = may_do(c, v, n, &w, &no);
     Email *first = email_get(may ? w[0] : v[0]);
     After after = before_leaving(c);
-    int rows = !only_row && app.selected.n ? app.selected.n : 1, doomed = 0, *lost = NULL;
+    int rows = !only_row && app.selected.n ? app.selected.n : 1, doomed = 0, *doom = NULL;
     act_left_alone();
     const char *before = act_last();
     Parting parts = {0};
@@ -1106,8 +1192,8 @@ static void run_mail(Cmd c) {
     case CMD_TRASH:
         if (all_in_trash(v, n)) { letters_destroy(v, n); return; }
         const Fate f = fate_of(v, n);
-        doomed = f.doomed, lost = f.v + f.go;
-        if (!f.go && doomed) { ask_delete(lost, doomed, f.why, f.why.n > 0); return; }
+        doomed = f.doomed, doom = f.v + f.go;
+        if (!f.go && doomed) { ask_delete(doom, doomed, f.why, f.why.n > 0); return; }
         parts = parting(f.v, f.go);
         if (doomed) { // the others now, and about these it asks
             v = arena_alloc(&app.ui->frame, (size_t)(n + 1) * sizeof(int));
@@ -1121,12 +1207,12 @@ static void run_mail(Cmd c) {
     case CMD_TO_INBOX:
         if (!cmd_enabled(c)) return;
         if (here_is(ROLE_JUNK)) act_junk(v, n, false); // and the filter learns from it
-        else act_move_from(v, n, box_role(first->account, ROLE_INBOX)->id, mailbox_meant());
+        else act_move_from(v, n, SMART_ALL_INBOXES, mailbox_meant()); // each into its own
         break;
     case CMD_READ: act_flag(v, n, F_SEEN, true); deed_refused(); clear_selection(); return;
     case CMD_UNREAD: case CMD_TOGGLE_READ: {
         bool seen = c == CMD_TOGGLE_READ && !all_have(v, n, F_SEEN);
-        if (!seen && by_thread() && n > 1 && !app.selected.n) v[0] = v[n - 1], n = 1; // unread: the newest letter is enough
+        if (!seen && by_thread()) n = newest_here(v, n); // unread: one letter of each is enough
         act_flag(v, n, F_SEEN, seen);
         deed_refused();
         clear_selection();
@@ -1153,7 +1239,8 @@ static void run_mail(Cmd c) {
     case CMD_MOVE:
         hold_targets(c);
         held_after = after;
-        pick_box(picker_place(c), picked_box, NULL);
+        pick_box(picker_place(c), held_account(), app.query.box, picked_box, NULL);
+        pick_everywhere();
         return;
     case CMD_SNOOZE:
         hold_targets(c);
@@ -1162,8 +1249,8 @@ static void run_mail(Cmd c) {
         return;
     case CMD_COPY:
         hold_targets(c);
-        pick_box(picker_place(c), picked_copy, NULL);
-        pick_copies();
+        pick_box(picker_place(c), held_account(), app.query.box, picked_copy, NULL);
+        pick_copies(), pick_everywhere();
         return;
     case CMD_LABEL: pick_label(picker_place(c)); return;
     case CMD_BLOCK: {
@@ -1178,7 +1265,7 @@ static void run_mail(Cmd c) {
     }
     if (act_last() == before) { // nothing came of it: no toast, whose button would take back something else
         deed_refused();
-        if (doomed) ask_delete(lost, doomed, (MayNot){0}, true);
+        if (doomed) ask_delete(doom, doomed, (MayNot){0}, true);
         return;
     }
     note_left(after);
@@ -1199,13 +1286,9 @@ static void run_mail(Cmd c) {
     if (!doomed || only_row || !app.selected.n) after_leaving(after);
     else { // what it asks about stays chosen
         clear_selection();
-        for (int i = 0; i < doomed; i++) {
-            const Email *e = email_get(lost[i]);
-            const int row = !e ? 0 : by_thread() ? e->thread : e->id;
-            if (row && (!i || app.selected.v[app.selected.n - 1] != row)) vec_push(&app.selected, row);
-        }
+        choose_rows(doom, doomed);
     }
-    if (doomed) ask_delete(lost, doomed, (MayNot){0}, true);
+    if (doomed) ask_delete(doom, doomed, (MayNot){0}, true);
 }
 
 // ── Back and forth ──────────────────────────────────────────────
@@ -1221,13 +1304,23 @@ static void go_through_time(bool back) {
     if (back && act_stuck(&no)) { // once it is said; the next time what was done before it is meant
         toasts_gone(why_shown);
         ui_toast(app.ui, may_not_text(&no), NULL, why_shown, NULL);
-        act_forget();
+        act_forget(true);
+        return;
+    }
+    const NotBack now = act_lost(back);
+    lost.gone += now.gone, lost.stay += now.stay, lost.moved += now.moved, lost.things += now.things, lost.events += now.events, lost.people += now.people, lost.groups += now.groups;
+    if (now.all) { // nothing would come back: that is said, and the next time what was done before it is meant
+        toasts_drop();
+        toasts_gone(why_shown);
+        ui_toast(app.ui, and_lost(NULL), NULL, why_shown, NULL);
+        act_forget(back);
         return;
     }
     if (!(back ? act_undo(what, sizeof what) : act_redo(what, sizeof what))) return;
+    came++;
     toasts_drop();
     const char *words = said_of(back ? name : act_last());
-    ui_toast(app.ui, arena_printf(&app.ui->frame, back ? tr("Undone: %s") : tr("Redone: %s"), words ? words : what), NULL, undone_shown, NULL);
+    ui_toast(app.ui, and_lost(arena_printf(&app.ui->frame, back ? tr("Undone: %s") : tr("Redone: %s"), words ? words : what)), NULL, undone_shown, NULL);
     if (app.view != VIEW_MAIL || app_lent()) return;
     const Left *l = back ? left_by(name) : NULL;
     if (l && list_has(l->row)) { // it stands where it was, and so do we
@@ -1243,7 +1336,7 @@ static void go_through_time(bool back) {
         else app.thread = 0;
     }
 }
-void undo_told(bool back) { time_sure = true, go_through_time(back), time_sure = false; }
+void undo_told(bool back) { lost = (NotBack){0}, time_sure = true, go_through_time(back), time_sure = false; }
 
 // What a key would do is done only to what can be seen: a row that was scrolled away comes back first, with its ring
 static bool out_of_sight(void) {
@@ -1284,7 +1377,7 @@ void cmd_run(Cmd c) {
     case CMD_REPLY_ALL: case CMD_FORWARD: case CMD_FORWARD_FILE: case CMD_REDIRECT: answer(c); return;
     case CMD_UNDO: case CMD_REDO:
         if (c == CMD_UNDO && run_of.names.n > 1 && now_s() < run_of.until) { undo_shown(NULL); return; } // the key does what the button beside it does
-        run_of.names.n = 0;
+        run_of.names.n = 0, lost = (NotBack){0};
         go_through_time(c == CMD_UNDO);
         return;
     case CMD_NEXT: step(1); return;
@@ -1317,10 +1410,17 @@ void cmd_run(Cmd c) {
     case CMD_MARK_ALL_READ: {
         const char *before = act_last();
         act_left_alone();
-        if (app.query.box) box_mark_read(app.query.box), deed_said(before);
+        if (app.query.box) mail_mark_read(shown_query()), deed_said(before);
+        return;
+    }
+    case CMD_BESIDE: beside_toggle(); set_view(VIEW_MAIL); return;
+    case CMD_LETTER_EVENT: {
+        int *v;
+        if (target_email()) { v = &target_email()->id; cal_event_from(v, 1, NULL); }
         return;
     }
     case CMD_NEW_EVENT: {
+        if (beside_new_event()) return;
         i64 t = (i64)time(NULL);
         t += 3600 - t % 3600;
         set_view(VIEW_CALENDAR);
@@ -1329,6 +1429,7 @@ void cmd_run(Cmd c) {
     }
     case CMD_NEW_CONTACT: set_view(VIEW_CONTACTS); contact_editor_open(0, NULL, NULL); return;
     case CMD_RULE_FROM: make_rule(); return;
+    case CMD_SHARE: { ShareKind kind; const int id = share_here(&kind); if (id) share_open(kind, id); return; }
     case CMD_QUIT: app_quit(); return;
     default: run_mail(c); return;
     }

@@ -18,7 +18,7 @@ static void read_curve(Rd *r, PgpKey *k) {
     else if (edwards || k->point.n != (k->curve == CV_P256 ? 65u : 97u) || k->point.p[0] != 4) k->curve = CV_NONE;
     // Each algorithm has its own curves
     bool nist = k->curve == CV_P256 || k->curve == CV_P384;
-    if (!(k->algo == ALG_EDDSA ? k->curve == CV_ED25519 : nist || (k->algo == ALG_ECDH && k->curve == CV_X25519))) k->curve = CV_NONE;
+    if (!(k->algo == ALG_EDDSA ? k->curve == CV_ED25519 : nist || (k->algo == ALG_ECDH && k->curve == CV_X25519)) || (k->ver == 6 && edwards)) k->curve = CV_NONE;
 }
 bool pgp_key_parse(Bytes body, bool secret, PgpKey *k) {
     *k = (PgpKey){0};
@@ -133,7 +133,7 @@ Unlock pgp_key_plain(const PgpKey *k, bool sub, const char *pass, Buf *out) {
     int sym = (int)pgp_rd_be(&r, 1), aead = usage == 253 ? (int)pgp_rd_be(&r, 1) : 0, bits = pgp_cipher_bits(sym);
     if (k->ver == 6) pgp_rd_be(&r, 1);
     Bytes spec, iv;
-    if (!pgp_s2k_read(&r, &spec) || !bits || (usage == 253 && !pgp_aead_nonce(aead))) return UNLOCK_NONE;
+    if (!pgp_s2k_read(&r, &spec) || !bits || (usage == 253 && !pgp_aead_nonce(aead)) || (usage != 253 && spec.p[0] == 4)) return UNLOCK_NONE;
     iv = pgp_rd_bytes(&r, usage == 253 ? (size_t)pgp_aead_nonce(aead) : 16);
     size_t n = pgp_rd_left(&r), tail = usage == 253 ? 16 : usage == 254 ? 20 : 2;
     if (r.bad || n < tail) return UNLOCK_NONE;
@@ -179,11 +179,10 @@ Unlock pgp_key_plain(const PgpKey *k, bool sub, const char *pass, Buf *out) {
     return ok ? UNLOCK_OK : UNLOCK_WRONG_PASS;
 }
 Unlock pgp_key_unlock(const PgpKey *k, bool sub, const char *pass, Secret *out) {
-    Buf t = {0};
+    Buf t = {.secret = true};
     out->n = 0;
     Unlock u = pgp_key_plain(k, sub, pass, &t);
     if (u == UNLOCK_OK && !secret_fields(k, (u8 *)t.p, t.n, out)) u = UNLOCK_NONE;
-    if (t.p) wipe(t.p, t.n);
     buf_free(&t);
     return u;
 }
@@ -357,7 +356,7 @@ bool pgp_sig_check(const Sig *s, Hash h, const PgpKey *k) {
 }
 // Over a letter SHA-1 gets a warning of its own (judge in pgp.c), not the word that somebody changed it. But what holds a
 // key together has to be sound: programs that make Ed25519 keys never needed SHA-1 (RFC 9580, 5.2.3)
-static bool weak_bind(const Sig *s, const PgpKey *k) { return k->algo == ALG_EDDSA && s->hash == 2; }
+static bool weak_bind(const Sig *s, const PgpKey *k) { return s->hash == 2 && (k->algo == ALG_EDDSA || s->created >= 1675209600); } // February 2023
 bool pgp_sig_by(const Sig *s, const PgpKey *k) {
     if (s->issuer_fpr.n) return s->issuer_fpr.n == k->fpr_n && !memcmp(s->issuer_fpr.p, k->fpr, k->fpr_n);
     return s->has_issuer && !memcmp(s->issuer, k->id, 8);
@@ -431,12 +430,12 @@ void pgp_cert_free(PgpCert *c) {
     if (!c) return;
     for (int i = 0; i < c->c.n; i++) vec_free(&c->c.v[i].sigs);
     vec_free(&c->c);
-    if (c->raw.p) wipe(c->raw.p, c->raw.n);
     buf_free(&c->raw);
     free(c);
 }
 PgpCert *pgp_cert_read(Rd *r, bool *more) {
     PgpCert *c = xcalloc(1, sizeof *c);
+    c->raw.secret = true;
     const u8 *start = NULL, *end;
     Pkt k;
     for (Rd at = *r;;) { // from one primary key up to the next
@@ -486,7 +485,7 @@ static bool same_comp(const Comp *a, const Comp *b) {
     return is_key(a->tag) ? same_bytes(a->key.pub, b->key.pub) : a->tag == b->tag && same_bytes(a->body, b->body);
 }
 PgpCert *pgp_cert_merge(const PgpCert *a, const PgpCert *b) {
-    Buf out = {0};
+    Buf out = {.secret = true};
     for (int i = 0; i < a->c.n; i++) {
         const Comp *x = &a->c.v[i], *y = NULL;
         for (int k = 0; k < b->c.n && !y; k++) if (same_comp(x, &b->c.v[k])) y = &b->c.v[k];
@@ -507,7 +506,6 @@ PgpCert *pgp_cert_merge(const PgpCert *a, const PgpCert *b) {
     Rd r = pgp_rd_of(out.p, out.n);
     bool more;
     PgpCert *c = pgp_cert_read(&r, &more);
-    wipe(out.p, out.n);
     buf_free(&out);
     return c;
 }

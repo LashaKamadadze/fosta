@@ -160,6 +160,7 @@ bool net_write(Conn *c, const void *p, size_t n) { // whatever goes out is one r
     return true;
 }
 void net_close(Conn *c) { free(c); }
+void net_apart(Conn *c) { (void)c; }
 void net_set_timeout(Conn *c, double s) { (void)c; (void)s; }
 const char *net_error(Conn *c) { (void)c; return ""; }
 static bool some(const void *p, size_t n, void *u) { (void)p; (void)n; return ++*(int *)u < 5; }
@@ -180,6 +181,7 @@ int LLVMFuzzerTestOneInput(const u8 *p, size_t n) {
 }
 #elif defined FUZZ_DNS
 #include "../../src/net/dns.c"
+bool http_by_proxy(const char *host) { return !host; }
 int LLVMFuzzerTestOneInput(const u8 *p, size_t n) {
     SrvList l = {0};
     Buf b = {0};

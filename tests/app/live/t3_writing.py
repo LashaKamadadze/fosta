@@ -218,6 +218,25 @@ def send_later():
     until(lambda: ana.where("Anybody") == ["sent"], 10)
     same(lambda: "inbox" in ana.where("Anybody"), True, "without an answer the letter comes back to the inbox", 20)
 
+@test("C09")
+def later_from_elsewhere():
+    """A letter that another computer has put there for later says when it goes; taken back there, it says that nothing sends it (886)"""
+    a = app[0]
+    box = ana.box(name="Scheduled") or ana.box(role="scheduled")
+    if not box: ana.ask("Mailbox/set", create={"s": {"name": "Scheduled"}}); box = ana.box(name="Scheduled")
+    me = ana.ask("Identity/get", ids=None)["list"][0]["id"]
+    made = ana.ask("Email/set", create={"e": {"mailboxIds": {box["id"]: True}, "keywords": {"$seen": True}, "from": [{"email": "ana@example.org"}], "to": [{"email": "beka@example.org"}], "subject": "From elsewhere",
+                   "textBody": [{"partId": "t", "type": "text/plain"}], "bodyValues": {"t": {"value": "Later."}}}})["created"]["e"]["id"]
+    sub = ana.ask("EmailSubmission/set", create={"s": {"identityId": me, "emailId": made, "envelope": {"mailFrom": {"email": "ana@example.org", "parameters": {"HOLDFOR": "7200"}}, "rcptTo": [{"email": "beka@example.org"}]}}})["created"]["s"]["id"]
+    until(lambda: a.email("From elsewhere"), 10)
+    a.do('click "Scheduled" treeitem', "wait 400", 'click "To beka@example.org, From elsewhere"', "wait 500")
+    until(lambda: a.tell('expect "Goes out"')[0], 8)
+    check(a.tell('expect "Goes out"')[0], "it says when it goes") or a.shot("elsewhere-goes")
+    ana.ask("EmailSubmission/set", update={sub: {"undoStatus": "canceled"}})
+    until(lambda: a.tell('expect "No time is set for this letter."')[0], 10)
+    check(a.tell('expect "No time is set for this letter."')[0], "and that nothing sends it") or a.shot("elsewhere-not")
+    ana.ask("Email/set", destroy=[made]); a.do("cmd go-inbox")
+
 @test("A05", "W17")
 def identities():
     a = app[0]

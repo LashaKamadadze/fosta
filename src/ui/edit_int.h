@@ -30,10 +30,13 @@ typedef struct Para {
     int refs;
     u8 kind, level, quote; // kind is never P_QUOTE, P_TABLE or P_IMAGE: those are seen from outside only
     i8 align;
-    int start;             // a numbered list begins here with this number, 0: 1
+    int start;             // a numbered list begins here with this number, 0: 1. With JUMP it has this number also in the middle of one
+    char count;            // of an item with a number: how it counts, 'a', 'A', 'i' or 'I'; 0: 1, 2, 3
     int tab, row, col;     // tab 0: not in a table
     bool mirror;           // of a table written from right to left: column 0 stands at the right
     float weight;          // of the column, in the first row of a table
+    u8 over;               // of an empty cell: the one above it (1) or to the left of it (2) goes on here, or one that does both (3)
+    Color ground;          // of the whole paragraph, or of the cell when all in it have the same; 0: none
     int sty;               // for text typed while it is empty
     char *s; int n;
     Span *span; int nspan;
@@ -41,6 +44,7 @@ typedef struct Para {
     Bad *bad; int nbad; int spelled; // number of the spelling run that filled bad
 } Para;
 typedef Vec(Para *) Paras;
+enum { START_MOST = 99999, JUMP = 1 << 20 };
 
 typedef struct { int at; Para **old; int nold; Para **now; int nnow; } Change;
 typedef enum { STEP_OTHER, STEP_TYPE, STEP_BACK, STEP_DEL, STEP_SIZE } StepKind; // STEP_SIZE: while a corner or a column is dragged
@@ -133,6 +137,9 @@ void para_unref(Para *p);
 void paras_free(Paras *v);
 int para_sty(const Para *p, int byte);             // of the character at byte
 int para_sty_before(const Para *p, int byte);
+float color_light(Color c);                        // relative luminance
+Color ink_readable(Color c, Color ground, float most);   // the colour, changed until it can be read there; most: how much they have to differ
+Color ink_out(const Para *p, const Sty *s);        // the colour that others are told: s->color, unless nobody could read it on what lies under it there. 0: their own
 int sty_of(Editor *e, Sty s);
 int link_of(Editor *e, const char *url);
 int pic_of(Editor *e, const char *src, const char *alt, float w, float h);
@@ -182,7 +189,7 @@ void link_paras(Editor *e, Paras *v);              // plain text that comes from
 int link_scan(const char *s, int n);               // an address or link that is all of s: how much of it
 
 // ── edit_html.c ─────────────────────────────────────────────────
-Paras html_parse(Editor *e, const char *s, int n, bool paste); // in the box only
+Paras html_parse(Editor *e, const char *s, int n, bool paste, bool *whole); // in the box only. whole: false when it was too much, and words are missing
 void paras_html(Editor *e, const Paras *v, int from, int to, Buf *out);
 void paras_plain(Editor *e, const Paras *v, int from, int to, Buf *out);
 void list_numbers(const Paras *v, int from, int to, int *out); // of each paragraph, 0 when it has none

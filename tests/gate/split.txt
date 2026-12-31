@@ -13,3 +13,5 @@ one_step         retry let_be=let-be take_back=take-back
 on_its_way       offline_and_killed=offline online_and_killed=online undone clicked
 torn             dead_at_the_nth_write/3
 moody            in_every_mood/2
+year             a_year/2
+ending           renewed_and_ended,one_hangs_the_other_sends added_and_ended,written_and_ended one_on_its_way_one_written

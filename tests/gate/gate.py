@@ -783,7 +783,7 @@ def step_sim():
     check("sim", "seeds that found something", [sim, "list", "6"], 600, good=lambda t: "all of them went well" in t)
     print(f"         the seed of the day: {first}", flush=True)
     seconds, least = os.environ.get("SIM_SECONDS", "180"), os.environ.get("SIM_SEEDS", "5000")
-    for what in ("SIM_ENCRYPT", "SIM_FILES"):  # runs that are led to where open words could stay on the server, and to files: the ordinary ones come there rarely
+    for what in ("SIM_ENCRYPT", "SIM_FILES", "SIM_MOVES"):  # runs that are led to where open words could stay on the server, to files, and to letters that go into another account: the ordinary ones come there rarely, or never
         check("sim", "fresh seeds, " + what, [sim, "for", "40", str(first), "6", "1000"], 1300, good=lambda t: re.search(r"^[1-9]\d* seeds in ", t, re.M), env={what: "1"})
     check("sim", "fresh seeds", [sim, "for", seconds, str(first), "6", least], int(seconds) + int(least), good=lambda t: re.search(r"^[1-9]\d* seeds in ", t, re.M))
 

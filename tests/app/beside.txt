@@ -1,0 +1,170 @@
+# The calendar beside the mail: its button and its key, the hand and the keyboard in it, a letter dropped on a time, and an
+# invitation that shows itself among what is there. Where there is no room it lies over the letter instead of narrowing it.
+size 1440 900 1
+wait 500
+absent "Previous day" button
+click "Day beside the mail" button
+wait 300
+expect "Previous day" button
+expect "Dinner at Nino's" event
+absent "Today" button
+click "Next day" button
+wait 300
+absent "Dinner at Nino's" event
+expect "Bookshelf: Giorgi measures the wall" event
+click "Today" button
+wait 300
+expect "Dinner at Nino's" event
+
+# An event opens as in the calendar, and the mail stays what it was
+click "Dinner at Nino's" event
+expect "Dinner at Nino's" heading
+check view mail
+key esc
+wait 200
+
+# One press on an empty time, and the second half of a double click does not shut it again
+click 1320 700
+expect "What and when" text
+key esc
+wait 300
+absent "What and when" text
+dclick 1320 700
+wait 300
+expect "What and when" text
+type Tea with the neighbours
+key enter
+check undo Added Tea with the neighbours
+expect "Tea with the neighbours" event
+drag "Tea with the neighbours" event 1320 420
+check undo Changed Tea with the neighbours
+key ctrl+z
+check undo Added Tea with the neighbours
+key ctrl+z
+wait 200
+absent "Tea with the neighbours" event
+# drawn from here to there
+drag 1320 650 1320 720
+expect "What and when" text
+key esc
+wait 200
+check view mail
+
+# A letter dropped on a time: its subject and its people, and nobody is asked by itself
+drag "Giorgi, me, Bookshelf" 1320 700
+expect "Title" text
+expect "These guests have not been invited yet." status
+expect "Send invitations" button
+expect "Create" button
+never "Save" button
+wait 200
+click "Create" button
+check undo Added Bookshelf
+expect "Bookshelf" event
+click "Bookshelf" event
+expect "Giorgi Abashidze" button
+key delete
+wait 300
+never "Tell the guests?"
+absent "Bookshelf" event
+key ctrl+z
+expect "Bookshelf" event
+# over the name of the day: a whole one
+drag "Tiksha Ceramics, The winter kiln is open" 1320 90
+expect "Create" button
+wait 200
+click "Create" button
+wait 300
+expect "The winter kiln is open" event
+
+# The same from the commands, for whoever has no mouse
+key esc
+wait 200
+click "Giorgi, me, Bookshelf"
+check open yes
+cmd letter-event
+expect "These guests have not been invited yet." status
+key esc
+wait 200
+
+# An invitation: its day, its time among the others; afterwards the day from before
+scroll 420 500 0 200
+wait 200
+click "Ketevan Japaridze, Invitation: Rustavi Works, first look"
+wait 400
+expect "Rustavi Works: first look" event
+absent "Dinner at Nino's" event
+expect "Today" button
+click "Giorgi, me, Bookshelf"
+wait 500
+expect "Dinner at Nino's" event
+absent "Rustavi Works: first look" event
+# Who turns the page himself stays there
+click "Ketevan Japaridze, Invitation: Rustavi Works, first look"
+wait 400
+click "Next day" button
+wait 300
+click "Giorgi, me, Bookshelf"
+wait 500
+absent "Dinner at Nino's" event
+click "Today" button
+wait 300
+
+# New event stays in the mail while the column is there
+cmd new-event
+expect "What and when" text
+key esc
+wait 200
+check view mail
+
+# The key; too little room: it steps aside, and comes over the letter when it is asked for
+key ctrl+shift+\
+wait 400
+absent "Previous day" button
+key ctrl+shift+\
+wait 400
+expect "Previous day" button
+size 1000 800 1
+wait 300
+absent "Previous day" button
+click "Day beside the mail" button
+wait 300
+expect "Previous day" button
+key esc
+wait 400
+absent "Previous day" button
+check open yes
+check view mail
+size 1440 900 1
+wait 300
+expect "Previous day" button
+# from the calendar the command leads to the mail, with the column open
+cmd go-calendar
+wait 300
+cmd calendar-beside
+check view mail
+expect "Previous day" button
+# A card that lies open in the calendar stays there: with the column and without it the first click in the mail is the mail's
+click "Giorgi, me, Bookshelf"
+cmd go-calendar
+wait 300
+key a
+wait 300
+click "Dinner at Nino's" event
+wait 400
+cmd go-inbox
+wait 300
+click "Tiksha Ceramics, The winter kiln is open"
+wait 300
+check letter The winter kiln
+cmd calendar-beside
+wait 300
+cmd go-calendar
+wait 300
+click "Dinner at Nino's" event
+wait 400
+cmd go-inbox
+wait 300
+click "Giorgi, me, Bookshelf"
+wait 300
+check letter Bookshelf

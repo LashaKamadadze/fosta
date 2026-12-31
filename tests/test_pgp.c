@@ -1,9 +1,15 @@
-// uses: base/base.c mail/parts.c crypto/*.c draw/inflate.c pim/pgp*.c pim/mime*.c pim/charset.c pim/smime*.c mail/plain.c
+// uses: base/base.c mail/parts.c crypto/*.c draw/inflate.c pim/pgp.c pim/pgp_[eikmprs]*.c pim/mime*.c pim/charset.c pim/smime*.c mail/plain.c
 // OpenPGP: published vectors, letters made by GnuPG and Sequoia (tests/pgp/make-fixtures.sh), and our own way there and back.
 #include "mail/parts.h"
 #include "pim/pgp_int.h"
 #include "pim/pgp_mail.h"
+#include "sys/sys.h"
+#include "../src/pim/pgp_auto.c"
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -41,9 +47,15 @@ static const char gia[] = {
 #embed "pgp/fix/part" suffix(, 0)
 };
 char *secret_get(const char *a, const char *k) { (void)a; (void)k; return NULL; }
+char *secret_read(const char *a, const char *k, SecretStatus *is) { char *s = secret_get(a, k); if (is) *is = s ? SECRET_READ : SECRET_ABSENT; return s; }
 bool secret_set(const char *a, const char *k, const char *v) { (void)a; (void)k; (void)v; return false; }
 void secret_del(const char *a, const char *k) { (void)a; (void)k; }
 
+static const char *no_file; // one whose name ends so does not get into its place, as on a full disk
+int rename(const char *a, const char *b) {
+    if (no_file && str_ends(b, no_file)) { errno = ENOSPC; return -1; }
+    return (int)syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, 0);
+}
 static int bad;
 static void email_clear(Email *e) {
     Addrs *a[] = {&e->from, &e->to, &e->cc, &e->bcc, &e->reply_to};
@@ -246,6 +258,11 @@ static void damaged(void) {
 static void our_own(void) {
     char err[CRYPT_ERR];
     KeyInfo k;
+    // The key is saved, and what withdraws it is not: it is there, can be used, and what is missing is said
+    no_file = ".rev";
+    CHECK(pgp_generate("Half", "half@x.ge", NULL, err) && strstr(err, "cancel it later could not be saved") && pgp_find("half@x.ge", &k) && k.secret);
+    no_file = NULL;
+    CHECK(pgp_delete(k.fingerprint));
     CHECK(!pgp_generate("X", "no address", NULL, err) && err[0]);
     CHECK(pgp_generate("ნინო <x>", "nino@x.ge", "secret", err));
     CHECK(pgp_find("nino@x.ge", &k) && k.secret && k.encrypts && str_eq(k.name, "ნინო x <nino@x.ge>"));
@@ -261,6 +278,16 @@ static void our_own(void) {
     CHECK(pgp_import(pub.p, pub.n, err) && pgp_find("nino@x.ge", &k) && !k.secret);
     CHECK(pgp_import(sec.p, sec.n, err) && pgp_find("nino@x.ge", &k) && k.secret);
     CHECK(pgp_import(pub.p, pub.n, err) && pgp_find("nino@x.ge", &k) && k.secret); // the public half does not push the secret out
+    // Nor when the file could not be read when the keys were looked through: it is read once more. Where that fails too it stays, beside the new one
+    for (int still = 0; still < 2; still++) {
+        char aside[2100];
+        CHECK(!chmod(path, 0) && pgp_import(rusa, strlen(rusa), err) && !pgp_find("nino@x.ge", &k));
+        if (!still) CHECK(!chmod(path, 0600));
+        CHECK(pgp_import(pub.p, pub.n, err) && pgp_find("nino@x.ge", &k) && k.secret == !still);
+        snprintf(aside, sizeof aside, "%s.unreadable-0", path);
+        CHECK((access(aside, F_OK) == 0) == (still == 1));
+        if (still) CHECK(!chmod(aside, 0600) && !rename(aside, path) && pgp_import(rusa, strlen(rusa), err) && pgp_find("nino@x.ge", &k) && k.secret);
+    }
     buf_free(&pub);
     buf_free(&sec);
 
@@ -290,6 +317,34 @@ static void our_own(void) {
     buf_free(&b);
 }
 // Changing a key: what is known must keep working, others must see the change
+// The same key twice in one text: the private half stays, and so does a withdrawal that stands before it (640)
+static void half(Buf *out, const char *print, bool secret) { Ring *r = pgp_ring_get(); const PgpCert *c = pgp_ring_find(r, print, 0, secret); CHECK(c); if (c) pgp_cert_write(c, secret, out); pgp_ring_put(r); }
+static bool have_private(const char *print) { Ring *r = pgp_ring_get(); bool yes = pgp_ring_find(r, print, 0, true); pgp_ring_put(r); return yes; }
+static void twice_in_one(void) {
+    char err[CRYPT_ERR], print[80], kind[40];
+    KeyInfo k;
+    CHECK(pgp_generate("Keto", "keto@x.ge", NULL, err) && pgp_find("keto@x.ge", &k));
+    snprintf(print, sizeof print, "%s", k.fingerprint);
+    Buf private = {0}, public = {0}, both = {0}, text = {0}, rev = {0}, sig = {0};
+    half(&private, print, true), half(&public, print, false);
+    CHECK(pgp_revocation(print, &rev));
+    const char *at = rev.p;
+    CHECK(pgp_armor_next(&at, rev.p + rev.n, kind, &sig));
+    for (int known = 0; known < 2; known++) { // is its public half here already?
+        CHECK(pgp_delete(print) && (!known || pgp_import(public.p, public.n, err)));
+        both.n = text.n = 0;
+        buf_add(&both, private.p, private.n), buf_add(&both, public.p, public.n);
+        pgp_armor_put("PRIVATE KEY BLOCK", both.p, both.n, &text);
+        CHECK(pgp_import(text.p, text.n, err) && have_private(print));
+    }
+    both.n = text.n = 0;
+    buf_add(&both, sig.p, sig.n), buf_add(&both, public.p, public.n);
+    pgp_armor_put("PUBLIC KEY BLOCK", both.p, both.n, &text);
+    CHECK(pgp_import(text.p, text.n, err) && pgp_find("keto@x.ge", &k) && k.revoked && have_private(print));
+    CHECK(pgp_delete(print));
+    Buf *all[] = {&private, &public, &both, &text, &rev, &sig};
+    for (int i = 0; i < COUNT(all); i++) buf_free(all[i]);
+}
 static void changes(void) {
     char err[CRYPT_ERR], all[8][256];
     KeyInfo k, l;
@@ -381,6 +436,20 @@ static void autocrypt(void) {
     }
     pgp_autocrypt_set(false, false);
     CHECK(!pgp_autocrypt_header("nino@x.ge", &sig));
+    // "Do not send it" cannot be written: that is said, and it is not sent all the same
+    pgp_autocrypt_set(true, false);
+    CHECK(pgp_autocrypt_header("nino@x.ge", &sig));
+    sig.n = 0;
+    // It says no, and cannot be read just now: the key stays here (650)
+    char said[200];
+    snprintf(said, sizeof said, "%s/keys/autocrypt", dir_data());
+    CHECK(pgp_autocrypt_set(false, false) && !chmod(said, 0));
+    if (geteuid()) CHECK(!pgp_autocrypt_header("nino@x.ge", &sig));
+    CHECK(!chmod(said, 0600) && pgp_autocrypt_set(true, false));
+    no_file = "/autocrypt";
+    CHECK(!pgp_autocrypt_set(false, false) && !pgp_autocrypt_header("nino@x.ge", &sig));
+    no_file = NULL;
+    CHECK(pgp_autocrypt_set(false, false) && !pgp_autocrypt_header("nino@x.ge", &sig));
     pgp_autocrypt_set(true, false);
     CHECK(!pgp_autocrypt_header("rusa@x.ge", &sig)); // not ours
 
@@ -446,7 +515,7 @@ static void autocrypt(void) {
     CHECK(locks == 4 && hidden == 1);
     // So a letter as a whole is several: nothing in the one for To and Cc says that there is anybody else (353)
     Buf all = {0};
-    CHECK(pgp_crypt_letters(CRYPT_PGP, letter, strlen(letter), "nino@x.ge", (const char *const[]){"gia@x.ge", "six@x.ge", "eto@x.ge", "GIA@x.ge", NULL}, true, true, "secret", &all, err));
+    CHECK(pgp_crypt_letters(CRYPT_PGP, letter, strlen(letter), "nino@x.ge", (const char *const[]){"gia@x.ge", "six@x.ge", "GIA@x.ge", NULL}, eto, true, true, "secret", &all, err));
     CHECK(parts_many(all.p) && parts_count(all.p) == 2);
     for (int i = 0; i < 2; i++) {
         Piece x;
@@ -471,11 +540,35 @@ static void autocrypt(void) {
     }
     all.n = 0; // nobody but her: one message, and nobody to hide from. Signed only, or without anybody in Bcc: as ever
     static const char only[] = "From: nino@x.ge\r\nBcc: eto@x.ge\r\nContent-Type: text/plain\r\n\r\nOne\r\n";
-    CHECK(pgp_crypt_letters(CRYPT_PGP, only, strlen(only), "nino@x.ge", (const char *const[]){"eto@x.ge", NULL}, false, true, NULL, &all, err) && !parts_many(all.p) && strstr(all.p, "multipart/encrypted"));
+    CHECK(pgp_crypt_letters(CRYPT_PGP, only, strlen(only), "nino@x.ge", NULL, eto, false, true, NULL, &all, err) && !parts_many(all.p) && strstr(all.p, "multipart/encrypted"));
     all.n = 0;
-    CHECK(pgp_crypt_letters(CRYPT_PGP, letter, strlen(letter), "nino@x.ge", (const char *const[]){"gia@x.ge", "six@x.ge", "eto@x.ge", NULL}, true, false, "secret", &all, err) && !parts_many(all.p) && strstr(all.p, "multipart/signed"));
+    CHECK(pgp_crypt_letters(CRYPT_PGP, letter, strlen(letter), "nino@x.ge", (const char *const[]){"gia@x.ge", "six@x.ge", NULL}, eto, true, false, "secret", &all, err) && !parts_many(all.p) && strstr(all.p, "multipart/signed"));
     all.n = 0;
-    CHECK(!pgp_crypt_letters(CRYPT_PGP, letter, strlen(letter), "nino@x.ge", (const char *const[]){"gia@x.ge", "who@x.ge", "eto@x.ge", NULL}, false, true, NULL, &all, err) && !all.n && strstr(err, "who@x.ge"));
+    CHECK(!pgp_crypt_letters(CRYPT_PGP, letter, strlen(letter), "nino@x.ge", (const char *const[]){"gia@x.ge", "who@x.ge", NULL}, eto, false, true, NULL, &all, err) && !all.n && strstr(err, "who@x.ge"));
+    // Her address has another alphabet, which looks otherwise in the header: she is as hidden as anybody (652). In To as well, in capitals: then there is nothing to hide
+    static const char *const far = "eto@b\xC3\xBC" "cher.example", *const FAR = "Eto@B\xC3\x9C" "CHER.Example";
+    CHECK(pgp_generate("Far", far, "", err) && pgp_find(far, &k));
+    for (int open = 0; open < 2; open++) {
+        Draft d = {.subject = "x", .text = "One", .plain = true};
+        Buf built = {0};
+        vec_push(&d.to, ((Addr){NULL, (char *)(open ? FAR : "gia@x.ge")})); vec_push(&d.bcc, ((Addr){NULL, (char *)far}));
+        mime_build(&d, &(Identity){.email = "nino@x.ge"}, &built);
+        all.n = 0;
+        if (open) CHECK(pgp_generate("Far, too", FAR, "", err));
+        CHECK(pgp_crypt_letters(CRYPT_PGP, built.p, built.n, "nino@x.ge", (const char *const[]){d.to.v[0].email, NULL}, (const char *const[]){far, NULL}, false, true, NULL, &all, err));
+        CHECK(parts_many(all.p) == !open && parts_count(all.p) == 2 - open);
+        Piece x;
+        CHECK(part_at(all.p, 0, &x));
+        Buf bytes = {0};
+        int keys = 0;
+        at = strstr(x.msg, "-----BEGIN");
+        CHECK(pgp_armor_next(&at, x.msg + x.n, kind, &bytes));
+        rd = pgp_rd_of(bytes.p, bytes.n);
+        while (pgp_pkt_next(&rd, &pk)) { keys += pk.tag == PKT_PKESK; pgp_pkt_free(&pk); }
+        CHECK(open || keys == 2); // Gia and the writer
+        buf_free(&bytes); buf_free(&built); vec_free(&d.to); vec_free(&d.bcc);
+    }
+    for (int i = 0; i < 2; i++) if (pgp_find(i ? FAR : far, &k)) pgp_delete(k.fingerprint);
     buf_free(&all);
     // And she can read it
     CHECK(pgp_import(eto_key[1].p, eto_key[1].n, err) && opens(b.p, NULL, true, SIG_GOOD, NULL, NULL));
@@ -485,6 +578,148 @@ static void autocrypt(void) {
     pgp_autocrypt_set(true, false);
     for (int i = 0; i < 3; i++) buf_free(&f[i]);
     buf_free(&signed_by); buf_free(&sig); buf_free(&for_eto); buf_free(&eto_key[0]); buf_free(&eto_key[1]); buf_free(&b); buf_free(&raw);
+}
+// Where all that is kept: sealed, by the engine. Here a store that can be closed and full (669)
+static struct { char *addr, *text; } entry[20];
+static bool st_open, st_full, files_first; // files_first: the old files were still there when the new entries were certain
+static int st_sure;
+static int old_files(void) {
+    char path[300];
+    int n = 0;
+    snprintf(path, sizeof path, "%s/keys/peers", dir_data());
+    DIR *d = opendir(path);
+    for (struct dirent *e; d && (e = readdir(d));) n += *e->d_name != '.';
+    if (d) closedir(d);
+    return n;
+}
+static bool st_is_open(void) { return st_open; }
+static bool st_get(const char *addr, Buf *out) {
+    for (int i = 0; st_open && i < COUNT(entry); i++) if (str_eq(entry[i].addr, addr)) { buf_str(out, entry[i].text); return true; }
+    return false;
+}
+static bool st_put(const char *addr, const void *p, size_t n) {
+    int at = -1;
+    if (!st_open) return false;
+    for (int i = COUNT(entry); i-- > 0;) if (!entry[i].addr) at = at < 0 ? i : at; else if (str_eq(entry[i].addr, addr)) { free(entry[i].addr), free(entry[i].text), entry[i].addr = entry[i].text = NULL; at = i; }
+    if (p) entry[at].addr = xstrdup(addr), entry[at].text = xstrndup(p, n);
+    return true;
+}
+static bool st_clear(void) { for (int i = 0; st_open && i < COUNT(entry); i++) free(entry[i].addr), free(entry[i].text), entry[i].addr = entry[i].text = NULL; return st_open; }
+static bool st_is_sure(void) { if (st_open && !st_full) st_sure++, files_first |= old_files() > 0; return st_open && !st_full; }
+static struct { char *addr, *text; } note[20]; // written down while it was closed
+static bool st_late(const char *addr, const void *p, size_t n) {
+    int at = -1;
+    for (int i = COUNT(note); i-- > 0;) if (!note[i].addr) at = at < 0 ? i : at; else if (str_eq(note[i].addr, addr)) { free(note[i].addr), free(note[i].text), note[i].addr = note[i].text = NULL; at = i; }
+    if (p) note[at].addr = xstrdup(addr), note[at].text = xstrndup(p, n);
+    return true;
+}
+static bool st_waits(int i, Buf *out) { if (!st_open || i >= COUNT(note)) return false; if (note[i].text) buf_str(out, note[i].text); return true; }
+static int notes_left(void) { int n = 0; for (int i = 0; i < COUNT(note); i++) n += note[i].addr != NULL; return n; }
+static const PeerStore STORE = {st_is_open, st_get, st_put, st_clear, st_is_sure, st_late, st_waits};
+static void as_after_a_start(void) { // what was only in memory is gone
+    pgp_autocrypt_store(NULL);
+    for (int i = 0; i < held.n; i++) peer_free(&held.v[i]);
+    vec_free(&held);
+    all_forgotten = false;
+    pgp_autocrypt_store(&STORE);
+}
+static void kept(void) {
+    char err[CRYPT_ERR], path[400], hex[65];
+    const char *const VAJA[] = {"vaja@x.ge", NULL}, *const KETI[] = {"keti@x.ge", NULL};
+    const i64 now = time(NULL);
+    KeyInfo k;
+    AutocryptPeer p;
+    Buf field[2] = {0}, v = {0}, old = {0};
+    for (int i = 0; i < 2; i++) { // their fields, and nothing of their keys stays here
+        const char *who = i ? "keti@x.ge" : "vaja@x.ge";
+        CHECK(pgp_generate("", who, NULL, err) && pgp_autocrypt_header(who, &v) && pgp_find(who, &k) && pgp_delete(k.fingerprint));
+        buf_fmt(&field[i], "Autocrypt: %s\r\n", v.p);
+        v.n = 0;
+    }
+    pgp_autocrypt_forget(NULL);
+    st_open = true;
+    pgp_autocrypt_store(&STORE);
+    mail_seen("vaja@x.ge", now - 5000, field[0].p, "");
+    CHECK(pgp_autocrypt_accept(VAJA) && st_get("vaja@x.ge", &old) && old.n && !old_files() && st_sure > 0);
+
+    // An earlier version has left a file, and one half-written. The keyring is closed: it is read, and what is new stays in memory
+    st_clear();
+    st_open = false;
+    u8 h[32];
+    sha256("vaja@x.ge", 9, h);
+    pgp_hex_of(h, 32, hex, sizeof hex);
+    snprintf(path, sizeof path, "%s/keys/peers", dir_data());
+    CHECK(make_dirs(path));
+    snprintf(path, sizeof path, "%s/keys/peers/%s", dir_data(), hex);
+    CHECK(write_file(path, old.p, old.n, 0600));
+    snprintf(path, sizeof path, "%s/keys/peers/%s.new17-3", dir_data(), hex);
+    CHECK(write_file(path, old.p, old.n / 2, 0600));
+    pgp_autocrypt_store(&STORE);
+    CHECK(pgp_autocrypt_peer("vaja@x.ge", &p) && p.accepted && p.last == now - 5000);
+    mail_seen("vaja@x.ge", now - 4000, "", ""); // without a key: that counts too
+    mail_seen("keti@x.ge", now - 4000, field[1].p, "");
+    CHECK(pgp_autocrypt_accept(KETI) && pgp_autocrypt_peer("keti@x.ge", &p) && p.accepted && old_files() == 2);
+    // It opens, and the disk is full: nothing goes before it is somewhere else for certain
+    st_open = st_full = true;
+    pgp_autocrypt_store(&STORE);
+    CHECK(old_files() == 2 && pgp_autocrypt_peer("vaja@x.ge", &p) && p.accepted && p.last == now - 4000);
+    st_full = files_first = false;
+    CHECK(pgp_autocrypt_peer("vaja@x.ge", &p) && p.accepted && p.last == now - 4000 && !old_files() && files_first);
+    CHECK(pgp_autocrypt_peer("keti@x.ge", &p) && p.accepted);
+    old.n = 0;
+    CHECK(st_get("vaja@x.ge", &old) && strstr(old.p, "accepted ") && st_get("keti@x.ge", &old));
+
+    // Closed again at the next start: that somebody is known cannot be seen, and is not lost
+    st_open = false;
+    pgp_autocrypt_store(&STORE);
+    CHECK(!pgp_autocrypt_peer("vaja@x.ge", &p));
+    mail_seen("vaja@x.ge", now - 3000, "", "");
+    mail_seen("keti@x.ge", now - 3000, field[1].p, "");
+    CHECK(pgp_autocrypt_peer("keti@x.ge", &p) && !p.accepted);
+    st_open = true;
+    pgp_autocrypt_store(&STORE);
+    CHECK(pgp_autocrypt_peer("vaja@x.ge", &p) && p.accepted && p.last == now - 3000 && p.seen == now - 5000);
+    CHECK(pgp_autocrypt_peer("keti@x.ge", &p) && p.accepted && p.last == now - 3000);
+
+    // Forgotten while it is closed, one and then all
+    st_open = false;
+    pgp_autocrypt_forget("Vaja@x.ge");
+    st_open = true;
+    CHECK(!pgp_autocrypt_peer("vaja@x.ge", &p) && !st_get("vaja@x.ge", &old) && pgp_autocrypt_peer("keti@x.ge", &p));
+    st_open = false;
+    pgp_autocrypt_forget(NULL);
+    mail_seen("vaja@x.ge", now - 2000, field[0].p, "");
+    st_open = true;
+    CHECK(pgp_autocrypt_peer("vaja@x.ge", &p) && !p.accepted && !pgp_autocrypt_peer("keti@x.ge", &p) && !st_get("keti@x.ge", &old));
+    pgp_autocrypt_forget(NULL);
+    CHECK(!pgp_autocrypt_peer("vaja@x.ge", &p) && !notes_left());
+
+    // The keyring stays closed until the end: at the next start all of it is there, the yes to a key as well
+    mail_seen("keti@x.ge", now - 5000, field[1].p, "");
+    CHECK(pgp_autocrypt_accept(KETI));
+    st_open = false;
+    mail_seen("vaja@x.ge", now - 4000, field[0].p, "");
+    CHECK(pgp_autocrypt_accept(VAJA));
+    mail_seen("keti@x.ge", now - 4000, "", "");
+    CHECK(notes_left() == 2);
+    as_after_a_start();
+    CHECK(!pgp_autocrypt_peer("vaja@x.ge", &p));
+    st_open = true;
+    CHECK(pgp_autocrypt_peer("vaja@x.ge", &p) && p.accepted && pgp_autocrypt_peer("keti@x.ge", &p) && p.accepted && p.last == now - 4000 && !notes_left());
+    // Forgotten in such a run: one, and at last everybody
+    st_open = false;
+    pgp_autocrypt_forget("vaja@x.ge");
+    as_after_a_start();
+    st_open = true;
+    CHECK(!pgp_autocrypt_peer("vaja@x.ge", &p) && pgp_autocrypt_peer("keti@x.ge", &p));
+    st_open = false;
+    pgp_autocrypt_forget(NULL);
+    as_after_a_start();
+    st_open = true;
+    CHECK(!pgp_autocrypt_peer("keti@x.ge", &p) && !st_get("keti@x.ge", &old) && !notes_left());
+    pgp_autocrypt_store(NULL);
+    for (int i = 0; i < 2; i++) buf_free(&field[i]);
+    buf_free(&v), buf_free(&old);
 }
 static void parts(void) {
     // How the messages of one letter lie together: an address with a space comes back, and what is cut off is nothing
@@ -588,8 +823,8 @@ int main(void) {
     damaged();
     our_own();
     whole_letter();
-    autocrypt(); parts();
-    changes();
+    autocrypt(); kept(); parts();
+    changes(); twice_in_one();
     hostile();
     char cmd[100];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);

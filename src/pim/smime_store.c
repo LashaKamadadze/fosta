@@ -54,7 +54,7 @@ bool smime_priv_fits(const PrivKey *k, const Cert *c) {
 
 // ── Certificates and keys on disk ───────────────────────────────
 // ID.crt is the certificate, ID.p8 its private key, sealed with a random key
-// that the Secret Service keeps, ID.marks the CAP_ bits.
+// that the Secret Service keeps, ID.marks the CAP_ bits, ID.withdrawn when and why its issuer has withdrawn it.
 static bool store_path(char *out, size_t max, const char *id, const char *end) {
     return snprintf(out, max, "%s/keys/%s%s", dir_data(), id, end) < (int)max;
 }
@@ -69,6 +69,15 @@ static int marks_of(const char *id) {
     int v = store_path(path, sizeof path, id, ".marks") && read_file(path, &b) && b.n ? atoi(b.p) : 0;
     buf_free(&b);
     return v;
+}
+i64 smime_store_withdrawn_when(const char *id, int *reason) {
+    char path[4096];
+    Buf b = {0};
+    long long when = 0;
+    *reason = 0;
+    if (store_path(path, sizeof path, id, ".withdrawn") && read_file(path, &b) && b.n && sscanf(b.p, "%lld %d", &when, reason) < 2) when = 0;
+    buf_free(&b);
+    return CLAMP(when, 0, 253402300799); // the end of 9999
 }
 void smime_store_free(StoredCerts *s) {
     for (int i = 0; i < s->n; i++) { buf_free(&s->v[i].der); buf_free(&s->v[i].key); }
@@ -89,21 +98,17 @@ void smime_store_load(StoredCerts *out) {
         if (!ok || strcmp(is, s.id)) { buf_free(&s.der); continue; }
         if (store_path(path, sizeof path, s.id, ".p8")) read_file(path, &s.key);
         s.marks = marks_of(s.id);
+        s.withdrawn = smime_store_withdrawn_when(s.id, &s.reason);
         vec_push(out, s);
     }
     if (d) closedir(d);
 }
-static bool seal_key(const char *id, u8 key[32], bool make) {
-    char name[80], hex[65];
-    snprintf(name, sizeof name, "smime-%s", id);
-    if (make) {
-        random_bytes(key, 32);
-        pgp_hex_of(key, 32, hex, sizeof hex);
-        bool ok = secret_set(name, "key", hex);
-        wipe(hex, sizeof hex);
-        return ok;
-    }
-    char *s = secret_get(name, "key");
+static void names_sure(void) { // of what was just put there or deleted: a file system may do that much later
+    char path[4096];
+    if (store_path(path, sizeof path, "", "")) sync_path(path);
+}
+static bool seal_read(const char *name, u8 key[32], SecretStatus *is) {
+    char *s = secret_read(name, "key", is);
     bool ok = s && strlen(s) == 64;
     memset(key, 0, 32);
     for (int i = 0; ok && i < 64; i++) {
@@ -113,6 +118,21 @@ static bool seal_key(const char *id, u8 key[32], bool make) {
     }
     if (s) wipe(s, strlen(s));
     free(s);
+    return ok;
+}
+static bool seal_key(const char *id, u8 key[32], bool make) {
+    char name[80], hex[65];
+    SecretStatus is;
+    snprintf(name, sizeof name, "smime-%s", id);
+    const bool there = seal_read(name, key, &is);
+    if (!make) return there;
+    // The one it is sealed with already, if there is one: under a new one the old file would open no more, and if the new file does not get onto the disk the key is lost.
+    // A keyring that is closed or does not answer may well have it (643). Saved once more all the same: the run that made it may have been killed before it was certain (612)
+    if (!there && is == SECRET_LATER) return false;
+    if (!there) random_bytes(key, 32);
+    pgp_hex_of(key, 32, hex, sizeof hex);
+    bool ok = secret_set(name, "key", hex);
+    wipe(hex, sizeof hex);
     return ok;
 }
 bool smime_store_unlock(const StoredCert *s, PrivKey *out) {
@@ -149,6 +169,7 @@ bool smime_store_add(Der cert, const Buf *pkcs8, int marks, char err[CRYPT_ERR])
         if (!seal_key(id, key, true)) {
             CRYPT_SAY(err, tr("The key could not be saved: your keyring did not take it. Unlock it and try again."));
             free(t);
+            wipe(key, sizeof key);
             return false;
         }
         random_bytes(t, 12);
@@ -160,8 +181,16 @@ bool smime_store_add(Der cert, const Buf *pkcs8, int marks, char err[CRYPT_ERR])
         wipe(&a, sizeof a);
         free(t);
     }
-    if (!ok) CRYPT_SAY(err, tr("The certificate could not be saved."));
+    if (ok) names_sure();
+    else CRYPT_SAY(err, tr("The certificate could not be saved."));
     return ok;
+}
+void smime_store_withdrawn(const char *id, i64 when, int reason) {
+    char path[4096], t[40];
+    if (!store_path(path, sizeof path, id, ".withdrawn")) return;
+    if (!when) { unlink(path); return; }
+    int was, n = snprintf(t, sizeof t, "%lld %d", (long long)when, reason);
+    if ((smime_store_withdrawn_when(id, &was) != when || was != reason) && store_path(path, sizeof path, id, ".crt") && !access(path, F_OK) && store_path(path, sizeof path, id, ".withdrawn")) write_file(path, t, (size_t)n, 0600);
 }
 bool smime_cert_has_address(const Cert *c, const char *email) {
     size_t n = strlen(email);
@@ -184,7 +213,15 @@ bool smime_cert_has_address(const Cert *c, const char *email) {
         }
     return false;
 }
-const StoredCert *smime_store_find(const StoredCerts *s, const char *email, bool secret, bool encrypt) {
+static i64 withdrawn(const StoredCerts *s, const StoredCert *x) { // when: it, or the one above it
+    i64 when = x->withdrawn;
+    for (int i = 0; i < s->n && !when; i++) {
+        const Cert *up = &s->v[i].c;
+        if (up->is_ca && up->subject.n == x->c.issuer.n && !memcmp(up->subject.p, x->c.issuer.p, up->subject.n)) when = s->v[i].withdrawn;
+    }
+    return when;
+}
+static const StoredCert *find(const StoredCerts *s, const char *email, bool secret, bool encrypt, bool gone) { // gone: one that would do, had it not been withdrawn
     const StoredCert *best = NULL;
     i64 now = time(NULL);
     for (int i = 0; email && i < s->n; i++) {
@@ -196,16 +233,29 @@ const StoredCert *smime_store_find(const StoredCerts *s, const char *email, bool
         if (rsa && c->key_n.n < 256) continue;
         if (c->key_usage >= 0 && !(c->key_usage & (!encrypt ? KU_SIGN | KU_COMMIT : rsa ? KU_ENCIPHER : KU_AGREE))) continue;
         if (!c->eku_ok_email || c->critical_unknown || c->not_before > now || c->not_after < now || !smime_cert_has_address(c, email)) continue;
-        if (!best || c->not_before > best->c.not_before) best = x;
+        if ((!best || c->not_before > best->c.not_before) && !withdrawn(s, x) == !gone) best = x;
     }
     return best;
 }
+const StoredCert *smime_store_find(const StoredCerts *s, const char *email, bool secret, bool encrypt) { return find(s, email, secret, encrypt, false); }
 bool smime_has(const char *email, bool secret) {
     StoredCerts s = {0};
     smime_store_load(&s);
-    bool ok = smime_store_find(&s, email, secret, !secret);
+    const StoredCert *x = smime_store_find(&s, email, secret, !secret);
+    if (x) smime_list_wonder(x->id);
     smime_store_free(&s);
-    return ok;
+    return x;
+}
+bool smime_withdrawn(const char *email, char name[256], i64 *when) {
+    StoredCerts s = {0};
+    smime_store_load(&s);
+    const StoredCert *x = smime_store_find(&s, email, false, true) ? NULL : find(&s, email, false, true, true);
+    if (x) {
+        snprintf(name, 256, "%s", x->c.name[0] ? x->c.name : email);
+        *when = withdrawn(&s, x);
+    }
+    smime_store_free(&s);
+    return x;
 }
 static void first_address(const Cert *c, char out[256]) {
     Der d = c->san;
@@ -229,7 +279,7 @@ int smime_certs(CertInfo *out, int max) {
         const StoredCert *x = &s.v[i];
         const Cert *c = &x->c;
         if (c->is_ca && !x->key.n && !(x->marks & CAP_TRUSTED)) continue; // came along with somebody's
-        CertInfo k = {.secret = x->key.n > 0, .expired = c->not_after < now || c->not_before > now, .from = c->not_before, .until = c->not_after};
+        CertInfo k = {.secret = x->key.n > 0, .expired = c->not_after < now || c->not_before > now, .from = c->not_before, .until = c->not_after, .withdrawn = withdrawn(&s, x)};
         first_address(c, k.email);
         snprintf(k.name, sizeof k.name, "%s", c->name[0] ? c->name : k.email);
         cert_show_name(c->issuer, k.issuer);
@@ -260,7 +310,10 @@ bool smime_delete(const char *fingerprint, bool key_too) {
         secret_del(name, "key"); // when the keyring is shut this stays, but opens nothing any more
     }
     gone(fingerprint, ".marks");
-    return gone(fingerprint, ".crt");
+    gone(fingerprint, ".withdrawn");
+    const bool ok = gone(fingerprint, ".crt");
+    names_sure();
+    return ok;
 }
 
 // ── PKCS #12 (RFC 7292) ─────────────────────────────────────────
@@ -353,7 +406,7 @@ static void p12_bags(P12 *s, Der d) { // SafeContents
     while (smime_der_take(&seq.body, 0x30, &bag) && s->certs.n < 50 && s->keys.n < 20) {
         if (!smime_der_take(&bag.body, 0x06, &id) || !smime_der_take(&bag.body, 0xA0, &val)) return;
         if (id.body.n != 11 || memcmp(id.body.p, "\x2a\x86\x48\x86\xf7\x0d\x01\x0c\x0a\x01", 10)) continue;
-        Buf b = {0};
+        Buf b = {.secret = true};
         switch (id.body.p[10]) {
         case 1: buf_add(&b, val.body.p, val.body.n); vec_push(&s->keys, b); break;
         case 2: { // a key with its own lock
@@ -409,9 +462,8 @@ static void p12_read(P12 *s, Der d) {
             DerItem seq, info, alg, body;
             if (!smime_der_take(&wrap.body, 0x30, &seq) || !smime_der_small(&seq.body, &ver) || !smime_der_take(&seq.body, 0x30, &info) || !smime_der_take(&info.body, 0x06, &id) ||
                 !smime_der_take(&info.body, 0x30, &alg) || !der_next(&info.body, &body)) return;
-            Buf in = {0}, out = {0};
+            Buf in = {0}, out = {.secret = true};
             if (smime_der_implicit(&body, &in) && p12_open(s, alg.body, &in, &out)) p12_bags(s, (Der){(u8 *)out.p, out.n});
-            if (out.p) wipe(out.p, out.n);
             buf_free(&in);
             buf_free(&out);
         }
@@ -435,7 +487,7 @@ bool smime_import(const u8 *p12, size_t n, const char *passphrase, char err[CRYP
     if (!n) { CRYPT_SAY(err, tr("This file is empty.")); return false; }
     if (import_certs(p12, n, err)) return true;
     if (err[0]) return false;
-    P12 s = {.pass = passphrase ? passphrase : ""};
+    P12 s = {.pass = passphrase ? passphrase : "", .wide.secret = true};
     for (const char *p = s.pass, *end = p + strlen(p); p < end;) { // UTF-16 with a NUL
         u32 cp = utf8_next(&p, end);
         u16 u[2] = {(u16)cp, 0};
@@ -443,7 +495,7 @@ bool smime_import(const u8 *p12, size_t n, const char *passphrase, char err[CRYP
         for (int i = 0; i < 1 + (cp > 0xFFFF); i++) { buf_ch(&s.wide, (char)(u[i] >> 8)); buf_ch(&s.wide, (char)u[i]); }
     }
     buf_add(&s.wide, "\0", 2);
-    Buf der = {0};
+    Buf der = {.secret = true}; // a key in it may be without a lock
     if (smime_ber_to_der(p12, n, &der)) p12_read(&s, (Der){(u8 *)der.p, der.n});
     int mine = 0;
     bool ok = true;
@@ -471,12 +523,10 @@ bool smime_import(const u8 *p12, size_t n, const char *passphrase, char err[CRYP
                  : s.unknown ? tr("This file uses a cipher or a kind of key that is not supported.")
                  : s.keys.n ? tr("The certificate for the key is missing from this file.") : tr("There is no private key or certificate in this file."));
     for (int i = 0; i < s.certs.n; i++) buf_free(&s.certs.v[i]);
-    for (int i = 0; i < s.keys.n; i++) { wipe(s.keys.v[i].p, s.keys.v[i].n); buf_free(&s.keys.v[i]); }
+    for (int i = 0; i < s.keys.n; i++) buf_free(&s.keys.v[i]);
     vec_free(&s.certs);
     vec_free(&s.keys);
-    wipe(s.wide.p, s.wide.n);
     buf_free(&s.wide);
-    if (der.p) wipe(der.p, der.n);
     buf_free(&der);
     return ok && mine;
 }

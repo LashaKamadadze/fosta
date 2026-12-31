@@ -278,6 +278,7 @@ UI *ui_new(Window *w) {
     return ui;
 }
 static void queued_free(Queued *q) {
+    if (q->e.text) explicit_bzero((char *)q->e.text, strlen(q->e.text)); // typed or put together by an input method, and perhaps into a password
     free((char *)q->e.text);
     free((char *)q->e.mime);
     free((void *)q->e.data);
@@ -933,6 +934,7 @@ static void on_press(UI *ui, const Event *e) {
             break;
         }
         if (o->kind == OV_POPUP && o->over_field && inside(o->anchor, ui->mx, ui->my)) break;
+        if (o->kind == OV_POPUP && e->clicks > 1 && ui_clock() - o->since < .5) return; // the second half of the double click that opened it
         o->close = closed = true;
         if (o->kind == OV_MENU || !o->over_field) swallow = true;
     }
@@ -1348,7 +1350,8 @@ void ui_end(UI *ui) {
     if (s->ask.id && s->frame > s->ask.until) s->ask.id = 0; // it is not there any more
     if (ui_access_wanted(ui)) ui_a11y_frame(ui);
 
-    if (ui->now - s->swept > 5) {
+    if (ui->now - s->swept > 5 || (s->secrets && s->secrets != s->frame)) { // what was typed as a password does not wait for its turn
+        s->secrets = 0;
         s->swept = ui->now;
         table_resize(s, s->tab_cap, ui->now);
         if (s->tab_cap > 1024 && s->ntab * 8 < s->tab_cap) table_resize(s, s->tab_cap / 2, 0);

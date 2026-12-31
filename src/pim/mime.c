@@ -365,7 +365,7 @@ static void part_text(const Mime *m, Buf *out) {
     if (meta && str_istarts(meta, "utf-16")) cs = NULL; // it could not have been read
     charset_to_utf8(cs, m->body.p, m->body.n, &b);
     // Text that is UTF-8 through and through is UTF-8, whatever Latin set it claims to be
-    if (cs && (str_istarts(cs, "iso-8859") || str_istarts(cs, "windows-125") || str_istarts(cs, "latin"))) {
+    if (cs && (str_istarts(cs, "iso-8859") || str_istarts(cs, "windows-125") || str_istarts(cs, "latin") || str_istarts(cs, "koi8"))) {
         Buf u = {0};
         size_t high = 0;
         for (size_t i = 0; i < m->body.n; i++) high += (u8)m->body.p[i] >= 0x80;
@@ -385,27 +385,6 @@ static void part_text(const Mime *m, Buf *out) {
     }
     free(meta);
     buf_free(&b);
-}
-static size_t quote_depth(const char *s, size_t n) { size_t d = 0; while (d < n && s[d] == '>') d++; return d; }
-static void join_flowed(Buf *t) { // DelSp=yes: the space at the end of a soft line is not part of the text
-    Buf out = {0};
-    buf_add(&out, "", 0);
-    size_t open = SIZE_MAX; // quote depth of the soft line before
-    for (size_t i = 0; i < t->n;) {
-        const char *s = t->p + i, *nl = memchr(s, '\n', t->n - i);
-        size_t n = nl ? (size_t)(nl - s) : t->n - i, d = quote_depth(s, n);
-        bool sig = n - d >= 3 && !memcmp(s + n - 3, "-- ", 3) && n - d <= 4;
-        bool soft = n > d && s[n - 1] == ' ' && !sig;
-        size_t skip = 0;
-        if (open == d && !sig) { skip = d; if (skip < n && s[skip] == ' ') skip++; }
-        else if (open != SIZE_MAX) buf_ch(&out, '\n');
-        buf_add(&out, s + skip, n > skip ? n - skip - soft : 0);
-        open = soft ? d : SIZE_MAX;
-        if (!soft && nl) buf_ch(&out, '\n');
-        i += n + 1;
-    }
-    buf_free(t);
-    *t = out;
 }
 static void add_escaped(const char *s, size_t n, Buf *out) {
     for (size_t i = 0; i < n; i++) {
@@ -442,12 +421,13 @@ static void read_addrs(const char *headers, const char *name, Addrs *out) {
     mime_addrs(v, out);
     free(v);
 }
-static int auth_result(const char *v, const char *method) {
+static int auth_result(const char *v, const char *method, bool *judged) {
     size_t n = strlen(method);
     int r = 0;
     for (const char *s = v; (s = strcasestr(s, method)); s += n) {
         if ((s > v && ((u8)s[-1] > 32 && s[-1] != ';')) || s[n] != '=') continue;
         const char *w = s + n + 1;
+        *judged = true;
         if (str_istarts(w, "pass")) return 1;
         if (str_istarts(w, "fail") || str_istarts(w, "softfail") || str_istarts(w, "hardfail") || str_istarts(w, "permerror")) r = 2;
     }
@@ -554,9 +534,9 @@ void mime_to_email(const Mime *m, Email *out) {
     out->list_unsub_post = mime_header(h, "List-Unsubscribe-Post", true);
     out->list_id = mime_header(h, "List-Id", true);
     if ((v = mime_header(h, "Authentication-Results", false))) {
-        out->spf = auth_result(v, "spf");
-        out->dkim = auth_result(v, "dkim");
-        out->dmarc = auth_result(v, "dmarc");
+        out->spf = auth_result(v, "spf", &out->judged);
+        out->dkim = auth_result(v, "dkim", &out->judged);
+        out->dmarc = auth_result(v, "dmarc", &out->judged);
         free(v);
     }
     read_flags(h, out);
@@ -604,12 +584,19 @@ void mime_to_email(const Mime *m, Email *out) {
         out->flowed = true;
         for (int i = 0; i < text.n; i++) {
             const Mime *p = text.v[i];
-            if (!str_eq(p->type, "text/plain")) continue;
+            const bool page = str_eq(p->type, "text/html"); // a mailing list has put its footer behind the letter: the words of the letter are text as well, or it is not found by them (766)
+            if (!page && !str_eq(p->type, "text/plain")) continue;
             if (b.n && b.p[b.n - 1] != '\n') buf_ch(&b, '\n');
             Buf t = {0};
             part_text(p, &t);
+            if (page) {
+                html_words(t.p ? t.p : "", t.n, &b);
+                out->flowed = false;
+                buf_free(&t);
+                continue;
+            }
             char *d = p->flowed ? mime_header(p->headers, "Content-Type;delsp", true) : NULL;
-            if (d && str_ieq(d, "yes")) join_flowed(&t);
+            if (d && str_ieq(d, "yes")) mime_join_delsp(&t);
             free(d);
             buf_add(&b, t.p, t.n);
             buf_free(&t);

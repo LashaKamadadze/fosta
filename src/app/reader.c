@@ -134,6 +134,27 @@ static void conv_sync(Conv *c, const Thread *t) {
     if (c->current >= c->letters.n) c->current = -1;
 }
 
+// What did not go, or not to everybody, is unfolded when that is new: else it says so where nobody sees it, and the bar has gone, for the conversation lies open (593). Whoever
+// folds it afterwards has it folded
+static void conv_stuck(Conv *c) {
+    for (int i = 0; i < c->letters.n; i++) {
+        Letter *l = c->letters.v[i];
+        const bool stuck = outbox_for(l->email).state == 2 || outbox_copies(l->email).state == 2;
+        if (stuck && !l->stuck) l->open = true;
+        l->stuck = stuck;
+    }
+}
+
+// Opened from a search: what it has found is unfolded as well, not only the newest
+static void conv_found(Conv *c) {
+    if (!app.search[0] || !app.query.threads || app_lent()) return;
+    Query q = app.query;
+    q.threads = false, q.search = app.search;
+    List l = mail_list(&q);
+    for (int i = 0; i < c->letters.n; i++) for (int k = 0; k < l.n && !c->letters.v[i]->open; k++) c->letters.v[i]->open = l.v[k] == c->letters.v[i]->email;
+    mail_list(&app.query); // the one that is showing stays the one that was asked for last
+}
+
 bool window_there(const UI *ui) {
     Window *w;
     UI *each;
@@ -170,6 +191,7 @@ static void conv_choose(Conv *c, int id) {
     for (int i = 0; i < c->letters.n; i++) {
         const Email *e = email_get(c->letters.v[i]->email);
         c->letters.v[i]->open = c->letters.v[i]->email == main || (e && !(e->flags & (F_SEEN | F_DRAFT)));
+        c->letters.v[i]->stuck = false;
     }
     c->current = -1;
     c->marked = c->moved = false;
@@ -269,6 +291,9 @@ static void link_go(const char *href) {
     if (str_istarts(href, "mailto:")) {
         Draft d = {0};
         draft_mailto(href, &d);
+        const Letter *in = conv_current(cur);
+        const Email *e = in ? email_get(in->email) : NULL;
+        if (e) draft_writes_as(e, &d); // the letter came to one of ours, and that one writes (661)
         compose_open(&d);
     } else if (str_istarts(href, "http://") || str_istarts(href, "https://") || str_istarts(href, "tel:")) open_uri(href, NULL);
     else if (href[0] != '#') ui_toast(app.ui, tr("This kind of link cannot be opened from a letter"), NULL, NULL, NULL);
@@ -315,7 +340,7 @@ static struct { MenuKind kind; u32 letter; char *a, *b; int index; } menu;
 
 void reader_menu(Letter *l, MenuKind kind, const char *a, const char *b, int index) {
     UI *ui = app.ui;
-    char *na = xstrdup(a ? a : ""), *nb = xstrdup(b ? b : "");
+    char *na = xstrdup(arena_printf(&ui->frame, "%s%s", kind == MENU_IMAGE && a && str_starts(a, "//") ? "https:" : "", a ? a : "")), *nb = xstrdup(b ? b : ""); // as it was asked for
     free(menu.a);
     free(menu.b);
     menu.a = na; menu.b = nb;
@@ -413,6 +438,7 @@ static void picture_bytes(const void *data, size_t n, const char *err, void *use
 
 static void picture_save(Letter *l, const char *src) {
     if (str_istarts(src, "http")) {
+        if (!letter_picture_may(l, src)) return; // the menu does not offer it
         const char *base = strrchr(src, '/');
         char name[120];
         snprintf(name, sizeof name, "%.*s", base ? (int)MIN(strcspn(base + 1, "?#"), 100) : 0, base ? base + 1 : "");
@@ -475,7 +501,7 @@ static void menus(UI *ui) {
         if (!reader_is_me(menu.a)) { ITEM(0); ITEM(is_blocked(menu.a) ? tr("Unblock") : tr("Block"), .icon = IC_BLOCK, .id = M_BLOCK, .danger = !is_blocked(menu.a)); }
         break;
     case MENU_IMAGE:
-        ITEM(tr("Save the picture"), .icon = IC_DOWNLOAD, .id = M_SAVE);
+        if (letter_picture_may(l, menu.a)) ITEM(tr("Save the picture"), .icon = IC_DOWNLOAD, .id = M_SAVE);
         ITEM(tr("Copy the picture"), .icon = IC_COPY, .id = M_COPY);
         if (web) ITEM(tr("Copy its address"), .icon = IC_LINK, .id = M_COPY_TEXT);
         break;
@@ -614,7 +640,7 @@ static void source_there(const void *data, size_t n, const char *err, void *user
 
 // A row: its name on the left, what is to be said beside it, in as many lines as it takes: half a warning is none (450)
 static float label_w(UI *ui, float w) { // so that no word of a name is broken
-    const char *all[] = {tr("Signature"), tr("Signed by"), tr("Fingerprint"), tr("Kind"), tr("Encryption"), tr("Remark"), tr("Arrived"), tr("Sent on"), tr("Size"), tr("Mailing list"), tr("Letter id")};
+    const char *all[] = {tr("Signature"), tr("Signed by"), tr("Fingerprint"), tr("Certificate"), tr("Kind"), tr("Encryption"), tr("Remark"), tr("Arrived"), tr("Sent on"), tr("Size"), tr("Mailing list"), tr("Letter id")};
     float need = 0;
     for (int i = 0; i < COUNT(all); i++)
         for (const char *s = all[i]; *s; s += strspn(s, " ")) { int n = (int)strcspn(s, " "); need = MAX(need, text_width_l(ui->d, ui_type(ui, T_BODY), s, n)); s += n; }
@@ -625,15 +651,15 @@ static float said(UI *ui, Rect *b, float x, Type type, float line, Color c, cons
     cut_top(b, h);
     return h;
 }
-static void check_row(UI *ui, Rect *b, const char *name, int state, const char *yes, const char *no) {
+static void check_row(UI *ui, Rect *b, const char *name, bool judged, int state, const char *yes, const char *no) {
     const Theme *t = ui->t;
     Color c = state == 1 ? t->ok : state == 2 ? t->danger : t->text3;
     float line = ui_line(ui, 20), x = label_w(ui, b->w);
     dl_icon(ui->d, state == 1 ? IC_CHECK : state == 2 ? IC_CLOSE : IC_MINUS, b->x, b->y + roundf((line - 16) / 2) + 2, 16, c);
     ui_text(ui, rect(b->x + 28, b->y + 2, x - 32, line), T_BODY_MED, t->text, -1, name);
     cut_top(b, 2);
-    said(ui, b, x, T_BODY, 20, t->text, state == 1 ? tr("Passed") : state == 2 ? tr("Failed") : tr("Not checked"));
-    said(ui, b, x, T_SMALL, 18, t->text2, state == 2 ? no : yes);
+    said(ui, b, x, T_BODY, 20, t->text, state == 1 ? tr("Passed") : state == 2 ? tr("Failed") : judged ? tr("No result") : tr("Not checked by your mail server"));
+    if (state || judged) said(ui, b, x, T_SMALL, 18, t->text2, state == 1 ? yes : state == 2 ? no : tr("It says nothing about this sender"));
     cut_top(b, 6);
 }
 static void fact(UI *ui, Rect *b, const char *name, const char *value) {
@@ -641,7 +667,24 @@ static void fact(UI *ui, Rect *b, const char *name, const char *value) {
     float x = label_w(ui, b->w), top = b->y + 2;
     cut_top(b, 2);
     float h = dl_paragraph(ui->d, ui_type(ui, T_BODY), rect(b->x, top, x - 8, 0), 20, 0, ui->t->text2, name, -1), v = said(ui, b, x, T_BODY, 20, ui->t->text, value);
+    ui_access(ui, ID("fact-%s", name), rect(b->x, top, b->w, MAX(h, v)), "label", arena_printf(&ui->frame, "%s: %s", name, value), NULL);
     cut_top(b, MAX(0, h - v) + 2);
+}
+
+// What its issuer says of the certificate, and of which day that is
+static const char *list_words(UI *ui, const Withdrawn *w) {
+    char day[60];
+    switch (w->is) {
+    case LIST_NONE: break;
+    case LIST_NOWHERE: return tr("Its issuer does not say whether it was withdrawn");
+    case LIST_OFF: return tr("Not checked whether it was withdrawn: this is off in the settings");
+    case LIST_COMING: return tr("Loading the list of withdrawn certificates");
+    case LIST_UNSURE: return arena_printf(&ui->frame, "%s %s", tr("Not known whether it was withdrawn."), smime_list_why(w));
+    case LIST_OVER: return tr("Expired since, and issuers no longer say whether such a one was withdrawn");
+    case LIST_GOOD: cert_show_day(day, w->of); return arena_printf(&ui->frame, tr("Not withdrawn, says the issuer’s list of %s"), day);
+    case LIST_WITHDRAWN: cert_show_day(day, w->when); return arena_printf(&ui->frame, tr("Withdrawn on %s"), day);
+    }
+    return NULL;
 }
 
 static float checks_page(UI *ui, Letter *l, const Email *e, Rect b) { // returns how tall it is
@@ -656,9 +699,9 @@ static float checks_page(UI *ui, Letter *l, const Email *e, Rect b) { // returns
         dl_paragraph(ui->d, ui_type(ui, T_BODY), rect(r.x + 40, r.y + 10, r.w - 52, h), 20, 0, t->text, l->warn_text, -1);
         cut_top(&b, 16);
     }
-    check_row(ui, &b, "DMARC", e->dmarc, tr("The address you see is the one that was checked"), tr("The address you see is not the one that sent this"));
-    check_row(ui, &b, "DKIM", e->dkim, tr("Signed by the sender's server, and not changed on the way"), tr("The server's signature does not match the letter"));
-    check_row(ui, &b, "SPF", e->spf, tr("Came from a server that may send for this address"), tr("Came from a server that may not send for this address"));
+    check_row(ui, &b, "DMARC", e->judged, e->dmarc, tr("The address you see is the one that was checked"), tr("The address you see is not the one that sent this"));
+    check_row(ui, &b, "DKIM", e->judged, e->dkim, tr("Signed by the sender's server, and not changed on the way"), tr("The server's signature does not match the letter"));
+    check_row(ui, &b, "SPF", e->judged, e->spf, tr("Came from a server that may send for this address"), tr("Came from a server that may not send for this address"));
     const CryptoResult *s = l->sec;
     if (s) {
         static const char *const words[] = {[SEAL_NONE] = "Not signed", [SEAL_GOOD] = "Good", [SEAL_UNCHECKED] = "Could not be checked", [SEAL_DOUBTFUL] = "Proves nothing",
@@ -669,6 +712,7 @@ static float checks_page(UI *ui, Letter *l, const Email *e, Rect b) { // returns
         fact(ui, &b, tr("Signature"), tr(words[seal_of(s)]));
         fact(ui, &b, tr("Signed by"), s->signer);
         fact(ui, &b, tr("Fingerprint"), s->fingerprint);
+        fact(ui, &b, tr("Certificate"), list_words(ui, &s->list));
         fact(ui, &b, tr("Kind"), l->sec_smime ? "S/MIME" : "OpenPGP");
         fact(ui, &b, tr("Encryption"), !s->encrypted ? tr("Not encrypted") : s->decrypted ? tr("Encrypted; opened with your key") : tr("Encrypted; not opened"));
         fact(ui, &b, tr("Remark"), *s->error ? tr(s->error) : NULL);
@@ -745,7 +789,7 @@ static void details_dialog(UI *ui) {
             o.text = t->text; o.link = t->text; o.quote = t->text; o.sheet = t->raised;
             o.select = with_alpha(t->link, 0.28f); o.find = t->find;
             o.body = ui_type(ui, T_MONO);
-            details.doc = doc_text(s, MIN(n, 512u << 10), false, &o);
+            details.doc = doc_lines(s, MIN(n, 512u << 10), &o);
             details.doc_page = details.page;
         }
         float h = details.doc ? doc_layout(details.doc, b.w - 16, 1) : 0;
@@ -898,7 +942,7 @@ static void more_menu(UI *ui, Conv *c, Id owner, const Cmd *hidden, int hidden_n
     Letter *l = conv_current(c);
     enum { X_COLOURS = CMD_COUNT + 1, X_UNFOLD, X_TRANSLATE, X_SUMMARY };
     static const Cmd groups[] = {CMD_REPLY_ALL, CMD_FORWARD, CMD_FORWARD_FILE, CMD_REDIRECT, CMD_NONE, CMD_TOGGLE_READ, CMD_STAR, CMD_PIN, CMD_MUTE, CMD_COPY, CMD_NONE,
-                                 CMD_BLOCK, CMD_RULE_FROM, CMD_UNSUBSCRIBE, CMD_NONE, CMD_FIND, CMD_PRINT, CMD_SAVE_EML, CMD_SOURCE, CMD_NEW_WINDOW};
+                                 CMD_BLOCK, CMD_RULE_FROM, CMD_LETTER_EVENT, CMD_UNSUBSCRIBE, CMD_NONE, CMD_FIND, CMD_PRINT, CMD_SAVE_EML, CMD_SOURCE, CMD_NEW_WINDOW};
     for (int i = 0; i < hidden_n; i++) ITEM(cmd_label(hidden[i]), .shortcut = cmd_key(hidden[i]), .icon = cmd_info(hidden[i])->icon, .id = hidden[i], .disabled = !cmd_enabled(hidden[i]));
     if (hidden_n) ITEM(0);
     for (int i = 0; i < COUNT(groups); i++) {
@@ -910,6 +954,7 @@ static void more_menu(UI *ui, Conv *c, Id owner, const Cmd *hidden, int hidden_n
         else ITEM(cmd_label(k), .shortcut = cmd_key(k), .icon = cmd_info(k)->icon, .id = k);
     }
     ITEM(0);
+    if (ui->w < 480 && !app_lent()) ITEM(cmd_label(CMD_BESIDE), .shortcut = cmd_key(CMD_BESIDE), .icon = IC_CALENDAR, .id = CMD_BESIDE); // no room for its button
     if (c->letters.n > 1) ITEM(tr("Unfold all letters"), .icon = IC_EXPAND, .id = X_UNFOLD);
     if (l && ui->t->dark && letter_mail(l) && letter_mail(l)->html) ITEM(tr("Original colours"), .icon = IC_PALETTE, .id = X_COLOURS, .checked = l->original);
     if (*cfg.translate_cmd) ITEM(tr("Translate"), .icon = IC_TRANSLATE, .id = X_TRANSLATE);
@@ -928,7 +973,7 @@ static void more_menu(UI *ui, Conv *c, Id owner, const Cmd *hidden, int hidden_n
 }
 
 static void toolbar(UI *ui, Conv *c, Rect r, float subject_shown) {
-    float lead = shell_lead(), x = r.x + (lead > 0 ? lead + 4 : r.w < 560 ? 8 : 20), y = r.y + (BAR_H - 32) / 2, right = r.x + r.w - (r.w < 560 ? 8 : 20);
+    float lead = shell_lead(), x = r.x + (lead > 0 ? lead + 4 : r.w < 560 ? 8 : 20), y = r.y + (BAR_H - 32) / 2, right = r.x + r.w - MAX(shell_tail(), r.w < 560 ? 8 : 20);
     // Where letters lie that were put away the first one is the way back, in words where there is room
     const Cmd first = cmd_putting_away();
     bool back = first == CMD_TO_INBOX;
@@ -992,6 +1037,23 @@ static void answer_text(const Conv *c, Buf *out) {
     buf_str(out, "");
 }
 
+// Whom an answer to this letter goes to. Asked in every frame, and a letter may have gone to hundreds
+typedef struct { Addrs one; int all; } Goes; // one: with Reply; all: how many get it with Reply to all
+static const Goes *goes_of(const Email *e) {
+    static Goes g;
+    static u64 key;
+    const Account *a = account_get(e->account);
+    const u64 now = hash_bytes(&(i64[]){e->id, e->to.n, e->cc.n, e->reply_to.n, a ? a->identities.n : 0, e->boxes.n ? e->boxes.v[0] : 0, e->from.n ? (i64)hash_str(e->from.v[0].email) : 0}, 7 * sizeof(i64), 5) | 1;
+    if (now == key) return &g;
+    key = now;
+    addrs_free(&g.one);
+    Addrs to = {0}, cc = {0};
+    draft_answers(e->id, false, &g.one, &cc);
+    draft_answers(e->id, true, &to, &cc);
+    g.all = to.n + cc.n;
+    addrs_free(&to), addrs_free(&cc);
+    return &g;
+}
 static void answer_close(Conv *c) {
     c->answering = c->kept = c->everyone = false;
     buf_free(&c->answer);
@@ -1006,7 +1068,8 @@ static void answer_sync(Conv *c) {
     if (!c->kept) {
         const Letter *l = conv_letter(c, q->d.reply_to_email);
         c->answer_to = l ? l->serial : 0;
-        c->everyone = q->d.to.n + q->d.cc.n > 1;
+        const Email *e = email_get(q->d.reply_to_email);
+        c->everyone = q->d.to.n + q->d.cc.n > (e ? goes_of(e)->one.n : 1);
     }
     c->answering = c->kept = true;
     c->kept_version = editor_version(q->ed);
@@ -1061,7 +1124,10 @@ static void quote_put(Composer *q, int email) {
     q->quote_raw = quote;
     free(body);
     free(sig);
+    for (int i = 0; i < d.files.n; i++) vec_push(&q->d.files, d.files.v[i]); // the pictures in it
+    d.files.n = 0;
     draft_free(&d);
+    files_from_elsewhere(q);
     if (reader_sealed(email) && !q->d.encrypt) encrypt_set(q, true);
     q->touched = q->dirty = true;
     compose_save(q);
@@ -1178,13 +1244,15 @@ static void answer_view(UI *ui, Conv *c, Rect r) {
     if (!l) l = conv_answered(c);
     const Email *e = l ? email_get(l->email) : NULL;
     if (!e) return;
-    // As in the draft: one's own is what the account of this letter has written, not what another of one's accounts sent it
-    const Addrs *back = e->from.n && account_has(e->account, e->from.v[0].email) ? &e->to : e->reply_to.n ? &e->reply_to : &e->from;
-    const char *who = back->n ? person_name(back->v[0].email, e->from.n && back == &e->reply_to ? e->from.v[0].name : back->v[0].name) : "";
-    int others = 0;
-    for (int i = 0; i < e->to.n; i++) others += !account_has(e->account, e->to.v[i].email);
-    for (int i = 0; i < e->cc.n; i++) others += !account_has(e->account, e->cc.v[i].email);
-    if (back == &e->to) others--;
+    // What stands here is whom it goes to, and nobody else (651): of what is being written the lines of that letter, else what Reply would put there
+    const Composer *begun = c->answering ? compose_under_of(c->thread) : NULL;
+    const bool gone = begun && begun->d.reply_to_email != l->email; // the letter it answers is not here any more, and this is another one
+    const Goes *goes = goes_of(e);
+    const Addrs none = {0};
+    char words[400];
+    if (gone) c->everyone = false;
+    const char *who = begun && !c->everyone ? answer_words(e, &begun->d.to, &begun->d.cc, &begun->d.bcc, words) : answer_words(e, &goes->one, &none, &none, words);
+    const int others = gone ? 0 : goes->all - goes->one.n; // there is a choice
     if (!c->answering) {
         bool narrow = r.w < 480; // then the other answers stand on a line of their own
         Rect line = narrow ? cut_top(&r, 44) : r;
@@ -1209,9 +1277,10 @@ static void answer_view(UI *ui, Conv *c, Rect r) {
     }
     dl_rect(ui->d, r, t->sheet, 10);
     if (!t->dark) dl_border(ui->d, r, t->line, 10, 1);
-    if (ui_drag_over(ui, r, "text/uri-list")) ui_frame(ui, r, 10, 2);
+    const bool bare = !compose_lies_here(ui);
+    if (bare && ui_drag_over(ui, r, "text/uri-list")) ui_frame(ui, r, 10, 2);
     size_t dropped_n;
-    const char *dropped = ui_drop(ui, r, "text/uri-list", &dropped_n);
+    const char *dropped = bare ? ui_drop(ui, r, "text/uri-list", &dropped_n) : NULL;
     if (dropped) { // files make a whole letter of it
         char **paths;
         int k = uri_list_paths(dropped, dropped_n, &paths);
@@ -1241,7 +1310,8 @@ static void answer_view(UI *ui, Conv *c, Rect r) {
     Rect box = cut_top(&r, h);
     Id field = ID("answer text");
     const Composer *under = compose_under_of(c->thread);
-    bool seals = under && under->sealing, send = !seals && ui_has_focus(ui, field) && ui_key(ui, KEY_ENTER, MOD_CTRL);
+    not_held(ui);
+    bool seals = under && (under->sealing || under->wait_files), send = !seals && ui_has_focus(ui, field) && ui_key(ui, KEY_ENTER, MOD_CTRL); // or it is looked at whether the original was encrypted: Send pressed once more would take it back, and nothing here would say so (923)
     if (seals) dl_paragraph(ui->d, ui_type(ui, T_READ), box, 21, 0, t->text2, c->answer.p, -1); // it goes as it stands
     int f = seals ? 0 : ui_field(ui, field, box, &c->answer, (FieldOpt){.placeholder = tr("Write your reply"), .multiline = true, .borderless = true, .type = T_READ});
     if (f & FIELD_CHANGED) { answer_keep(c, l); c->moved = true; c->answer_show = 2; ui_repaint(ui); }
@@ -1267,7 +1337,7 @@ static void answer_view(UI *ui, Conv *c, Rect r) {
     }
     if (waits) { // for the words of the letter that is answered
         ui_spinner(ui, foot.x + 20, foot.y + 16, 7, t->text2);
-        const char *what = seals ? tr("Encrypting") : tr("Loading the letter");
+        const char *what = seals && under->sealing ? tr("Encrypting") : tr("Loading the letter");
         ui_text(ui, rect(foot.x + 36, foot.y, foot.w - 36, 32), T_SMALL, t->text2, -1, what);
         ui_access(ui, ID("answer waits"), foot, "status", what, NULL);
     } else if (under && under->d.encrypt) {
@@ -1311,7 +1381,7 @@ static bool keys_ran;
 static void keys(UI *ui, Conv *c) {
     Id scroll = c->scroll;
     float view_h = c->view_h, content = c->page_h;
-    if (!scroll) return; // not drawn yet
+    if (!scroll || beside_has_keys()) return; // not drawn yet
     float *offset = ui_scroll_offset(ui, scroll);
     Letter *sel = selected_letter(c);
     if (!ui_typing(ui)) {
@@ -1734,6 +1804,12 @@ static void conversation(UI *ui, Conv *c, Rect whole) {
     }
 }
 
+const CalEvent *reader_invitation(void) {
+    if (!cur || cur->used != frame_no || cur->ui != app.ui || cur->thread != app.thread) return NULL;
+    const Letter *l = conv_current(cur);
+    for (int i = cur->letters.n; i-- > 0 && !(l && l->open && letter_card(l));) l = cur->letters.v[i];
+    return l && l->open && letter_card(l) ? l->invite : NULL;
+}
 void view_reader(Rect r) {
     UI *ui = app.ui;
     frame_no++;
@@ -1743,12 +1819,15 @@ void view_reader(Rect r) {
     if (!t || !t->emails.n) { nothing_open(ui, r); return; }
     ui_push_id(ui, ID("reader"));
     Conv *c = conv_get(ui, app.thread);
-    if (cur != c) swipe.active = false, swipe.x = 0;
+    const bool fresh = cur != c;
+    if (fresh) swipe.active = false, swipe.x = 0;
     cur = c;
     int chosen = chosen_in(app.thread);
     if (chosen || app.query.threads) conv_choose(c, chosen); // the cursor may have gone elsewhere: then it stays
     for (int i = 0; i < convs.n; i++) if (convs.v[i] != c && convs.v[i]->ui == ui && convs.v[i]->box) conv_rest(convs.v[i]);
     conv_sync(c, t);
+    conv_stuck(c);
+    if (fresh) conv_found(c);
     answer_sync(c);
     zoom_area = r;
     cut_top(&zoom_area, BAR_H);
@@ -1766,6 +1845,12 @@ void view_reader(Rect r) {
 void reader_away(const UI *ui) {
     if (!ui || (cur && cur->ui == ui)) details.open = false, details_drop();
     for (int i = 0; i < convs.n; i++) if (!ui || convs.v[i]->ui == ui) conv_rest(convs.v[i]);
+}
+
+void reader_forget(void) {
+    details.open = false, details_drop();
+    cur = NULL;
+    while (convs.n) conv_free(convs.v[--convs.n]);
 }
 
 static bool within(Rect r, float x, float y) { return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h; }

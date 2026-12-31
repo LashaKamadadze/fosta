@@ -162,28 +162,33 @@ def nothing_but_a_picture():
 def sent_and_called_back():
     put_draft("Goes out")
     app[0].tell(f"draft {app[0].email('Goes out', 'ana')['id']}"); app[0].tell("wait 500"); close()
-    with Hangs(app[0]):
+    said = "The formatting and the pictures of this letter could not be checked just now, so nothing was sent. Send it again in a moment, or remove them."
+    with Hangs(app[0]): # what nobody has cleaned goes to nobody: it stays and says why (857)
         open_draft("Goes out")
-        app[0].do("key ctrl+enter", "wait 1200"); app[0].do('click "Undo" button', "wait 1500")
-        if check(writing(), "called back it is open again", app[0].shot("late-undo")):
-            check(told(), "and the person is told")
-            app[0].tell("wait 2500"); close()
-            e = settled("Goes out"); check(e and not lost(e), "called back: whole", e and lost(e))
-            open_draft("Goes out"); app[0].do("key ctrl+enter")
+        app[0].do("key ctrl+enter", "wait 1200"); app[0].shot("late-sends")
+        becomes(lambda: app[0].tell(f'expect "{said}"')[0], "it says why it was not sent", 25); app[0].shot("late-not-sent")
+        check(writing() and not beka.emails("Goes out"), "nothing has gone")
+        app[0].do('click "Keep writing" button', "wait 300"); check(told(), "and the letter is as it was")
+        app[0].tell("wait 2500"); close()
+        e = settled("Goes out"); check(e and not lost(e), "closed: whole", e and lost(e))
+    open_draft("Goes out"); app[0].do("wait 500", "key ctrl+enter", "wait 1200", 'click "Undo" button', "wait 1500")
+    if check(writing(), "called back it is open again", app[0].shot("late-undo")):
+        app[0].do("key ctrl+enter")
         e = until(lambda: beka.emails("Goes out", full=True), 20)
         check(e and not lost(e[0]), "sent: it arrives whole", e and (lost(e[0]), html_of(e[0])))
 
 def plain_of(e): return " ".join(e["bodyValues"].get(p["partId"], {}).get("value", "") for p in e["textBody"] if p["type"] == "text/plain")
 @test("sent late")
 def sent_while_it_is_late():
-    """Nobody waits: it goes out with the box still at it, the plain half too"""
+    """While the box is at it the letter waits (857), and goes by itself as soon as it has been read, the plain half too"""
     put_draft("Straight out")
     app[0].tell(f"draft {app[0].email('Straight out', 'ana')['id']}"); app[0].tell("wait 500"); close()
     with Hangs(app[0]):
-        open_draft("Straight out"); app[0].do("key ctrl+enter")
-        e = until(lambda: beka.emails("Straight out", full=True), 20)
-        check(e and not lost(e[0]), "it arrives whole", e and (lost(e[0]), html_of(e[0])))
-        check(e and all(w in plain_of(e[0]) for w in ("Words heavy and a link", "first point", "cell one", "Ana of the mill")), "the plain half has the words", e and plain_of(e[0]))
+        open_draft("Straight out"); app[0].do("key ctrl+enter", "wait 2000")
+        check(writing() and not beka.emails("Straight out"), "nothing goes that nobody has read")
+    e = until(lambda: beka.emails("Straight out", full=True), 20)
+    check(e and not lost(e[0]), "it arrives whole", e and (lost(e[0]), html_of(e[0])))
+    check(e and all(w in plain_of(e[0]) for w in ("Words heavy and a link", "first point", "cell one", "Ana of the mill")), "the plain half has the words", e and plain_of(e[0]))
 
 @test("plain and back")
 def to_plain_text_and_back():

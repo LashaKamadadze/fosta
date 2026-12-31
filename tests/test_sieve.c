@@ -6,10 +6,11 @@
 static int bad, checks;
 #define CHECK(x) (checks++, (x) ? 0 : (bad++, printf("%s:%d: %s\n", __FILE__, __LINE__, #x)))
 static const char *box(int id) { return id == 1 ? "INBOX/Work \"new\"" : id == 2 ? "ფოსტა" : NULL; }
+static const char *box_id(int id) { return id == 1 ? "b\"1" : NULL; }
 static const char *keyword(int id) { return id == 1 ? "$label1" : NULL; }
 static void script(const Rule *const *r, int n, const char *want, int line) {
     Buf b = {0};
-    sieve_write(r, n, box, keyword, &b);
+    sieve_write(r, n, box, NULL, keyword, &b);
     const char *got = strstr(b.p, "there.\n");
     got = got ? got + 7 : b.p;
     checks++;
@@ -44,6 +45,10 @@ int main(void) {
     script((const Rule *const[]){&c}, 1, "require [\"reject\"];\n\n# No\nif address :all :is \"from\" \"boss@x.ge\" {\n    reject \"No, \\\"thanks\\\". Bye\";\n    stop;\n}\n", __LINE__);
     script((const Rule *const[]){&d}, 1, "\n# Gone\nif true {\n    # The mailbox of this rule no longer exists\n}\n", __LINE__);
     script(NULL, 0, "", __LINE__);
+    Buf named = {0}; // by their ids, as far as they have one
+    sieve_write((const Rule *const[]){&a, &b}, 2, box, box_id, keyword, &named);
+    CHECK(strstr(named.p, "require [\"fileinto\", \"mailbox\", \"mailboxid\", ") && strstr(named.p, "fileinto :mailboxid \"b\\\"1\" :create \"INBOX/Work \\\"new\\\"\";") && strstr(named.p, "fileinto :copy :create \"ფოსტა\";"));
+    buf_free(&named);
 
     Addr from = {(char *)"Nino Beridze", (char *)"nino@x.ge"}, to[] = {{(char *)"", (char *)"me@x.ge"}, {(char *)"Éric Dupont", (char *)"eric@y.ge"}};
     Email e = {.from = {&from, 1, 1}, .to = {to, 1, 1}, .cc = {to + 1, 1, 1}, .subject = (char *)"ПРИВЕТ, 100% Sale*", .size = 6000000, .flags = F_ATTACH,

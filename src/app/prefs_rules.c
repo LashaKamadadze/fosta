@@ -156,10 +156,11 @@ static void write_rule(void) {
     if (!ru.name.n) { // a rule without a name is called after what it does
         Buf b = {0};
         say_then(&b, &r.thens.v[0]);
+        if (b.n && *b.p >= 'a' && *b.p <= 'z') *b.p -= 32; // the sentence has it in its middle, here it stands alone
         r.name = name = b.p;
     }
     int id = rule_save(&r);
-    if (!ru.id) ru.id = id;
+    ru.id = id; // another one, if it had gone meanwhile
     ru.dirty = false;
     free(name);
     rule_drop(&r);
@@ -396,7 +397,7 @@ static bool then_row(int i) {
     Rect target = rect(parts[1].x, parts[1].y, MIN(parts[1].w, 260), 32);
     if (t->action == RA_MOVE || t->action == RA_COPY) {
         Mailbox *b = box_get(t->box);
-        if (ui_button(ui, ID("box"), target, b ? box_icon(b->id) : IC_FOLDER, b ? box_title(b->id) : tr("Choose a mailbox"), BTN_LEFT_ALIGN)) pick_box(target, box_chosen, (void *)(intptr_t)i);
+        if (ui_button(ui, ID("box"), target, b ? box_icon(b->id) : IC_FOLDER, b ? box_title(b->id) : tr("Choose a mailbox"), BTN_LEFT_ALIGN)) pick_box(target, ru.account, 0, box_chosen, (void *)(intptr_t)i);
     } else if (t->action == RA_LABEL) {
         int n = MIN(label_count(), 64), at = -1;
         const char *items[64];

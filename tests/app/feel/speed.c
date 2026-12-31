@@ -2,14 +2,20 @@
 //   first   from the deed until the first frame in which anything changed where one looks
 //   whole   until the last one that still changed something there (animations are off; a blinking caret does not count)
 //   stuck   the longest time the interface answered nothing in between
+//   its cpu the processor time of the interface thread in the most expensive of these steps
+//   Minstr  its instructions, in millions: the same however busy the machine is; about 5 to 10 of them are a millisecond
+// TIMES=1: when it was stuck, for perf report --time (perf record -k CLOCK_MONOTONIC)
 // And scrolling at 120 steps a second: what a frame costs, and how many showed something else than is there when one waits.
-// SCENES="...": open boxes search compose typing long mega look quick scroll. FILM=folder: every frame as a picture; TRACE=1: every change
+// SCENES="...": open boxes search compose typing long mega look quick scroll pages answers many book days talk list_to. book50: 50,000 people instead of 20,000. FILM=folder: every frame as a picture; TRACE=1: every change
 #define script_run script_run_plain
 #include "app/script.c"
 #undef script_run
+#include "app/contacts.h"
 #include "app/settings.h"
 #include "mail/model.h"
 #include "wl/plat.h"
+#include <linux/perf_event.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -56,7 +62,7 @@ static void look(float x0, float y0, float x1, float y1) { lx0 = x0, ly0 = y0, l
 static void reader(void) { look(720, 70, 1500, 950); }
 static void everything(void) { look(0, 0, 1536, 960); }
 
-typedef struct { double first[ROUNDS], whole[ROUNDS], stuck[ROUNDS], cost[ROUNDS]; int n, never; } Got;
+typedef struct { double first[ROUNDS], whole[ROUNDS], stuck[ROUNDS], cost[ROUNDS], work[ROUNDS], ins[ROUNDS]; int n, never; } Got;
 // FILM=folder: every frame of a deed as a picture. Kept in memory and written afterwards, so that writing costs no time
 static u32 *kept[120];
 static double kept_at[120];
@@ -64,13 +70,14 @@ static int n_kept, n_film;
 static bool filming;
 static int up(const void *a, const void *b) { return *(const double *)a < *(const double *)b ? -1 : *(const double *)a > *(const double *)b; }
 static double med(double *v, int n) { qsort(v, (size_t)n, sizeof *v, up); return v[n / 2] * 1e3; }
-static double still; // the longest that nothing was answered, also where nothing changed
+static double work_most, ins_most, still; // the longest that nothing was answered, also where nothing changed
 static void tell(const char *name, Got *g) {
-    if (!g->n) { printf("%-38s nothing changed (%d times)%s", name, g->never, still < .05 ? "\n" : ""); if (still >= .05) printf(", and STOOD STILL for %.0f ms\n", still * 1e3); still = 0; return; }
+    if (!g->n) { printf("%-38s nothing changed (%d times), %.1f ms of work, %.1f Minstr%s", name, g->never, work_most * 1e3, ins_most, still < .05 ? "\n" : ""); work_most = ins_most = 0; if (still >= .05) printf(", and STOOD STILL for %.0f ms\n", still * 1e3); still = 0; return; }
     still = 0;
-    double a = med(g->first, g->n), b = med(g->whole, g->n), c = med(g->stuck, g->n), d = med(g->cost, g->n);
-    printf("%-38s %3d  %7.1f %7.1f %7.1f  %7.1f %7.1f %7.1f  %7.1f %7.1f  %6.1f %6.1f%s\n", name, g->n, a, g->first[0] * 1e3, g->first[g->n - 1] * 1e3, b, g->whole[0] * 1e3, g->whole[g->n - 1] * 1e3, c,
-           g->stuck[g->n - 1] * 1e3, d, g->cost[g->n - 1] * 1e3, g->never ? "  (some changed nothing)" : "");
+    double a = med(g->first, g->n), b = med(g->whole, g->n), c = med(g->stuck, g->n), d = med(g->cost, g->n), e = med(g->work, g->n), f = med(g->ins, g->n);
+    printf("%-38s %3d  %7.1f %7.1f %7.1f  %7.1f %7.1f %7.1f  %7.1f %7.1f  %6.1f %6.1f  %6.1f %6.1f  %6.1f %6.1f%s\n", name, g->n, a, g->first[0] * 1e3, g->first[g->n - 1] * 1e3, b, g->whole[0] * 1e3, g->whole[g->n - 1] * 1e3, c,
+           g->stuck[g->n - 1] * 1e3, d, g->cost[g->n - 1] * 1e3, e, work_most * 1e3, f / 1e3, ins_most, g->never ? "  (some changed nothing)" : "");
+    work_most = ins_most = 0;
     fflush(stdout);
 }
 static void film_keep(const Seen *s, double at) {
@@ -98,14 +105,28 @@ static void quiet(void) { // until nothing has moved for a while
     for (double end = now_s() + 4, still = now_s(); now_s() < end && now_s() - still < .25;) { n_fr = 0; loop_step(.004); for (int i = 0; i < n_fr; i++) if (fr[i].changed > n_px / 500) still = now_s(); }
 }
 static double watch_s = .7;
+static int counter;
+__attribute__((constructor)) static void counter_open(void) { // later the program may not
+    struct perf_event_attr a = {.type = PERF_TYPE_HARDWARE, .size = sizeof a, .config = PERF_COUNT_HW_INSTRUCTIONS, .exclude_kernel = 1, .exclude_hv = 1};
+    counter = (int)syscall(SYS_perf_event_open, &a, 0, -1, -1, PERF_FLAG_FD_CLOEXEC);
+}
+static double instructions(void) { // of this thread, in millions
+    u64 v = 0;
+    return counter >= 0 && read(counter, &v, sizeof v) == sizeof v ? (double)v / 1e6 : 0;
+}
+static double thread_s(void) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return (double)t.tv_sec + (double)t.tv_nsec * 1e-9; }
 static void timed(Got *g, void (*deed)(int), int arg) {
     quiet();
     n_fr = 0;
     double stuck = 0, prev = t0 = now_s();
     filming = getenv("FILM") != NULL;
+    double c0 = thread_s(), i0 = instructions(), work = 0, ins = 0;
     deed(arg);
     stuck = now_s() - prev;
-    while (now_s() - t0 < watch_s) { double a = now_s(); loop_step(.002); stuck = MAX(stuck, now_s() - a); }
+    work = thread_s() - c0, ins = instructions() - i0;
+    while (now_s() - t0 < watch_s) { double a = now_s(); c0 = thread_s(), i0 = instructions(); loop_step(.002); work = MAX(work, thread_s() - c0), ins = MAX(ins, instructions() - i0); if (now_s() - a > stuck) stuck = now_s() - a, prev = a; }
+    if (getenv("TIMES")) printf("      stuck from %.6f to %.6f\n", prev, prev + stuck);
+    work_most = MAX(work_most, work), ins_most = MAX(ins_most, ins);
     if (filming) filming = false, film_write();
     double first = 0, whole = 0, cost = 0;
     for (int i = 0; i < n_fr; i++) {
@@ -118,7 +139,7 @@ static void timed(Got *g, void (*deed)(int), int arg) {
     }
     still = MAX(still, stuck);
     if (!first || g->n == ROUNDS) { g->never += !first; return; }
-    g->first[g->n] = first, g->whole[g->n] = whole, g->stuck[g->n] = stuck, g->cost[g->n++] = cost;
+    g->first[g->n] = first, g->whole[g->n] = whole, g->stuck[g->n] = stuck, g->work[g->n] = work, g->ins[g->n] = ins, g->cost[g->n++] = cost;
 }
 
 // ── Letters to measure with ─────────────────────────────────────
@@ -160,13 +181,43 @@ static void letters_gone_now(void *unused) {
     (void)unused;
     char path[100];
     for (int i = 0; i < 2 * COPIES; i++) { snprintf(path, sizeof path, "%s/%s-%d.eml", letters_at, i % 2 ? "Long" : "Mega", i / 2); unlink(path); }
+    static const char *const more[] = {"book.vcf", "days.ics"};
+    for (int i = 0; i < COUNT(more); i++) { snprintf(path, sizeof path, "%s/%s", letters_at, more[i]); unlink(path); }
     rmdir(letters_at);
 }
 __attribute__((weak)) extern void (*run_outside)(void (*fn)(void *user), void *user); // the program itself may only write in its own folders
 static void letters_gone(void) { if (&run_outside) run_outside(letters_gone_now, NULL); else letters_gone_now(NULL); }
+static bool scene_asked(const char *s) { const char *list = getenv("SCENES"), *at = list ? strstr(list, s) : ""; return at != NULL; }
+static int people_most(void) { return scene_asked("book50") ? 50000 : 20000; }
+static const char *const GIVEN[] = {"Nino", "Ana", "Dato", "Eka", "Levan", "Salome", "Giorgi", "Tamar", "ნინო", "Otar"}, *const FAMILY[] = {"Beridze", "Kancheli", "Lomidze", "Gelashvili", "Maisuradze", "Kapanadze", "Abashidze"};
+enum { DAYS = 5000 };
+static void book_write(void) { // an address book and a calendar
+    char path[100];
+    snprintf(path, sizeof path, "%s/book.vcf", letters_at);
+    FILE *f = fopen(path, "w");
+    for (int i = 0; f && i < people_most(); i++)
+        fprintf(f, "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:%s %s %d\r\nN:%s;%s;%d;;\r\nEMAIL;TYPE=WORK:p%d@perf.example\r\nEMAIL;TYPE=HOME:q%d@home.example\r\nTEL;TYPE=CELL:+995 555 %06d\r\nORG:House %d\r\nNOTE:met at noon\r\nEND:VCARD\r\n",
+                GIVEN[i % COUNT(GIVEN)], FAMILY[i % COUNT(FAMILY)], i, FAMILY[i % COUNT(FAMILY)], GIVEN[i % COUNT(GIVEN)], i, i, i, i, i % 400);
+    if (f) fclose(f);
+    snprintf(path, sizeof path, "%s/days.ics", letters_at);
+    f = fopen(path, "w");
+    if (f) fprintf(f, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//perf//EN\r\n");
+    for (int i = 0; f && i < DAYS; i++) {
+        time_t t = time(NULL) / 3600 * 3600 + (i - DAYS / 2) * 7200l;
+        struct tm g;
+        char at[40], to[40];
+        gmtime_r(&t, &g); strftime(at, sizeof at, "%Y%m%dT%H%M%SZ", &g);
+        t += 3600;
+        gmtime_r(&t, &g); strftime(to, sizeof to, "%Y%m%dT%H%M%SZ", &g);
+        fprintf(f, "BEGIN:VEVENT\r\nUID:perf-%d@perf.example\r\nDTSTAMP:20261201T000000Z\r\nDTSTART:%s\r\nDTEND:%s\r\nSUMMARY:Kiln %d\r\nLOCATION:Studio %d\r\n%sEND:VEVENT\r\n", i, at, to, i, i % 9,
+                i % 20 ? "" : i % 40 ? "RRULE:FREQ=WEEKLY\r\n" : "RRULE:FREQ=MONTHLY;COUNT=40\r\n");
+    }
+    if (f) fprintf(f, "END:VCALENDAR\r\n"), fclose(f);
+}
 __attribute__((constructor(200))) static void letters_write(void) {
     snprintf(letters_at, sizeof letters_at, "/tmp/fosta-speed-XXXXXX");
     if (!mkdtemp(letters_at)) { letters_at[0] = 0; return; }
+    if (scene_asked("book") || scene_asked("days")) book_write();
     for (int i = 0; i < COPIES; i++) letter_write("Long", i, LONG), letter_write("Mega", i, MEGA);
 }
 static int letter_of(const char *title, int n) {
@@ -502,6 +553,202 @@ static void answers_scene(void) { // what one does with a letter of 1 MB, and wi
     }
     shut();
 }
+
+// ── An address book, a calendar, a conversation and a list of recipients, all of them large ──
+static void do_drop(int which) {
+    char uri[120];
+    snprintf(uri, sizeof uri, "file://%s/%s\r\n", letters_at, which ? "days.ics" : "book.vcf");
+    files_dropped(uri, strlen(uri), 0);
+}
+static void do_typed(int c) { do_text(c); }
+static void word_typed(const char *name, const char *word) { Got g = {0}; for (; *word; word++) timed(&g, do_typed, *word); tell(name, &g); }
+static void do_ctrl(int key) { headless_event(app.win, &(Event){.type = EV_KEY, .key = key, .down = true, .mods = MOD_CTRL}); }
+static void book_scene(void) {
+    everything();
+    const int before = contact_count(), n = people_most();
+    do_cmd(CMD_GO_CONTACTS); quiet();
+    watch_s = 8;
+    printf("%d people\n", n);
+    once("book: brought in", do_drop, 0, 1, NULL, 0);
+    printf("  %d are here\n", contact_count() - before);
+    watch_s = 1;
+    once("book: scrolled", do_wheel, 3000, 8, NULL, 0);
+    once("book: opened again", do_cmd, CMD_GO_CONTACTS, 3, do_cmd, CMD_GO_MAIL);
+    do_cmd(CMD_GO_CONTACTS); quiet();
+    Contact *c = contact_copy(contact_at(contact_count() / 2));
+    set_str(&c->notes, "changed");
+    double at = now_s();
+    contact_save(c);
+    printf("  one saved: the call %.1f ms\n", (now_s() - at) * 1e3);
+    { Got g = {0}; timed(&g, do_edge, 0); tell("book: and what follows", &g); }
+    contact_free(c);
+    do_cmd(CMD_UNDO); quiet();
+    do_key('/'); settle(.3);
+    word_typed("book: a letter typed in its search", "nino 77");
+    do_key(KEY_ESC); do_key(KEY_ESC); quiet();
+    do_ctrl('a'); quiet();
+    { Got g = {0}; timed(&g, do_ctrl, 'a'); tell("book: all chosen", &g); }
+    do_key(KEY_ESC); quiet();
+    at = now_s(); contacts_twins_open(); printf("  who stands twice: the call %.1f ms\n", (now_s() - at) * 1e3);
+    { Got g = {0}; timed(&g, do_edge, 0); tell("book: and what follows", &g); }
+    do_key(KEY_ESC); quiet();
+    do_cmd(CMD_GO_MAIL); quiet();
+    watch_s = 1;
+    do_cmd(CMD_COMPOSE); settle(1);
+    word_typed("book: a letter typed in To", "nino ber");
+    shut();
+    search_open(); settle(.5);
+    word_typed("book: a letter typed in the search of letters", "from:nin");
+    search_close(); settle(.4);
+    do_cmd(CMD_PALETTE); settle(.4);
+    word_typed("book: a letter typed in the commands", "nino");
+    do_key(KEY_ESC); quiet();
+    reader();
+    open_scene("book: a conversation opened", "book: the same again");
+    everything();
+    do_cmd(CMD_GO_CONTACTS); quiet();
+    watch_s = 8;
+    printf("  what Undo would undo: %s\n", act_last() ? act_last() : "nothing");
+    once("book: taken back", do_cmd, CMD_UNDO, 1, NULL, 0);
+    printf("  %d are here\n", contact_count() - before);
+    once("book: done again", do_cmd, CMD_REDO, 1, NULL, 0);
+    printf("  %d are here\n", contact_count() - before);
+    once("book: brought in once more", do_drop, 0, 1, NULL, 0);
+    printf("  %d are here\n", contact_count() - before);
+    int *ids = xmalloc((size_t)contact_count() * sizeof *ids), k = 0;
+    for (int i = 0; i < contact_count(); i++) { const Contact *x = contact_at(i); if (x->emails.n && strstr(x->emails.v[0].value, "@perf.example")) ids[k++] = x->id; }
+    at = now_s();
+    contacts_delete(ids, k);
+    printf("  %d deleted: the call %.1f ms\n", k, (now_s() - at) * 1e3);
+    free(ids);
+    { Got g = {0}; timed(&g, do_edge, 0); tell("book: and what follows", &g); }
+    printf("  %d are here\n", contact_count() - before);
+    do_cmd(CMD_GO_MAIL); quiet();
+}
+static void days_scene(void) {
+    everything();
+    do_cmd(CMD_GO_CALENDAR); quiet();
+    watch_s = 15;
+    once("days: brought in", do_drop, 1, 1, NULL, 0);
+    watch_s = 1.5;
+    for (const char *k = "dwm"; *k; k++) {
+        char name[60];
+        do_text(*k); quiet();
+        snprintf(name, sizeof name, "days: the next page, view %c", *k);
+        once(name, do_key, KEY_RIGHT, 6, NULL, 0);
+        snprintf(name, sizeof name, "days: scrolled, view %c", *k);
+        once(name, do_wheel, 300, 6, NULL, 0);
+    }
+    do_text('a'); quiet();
+    once("days: agenda, scrolled", do_wheel, 2000, 6, NULL, 0);
+    do_key('/'); settle(.3);
+    word_typed("days: a letter typed in its search", "kiln 77");
+    do_key(KEY_ESC); do_key(KEY_ESC); quiet();
+    Occurrence o[1];
+    const i64 now = clock_now();
+    if (cal_range(now + 86400 * 3, now + 86400 * 9, o, 1)) {
+        CalEvent *e = event_copy(event_get(o[0].event));
+        set_str(&e->title, "Changed");
+        double at = now_s();
+        event_save(e, 0, 0);
+        printf("  one saved: the call %.1f ms\n", (now_s() - at) * 1e3);
+        Got g = {0}; timed(&g, do_edge, 0); tell("days: and what follows", &g);
+        event_free(e);
+        once("days: that taken back", do_cmd, CMD_UNDO, 1, NULL, 0);
+    }
+    watch_s = 15;
+    printf("  what Undo would undo: %s\n", act_last() ? act_last() : "nothing");
+    once("days: taken back", do_cmd, CMD_UNDO, 1, NULL, 0);
+    if (app.ui) do_key(KEY_ENTER), quiet();
+    once("days: done again", do_cmd, CMD_REDO, 1, NULL, 0);
+    do_cmd(CMD_GO_MAIL); quiet();
+}
+static int talk_come(const char *id, int n, int to) { // n letters in one conversation, each to so many people
+    const Account *a = account_at(0);
+    const i64 now = clock_now();
+    int thread = 0;
+    for (int i = 0; i < n; i++) {
+        char jid[40], mail[64];
+        snprintf(jid, sizeof jid, "%s-%d", id, i);
+        Email *e = model_email(a->id, jid, id);
+        snprintf(mail, sizeof mail, "t%d@perf.example", i % 40);
+        vec_push(&e->from, ((Addr){.name = xstrdup(GIVEN[i % COUNT(GIVEN)]), .email = xstrdup(mail)}));
+        vec_push(&e->to, ((Addr){.name = xstrdup("Me"), .email = xstrdup(a->email)}));
+        for (int k = 0; k < to; k++) { char who[40]; snprintf(who, sizeof who, "%s %s", GIVEN[k % COUNT(GIVEN)], FAMILY[k % COUNT(FAMILY)]); snprintf(mail, sizeof mail, "list%d@perf.example", k); vec_push(&e->to, ((Addr){.name = xstrdup(who), .email = xstrdup(mail)})); }
+        vec_push(&e->boxes, box_role(a->id, ROLE_INBOX)->id);
+        Buf t = {0}, p = {0};
+        for (int k = 0; k < 6; k++) { buf_str(&t, "<p>"); say(&t, 30); buf_str(&t, "</p>"); }
+        say(&p, 12);
+        set_str(&e->subject, id); set_str(&e->preview, NULL);
+        free(e->html);
+        e->html = t.p, e->preview = p.p, e->body = BODY_READY;
+        e->date = e->sent = now - 60 * (i64)(n - i);
+        e->size = 2000, e->flags = i % 7 ? F_SEEN : 0;
+        model_email_ready(e, true);
+        thread = e->thread;
+    }
+    model_changed(CH_EMAILS | CH_BOXES | CH_BODY);
+    return thread;
+}
+static void do_wheel_reader(int d) { headless_event(app.win, &(Event){.type = EV_SCROLL, .x = 1100, .y = 500, .dy = (float)d, .smooth = true}); }
+static void do_close_now(int unused UNUSED) { app.thread = 0; ui_repaint(app.ui); }
+static void talk_scene(void) {
+    const int t = talk_come("Talk of 500", 500, 0);
+    quiet(); everything();
+    watch_s = 3;
+    Got g = {0}, c = {0};
+    for (int i = 0; i < 4; i++) { timed(&g, do_open, t); timed(&c, do_close_now, 0); }
+    tell("talk: opened", &g); tell("talk: closed", &c);
+    open_thread(t); quiet();
+    focus_reader();
+    watch_s = 1;
+    if (getenv("SHOT")) { setenv("FILM", getenv("SHOT"), 1); film_keep((Seen *)app.win, t0); film_write(); unsetenv("FILM"); }
+    once("talk: scrolled", do_wheel_reader, 600, 12, NULL, 0);
+    once("talk: far", do_wheel_reader, 20000, 4, NULL, 0);
+    once("talk: letters opened out", do_text, 'n', 6, NULL, 0);
+    once("talk: starred", do_cmd, CMD_STAR, 4, NULL, 0);
+    once("talk: read, unread", do_cmd, CMD_TOGGLE_READ, 4, NULL, 0);
+    { Got r = {0}; for (int i = 0; i < 4; i++) { timed(&r, do_cmd, CMD_REPLY); shut(); } tell("talk: reply", &r); }
+    do_cmd(CMD_FIND); settle(.4);
+    word_typed("talk: a letter typed in find", "kiln");
+    do_key(KEY_ESC); quiet();
+    once("talk: printed", do_cmd, CMD_PRINT, 2, do_key, KEY_ESC);
+    once("talk: archived", do_cmd, CMD_ARCHIVE, 1, NULL, 0);
+    once("talk: undo that", do_cmd, CMD_UNDO, 1, NULL, 0);
+    do_close(); quiet();
+}
+static void to_scene(void) {
+    const int t = talk_come("To 2000 people", 1, 2000);
+    quiet(); everything();
+    watch_s = 2;
+    Got g = {0}, r = {0}, w = {0}, s = {0};
+    for (int i = 0; i < 3; i++) { timed(&g, do_open, t); do_close(); }
+    tell("2,000: letter opened", &g);
+    open_thread(t); quiet();
+    for (int i = 0; i < 3; i++) {
+        timed(&r, do_cmd, CMD_REPLY_ALL);
+        if (click_body()) { settle(.5); typed(&w, "Dear Nino"); }
+        settle(1.5);
+        Rect at;
+        if (!i && ui_access_find(app.ui, "To", NULL, &at)) {
+            send_motion(at.x + at.w / 2, at.y + at.h / 2, 0); send_click(BTN_LEFT, 1, 0); quiet();
+            word_typed("2,000: a letter typed in To", "nino@");
+        }
+        shut();
+    }
+    tell("2,000: reply to all", &r); tell("  a letter typed in it", &w);
+    do_close();
+    Buf b = {0};
+    for (int i = 0; i < 2000; i++) buf_fmt(&b, "%s %s <paste%d@perf.example>, ", GIVEN[i % COUNT(GIVEN)], FAMILY[i % COUNT(FAMILY)], i);
+    do_cmd(CMD_COMPOSE); settle(1);
+    clip_set(&(ClipItem){"text/plain", b.p, b.n}, 1);
+    timed(&s, do_ctrl, 'v');
+    tell("2,000: pasted into To", &s);
+    buf_free(&b);
+    word_typed("  a letter typed behind them", "nino");
+    once("  one taken out", do_key, KEY_BACKSPACE, 8, NULL, 0);
+    shut();
+}
 static char *scenes[20];
 static int n_scenes;
 
@@ -514,8 +761,8 @@ void script_run(const char *path) {
     cfg.reduce_motion = true;
     cfg.undo_send = 0;
     settle(1.5);
-    printf("%-38s %3s  %23s  %23s  %15s  %13s\n%-38s %3s  %7s %7s %7s  %7s %7s %7s  %7s %7s  %6s %6s\n", "ms", "", "first change", "whole", "stuck", "a frame", "", "n", "median", "best", "worst", "median", "best", "worst",
-           "median", "worst", "median", "worst");
+    printf("%-38s %3s  %23s  %23s  %15s  %13s  %13s  %13s\n%-38s %3s  %7s %7s %7s  %7s %7s %7s  %7s %7s  %6s %6s  %6s %6s  %6s %6s\n", "ms", "", "first change", "whole", "stuck", "a frame", "its cpu", "Minstr", "", "n", "median", "best", "worst", "median", "best", "worst",
+           "median", "worst", "median", "worst", "median", "worst", "median", "worst");
 #define ON(s) want(n_scenes, scenes, s)
     if (ON("open")) open_scene("a conversation of the demo, first time", "the same again");
     if (ON("quick")) { quick_scene(300); quick_scene(90); quick_scene(33); quick_scene(33); }
@@ -553,6 +800,10 @@ void script_run(const char *path) {
     if (ON("pages")) pages_scene();
     if (ON("answers")) answers_scene();
     if (ON("many")) crowd_scene();
+    if (ON("book") || (n_scenes && scene_asked("book"))) book_scene();
+    if (ON("days")) days_scene();
+    if (ON("talk")) talk_scene();
+    if (ON("list_to")) to_scene();
     if (ON("long") || ON("scroll")) letters_scene("a letter of 30 screens", "Long", longs);
     if (ON("mega")) {
         letters_scene("a letter of 1 MB", "Mega", megas);

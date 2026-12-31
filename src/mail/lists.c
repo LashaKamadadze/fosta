@@ -5,6 +5,7 @@
 #include <time.h>
 
 typedef struct { u64 key; u32 date; int id, rep; } Item; // rep: the email that gave date and key
+typedef struct { int account, seen; SearchEnd end; } Answer; // seen: so many letters were here when it was asked
 typedef struct {
     bool used;
     Query q;
@@ -18,7 +19,12 @@ typedef struct {
     u64 epoch; int journal; // caught up to here
     i64 day;              // for "today"
     double at;
-    int token, waiting, timer; // of the search on the server
+    int kinds, token, timer;   // of the search on the server. kinds: see search_kinds
+    u64 online;                // who had a connection when it was asked
+    u64 *blind; int n_blind;   // named by the server when their text was not here
+    Vec(Answer) answers;
+    Ints look; int look_at, looking; // letters whose text has to be fetched before they count
+    bool cut, unseen;
 } Entry;
 enum { MAX_ENTRIES = 16 };
 static Entry entries[MAX_ENTRIES];
@@ -45,6 +51,17 @@ static inline bool bit(const u64 *b, int n, int i) { return b && i < n && b[i >>
 
 static int category(u32 flags) { return flags & F_NOTICE ? FILT_NOTICES : flags & F_BULK ? FILT_NEWS : FILT_PEOPLE; }
 
+static bool asks(const Entry *L) { return L->ast && !m.demo && *L->q.search; } // the server too. A saved search alone does not: its number in the sidebar is made of what is here
+static bool found(const Entry *L, int id) {
+    const bool hit = bit(L->hits, L->n_hits, id), named = bit(L->server, L->n_server, id);
+    if (!hit && !named) return false;
+    if (hit && (!(L->kinds & SEARCH_NEGATES) || text_whole(m.em[id]) || !asks(L))) return true;
+    const SearchIs is = search_is(L->ast, id, bit(L->blind, L->n_blind, id));
+    if (is != IS_ASK || named) return is == IS_SO || is == IS_ASK;
+    for (int i = 0; i < L->answers.n; i++) // "not this word", and the server has named all that lack it
+        if (L->answers.v[i].account == m.em[id]->account && L->answers.v[i].end == SEARCH_DONE && id < L->answers.v[i].seen) return false;
+    return true;
+}
 static bool belongs(const Entry *L, int id) {
     const Hot *h = &m.hot[id];
     if (!(h->bits & H_LIVE)) return false;
@@ -64,7 +81,7 @@ static bool belongs(const Entry *L, int id) {
         }
     }
     if (L->q.label && !ints_has(m.em[id]->labels.v, m.em[id]->labels.n, L->q.label)) return false;
-    if (L->ast && !bit(L->hits, L->n_hits, id) && !bit(L->server, L->n_server, id)) return false;
+    if (L->ast && !found(L, id)) return false;
     if (L->q.filter & FILT_TO_ME && !(h->bits & H_TO_ME)) return false;
     return true;
 }
@@ -415,7 +432,8 @@ static void drop(Entry *L) {
     if (!L->used) return;
     if (L->timer) loop_cancel(L->timer);
     search_free(L->ast);
-    free(L->search); free(L->hits); free(L->server); after_frame(free, L->ids);
+    free(L->search); free(L->hits); free(L->server); free(L->blind); after_frame(free, L->ids);
+    vec_free(&L->answers); vec_free(&L->look);
     vec_free(&L->it);
     if (view_entry == L) view_entry = NULL;
     *L = (Entry){0};
@@ -432,33 +450,82 @@ void lists_reset(void) {
 void lists_drop_search(void) { for (int i = 0; i < MAX_ENTRIES; i++) if (entries[i].ast) drop(&entries[i]); }
 
 // The server looks too, once the typing rests
+static u64 who_is_online(void) {
+    u64 h = 1;
+    for (int i = 0; i < m.accounts.n; i++) if (m.accounts.v[i]->state == ACC_OK) h = h * 31 + (u64)m.accounts.v[i]->id;
+    return mail_online() ? h : 0;
+}
+static bool waits(const Entry *L) { // for a server. One whose account is gone says nothing any more
+    for (int i = 0; i < L->answers.n; i++) if (L->answers.v[i].end == SEARCH_GOES_ON && account_of(L->answers.v[i].account)) return true;
+    return false;
+}
+static bool missed(const Entry *L) { for (int i = 0; i < L->answers.n; i++) if (L->answers.v[i].end == SEARCH_OFFLINE || L->answers.v[i].end == SEARCH_FAILED) return true; return false; }
 static void ask_server(void *user) {
     Entry *L = user;
     L->timer = 0;
     L->token = ++next_token;
-    L->waiting = 0;
-    for (int i = 0; i < m.accounts.n; i++) {
-        Account *a = m.accounts.v[i];
-        if (L->q.account && a->id != L->q.account) continue;
-        L->waiting++;
-        engine_search(a->id, L->search, L->token);
-    }
+    L->cut = L->unseen = false;
+    L->online = who_is_online();
+    L->answers.n = L->look.n = L->look_at = L->looking = 0;
+    for (int i = 0; i < m.accounts.n; i++)
+        if (!L->q.account || m.accounts.v[i]->id == L->q.account) vec_push(&L->answers, ((Answer){m.accounts.v[i]->id, m.n_em, mail_online() ? SEARCH_GOES_ON : SEARCH_OFFLINE}));
+    for (int i = 0; i < L->answers.n && mail_online(); i++) engine_search(L->answers.v[i].account, L->search, L->token); // may answer at once
     touch(CH_SEARCH);
 }
-void model_search_result(int token, int account, const char *const *jids, int n, bool done) {
-    for (int i = 0; i < MAX_ENTRIES; i++) {
-        Entry *L = &entries[i];
-        if (!L->used || !L->token || L->token != token) continue;
-        bits_grow(&L->server, &L->n_server, m.n_em);
-        for (int k = 0; k < n; k++) {
-            Email *e = model_find(account, jids[k]);
-            if (!e || !email_live(e->id)) continue;
-            L->server[e->id >> 6] |= 1ull << (e->id & 63);
-        }
-        if (done && L->waiting) L->waiting--;
-        if (n) L->epoch = 0; // build again
-        touch(CH_SEARCH | CH_EMAILS);
+static void ask_again(Entry *L) { // it is shown, and was not finished: another one came in between, or there was no connection and now there is one
+    if (!asks(L) || L->timer || waits(L) || !(L->cut || (missed(L) && mail_online() && L->online != who_is_online()))) return;
+    for (int i = 0; i < MAX_ENTRIES; i++) if (entries[i].used && &entries[i] != L && waits(&entries[i])) return; // or the two would cut each other short for ever. It says when it is over
+    L->timer = loop_timer(0.35, ask_server, L);
+}
+static Entry *entry_of(int token) { for (int i = 0; token && i < MAX_ENTRIES; i++) if (entries[i].used && entries[i].token == token) return &entries[i]; return NULL; }
+static void look_on(Entry *L);
+static void looked(int email, bool ok, void *user) {
+    Entry *L = entry_of((int)(intptr_t)user);
+    if (email_live(email)) email_end(m.em[email], false); // the lists look at it again
+    touch(CH_SEARCH | CH_EMAILS);
+    if (!L) return;
+    L->looking = MAX(L->looking - 1, 0);
+    L->unseen |= !ok && email_live(email);
+    if (!ok && !mail_online()) L->look_at = L->look.n;
+    look_on(L);
+}
+static void look_on(Entry *L) { // a few at a time, the newest first, and only while it is looked at
+    enum { AT_ONCE = 6 };
+    while (L == view_entry && L->looking < AT_ONCE && L->look_at < L->look.n) {
+        const int id = L->look.v[L->look_at++];
+        if (!email_live(id) || text_here(m.em[id]) || search_is(L->ast, id, true) != IS_LOOK) continue;
+        L->looking++;
+        mail_when_here(id, looked, (void *)(intptr_t)L->token);
     }
+}
+void model_search_result(int token, int account, const char *const *jids, int n, SearchEnd end) {
+    Entry *L = entry_of(token);
+    if (!L) { touch(CH_SEARCH); return; } // another one may wait for the end of it
+    bits_grow(&L->server, &L->n_server, m.n_em);
+    bits_grow(&L->blind, &L->n_blind, m.n_em);
+    for (int k = 0; k < n; k++) {
+        Email *e = model_find(account, jids[k]);
+        if (!e || !email_live(e->id)) continue;
+        const u64 b = 1ull << (e->id & 63);
+        L->server[e->id >> 6] |= b;
+        if (text_here(e)) continue;
+        L->blind[e->id >> 6] |= b;
+        if (search_is(L->ast, e->id, true) == IS_LOOK) vec_push(&L->look, e->id);
+    }
+    for (int i = 0; end && i < L->answers.n; i++) if (L->answers.v[i].account == account) L->answers.v[i].end = end;
+    L->cut |= end == SEARCH_CUT;
+    if (n || (end && L->kinds & SEARCH_NEGATES)) L->epoch = 0; // build again
+    touch(CH_SEARCH | CH_EMAILS);
+    look_on(L);
+}
+static SearchPart part_of(const Entry *L) {
+    int off = 0, failed = 0, most = 0;
+    for (int i = 0; i < L->answers.n; i++) {
+        const SearchEnd end = L->answers.v[i].end;
+        off += end == SEARCH_OFFLINE, failed += end == SEARCH_FAILED, most += end == SEARCH_MOST;
+    }
+    if (off + failed) return off + failed < L->answers.n ? PART_SOME : off ? PART_HERE : PART_FAILED;
+    return L->unseen ? PART_UNSEEN : !most ? PART_NONE : L->kinds & SEARCH_WIDE ? PART_LOOKED : PART_MOST;
 }
 static Entry *entry_for(const Query *q) {
     static double clock;
@@ -487,8 +554,9 @@ static Entry *entry_for(const Query *q) {
     L->q.search = strcpy(L->search + strlen(L->search) + 1, s);
     L->ast = search_parse(L->search);
     L->hidden_too = L->ast && search_hidden_too(L->ast);
+    L->kinds = search_kinds(L->ast);
     build(L);
-    if (L->ast && !m.demo && *s && mail_online()) L->timer = loop_timer(0.35, ask_server, L);
+    if (asks(L)) L->timer = loop_timer(0.35, ask_server, L);
     return L;
 }
 
@@ -509,6 +577,8 @@ static int box_have(int box) {
     }
     return box > 0 && box < n ? have[box] : 0;
 }
+bool box_unfetched(int id) { const Mailbox *b = box_get(id); return b && b->total > box_have(id); }
+int mail_missing(int box) { const Mailbox *b = m.demo ? NULL : box_get(box); return b ? MAX(b->total - box_have(box), 0) : 0; }
 static bool more(const Query *q) {
     if (m.demo || (q->search && *q->search)) return false;
     if (q->box > 0) { Mailbox *b = box_get(q->box); return b && b->total > box_have(q->box); }
@@ -526,7 +596,13 @@ List mail_list(const Query *q) {
         const Mailbox *b = q->box > 0 ? box_get(q->box) : NULL;
         if (!m.demo) engine_watch(b ? b->account : 0);
     }
-    return (List){L->ids, L->it.n, L->timer || L->waiting > 0, more(q)};
+    ask_again(L);
+    look_on(L);
+    const bool searching = L->timer || waits(L) || L->cut || L->looking || L->look_at < L->look.n;
+    const bool further = more(q);
+    SearchPart part = searching ? PART_NONE : part_of(L);
+    if (L->ast && !asks(L) && !m.demo && (further || L->kinds & SEARCH_TEXT)) part = PART_HERE; // a saved one: the server is not asked
+    return (List){L->ids, L->it.n, searching, further, part};
 }
 bool mail_list_row(int i, i64 *date, bool *pinned) {
     const Entry *L = view_entry;
@@ -556,6 +632,13 @@ void mail_list_more(const Query *q) {
 // ── What the list in view says about a thread ───────────────────
 u64 list_stamp(void) { return view_stamp; }
 bool list_shows(int id) { return view_entry && belongs(view_entry, id); }
+void list_unread(const Query *q, Ints *out) {
+    const Entry *L = entry_for(q);
+    for (int i = 0; i < L->it.n; i++) {
+        const int id = L->it.v[i].id, *v = L->q.threads ? thread_ids(&m.th[id]) : &id;
+        for (int k = 0, n = L->q.threads ? m.th[id].n : 1; k < n; k++) if (!(m.hot[v[k]].flags & (F_SEEN | F_DRAFT)) && belongs(L, v[k])) vec_push(out, v[k]);
+    }
+}
 bool list_threads(void) { return !view_entry || view_entry->q.threads; }
 bool list_hidden_too(void) {
     if (!view_entry) return false;

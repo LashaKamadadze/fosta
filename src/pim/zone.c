@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <pthread.h>
 #include <sys/stat.h>
+#include <time.h>
 
 typedef struct { char kind; int m, w, d; int time; } Turn; // Mm.w.d, Jn or n
 typedef struct { bool set, has_dst; int std, dst; char std_name[12], dst_name[12]; Turn start, end; } Posix;
@@ -178,7 +179,7 @@ static const char *const windows[][2] = {
     {"Marquesas Standard Time", "Pacific/Marquesas"}, {"Alaskan Standard Time", "America/Anchorage"}, {"UTC-09", "Etc/GMT+9"},
     {"Pacific Standard Time (Mexico)", "America/Tijuana"}, {"UTC-08", "Etc/GMT+8"}, {"Pacific Standard Time", "America/Los_Angeles"},
     {"US Mountain Standard Time", "America/Phoenix"}, {"Mountain Standard Time (Mexico)", "America/Mazatlan"}, {"Mountain Standard Time", "America/Denver"},
-    {"Yukon Standard Time", "America/Whitehorse"}, {"Central America Standard Time", "America/Guatemala"}, {"Central Standard Time", "America/Chicago"},
+    {"Yukon Standard Time", "America/Whitehorse"}, {"British Columbia Standard Time", "America/Vancouver"}, {"Alberta Standard Time", "America/Edmonton"}, {"Manitoba Standard Time", "America/Winnipeg"}, {"Central America Standard Time", "America/Guatemala"}, {"Central Standard Time", "America/Chicago"},
     {"Easter Island Standard Time", "Pacific/Easter"}, {"Central Standard Time (Mexico)", "America/Mexico_City"}, {"Canada Central Standard Time", "America/Regina"},
     {"SA Pacific Standard Time", "America/Bogota"}, {"Eastern Standard Time (Mexico)", "America/Cancun"}, {"Eastern Standard Time", "America/New_York"},
     {"Haiti Standard Time", "America/Port-au-Prince"}, {"Cuba Standard Time", "America/Havana"}, {"US Eastern Standard Time", "America/Indiana/Indianapolis"},
@@ -227,10 +228,12 @@ static const char *const windows[][2] = {
     {"Z", "Etc/UTC"}, {"GMT", "Etc/GMT"}, {"UCT", "Etc/UTC"}, {"CEST", "Europe/Berlin"}, {"EDT", "America/New_York"}, {"CDT", "America/Chicago"}, {"MDT", "America/Denver"},
     {"PST", "America/Los_Angeles"}, {"PDT", "America/Los_Angeles"}, {"CST", "America/Chicago"}, {"BST", "Europe/London"}, {"MSK", "Europe/Moscow"}, {"JST", "Asia/Tokyo"},
 };
-static bool human_offset(const char *s, Posix *p) { // UTC+3, GMT-05:30, (UTC+01:00) …
-    if (*s == '(') s++;
+static bool human_offset(const char *s, Posix *p) { // UTC+3, GMT-05:30, (UTC+01:00) …, (UTC) …
+    bool inside = *s == '(';
+    s += inside;
     if (!str_istarts(s, "UTC") && !str_istarts(s, "GMT")) return false;
     s += 3;
+    if (inside && *s == ')') { *p = (Posix){.set = true, .std_name = "UTC"}; return true; }
     if (*s != '+' && *s != '-') return false;
     const char *d = s + 1;
     int n = (int)strspn(d, "0123456789"), v = atoi(n && n <= 4 ? d : "x"), h = n > 2 ? v / 100 : v, m = n > 2 ? v % 100 : 0;
@@ -315,9 +318,9 @@ const Zone *zone_find(const char *name) {
     pthread_mutex_unlock(&lock);
     return z;
 }
-const char *zone_name_of(const char *name) {
+const char *zone_name_sure(const char *name) {
     const Zone *z = zone_find(name);
-    return z && z->name && *z->name ? z->name : NULL;
+    return z && z->n + z->types && *z->name ? z->name : NULL;
 }
 
 static void read_all(const char *top, const char *in, int depth) {
@@ -397,17 +400,66 @@ void zone_from_utc(const char *zone, i64 t, int out[6]) {
     out[3] = sec / 3600; out[4] = sec / 60 % 60; out[5] = sec % 60;
 }
 
-const char *zone_like(const Zone *z, i64 around) {
-    for (int i = -1; i < COUNT(windows); i++) {
-        const Zone *c = zone_find(i < 0 ? NULL : windows[i][1]);
-        if (!c || !c->n || !*c->name) continue;
-        bool same = true;
-        for (i64 t = around, end = around + 3 * 366 * 86400ll; same && t < end; t += 86400 * 6) same = zone_offset(z, t, NULL, NULL) == zone_offset(c, t, NULL, NULL);
-        i64 at;
-        if (same && zone_change(z, around, &at)) same = zone_offset(c, at, NULL, NULL) == zone_offset(z, at, NULL, NULL) && zone_offset(c, at - 1, NULL, NULL) == zone_offset(z, at - 1, NULL, NULL);
-        if (same) return c->name;
+// ── A zone by what its clocks do ────────────────────────────────
+static bool names_city(const char *text, const char *zone) { // "(UTC+01:00) Amsterdam, Berlin, Bern, Rom, …" names Europe/Berlin
+    const char *slash = strrchr(zone, '/');
+    char city[64];
+    if (!text || !slash || str_starts(zone, "Etc/")) return false;
+    snprintf(city, sizeof city, "%s", slash + 1);
+    for (char *c = city; *c; c++) if (*c == '_') *c = ' ';
+    #define LETTER(c) (((c) | 32) >= 'a' && ((c) | 32) <= 'z') || (u8)(c) >= 0x80
+    for (const char *s = text; (s = strcasestr(s, city)); s++) if (!(s > text && (LETTER(s[-1]))) && !(LETTER(s[strlen(city)]))) return true;
+    #undef LETTER
+    return false;
+}
+static int same_steps(const Zone *z, const ZoneStep *s, int n, i64 from, i64 to) { // 0: no, 1: but for the hour of a change, 2: to the second
+    int k = 0, same = 2;
+    for (i64 t = from + 43200; t < to; t += 86400) {
+        while (k + 1 < n && s[k + 1].at <= t) k++;
+        if (zone_offset(z, t, NULL, NULL) != s[k].off) return 0;
     }
-    return NULL;
+    for (k = 1; k < n; k++) if (s[k].at > from && s[k].at < to && (zone_offset(z, s[k].at, NULL, NULL) != s[k].off || zone_offset(z, s[k].at - 1, NULL, NULL) != s[k - 1].off)) same = 1;
+    return same;
+}
+const char *zone_like(const char *text, const ZoneStep *s, int n, i64 from, i64 to) {
+    const char **all, *near = NULL;
+    const int m = COUNT(windows) + zone_list(&all);
+    for (int named = 1; named >= 0; named--) // first those that the text names, then ours, then the great ones, then all there are
+        for (int i = -1; i < m; i++) {
+            const char *name = i < 0 ? "" : i < COUNT(windows) ? windows[i][1] : all[i - COUNT(windows)];
+            if (named && !names_city(text, name)) continue;
+            const Zone *z = zone_find(name);
+            if (!z || !(z->n + z->types) || !*z->name) continue;
+            int same = same_steps(z, s, n, from, to);
+            if (same == 2) return z->name;
+            if (same && !near) near = z->name;
+        }
+    return near;
+}
+static i64 year_begins(int y) { return civil_days(y, 1, 1) * 86400; }
+const char *zone_fixed(int off) {
+    char name[16];
+    if (off && off % 3600 == 0 && off >= -12 * 3600 && off <= 14 * 3600) snprintf(name, sizeof name, "Etc/GMT%+d", -off / 3600); // counted westward
+    else snprintf(name, sizeof name, "UTC");
+    const char *z = zone_name_sure(name);
+    if (off && off % 3600) { int y = year_of(time(NULL)); z = zone_like(NULL, &(ZoneStep){INT64_MIN, off}, 1, year_begins(y), year_begins(y + 1)); }
+    return z ? z : "UTC";
+}
+const char *zone_name_of(const char *name) {
+    const Zone *z = zone_find(name);
+    if (!z || z->n + z->types) return z && *z->name ? z->name : NULL;
+    // Only an offset is understood, or a rule. The city beside it knows when its clocks change
+    const char **all;
+    const int y = year_of(time(NULL)), n = zone_list(&all), std = z->rule.std;
+    for (int i = 0; i < n && !z->rule.has_dst; i++) {
+        const Zone *c = names_city(name, all[i]) ? zone_find(all[i]) : NULL;
+        if (c && c->n + c->types && MIN(zone_offset(c, year_begins(y), NULL, NULL), zone_offset(c, year_begins(y) + 182 * 86400, NULL, NULL)) == std) return c->name;
+    }
+    ZoneStep s[8] = {{INT64_MIN, zone_offset(z, year_begins(y), NULL, NULL)}};
+    int k = 1;
+    for (i64 at = year_begins(y); k < COUNT(s) && zone_change(z, at, &at); k++) s[k] = (ZoneStep){at, zone_offset(z, at, NULL, NULL)};
+    const char *like = z->rule.has_dst ? zone_like(name, s, k, year_begins(y), year_begins(y + 1)) : NULL;
+    return like ? like : zone_fixed(std);
 }
 
 // ── VTIMEZONE ───────────────────────────────────────────────────

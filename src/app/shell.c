@@ -1,5 +1,6 @@
 // The window: columns that fold as it gets narrow, the banner, our own title
 // bar where the compositor draws none, and everything that lies on top.
+#include "app/contacts.h"
 #include "app/shell.h"
 #include <math.h>
 #include <time.h>
@@ -7,17 +8,22 @@
 #define TITLE_H 36.0f
 #define LIST_MIN 300.0f
 #define READER_MIN 420.0f
+#define LETTER_KEEP 500.0f // what a letter keeps at least beside the calendar: about 60 characters in a line
 
 static struct {
-    float lead;
-    bool single, drawer, drawer_shown;
+    float lead, tail;
+    float beside;         // so much of the window at the right belongs to the calendar beside the mail
+    bool single, drawer, drawer_shown, button;
     char error[768];
-    double error_until, offline_since;
+    double error_at, error_until, offline_since, crossing_since, apart_since; // apart: one account has no connection while another one has
+    int apart, apart_seen; // which one, and the one whose bar was closed
+    Vec(char *) cut_short; // what stood in the bar when something newer came, and had not had its time
     Rect reader;          // where the open letter stands
     char title[200];
 } sh;
 
 float shell_lead(void) { return sh.lead; }
+float shell_tail(void) { return app_lent() ? 0 : sh.tail; }
 bool shell_single(void) { return sh.single; }
 Rect reader_place(void) { return app_lent() ? rect(0, 0, app.ui->w, app.ui->h) : sh.reader; }
 bool reader_has_keys(void) { return app.thread && ui_focus_within(app.ui, sh.reader); }
@@ -28,8 +34,10 @@ void shell_drawer_set(bool open) {
 }
 void shell_reset(void) { sh.title[0] = 0; sh.drawer = false; }
 void shell_error(const char *text) {
+    if (text && *text && sh.error[0] && !str_eq(text, sh.error) && now_s() < sh.error_at + ui_reading(sh.error)) vec_push(&sh.cut_short, xstrdup(sh.error));
+    for (int i = sh.cut_short.n; text && i-- > 0;) if (str_eq(sh.cut_short.v[i], text)) free(sh.cut_short.v[i]), vec_del(&sh.cut_short, i);
     snprintf(sh.error, sizeof sh.error, "%s", text ? text : "");
-    sh.error_until = now_s() + 20;
+    sh.error_at = now_s(), sh.error_until = sh.error_at + MAX(20, ui_reading(sh.error));
     if (app.ui) ui_repaint(app.ui);
 }
 
@@ -96,11 +104,47 @@ static void set_title(void) {
 }
 
 // ── What is wrong, and what to do ───────────────────────────────
-typedef struct { Icon icon; Color color; const char *text, *action; int what; bool closable; } Banner; // what: 1 accounts, 2 try again, 3 new files, 4 a letter that has not gone
+typedef struct { Icon icon; Color color; const char *text, *action; int what; bool closable; } Banner; // what: 1 accounts, 2 try again, 3 new files, 4 a letter that has not gone, 5 try again, for one of several
+static const char *disk_words(void) { return tr("The disk is full. Nothing is kept on this computer until there is room on it."); }
+static const char *named(const Account *a, const char *text) { // with several accounts: which of them it is about
+    return accounts_own() < 2 || strstr(text, a->email) ? text : arena_printf(&app.ui->frame, "%s: %s", a->name && *a->name ? a->name : a->email, text);
+}
+// One server is out of reach and another one answers: nothing else in the window says that the mail of the first does not come (1040)
+static const Account *apart(void) {
+    const Account *a = NULL;
+    for (int i = 0; i < account_count() && !a; i++) if (!account_at(i)->parent && account_at(i)->state == ACC_OFFLINE) a = account_at(i);
+    if (!a || a->id != sh.apart) sh.apart = a ? a->id : 0, sh.apart_since = now_s();
+    if (!a) sh.apart_seen = 0;
+    return a && a->id != sh.apart_seen ? a : NULL;
+}
+// Letters on their way into another account. Most are there before anybody asks; more than a few take their time, and that is said, with how far they are
+static const char *and_waiting(const char *text) {
+    int to, all;
+    bool slow;
+    const int n = mail_crossing(&to, &all, &slow);
+    return !n ? text : arena_printf(&app.ui->frame, "%s %s", text, n == 1 ? tr("A letter waits to go to another account.") : arena_printf(&app.ui->frame, tr("%d letters wait to go to another account."), n));
+}
+static bool crossing(Banner *b) {
+    enum { SOON = 2, ONE = 5 };
+    UI *ui = app.ui;
+    int to, all;
+    bool slow;
+    const int n = mail_crossing(&to, &all, &slow);
+    if (!n) { sh.crossing_since = 0; return false; }
+    if (!sh.crossing_since) sh.crossing_since = now_s();
+    const double shown = sh.crossing_since + (all > 1 ? SOON : ONE);
+    if (now_s() < shown) { ui_repaint_in(ui, shown + .05 - now_s()); return false; }
+    const Account *a = account_get(to);
+    const char *where = !a ? NULL : a->parent ? sharer_name(a) : a->name && *a->name ? a->name : a->email;
+    const char *text = all == 1 ? tr("A letter is still on its way to another account.")
+        : where ? arena_printf(&ui->frame, tr("Letters on their way to %s: %d of %d are there."), where, all - n, all) : arena_printf(&ui->frame, tr("Letters on their way to other accounts: %d of %d are there."), all - n, all);
+    if (slow) text = arena_printf(&ui->frame, "%s %s", text, tr("The server takes only so many in an hour. The others follow by themselves."));
+    *b = (Banner){IC_FOLDER, ui->t->text2, text, NULL, 0, false};
+    return true;
+}
 static bool banner_now(Banner *b) {
     UI *ui = app.ui;
     const Theme *t = ui->t;
-    if (sh.error[0] && now_s() > sh.error_until) sh.error[0] = 0;
     if (sh.error[0]) {
         *b = (Banner){IC_WARNING, t->danger, sh.error, NULL, 0, true};
         ui_repaint_in(ui, sh.error_until - now_s() + .01);
@@ -109,17 +153,17 @@ static bool banner_now(Banner *b) {
     for (int i = 0; i < account_count(); i++) {
         Account *a = account_at(i);
         if (a->state == ACC_AUTH) {
-            *b = (Banner){IC_KEY, t->warn, a->error && *a->error ? a->error : arena_printf(&ui->frame, tr("The server does not accept the password of %s any more."), a->email), tr("Sign in again"), 1, false};
+            *b = (Banner){IC_KEY, t->warn, a->error && *a->error ? named(a, a->error) : arena_printf(&ui->frame, tr("The server does not accept the password of %s any more."), a->email), tr("Sign in again"), 1, false};
             return true;
         }
         if (a->state == ACC_ERROR) {
-            *b = (Banner){IC_WARNING, t->warn, a->error && *a->error ? a->error : arena_printf(&ui->frame, tr("Mail for %s cannot be fetched just now. Fosta keeps trying."), a->email), tr("Try again"), 2, false};
+            *b = (Banner){IC_WARNING, t->warn, a->error && *a->error ? named(a, a->error) : arena_printf(&ui->frame, tr("Mail for %s cannot be fetched just now. Fosta keeps trying."), a->email), tr("Try again"), 2, false};
             return true;
         }
     }
     if (mail_locked()) { // a keyring that is closed, or gone with the key in it
         if (mail_key_full()) { // no keyring to unlock (564)
-            *b = (Banner){IC_WARNING, t->warn, tr("The disk is full. Nothing is kept on this computer until there is room on it."), tr("Try again"), 2, false};
+            *b = (Banner){IC_WARNING, t->warn, disk_words(), tr("Try again"), 2, false};
             return true;
         }
         bool lost = mail_key_lost();
@@ -131,15 +175,23 @@ static bool banner_now(Banner *b) {
     int stuck;
     if (stuck_letter(&o, &stuck)) {
         bool same = true; // or no sentence but the last one is true of them all
-        for (int i = 0; i < outbox_count(); i++) { OutItem x = outbox_at(i); same &= x.state != 2 || (x.doubt == o.doubt && !outbox_copies(x.email).id); }
+        for (int i = 0; i < outbox_count(); i++) { OutItem x = outbox_at(i); same &= x.state != 2 || (x.doubt == o.doubt && !x.partly); }
         const char *text = stuck > 1 ? arena_printf(&ui->frame, !same ? tr("Something went wrong with %d letters you sent.") : o.doubt ? tr("%d letters may not have arrived.") : tr("%d letters could not be sent."), stuck)
-            : arena_printf(&ui->frame, outbox_copies(o.email).id == o.id ? tr("Your letter “%.120s” went out, but at least one Bcc copy may not have arrived.") : o.doubt ? tr("Your letter “%.120s” may not have arrived: the connection broke while it was being sent.") : tr("Your letter “%.120s” could not be sent."), o.subject);
+            : arena_printf(&ui->frame, o.partly && !o.again ? tr("Your letter “%.120s” went out, but not to everybody.") : o.partly ? tr("Your letter “%.120s” went out, but at least one Bcc copy may not have arrived.") : o.doubt ? tr("Your letter “%.120s” may not have arrived.") : tr("Your letter “%.120s” could not be sent."), arena_clip(&ui->frame, o.subject, 120));
         *b = (Banner){IC_WARNING, o.doubt ? t->warn : t->danger, text, tr("Show"), 4, true};
         return true;
     }
     bool offline = account_count() && !mail_online();
     for (int i = 0; i < account_count(); i++) if (account_at(i)->state != ACC_OFFLINE) offline = false; // connecting for the first time is not being offline
-    if (!offline) { sh.offline_since = 0; return false; }
+    if (!offline) {
+        enum { HICCUP = 10 };
+        const Account *a = apart();
+        sh.offline_since = 0;
+        if (!a) return crossing(b);
+        if (now_s() - sh.apart_since < HICCUP) { ui_repaint_in(ui, sh.apart_since + HICCUP + .05 - now_s()); return crossing(b); }
+        *b = (Banner){IC_CLOUD_OFF, t->warn, and_waiting(arena_printf(&ui->frame, tr("Mail for %s cannot be fetched just now. Fosta keeps trying."), a->email)), tr("Try now"), 5, true};
+        return true;
+    }
     if (!sh.offline_since) sh.offline_since = now_s();
     if (now_s() - sh.offline_since < 2) { ui_repaint_in(ui, 2.05); return false; } // a hiccup is not worth a word
     int waiting = mail_pending(), letters = 0;
@@ -154,15 +206,30 @@ static bool banner_now(Banner *b) {
 }
 // The server would not do one thing for good, and in the window it has jumped back. The bar says why as soon as somebody is
 // there to read it, one after the other
+static const char *refused_words(const Account *a, const Heard *s) { // the disk is no account's, and a letter has its own name
+    return arena_printf(&app.ui->frame, "%s", s->letter || str_eq(s->text, disk_words()) ? s->text : named(a, s->text));
+}
+static bool stands(const char *text) { return str_eq(text, sh.error) || (mail_key_full() && str_eq(text, disk_words())); } // the bar for a full disk says it as long as it is so
 static void refused_say(void) {
-    if (sh.error[0] || !app_in_front()) return;
+    for (const char *said; app_in_front() && (said = mail_imports_over());) ui_toast(app.ui, said, NULL, NULL, NULL);
+    if (sh.error[0] && now_s() > sh.error_until) sh.error[0] = 0;
+    if (sh.error[0] && mail_key_full() && str_eq(sh.error, disk_words())) sh.error[0] = 0;
+    if (!app_in_front()) return;
+    if (!sh.error[0] && sh.cut_short.n) {
+        char *again = sh.cut_short.v[sh.cut_short.n - 1];
+        sh.cut_short.n--;
+        shell_error(again);
+        free(again);
+    }
     for (int i = 0; i < account_count(); i++) {
         Account *a = account_at(i);
-        if (!a->news) continue;
-        a->news = false;
-        if (!a->error || !*a->error) continue;
-        shell_error(accounts_own() > 1 ? arena_printf(&app.ui->frame, "%s: %s", a->name && *a->name ? a->name : a->email, a->error) : a->error);
-        return;
+        while (a->news) { // said once, however often it comes meanwhile
+            const char *words = a->says.n ? refused_words(a, &a->says.v[0]) : "";
+            if (sh.error[0] && !stands(words)) break;
+            bool letter;
+            free(account_heard(a, &letter));
+            if (*words && !stands(words)) shell_error(words);
+        }
     }
 }
 static void banner(Rect *area) {
@@ -179,7 +246,7 @@ static void banner(Rect *area) {
     int lines = (int)lroundf(dl_paragraph(NULL, st, rect(0, 0, room, 0), line, 0, 0, b.text, -1) / line);
     const bool below = action > 0 && lines > 4; // beside the button there is too little room for the whole sentence
     if (below) room = area->w - 48 - close - 20, lines = (int)lroundf(dl_paragraph(NULL, st, rect(0, 0, room, 0), line, 0, 0, b.text, -1) / line);
-    lines = CLAMP(lines, 1, 4);
+    lines = CLAMP(lines, 1, 12); // large text in a narrow window: the end says what to do
     const float words = lines > 1 ? (float)lines * line + 22 : 40, whole = words + (below ? 32 : 0);
     Rect r = cut_top(area, roundf(whole * grow));
     dl_push_clip(ui->d, r, 0);
@@ -187,19 +254,16 @@ static void banner(Rect *area) {
     dl_rect(ui->d, rect(r.x, r.y + r.h - 1, r.w, 1), t->line, 0);
     dl_icon(ui->d, b.icon, r.x + 20, r.y + (lines > 2 ? 11 + (line - 18) / 2 : (words - 18) / 2), 18, b.color); // beside the first line of a long one
     float x = r.x + 48;
-    if (lines > 1) dl_paragraph(ui->d, st, rect(x, r.y + 11, room, words - 22), line, 4, t->text, b.text, -1);
+    if (lines > 1) dl_paragraph(ui->d, st, rect(x, r.y + 11, room, words - 22), line, 12, t->text, b.text, -1);
     else ui_text(ui, rect(x, r.y, room, words), T_BODY, t->text, -1, b.text);
-    float right = r.x + r.w - 12;
-    if (b.closable) {
-        right -= 32;
-        if (ui_icon_button(ui, ID("banner close"), rect(right, r.y + (lines > 2 ? 4 : (words - 32) / 2), 32, 32), IC_CLOSE, tr("Close"), 0)) { if (b.what == 4) stuck_seen(); else sh.error[0] = 0; }
-    }
+    const float right = r.x + r.w - 12 - (b.closable ? 32 : 0);
     if (b.action && ui_button(ui, ID("banner action"), below ? rect(x, r.y + words - 5, action, 28) : rect(right - action, r.y + (words - 28) / 2, action, 28), IC_NONE, b.action, BTN_SMALL)) {
         if (b.what == 1) settings_open(PAGE_ACCOUNTS);
         else if (b.what == 3) ask_new_key();
         else if (b.what == 4) stuck_show();
         else mail_sync_now();
     }
+    if (b.closable && ui_icon_button(ui, ID("banner close"), rect(right, r.y + (lines > 2 ? 4 : (words - 32) / 2), 32, 32), IC_CLOSE, tr("Close"), 0)) { if (b.what == 4) stuck_seen(); else if (b.what == 5) sh.apart_seen = sh.apart; else sh.error[0] = 0; }
     ui_access(ui, ID("banner text"), r, "alert", b.text, NULL);
     dl_pop_clip(ui->d);
 }
@@ -226,6 +290,11 @@ static bool list_only_chosen(int thread) { // the one that is chosen is the one 
     const int one = app.selected.v[0];
     return app.query.threads ? one == thread : one == app.cursor && row_thread(one) == thread;
 }
+static void beside_button(Rect r) { // at the same place, whether it opens or closes
+    UI *ui = app.ui;
+    const char *key = cmd_key(CMD_BESIDE), *name = cmd_label(CMD_BESIDE);
+    if (ui_icon_button(ui, ID("beside button"), rect(r.x + r.w - 44, r.y + 10, 32, 32), IC_CALENDAR, key ? arena_printf(&ui->frame, "%s|%s", name, key_text(key)) : name, beside_wanted() ? BTN_ON : 0)) cmd_run(CMD_BESIDE);
+}
 static void mail_columns(Rect r, bool folded) {
     UI *ui = app.ui;
     float lead = folded ? 44 : 0;
@@ -233,6 +302,14 @@ static void mail_columns(Rect r, bool folded) {
     if (layout == 0 && r.w < LIST_MIN + READER_MIN) layout = 2; // no room for two columns
     if (layout == 1 && r.h < 560) layout = 2;
     sh.single = layout == 2;
+    // The calendar takes from the list first and never from what the letter needs: rather than that it steps aside
+    const Rect all = r;
+    const float need = layout == 0 ? LIST_MIN + LETTER_KEEP : LETTER_KEEP, out = beside_cut(&r, need), least = READER_MIN + out * (LETTER_KEEP - READER_MIN);
+    sh.button = all.w >= 480; // else the list's menu has it
+    const float tail = sh.button && r.w == all.w ? 48 : 0;
+    sh.beside = all.w - r.w;
+    if (out >= 1) beside_edge(all, need);
+    sh.tail = layout == 0 ? 0 : tail; // the list has the right end, until a letter has it
     if (layout == 2) {
         sh.lead = app.thread ? 44 : lead;
         sh.reader = app.thread ? r : (Rect){0};
@@ -249,7 +326,7 @@ static void mail_columns(Rect r, bool folded) {
     }
     Rect list, reader = r, handle;
     if (layout == 0) {
-        float w = CLAMP((float)cfg.list_w, LIST_MIN, r.w - READER_MIN);
+        float w = CLAMP((float)cfg.list_w, LIST_MIN, r.w - least);
         list = cut_left(&reader, floorf(w));
         handle = rect(list.x + list.w - 1, r.y, 2, r.h);
     } else {
@@ -261,6 +338,7 @@ static void mail_columns(Rect r, bool folded) {
     view_list(list);
     if (folded) lead_button(list, false);
     sh.lead = 0;
+    sh.tail = layout == 0 ? tail : 0;
     // One is chosen, and another one is open: what stands here is what the keys and the buttons mean
     int thread = app.thread;
     const bool one = app.selected.n == 1;
@@ -272,7 +350,7 @@ static void mail_columns(Rect r, bool folded) {
     if (aside && !app.thread) app.thread = thread;
     if (layout == 0) {
         dl_rect(ui->d, rect(list.x + list.w - 1, r.y, 1, r.h), ui->t->line, 0);
-        float w = ui_splitter_to(ui, ID("list split"), handle, list.w, LIST_MIN, MIN(640, r.w - READER_MIN), 384);
+        float w = ui_splitter_to(ui, ID("list split"), handle, list.w, LIST_MIN, MIN(640, r.w - least), 384);
         ui_access(ui, ID("list split"), handle, "splitter", tr("Width of the list"), NULL);
         if (fabsf(w - list.w) >= 1) cfg.list_w = (int)w, settings_save(), ui_repaint(ui);
     } else {
@@ -300,6 +378,7 @@ static void columns(Rect r) {
             if (fabsf(w - side) >= 1) cfg.side_w = (int)w, settings_save(), ui_repaint(ui);
         }
     }
+    sh.beside = 0;
     if (app.view == VIEW_MAIL) mail_columns(r, !docked);
     else {
         sh.single = false;
@@ -374,8 +453,14 @@ void view_shell(void) {
     if (!setup_covers() && !(app.setup_open && !account_count())) { // behind that page nothing lives, or its keys would go there, and a letter that comes back would find it in the way
         banner(&r);
         columns(r);
+        beside_drawer(r);
+        if (app.view == VIEW_MAIL) {
+            beside_view();
+            if (sh.button || beside_shown()) beside_button(r);
+        } else beside_away();
         drawer(r);
-        compose_views(r); // over the columns, and before the shortcuts: Ctrl+K is a link while writing
+        compose_views(rect(r.x, r.y, r.w - sh.beside, r.h)); // beside the calendar, which is looked at while one writes. Over the columns, and before the shortcuts: Ctrl+K is a link while writing
+        if (here) share_view();
         if (!letter_in_front()) reader_keys();
         commands_keys();
         if (here) forms_back(), view_event_editor(), view_contact_editor(), view_contact_card();
@@ -385,6 +470,7 @@ void view_shell(void) {
     view_settings();
     view_setup();
     if (here) view_preview();
+    contacts_set_question();
     view_pickers();
     if (own && !win_maximized(app.win)) {
         shell_edges(full);

@@ -170,7 +170,7 @@ def one_mood(mood, end, n):
     if type(refused) is list and refused: # refused for good, as far as the program knows: it is kept, it is said, and can be sent again
         app[0].shot(f"moody-{k}-refused"); stuck = len([o for o in app[0].model("none")["outbox"] if o["state"] == 2])
         # The bar changes after 20 s, and an expect waits for a second: one round of them can miss both, so there may be more
-        check(until(lambda: any(app[0].tell(f'expect "{w}"')[0] for w in ("Show", "Try again", "The server", "The draft", "This exists")), 12), f"{tag}: that it was refused is said")
+        check(until(lambda: any(app[0].tell(f'expect "{w}"')[0] for w in ("Show", "Try again", "The server", "The draft", "Your letter “", "This exists")), 12), f"{tag}: that it was refused is said")
         check(until(lambda: app[0].tell('expect "Show" button')[0] and app[0].tell(f'expect "{stuck} letters could not be sent." alert' if stuck > 1 else 'expect "Your letter “" alert')[0], 30), f"{tag}: and then the bar speaks of the letters, with Show", stuck); note(f"{tag}: refused: {[(o['subject'], o.get('error')) for o in refused]}")
         for o in app[0].model("none")["outbox"]: app[0].do(f'do outbox-retry "{o["subject"]}"', "wait 300")
     elif not refused and app[0].model("none")["accounts"][0]["state"] == 3: note(f"{tag}: it asks for the password again; what waits is kept: {[o['subject'] for o in app[0].model('none')['outbox']]}"); app[0].tell("cmd refresh")

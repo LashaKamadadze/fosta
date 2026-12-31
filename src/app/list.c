@@ -22,6 +22,7 @@ typedef struct { int id; float y; } Row;
 typedef struct { float y; char text[40]; } Head;
 static struct {
     bool ready, searching, more, grouped;
+    SearchPart part;
     int today;
     u64 version, key;
     Vec(Row) rows;
@@ -143,7 +144,7 @@ static void layout(void) {
     if (lay.ready && lay.key == key && lay.version == mail_version()) { selection_true(); return; }
     List l = mail_list(&app.query);
     lay.ready = true, lay.key = key, lay.version = mail_version();
-    lay.searching = l.searching, lay.more = l.more, lay.row_h = rh, lay.today = today;
+    lay.searching = l.searching, lay.part = l.part, lay.more = l.more, lay.row_h = rh, lay.today = today;
     lay.rows.n = lay.heads.n = 0;
     time_t tt = (time_t)now;
     struct tm n;
@@ -543,7 +544,7 @@ static void drag_leaves(void) {
 bool list_take_files(Rect r, int box) {
     UI *ui = app.ui;
     size_t n;
-    if (went_out || ui_dragging(ui, "emails") || !ui_drag_over(ui, r, "text/uri-list")) return false;
+    if (went_out || compose_lies_here(ui) || ui_dragging(ui, "emails") || !ui_drag_over(ui, r, "text/uri-list")) return false;
     const char *uris = ui_drop(ui, r, "text/uri-list", &n);
     if (!uris) return true;
     char root[1024];
@@ -797,8 +798,7 @@ static OutItem row_item(const Thread *th, int id) {
 }
 static Held row_held(const Thread *th, const Email *e) {
     OutItem o = row_item(th, e->id);
-    if (o.state == 2 && !o.doubt) return (Held){tr("Could not be sent"), IC_WARNING, true};
-    if (o.state == 2) return (Held){outbox_copies(o.email).id == o.id ? tr("A Bcc copy may not have arrived") : tr("It may have arrived"), IC_WARNING}; // the connection broke in the middle: nobody can tell
+    if (o.state == 2) return (Held){letter_stuck(&o), IC_WARNING, !o.doubt};
     if (o.id && o.state <= 1 && o.offline) return (Held){tr("Waits for the connection"), IC_CLOUD_OFF};
     return (Held){0};
 }
@@ -919,7 +919,9 @@ static void row_draw(int id, Rect r) {
 
     // The stamp; under the pointer it offers to select the row
     const Held held = row_held(th, e);
-    float cancel = ui_anim(ui, ID("cancel %d", id), unread || (held.say && (who.to || outbox_for(who.from->id).id)) ? 0 : 1, .18f); // no postmark on ours before it has left
+    const Mailbox *in = app.query.box > 0 ? box_get(app.query.box) : NULL;
+    const bool stays = who.to && (e->flags & F_DRAFT || outbox_for(e->id).state == 3 || (in && in->role == ROLE_SCHEDULED)); // a draft, or one for later, also of another computer
+    float cancel = ui_anim(ui, ID("cancel %d", id), unread || stays || (held.say && (who.to || outbox_for(who.from->id).id)) ? 0 : 1, .18f); // no postmark on ours before it has left
     if (cfg.show_stamps) {
         Rect stamp = rect(r.x + GUTTER, wide || !k.previews ? r.y + roundf((r.h - k.stamp_h) / 2) : top - 1, k.stamp_w, k.stamp_h);
         if (who.to) stamp_view(stamp, who.to, cancel, e->date);
@@ -1085,7 +1087,7 @@ static void row_menu(void) {
     if (out.id && (out.state != 1 || out.offline)) {
         if (out.doubt) items[n++] = (MenuItem){.label = tr("Let it be"), .icon = IC_CHECK, .id = LET_BE}; // the recipient has it
         if (!out.begun) items[n++] = (MenuItem){.label = tr("Take back"), .icon = IC_UNDO, .id = TAKE_BACK};
-        if (out.state == 2) items[n++] = (MenuItem){.label = out.doubt ? tr("Send again") : tr("Try again"), .icon = IC_REFRESH, .id = SEND_AGAIN};
+        if (out.again) items[n++] = (MenuItem){.label = out.doubt ? tr("Send again") : tr("Try again"), .icon = IC_REFRESH, .id = SEND_AGAIN};
         if (!only) items[n++] = (MenuItem){0};
     } else only = false;
     for (int i = 0; i < COUNT(cmds) && !only; i++) {
@@ -1132,6 +1134,7 @@ static void sort_menu(void) {
     items[n++] = (MenuItem){.label = tr("Split the inbox"), .id = 14, .checked = cfg.split_inbox};
     items[n++] = (MenuItem){0};
     items[n++] = (MenuItem){.label = cmd_label(CMD_MARK_ALL_READ), .icon = IC_READ, .id = 13, .disabled = !cmd_enabled(CMD_MARK_ALL_READ), .shortcut = key_text(cmd_key(CMD_MARK_ALL_READ))};
+    if (ui->w < 480) items[n++] = (MenuItem){.label = cmd_label(CMD_BESIDE), .icon = IC_CALENDAR, .id = 15, .shortcut = key_text(cmd_key(CMD_BESIDE))}; // no room for its button
     int c = ui_menu(ui, ID("sort menu"), items, n, false);
     if (!c) return;
     if (c <= COUNT(sorts)) app.query.sort = (Sort)(c - 1), app.query.ascending = c == 2 || c == 3; // names from A to Z, the rest newest and largest first
@@ -1139,6 +1142,7 @@ static void sort_menu(void) {
     else if (c == 11) cfg.threads = !cfg.threads, app.cursor = 0, app.selected.n = 0, settings_save();
     else if (c == 12) cfg.group_by_date = !cfg.group_by_date, settings_save();
     else if (c == 14) cfg.split_inbox = !cfg.split_inbox, app.query.filter = 0, settings_save();
+    else if (c == 15) cmd_run(CMD_BESIDE);
     else cmd_run(CMD_MARK_ALL_READ);
 }
 
@@ -1162,6 +1166,7 @@ static void top_bar(Rect bar) {
     UI *ui = app.ui;
     const Theme *t = ui->t;
     float lead = shell_lead();
+    bar.w -= MAX(0, shell_tail() - 12);
     if (app.selected.n) { cut_left(&bar, lead); bulk_bar(bar); return; }
     float right = bar.x + bar.w - 12, x = bar.x + (lead > 0 ? lead + 4 : GUTTER);
     Id fm = ID("filter menu"), sm = ID("sort menu");
@@ -1294,7 +1299,7 @@ static void keys_of_list(void) {
     bool has = ui_focus_visible(ui, list_id), came = has && !had_focus;
     had_focus = has;
     if (ui_typing(ui) || app.palette_open || app.settings_open || app.shortcuts_open || app.setup_open || app.locked) return;
-    if (reader_has_keys()) return; // Tab led into the letter: there the arrows read on
+    if (reader_has_keys() || beside_has_keys()) return; // Tab led into the letter: there the arrows read on, and in the calendar they go from event to event
     if (letter_in_front() && !has) return; // but Tab may lead here from a letter: then the arrows and Enter are the list's
     bool open = app.thread && !shell_single();
     int before = app.cursor;
@@ -1349,7 +1354,8 @@ void view_list(Rect r) {
     if (app.search[0]) { // nothing that was found lies under what is offered
         cut_top(&r, ui_anim(ui, ID("offers"), MAX(0, search_panel() - r.y), .12f));
         cut_top(&r, search_strip(r, lay.rows.n, lay.searching));
-    }
+        cut_top(&r, search_part(r, lay.part));
+    } else if (app.query.box <= SMART_SAVED) cut_top(&r, search_part(r, lay.part));
     if (cfg.split_inbox && inbox) split_tabs(cut_top(&r, 36));
     if (app.query.filter & 15) filter_chips(cut_top(&r, 36));
     if (b && (b->role == ROLE_TRASH || b->role == ROLE_JUNK) && b->total && !app.search[0] && !(app.query.filter & 15)) { // it takes those too that a filter hides

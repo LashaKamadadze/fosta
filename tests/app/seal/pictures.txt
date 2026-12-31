@@ -1,0 +1,14 @@
+# A picture from the web stays out of an encrypted letter, and nothing in its menu fetches it all the same (664)
+size 1400 900 1
+wait 800
+key /
+type subject:"Far away"
+key enter
+wait 600
+click "Nino Beridze, Far away"
+expect "Pictures from the web stay off in encrypted letters: loading one could give the text away."
+wait 300
+rclick 1000 420
+expect "Copy its address"
+never "Save the picture"
+quit

@@ -393,7 +393,7 @@ static double window_patience(double seconds) {
 static bool do_it(BoxJob job, const void *p, size_t n, const bool *stop, double work, double seconds, Buf *out, double *cpu) {
     if (cpu) *cpu = 0;
     out->n = 0;
-    static const BoxKind in[JOB_KINDS] = {BOX_JOB, BOX_SVG, BOX_TEXT, BOX_DATES, BOX_TEXT, BOX_JOB, BOX_JOB, BOX_JOB, BOX_JOB};
+    static const BoxKind in[JOB_KINDS] = {BOX_JOB, BOX_SVG, BOX_TEXT, BOX_DATES, BOX_TEXT, BOX_JOB, BOX_JOB, BOX_JOB, BOX_JOB, BOX_JOB};
     Box *b = box_take(in[job]);
     if (!b) return false;
     u32 what = (u32)job;
@@ -439,7 +439,7 @@ bool box_write(BoxEnd *e, const void *p, size_t n) {
     }
 }
 static void do_job(BoxEnd *e) {
-    static void (*const jobs[JOB_KINDS])(const u8 *, size_t, Buf *) = {box_do_image, box_do_image, box_do_mime, box_do_ics, NULL, box_do_paste, box_do_html_clean, box_do_html_text, box_do_table};
+    static void (*const jobs[JOB_KINDS])(const u8 *, size_t, Buf *) = {box_do_image, box_do_image, box_do_mime, box_do_ics, NULL, box_do_paste, box_do_html_clean, box_do_html_text, box_do_table, box_do_crl};
     Buf in = {0}, out = {0};
     u32 what;
     if (!box_read(e, &in) || in.n < sizeof what) return;

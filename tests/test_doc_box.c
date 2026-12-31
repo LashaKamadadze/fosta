@@ -698,6 +698,20 @@ static void places_kept(void) {
     image_free(wide);
 }
 
+static void as_it_is(void) { // the source of a letter, a table in a file: no line is joined, folded or left out (1045)
+    static const char file[] = "\nDate: Thu, 31 Dec 2026 07:06:18 +0400 (a comment that goes on for so long)\nAuthentication-Results: in.post.example; spf=pass <b>&amp;\n> a sign, and no quotation\n\n\n\n\n  indented\n-- \nend";
+    DocOptions o = options();
+    Doc *d = doc_lines(file, sizeof file - 1, &o);
+    doc_layout(d, 1400, 1);
+    Buf got = {0};
+    doc_select_all(d);
+    doc_selection_text(d, &got);
+    buf_str(&got, "");
+    CHECK(str_eq(got.p, file) || str_eq(got.p, file + 1), "a file is shown as\n%s", got.p);
+    CHECK(!doc_has_quote(d), "it is folded");
+    buf_free(&got);
+    doc_free(d);
+}
 int main(int argc, char **argv) {
     if (argc > 1) state = strtoull(argv[1], NULL, 0) | 1;
     font_init();
@@ -719,6 +733,7 @@ int main(int argc, char **argv) {
     each_letter("tests/html/real");
     asked_none();
     lies(SLOW ? 300 : 3000);
+    as_it_is();
     in_time();
     places_kept();
     if (!SLOW) questions();

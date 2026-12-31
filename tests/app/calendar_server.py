@@ -47,7 +47,7 @@ def share():
     check(set((calendar(ana).get("shareWith") or {})) == {beka.id}, "and nobody else sees it")
     # A second one, who may change it
     a.do('click "Who should see it" text', "key ctrl+a", "type dato@example.org", "wait 100")
-    a.do('click "What they may do"', "wait 200", 'click "Sees and changes events"', "wait 200")
+    a.do('click "What they may do"', "wait 200", 'click "Can read and change"', "wait 200")
     a.do('expect "dato@example.org will see every event in this calendar with its place, guests and notes, and can add, change and delete events."', 'click "Share" button')
     settled(dato, "write", "dato may change it")
     a.do("wait 500")
@@ -62,7 +62,7 @@ def share():
     # A right that is changed is asked about, too
     a.do('click "What Dato Test may do"', "wait 300")
     a.shot("share-menu")
-    a.do('click "Sees when you are busy"', "wait 300", 'expect "Change what they may do?"')
+    a.do('click "Can see when you are busy"', "wait 300", 'expect "Change what they may do?"')
     a.shot("share-change")
     a.do('click "Change" button')
     settled(dato, "busy", "dato sees only when she is busy")
@@ -112,7 +112,7 @@ def both_ends():
     same(lambda: cal()["visible"], False, "hidden after a restart, too")
     b.do(f'click "{name}" checkbox', "wait 500")
     # Now he may change it: something of his goes into her calendar
-    share([f'click "What Beka Test may do"', "wait 300", 'click "Sees and changes events"', "wait 300", 'click "Change" button'])
+    share([f'click "What Beka Test may do"', "wait 300", 'click "Can read and change"', "wait 300", 'click "Change" button'])
     timed(lambda: not cal()["readonly"], "he learns that he may change it")
     b.do("key c", "wait 200", "type Solo of Beka 21 march 2031 18:00", "wait 200", 'click "Calendar" button', "wait 300", f'click "{name}" menuitem', "wait 200", "key enter", "wait 500")
     b.shot("ends-write")

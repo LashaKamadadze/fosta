@@ -50,7 +50,7 @@ bool smime_priv_parse(Der pkcs8, PrivKey *k); // PrivateKeyInfo
 bool smime_priv_fits(const PrivKey *k, const Cert *c);
 // What the owner said in signed mail that his program can read; and that the user brought the certificate in himself
 enum { CAP_GCM = 1, CAP_OAEP = 2, CAP_TRUSTED = 4 };
-typedef struct { Buf der; Cert c; Buf key; char id[65]; int marks; } StoredCert; // key: sealed, empty when it is somebody else's
+typedef struct { Buf der; Cert c; Buf key; char id[65]; int marks, reason; i64 withdrawn; } StoredCert; // key: sealed, empty when it is somebody else's; withdrawn: when, and why, as its issuer has said
 typedef Vec(StoredCert) StoredCerts;
 void smime_store_load(StoredCerts *out);
 void smime_store_free(StoredCerts *s);
@@ -60,3 +60,13 @@ bool smime_store_add(Der cert, const Buf *pkcs8, int marks, char err[CRYPT_ERR])
 bool smime_cert_has_address(const Cert *c, const char *email);
 void smime_cert_id(Der cert, char out[65]); // SHA-256 in hex
 const StoredCert *smime_store_find(const StoredCerts *s, const char *email, bool secret, bool encrypt);
+i64 smime_store_withdrawn_when(const char *id, int *reason); // or 0
+void smime_store_withdrawn(const char *id, i64 when, int reason); // kept beside the certificate, if that is here; when 0: it is not, or not any more
+
+// ── What issuers have withdrawn (smime_crl.c) ───────────────────
+// path: as cert_check_path gives it. Reads the disk, never waits for the web: a list that is not here is LIST_COMING, or why not
+Withdrawn smime_list_look(const Der *path, int steps);
+Withdrawn smime_list_look_stored(const StoredCerts *all, const StoredCert *s);
+bool smime_list_judge(CryptoResult *r);  // a signature that is good but for what r->list says: does it still count? Says why
+void smime_list_wonder(const char *id);  // quick: a thread looks after this one, unless one has a short while ago
+void smime_list_words(const Withdrawn *w, char *out, size_t max); // "The certificate was withdrawn by its issuer on 3 December 2026."

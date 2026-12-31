@@ -196,7 +196,7 @@ for f in thunderbird_with_autocrypt text_from_alice_encrypted; do
   seen $f.eml "$who" "$(grep -c "prefer-encrypt=mutual" "$delta/$f.eml" | sed 's/[2-9]/1/')"
 done
 # This one has two valid fields, which counts as none; with the first alone it counts
-rm -rf "$XDG_DATA_HOME/fosta/keys/peers"; f=$delta/thunderbird_with_multiple_autocrypts.eml; $tool seen "$f"; ok "two fields" 1 "" $tool peer alice@example.org
+rm -rf "$XDG_DATA_HOME/fosta/tool-peers"; f=$delta/thunderbird_with_multiple_autocrypts.eml; $tool seen "$f"; ok "two fields" 1 "" $tool peer alice@example.org
 awk '/^[A-Za-z]/{skip = /^Autocrypt:/ && n++} !skip' "$f" > "$t/m"; $tool seen "$t/m"; ok "one of them" 0 "accepted=0" $tool peer alice@example.org
 ok "no field from a revoked key" 1 "no key" $tool field lado@work.example
 $tool generate "Mzia" mzia@x.ge pw; $tool field mzia@x.ge | sed '1d; s/^ //' | tr -d '\r\n' | base64 -d > "$t/mzia.bin"; export GNUPGHOME=$t/gpg4; mkdir -m 700 "$GNUPGHOME"

@@ -132,6 +132,18 @@ int main(void) {
     IS(0, "Amélie Fournier|Musée du Fil|Curator||19851102||work=amelie@musee.example|home=a@f.example|home=b@f.example|mobile=+33 6 12 34 56 78|home=3 rue du Fil/Lyon 69001/FR|=https://amelie.example");
     IS(1, "Tomasz Wiśniewski||||309||=t@w.example");
 
+    // Birthdays as people write them; what cannot be read stands in the notes (751)
+    CHECK(TAKE("Name,Birthday\nA,24 May 1990\nB,\"May 24, 1990\"\nC,24.05.90\nD,24 мая 1990 г.\nE,24 May\nF,some day in 1990\nG,1990-05-24\nH,24. März 2001\nI,24 იანვარი 1990\nJ,3 juillet 05\nK,0/0/00\n") && n_all == 11, "%d", n_all);
+    static const char *const DAYS[] = {"A||||19900524|", "B||||19900524|", "C||||19900524|", "D||||19900524|", "E||||524|", "F||||0|Birthday: some day in 1990", "G||||19900524|", "H||||20010324|", "I||||19900124|", "J||||20050703|", "K||||0|"};
+    for (int i = 0; i < COUNT(DAYS); i++) IS(i, DAYS[i]);
+    // Outlook with a Russian, a Polish and an English Windows: the character set is that in which the headings make sense, or else the one that the letters look like (748)
+    CHECK(TAKE("\"\xC8\xEC\xFF\",\"\xD4\xE0\xEC\xE8\xEB\xE8\xFF\",\"\xC0\xE4\xF0\xE5\xF1 \xFD\xEB. \xEF\xEE\xF7\xF2\xFB\"\r\n\"\xC8\xE2\xE0\xED\",\"\xC8\xE2\xE0\xED\xEE\xE2\",\"i@x.example\"\r\n") && n_all == 1);
+    IS(0, "Иван Иванов||||0||=i@x.example");
+    CHECK(TAKE("Imi\xEA;Nazwisko;Adres e-mail\r\n\xA3ukasz;Wi\x9Cniewski;l@x.example\r\n") && n_all == 1);
+    IS(0, "Łukasz Wiśniewski||||0||=l@x.example");
+    CHECK(TAKE("Name,Email\r\n\xC8\xE2\xE0\xED \xCF\xE5\xF2\xF0\xEE\xE2,i@x.example\r\nJ\xF6rg,j@x.example\r\n") && n_all == 2);
+    IS(0, "Иван Петров||||0||=i@x.example");
+
     // Outlook: windows-1252, "Title" is Dr., dates in the order of its country
     static const char outlook[] =
         "\"Title\",\"First Name\",\"Middle Name\",\"Last Name\",\"Suffix\",\"Company\",\"Department\",\"Job Title\",\"Business Street\",\"Business City\",\"Business State\",\"Business Postal Code\",\"Business Country/Region\",\"Business Fax\",\"Business Phone\",\"Home Phone\",\"Mobile Phone\",\"Birthday\",\"E-mail Address\",\"E-mail 2 Address\",\"Notes\"\r\n"

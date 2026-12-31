@@ -176,6 +176,8 @@ static Session *session_read(const char *url, const Json *j) {
     s->max_files = MAX(json_int(json_get(json_get(json_get(accounts, s->account[CAP_MAIL] ? s->account[CAP_MAIL] : ""), "accountCapabilities"), URN[CAP_MAIL]), "maxSizeAttachmentsPerEmail", 0), 0);
     const Json *sub = json_get(json_get(json_get(accounts, s->account[CAP_SUBMIT] ? s->account[CAP_SUBMIT] : ""), "accountCapabilities"), URN[CAP_SUBMIT]);
     if (json_get(json_get(sub, "submissionExtensions"), "FUTURERELEASE")) s->max_delay = MAX(json_int(sub, "maxDelayedSend", 0), 0);
+    const Json *rules = json_get(json_get(json_get(accounts, s->account[CAP_SIEVE] ? s->account[CAP_SIEVE] : ""), "accountCapabilities"), URN[CAP_SIEVE]), *knows = json_get(rules, "sieveExtensions");
+    for (const Json *x = knows && knows->type == J_ARR ? knows->child : NULL; x; x = x->next) s->sieve_ids |= x->type == J_STR && str_eq(x->str, "mailboxid");
     if (!s->api || !s->account[CAP_MAIL]) { jmap_session_drop(s); return NULL; }
     return s;
 }
@@ -201,6 +203,15 @@ const char *jmap_clip(char *out, size_t size, const char *s) {
     while (n && ((u8)s[n] & 0xC0) == 0x80) n--;
     memcpy(out, s, n);
     out[n] = 0;
+    return out;
+}
+const char *jmap_clip_said(char *out, size_t size, const char *s) {
+    if (!s || strlen(s) < size) return jmap_clip(out, size, s);
+    jmap_clip(out, size - strlen("…"), s);
+    size_t word = 0, end = 0;
+    for (size_t i = 1; out[i]; i++) if (out[i] == ' ') { word = i; if (strchr(".!?", out[i - 1])) end = i; }
+    if (end > size / 3) out[end] = 0;
+    else memcpy(out + (word ? word : strlen(out)), "…", sizeof "…");
     return out;
 }
 Net jmap_http_result(const HttpRes *r, bool answered, double *wait, char err[ERR_TEXT]) {
@@ -570,7 +581,7 @@ Net jmap_req_send(Req *q, Acc *a, HttpClient *h, const char *auth) {
     const char *headers[] = {auth, "Content-Type: application/json", "Accept: application/json", NULL};
     double t = now_s();
     bool ok = http_do(h, &(HttpReq){.method = "POST", .url = q->ses->api, .headers = headers, .body = body.p, .body_n = body.n, .timeout = 60,
-                                    .progress = a ? go_on : NULL, .user = a}, &r);
+                                    .progress = q->goes ? q->goes : a ? go_on : NULL, .user = q->goes ? q->user : a}, &r);
     if (a) {
         pthread_mutex_lock(&a->mu);
         a->api_calls--;

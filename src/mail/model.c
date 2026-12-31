@@ -128,6 +128,8 @@ static void account_free(void *p) {
     Account *a = p;
     for (int i = 0; i < a->identities.n; i++) identity_free(&a->identities.v[i]);
     vec_free(&a->identities);
+    account_unsay(a, NULL);
+    vec_free(&a->says);
     free(a->name); free(a->email); free(a->error); free(a->unsaved); free(a);
 }
 Account *model_account(int id, const char *email) {
@@ -174,19 +176,31 @@ int account_add(const char *email, const char *name, const char *url, const char
     return id;
 }
 static void email_gone(Email *e);
+void pgp_autocrypt_forget(const char *email) __attribute__((weak)); // pim/pgp_auto.c
+static void opened_account_gone(int id);
+void model_account_gone(int id) {
+    rules_account_gone(id);
+    times_account_gone(id);
+    opened_account_gone(id);
+    keep(KEEP_BOXES);
+    keep_now(); // as in outbox_account_gone
+}
 void account_remove(int id) {
     if (!account_of(id)) return;
     act_commit();
     act_reset();
     exports_account_gone(id);
     if (!account_of(id)->parent) outbox_account_gone(id); // what somebody no longer shares is not the person's doing: there nothing is thrown away
+    for (int i = 1; i < m.n_box; i++) if (m.box[i] && m.box[i]->account == id) box_drop(i);
+    model_account_gone(id); // while it still stands in the list
     if (!m.demo) engine_remove_account(id);
     for (int i = 1; i < m.n_em; i++) if (m.em[i] && m.em[i]->account == id) email_gone(m.em[i]);
-    for (int i = 1; i < m.n_box; i++) if (m.box[i] && m.box[i]->account == id) box_drop(i);
     for (int i = cal_count(); i-- > 0;) if (cal_at(i)->account == id) model_calendar_gone(id, cal_at(i)->jid);
     for (int i = contact_count(); i-- > 0;) if (contact_at(i)->account == id) model_contact_gone(id, contact_at(i)->jid);
+    for (int i = book_count(); i-- > 0;) if (book_at(i)->account == id) model_book_gone(id, book_at(i)->jid);
     for (int i = 0; i < m.accounts.n; i++)
         if (m.accounts.v[i]->id == id) { after_frame(account_free, m.accounts.v[i]); vec_del(&m.accounts, i); break; }
+    if (!m.accounts.n && !m.demo && pgp_autocrypt_forget) pgp_autocrypt_forget(NULL); // the last one: whose keys came with letters is nobody's any more
     m.order_dirty = true;
     journal_all();
     touch(CH_ACCOUNTS | CH_BOXES | CH_EMAILS | CH_CALENDAR | CH_CONTACTS);
@@ -249,6 +263,7 @@ void account_delete_identity(int account, const char *identity) {
 }
 void mail_sync_now(void) { if (!m.demo) engine_sync(); }
 bool mail_online(void) { return m.demo || engine_online(); }
+int mail_crossing(int *account, int *all, bool *slow) { *account = *all = 0, *slow = false; return m.demo ? 0 : engine_bringing(account, all, slow); }
 int mail_pending(void) { return m.demo ? demo_pending() : engine_pending(); }
 bool engine_is_demo(void) { return m.demo; }
 
@@ -274,6 +289,7 @@ Mailbox *box_new(int id, int account, const char *jid) {
                    .subscribed = true, .may_remove = true, .may_seen = true, .may_keywords = true, .may_child = true};
     m.box[id] = b;
     dict_set(&m.by_box, jid_hash(account, b->jid), id);
+    if (dict_get(&m.box_lost, jid_hash(account, b->jid))) dict_set(&m.box_lost, jid_hash(account, b->jid), 0);
     m.order_dirty = true;
     return b;
 }
@@ -293,7 +309,7 @@ int model_box_id(int account, const char *jid) {
     int id = dict_get(&m.by_box, jid_hash(account, jid));
     // After a start, letters may lie in a mailbox by role that is still to be made
     for (int r = ROLE_INBOX; !id && jid && *jid == '#' && r < COUNT(ROLE_REF); r++) if (str_eq(jid, ROLE_REF[r])) id = box_for_role(account, (Role)r);
-    return id;
+    return id ? id : act_box_gone(account, jid); // its letters go on lying in it, though box_get knows none by this number: an Undo makes it again under the same one (723)
 }
 Mailbox *model_box(int account, const char *jid) {
     Mailbox *b = box_get(model_box_id(account, jid));
@@ -301,9 +317,12 @@ Mailbox *model_box(int account, const char *jid) {
     m.order_dirty = true;
     return b;
 }
+bool box_lost_there(const Mailbox *b) { return dict_get(&m.box_lost, jid_hash(b->account, b->jid)); }
 void model_box_gone(int account, const char *jid) {
+    dict_set(&m.box_lost, jid_hash(account, jid), 1);
     int id = model_box_id(account, jid);
     if (!id) return;
+    rules_box(id);
     box_drop(id);
     for (int i = 1; i < m.n_box; i++) if (m.box[i] && m.box[i]->parent == id) m.box[i]->parent = 0;
     for (int i = 1; i < m.n_em; i++) {
@@ -314,6 +333,7 @@ void model_box_gone(int account, const char *jid) {
     }
     touch(CH_BOXES | CH_EMAILS);
 }
+void model_box_called(int id) { rules_box(id); }
 // Both name the same mailbox: ours, made here, and the one the server then told of
 static void box_merge(int from, int into) {
     for (int i = 1; i < m.n_em; i++) {
@@ -338,6 +358,7 @@ void model_box_made(int temp, const char *jid) {
     dict_set(&m.by_box, jid_hash(b->account, b->jid), 0);
     set_str(&b->jid, jid);
     dict_set(&m.by_box, jid_hash(b->account, jid), b->id);
+    rules_box(b->id); // a rule may have named it already, as "#17", which means nothing to our other computer, nor to the next run (898)
     keep(KEEP_BOXES);
     touch(CH_BOXES);
 }
@@ -406,29 +427,48 @@ static void *kbox_copy(const void *p) {
     return c;
 }
 static const char *box_ref(int id, int account) { Mailbox *b = box_get(id); return b && b->account == account ? b->jid : NULL; }
+static const Mailbox *trash_of(int account);
+bool box_fits(int id, int parent) { // it can lie in that one: it is there, and does not lie in this one itself
+    int up = parent;
+    for (int deep = 0; up && up != id && deep < 64; deep++) up = box_get(up) ? box_get(up)->parent : id;
+    return !up;
+}
 static void kbox_put(int id, const void *from, const void *to) {
-    (void)from;
-    const Mailbox *t = to;
+    const Mailbox *t = to, *f = from;
     Mailbox *b = box_get(id);
     if (!t) {
         if (!b) return;
+        rules_box(id);
         Op *o = op_new(OP_BOX_DEL, b->account);
         op_id(o, &o->jids, &o->n, b->account, b->jid);
+        const Account *a = account_of(b->account);
+        if (a && a->parent && !trash_of(b->account)) o->kind = xstrdup(FOR_GOOD); // so it was asked: box_lost
         send_op(o);
         box_drop(id);
     } else if (!b) {
+        if (f) return; // it was only to be changed, and somebody has deleted it
+        if (act_restoring && box_lost_there(t)) return; // nothing of our deletion had been sent, but somebody else has deleted it meanwhile: it would only stand here (1021)
         Op *o = op_new(OP_BOX_NEW, t->account);
         o->temp = act_restoring ? 0 : temp_next();
         char *ref = act_restoring ? xstrdup(t->jid) : temp_ref(o->temp);
         b = box_new(id, t->account, ref);
         free(ref);
         set_str(&b->name, t->name);
-        b->parent = t->parent; b->role = t->role; b->sort = t->sort; b->color = t->color;
-        b->favorite = t->favorite; b->collapsed = t->collapsed; b->unread = t->unread; b->total = t->total;
+        b->parent = box_fits(id, t->parent) ? t->parent : 0; b->role = t->role; b->sort = t->sort; b->color = t->color;
+        b->favorite = t->favorite; b->collapsed = t->collapsed; b->unread = t->unread; b->total = t->total; b->read_to = t->read_to; b->read_down = t->read_down;
+        rules_box(id);
         o->name = xstrdup(t->name);
-        if (box_ref(t->parent, t->account)) o->parent = xstrdup(box_ref(t->parent, t->account));
+        if (box_ref(b->parent, t->account)) o->parent = xstrdup(box_ref(b->parent, t->account));
         send_op(o);
     } else {
+        Mailbox now = *b; // only what this change is about: the rest may have changed since, here or elsewhere
+#define FIELD(x) if (!f || f->x != t->x) now.x = t->x
+        FIELD(parent); FIELD(sort); FIELD(favorite); FIELD(collapsed); FIELD(color); FIELD(read_to); FIELD(read_down);
+#undef FIELD
+        if (!f || !str_eq(f->name, t->name)) now.name = t->name;
+        if (now.parent != b->parent && !box_fits(id, now.parent)) now.parent = b->parent; // where it was to go is gone, or lies in it by now
+        t = &now;
+        const bool named = !str_eq(b->name, t->name) || b->parent != t->parent;
         JW w = {0};
         jw_obj(&w);
         bool any = false;
@@ -440,8 +480,9 @@ static void kbox_put(int id, const void *from, const void *to) {
         }
         if (b->sort != t->sort) { jw_kint(&w, "sortOrder", MAX(t->sort, 0)); any = true; }
         jw_end_obj(&w);
-        set_str(&b->name, t->name);
-        b->parent = t->parent; b->sort = t->sort; b->favorite = t->favorite; b->collapsed = t->collapsed; b->color = t->color;
+        if (!str_eq(b->name, t->name)) set_str(&b->name, t->name);
+        b->parent = t->parent; b->sort = t->sort; b->favorite = t->favorite; b->collapsed = t->collapsed; b->color = t->color; b->read_to = t->read_to; b->read_down = t->read_down;
+        if (named) rules_box(id);
         if (any) {
             Op *o = op_new(OP_BOX_SET, b->account);
             op_id(o, &o->jids, &o->n, b->account, b->jid);
@@ -568,14 +609,20 @@ void box_place(int id, int parent, int before) {
     free(num);
     vec_free(&row);
 }
+static const Mailbox *trash_of(int account) { // one's own is made if there is none. Somebody else's: only what he shares
+    const Account *a = account_of(account);
+    const Mailbox *b = box_role(account, ROLE_TRASH);
+    if (a && a->parent) return b && *b->jid != '#' ? b : NULL;
+    return b ? b : box_get(box_for_role(account, ROLE_TRASH));
+}
 void box_delete(int id) {
     Mailbox *b = box_get(id);
     if (!b || b->role == ROLE_INBOX) return;
     char *name = xstrdup(b->name);
     int account = b->account, parent = b->parent;
+    const Mailbox *trash = trash_of(account);
     act_begin();
     act_hold();
-    Mailbox *trash = box_role(account, ROLE_TRASH);
     for (int i = 1; i < m.n_em; i++) {
         Email *e = m.em[i];
         if (!email_live(i) || !email_in(e, id)) continue;
@@ -613,17 +660,29 @@ void box_empty(int id) {
     act_destroy(all.v, all.n, id);
     vec_free(&all);
 }
-int box_doomed(int id) {
-    Mailbox *b = box_get(id);
-    if (!b) return 0;
+static int only_in(int id) {
     Ints all = letters_in(id);
-    int stay = 0;
-    for (int i = 0; i < all.n; i++) stay += m.em[all.v[i]]->boxes.n > 1;
+    int only = 0;
+    for (int i = 0; i < all.n; i++) only += m.em[all.v[i]]->boxes.n == 1;
     vec_free(&all);
-    return MAX(b->total - stay, 0);
+    return only;
+}
+int box_doomed(int id) { return box_get(id) ? only_in(id) : 0; }
+int box_lost(int id) {
+    const Mailbox *b = box_get(id);
+    const Account *a = b ? account_of(b->account) : NULL;
+    if (!a || !a->parent || trash_of(b->account)) return -1;
+    Ints all = letters_in(id);
+    const int only = only_in(id), more = MAX(b->total - all.n, 0); // nobody knows of those that are not here yet whether they lie elsewhere too
+    vec_free(&all);
+    return only + more;
 }
 void box_mark_read(int id) {
-    Ints all = {0};
+    Ints all = {0}, more = {0};
+    for (int i = 1; i < m.n_box; i++) {
+        const Mailbox *b = m.box[i];
+        if (b && (id > 0 ? i == id : id == SMART_ALL_INBOXES && b->role == ROLE_INBOX) && b->may_seen && !b->read_to && box_unfetched(i)) vec_push(&more, i);
+    }
     for (int i = 1; i < m.n_em; i++) {
         if (!email_live(i) || m.hot[i].flags & F_SEEN) continue;
         bool in = id > 0 ? email_in(m.em[i], id) : id == SMART_ALL_INBOXES ? m.hot[i].roles & ROLE_BIT(ROLE_INBOX) : false;
@@ -634,6 +693,23 @@ void box_mark_read(int id) {
         const int *v;
         for (int i = 0, n = list_ids(&q, &v); i < n; i++) vec_push(&all, v[i]);
     }
+    act_read_all(all.v, all.n, &more);
+    vec_free(&all); vec_free(&more);
+}
+static bool whole_box(const Query *q) { return !q->label && !q->filter && !q->account && !(q->search && *q->search); }
+bool mail_unread(const Query *q) {
+    if (whole_box(q) && q->box > 0) return box_get(q->box) && box_get(q->box)->unread > 0;
+    if (whole_box(q)) return smart_unread(q->box) > 0;
+    Ints all = {0};
+    list_unread(q, &all);
+    const bool any = all.n;
+    vec_free(&all);
+    return any;
+}
+void mail_mark_read(const Query *q) {
+    if (whole_box(q)) { box_mark_read(q->box); return; }
+    Ints all = {0};
+    list_unread(q, &all);
     if (all.n) act_flag(all.v, all.n, F_SEEN, true);
     vec_free(&all);
 }
@@ -648,8 +724,8 @@ const char *box_path(int id) {
     return out;
 }
 
-// What the server does not keep for us: favourites, folding, colours, and roles we gave out
-static struct { u64 key; bool favorite, collapsed; u32 color; Role role; } *kept;
+// What the server does not keep for us: favourites, folding, colours, roles we gave out, and up to when all was marked as read
+static struct { u64 key; bool favorite, collapsed; u32 color; Role role; i64 read_to, read_down; } *kept;
 static int n_kept;
 void boxes_load(const Json *j) {
     for (const Json *b = json_get(j, "boxes") ? json_get(j, "boxes")->child : NULL; b; b = b->next) {
@@ -667,6 +743,8 @@ void boxes_load(const Json *j) {
         kept[n_kept].favorite = json_bool(b, "favorite", false);
         kept[n_kept].collapsed = json_bool(b, "collapsed", false);
         kept[n_kept].color = (u32)json_int(b, "color", 0);
+        kept[n_kept].read_to = json_int(b, "readTo", 0);
+        kept[n_kept].read_down = json_int(b, "readDown", 0);
         kept[n_kept++].role = (Role)CLAMP(json_int(b, "role", 0), 0, ROLE_TEMPLATES);
     }
 }
@@ -677,10 +755,11 @@ void boxes_save(JW *w) {
         Mailbox *b = m.box[i];
         bool ours = b && (b->role == ROLE_SNOOZED || b->role == ROLE_SCHEDULED || b->role == ROLE_TEMPLATES);
         bool made = b && *b->jid == '#' && b->jid[1] >= '0' && b->jid[1] <= '9';
-        if (!b || (!b->favorite && !b->collapsed && !b->color && !ours && !made)) continue;
+        if (!b || (!b->favorite && !b->collapsed && !b->color && !b->read_to && !ours && !made)) continue;
         jw_obj(w);
         jw_kint(w, "account", b->account); jw_kstr(w, "id", b->jid); jw_kbool(w, "favorite", b->favorite);
         jw_kbool(w, "collapsed", b->collapsed); jw_kint(w, "color", b->color); jw_kint(w, "role", ours ? (i64)b->role : 0);
+        if (b->read_to) jw_kint(w, "readTo", b->read_to), jw_kint(w, "readDown", b->read_down);
         if (made) { jw_kstr(w, "name", b->name); jw_kint(w, "sort", b->sort); jw_kstr(w, "parent", box_get(b->parent) ? box_get(b->parent)->jid : ""); }
         jw_end_obj(w);
     }
@@ -691,20 +770,21 @@ static void box_remembered(Mailbox *b, bool role) {
     for (int i = 0; i < n_kept; i++) {
         if (kept[i].key != key) continue;
         if (role) { if (b->role == ROLE_NONE) b->role = kept[i].role; }
-        else { b->favorite = kept[i].favorite; b->collapsed = kept[i].collapsed; b->color = kept[i].color; }
+        else { b->favorite = kept[i].favorite; b->collapsed = kept[i].collapsed; b->color = kept[i].color; if (kept[i].read_to > b->read_to) b->read_to = kept[i].read_to, b->read_down = kept[i].read_down; }
     }
 }
 
 // ── Emails ──────────────────────────────────────────────────────
 bool email_live(int id) { return id > 0 && id < m.n_em && m.hot[id].bits & H_LIVE; }
 Email *email_get(int id) { return email_live(id) ? m.em[id] : NULL; }
+Email *email_known(int id) { return id > 0 && id < m.n_em ? m.em[id] : NULL; }
 int email_find(int account, const char *jid) {
     const Email *e = jid ? model_find(account, jid) : NULL;
     return e && email_live(e->id) ? e->id : 0;
 }
 bool email_in(const Email *e, int box) { return ints_has(e->boxes.v, e->boxes.n, box); }
 bool email_in_role(const Email *e, Role r) { return m.hot[e->id].roles & ROLE_BIT(r); }
-bool email_local(const Email *e) { return *e->jid == '#' || str_starts(e->jid, "out:"); }
+bool email_local(const Email *e) { return (*e->jid == '#' && (m.demo || !engine_comes(e->account, e->jid))) || str_starts(e->jid, "out:"); }
 Email *model_find(int account, const char *jid) {
     int id = dict_get(&m.by_jid, jid_hash(account, jid));
     return id ? m.em[id] : NULL;
@@ -897,6 +977,14 @@ static void opened_note(int account, const char *jid, Found f) {
     vec_push(&opened_letters, ((Opened){account, xstrdup(jid), f}));
     dict_set(&opened_at, h, opened_letters.n);
 }
+static void opened_account_gone(int id) {
+    int k = 0;
+    for (int i = 0; i < opened_letters.n; i++) if (opened_letters.v[i].account == id) free(opened_letters.v[i].jid); else opened_letters.v[k++] = opened_letters.v[i];
+    if (k == opened_letters.n) return;
+    opened_letters.n = k;
+    opened_index();
+    keep(KEEP_SEALS);
+}
 static Found all_found(const Email *e) {
     int at = opened_letters.n ? dict_get(&opened_at, jid_hash(e->account, e->jid)) : 0;
     return at ? opened_letters.v[at - 1].found : 0;
@@ -991,14 +1079,16 @@ void email_classify(Email *e) {
     else if (!people_known(from) || e->list_unsub) e->flags |= list || letter ? F_BULK : 0;
 }
 
+static bool loaded(int account) { const Account *a = account_of(account); return a && a->loaded; } // everything that the disk had of it is here
 void model_email_ready(Email *e, bool is_new) {
     bool live = email_live(e->id), quiet = false;
     opened_apply(e);
+    if (live) act_held_over(e);
     const Account *lent = account_of(e->account);
     if (lent && lent->parent) e->flags &= ~(u32)F_MDN_ASKED, set_str(&e->list_unsub, NULL); // a receipt, or leaving a list, is for whom it was sent to
     if (!e->subject) e->subject = xstrdup("");
     if (!e->preview) e->preview = xstrdup("");
-    if (!live && e->flags & F_DRAFT && !email_local(e) && drafts_adopt(e)) return;
+    if (!live && e->flags & F_DRAFT && !email_local(e) && (drafts_adopt(e) || outbox_hides(e))) return;
     if (!live && act_gone(e->id)) return; // the server speaks of it once more: it stays out of sight, unless the person takes that back
     if (e->body == BODY_READY) email_settle(e);
     email_classify(e);
@@ -1008,6 +1098,7 @@ void model_email_ready(Email *e, bool is_new) {
         smart_track(e->id, 1);
         thread_add(e->thread, e->id);
         if (e->from.n && !(e->flags & F_DRAFT) && !email_local(e) && me_in_account(e->account, from)) people_sent(e);
+        else if (e->from.n && !email_local(e)) people_got(e);
     } else if (m.hot[e->id].date != (u32)e->date) {
         thread_del(e->thread, e->id);
         thread_add(e->thread, e->id);
@@ -1018,6 +1109,18 @@ void model_email_ready(Email *e, bool is_new) {
     search_index(e);
     times_email(e);
     if (!live) outbox_arrived(e), imports_arrived(e);
+    for (int i = 0; !live && !is_new && i < e->boxes.n; i++) {
+        Mailbox *b = box_get(e->boxes.v[i]);
+        if (!b || !b->read_to || e->date > b->read_to) continue;
+        // One from our own disk was here before, and may have been marked as unread since. But when the program ends during the first download, some lie on the disk that it has never seen (819)
+        if (!loaded(e->account) && e->date >= b->read_down) continue;
+        if (e->date < b->read_down) b->read_down = e->date, keep(KEEP_BOXES);
+        if (e->flags & (F_SEEN | F_DRAFT)) continue;
+        EState s = state_of(e);
+        s.flags |= F_SEEN;
+        act_joins(e, &s, b->id);
+        state_free(&s);
+    }
     if (!is_new) return;
     // Blocked senders go to spam, muted conversations straight to the archive. In what somebody shares with us nothing is moved
     // by itself: it would be moved for them too
@@ -1071,7 +1174,7 @@ static void email_gone(Email *e) {
 void model_email_gone(int account, const char *jid) {
     Email *e = model_find(account, jid);
     if (e) imports_gone(e);
-    if (e && email_live(e->id) && !drafts_keep(e)) email_gone(e);
+    if (e && email_live(e->id) ? !drafts_keep(e) : e && act_gone(e->id)) email_gone(e); // also one that is deleted here and could still come back: it cannot any more
 }
 void email_drop(Email *e) { email_gone(e); }
 void email_thread(Email *e, int thread) { if (!email_live(e->id) && thread > 0 && thread < m.n_th) e->thread = thread; }
@@ -1101,6 +1204,37 @@ void email_jid(Email *e, const char *jid) {
     set_str(&e->jid, jid);
     dict_set(&m.by_jid, jid_hash(e->account, jid), e->id);
 }
+u64 thread_there(u64 thread, int account) { return hash_bytes(&(u64[]){thread, (u64)account}, 16, 31); }
+void email_rehome(Email *e, int account, const char *jid, u64 thread) {
+    dict_set(&m.by_jid, jid_hash(e->account, e->jid), 0);
+    e->account = account;
+    if (jid != e->jid) set_str(&e->jid, jid);
+    dict_set(&m.by_jid, jid_hash(account, e->jid), e->id);
+    const int t = dict_get(&m.by_thread, thread);
+    e->thread = t ? t : thread_new(account, thread);
+    warm(e);
+}
+Email *email_twin(const Email *e, int account, const char *jid, int box) {
+    Email *c = email_new(account, jid, NULL);
+    const Email own = *c;
+    #define SAME(s) .s = e->s ? xstrdup(e->s) : NULL
+    *c = (Email){.id = own.id, .account = account, .thread = own.thread, .jid = own.jid, .flags = e->flags, .date = e->date, .sent = e->sent, .size = e->size, .body = e->body == BODY_READY ? BODY_READY : BODY_NONE,
+        .flowed = e->flowed, .cut = e->cut, .spf = e->spf, .dkim = e->dkim, .dmarc = e->dmarc, .judged = e->judged, SAME(subject), SAME(preview), SAME(message_id), SAME(in_reply_to), SAME(references),
+        SAME(html), SAME(text), SAME(headers), SAME(list_unsub), SAME(list_unsub_post), SAME(list_id)};
+    #undef SAME
+    addrs_copy(&c->from, &e->from); addrs_copy(&c->to, &e->to); addrs_copy(&c->cc, &e->cc); addrs_copy(&c->bcc, &e->bcc); addrs_copy(&c->reply_to, &e->reply_to);
+    for (int i = 0; i < e->labels.n; i++) vec_push(&c->labels, e->labels.v[i]);
+    for (int i = 0; i < e->files.n; i++) {
+        const Attachment *f = &e->files.v[i];
+        vec_push(&c->files, ((Attachment){f->part ? xstrdup(f->part) : NULL, f->blob ? xstrdup(f->blob) : NULL, f->name ? xstrdup(f->name) : NULL, f->type ? xstrdup(f->type) : NULL, f->cid ? xstrdup(f->cid) : NULL, f->size, f->inline_}));
+    }
+    vec_push(&c->boxes, box);
+    email_rehome(c, account, c->jid, thread_there(m.th[e->thread].hash, account));
+    model_email_ready(c, false);
+    if (!m.demo) count(c, 1);
+    touch(CH_EMAILS | CH_BOXES);
+    return c;
+}
 
 void model_body(Email *e, BodyState state) {
     e->body = state;
@@ -1114,6 +1248,19 @@ void model_body(Email *e, BodyState state) {
     }
     touch(CH_BODY);
     if (state != BODY_LOADING) email_told(e->id, state == BODY_READY);
+}
+void rows_ahead(const int *rows, int i, int n, bool threads) { // see letters_ahead, for who looks at many rows
+    if (!threads) { letters_ahead(rows, i, n); return; }
+    for (int k = 8; k <= 40 && i + k < n; k += 8) {
+        const int id = rows[i + k];
+        const TNode *t = id > 0 && id < m.n_th ? &m.th[id] : NULL;
+        if (!t) continue;
+        if (k == 40) { __builtin_prefetch(t); continue; }
+        if (k == 32) { __builtin_prefetch(t->pub); continue; }
+        if (k == 24) { if (t->pub) __builtin_prefetch(t->pub->emails.v); continue; }
+        const int *v = thread_ids(t);
+        for (int x = 0; x < MIN(t->n, 4); x++) letter_ahead(v[x], k == 8);
+    }
 }
 Thread *thread_get(int id) {
     if (id <= 0 || id >= m.n_th || !m.th[id].n) return NULL;
@@ -1198,9 +1345,13 @@ bool mail_blob_begin(int id, const char *blob, const void **p, size_t *n) {
     if (!e || !blob) return false;
     return m.demo ? demo_blob_begin(blob, p, n) : engine_blob_begin(e->account, draft_file(id, blob), p, n);
 }
-void mail_blob_in(int account, int id, const OutFile *f, BlobFn fn, void *user) {
+void mail_draft_blob(const Draft *d, int i, BlobFn fn, void *user) {
+    const OutFile *f = &d->files.v[i];
+    const int id = d->draft_email ? d->draft_email : d->forward_email ? d->forward_email : d->reply_to_email, account = f->blob_in;
     const Email *e = email_get(id);
-    if (!m.demo && f->blob && (*f->blob != '#' || str_starts(f->blob, "#kept/" KEPT_BACK)) && account && !(e && e->account == account)) engine_blob(account, NULL, f->blob, f->name ? f->name : "", f->type ? f->type : "application/octet-stream", fn, user);
+    const bool here = !m.demo && f->blob && (*f->blob != '#' || str_starts(f->blob, "#kept/" KEPT_BACK));
+    if (here && account && !(e && e->account == account)) engine_blob(account, NULL, f->blob, f->name ? f->name : "", f->type ? f->type : "application/octet-stream", fn, user);
+    else if (here && *f->blob != '#' && e && id == d->draft_email && !str_starts(f->blob, "out:")) engine_draft_blob(e->account, e->jid, draft_file(id, f->blob), d, i, fn, user);
     else mail_blob(id, f->blob, fn, user);
 }
 void mail_source(int id, BlobFn fn, void *user) {
@@ -1229,14 +1380,33 @@ static void *klabel_copy(const void *p) {
     return c;
 }
 static void klabel_free(void *p) { Label *l = p; free(l->name); free(l->keyword); free(l); }
+static Label *label_by_keyword(const char *kw);
+void label_joins(int from, int into) {
+    for (int i = 1; i < m.n_em; i++) {
+        Email *e = m.em[i];
+        if (!e || !ints_has(e->labels.v, e->labels.n, from)) continue;
+        for (int k = e->labels.n; k-- > 0;) if (e->labels.v[k] == from) { if (ints_has(e->labels.v, e->labels.n, into)) vec_del(&e->labels, k); else e->labels.v[k] = into; }
+        if (email_live(i)) email_end(e, false);
+    }
+    act_rename_label(from, into);
+    rules_label_is(from, into);
+    for (int i = 0; i < m.labels.n; i++) if (m.labels.v[i]->id == from) { after_frame(klabel_free, m.labels.v[i]); vec_del(&m.labels, i); break; }
+}
 static void klabel_put(int id, const void *from, const void *to) {
-    (void)from;
     int at = -1;
     for (int i = 0; i < m.labels.n; i++) if (m.labels.v[i]->id == id) at = i;
+    if (at < 0 && from && to) return; // it was only to be changed, and is gone
+    const Label *twin = at < 0 && to ? label_by_keyword(((const Label *)to)->keyword) : NULL; // a letter with its mark has come since, and made it anew: it is the same one
+    if (twin) label_joins(twin->id, id);
+    if (!to && at >= 0) rules_label(id);
     if (at >= 0) after_frame(klabel_free, m.labels.v[at]);
     if (!to) { if (at >= 0) vec_del(&m.labels, at); }
     else {
-        Label *c = klabel_copy(to);
+        const Label *f = from, *t = to;
+        Label now = *t; // only what this change is about
+        if (at >= 0 && f && str_eq(f->name, t->name)) now.name = m.labels.v[at]->name;
+        if (at >= 0 && f && f->color == t->color) now.color = m.labels.v[at]->color;
+        Label *c = klabel_copy(&now);
         c->id = id;
         if (at < 0) {
             // In the order they were made, so that an undo puts it back where it was
@@ -1246,6 +1416,7 @@ static void klabel_put(int id, const void *from, const void *to) {
             memmove(m.labels.v + at + 1, m.labels.v + at, (size_t)(m.labels.n - 1 - at) * sizeof *m.labels.v);
         }
         m.labels.v[at] = c;
+        if (!from) rules_label(id);
     }
     lists_drop_search();
     keep(KEEP_LABELS);
@@ -1257,26 +1428,46 @@ static Label *label_by_keyword(const char *kw) {
     for (int i = 0; i < m.labels.n; i++) if (str_ieq(m.labels.v[i]->keyword, kw)) return m.labels.v[i];
     return NULL;
 }
-// A keyword is printable ASCII without ( ) { ] % * " \ and spaces; other names get a number
-static void keyword_of(const char *name, int id, char out[64]) {
+static const char *const OF_OTHERS[] = {"nonjunk", "notjunk", "junk", "old", "recent", "forwarded", "mdnsent", "redirected", "receipt-handled", "junkrecorded"}; // what other programs set for themselves is no label
+static void name_from(const char *kw, char out[64]) { // what a label is called of which only the keyword is known
+    snprintf(out, 64, "%s", kw);
+    for (char *c = out; *c; c++) if (*c == '-' || *c == '_') *c = ' ';
+    if (*out >= 'a' && *out <= 'z') *out -= 32;
+}
+// A keyword is printable ASCII without ( ) { ] % * " \ and spaces. It follows from the name alone, so that the same label made on two
+// computers is one, and two names never share one: where something of the name gets lost, a sum of the whole name stands behind it
+static void keyword_of(const char *name, int again, char out[64]) { // again: the first one, or the first few, belong to a label that has been given another name since
     int n = 0;
-    bool plain = true;
-    for (const char *s = name; *s; s++) {
-        char c = *s >= 'A' && *s <= 'Z' ? (char)(*s + 32) : *s;
-        if ((u8)c >= 0x80) { plain = false; break; }
-        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { if (n < 40) out[n++] = c; }
-        else if (n && out[n - 1] != '-' && n < 40) out[n++] = '-';
+    bool whole = !again, ascii = true;
+    Buf low = {0};
+    for (const char *s = name, *end = s + strlen(s); s < end;) {
+        u32 c = utf8_next(&s, end);
+        if (c >= 'A' && c <= 'Z') c += 32; // no others: names are told apart as label_create does it
+        buf_utf8(&low, c);
+        ascii &= c < 0x80;
+        const bool word = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        if (n >= 40) { whole = false; continue; }
+        if (word) out[n++] = (char)c;
+        else if (n && out[n - 1] != '-') { out[n++] = '-'; whole &= c == ' '; }
+        else whole = false;
     }
+    if (n && out[n - 1] == '-') whole = false;
     while (n && out[n - 1] == '-') n--;
+    if (!ascii || !n) n = snprintf(out, 64, "label"); // not whole, as the characters have said
     out[n] = 0;
-    if (!plain || !n) snprintf(out, 64, "label-%d", id);
-    else if (label_by_keyword(out)) snprintf(out + n, (size_t)(64 - n), "-%d", id);
+    whole &= !str_starts(out, "label-"); // earlier versions gave numbers there
+    for (int i = 0; i < COUNT(OF_OTHERS); i++) whole &= !str_eq(out, OF_OTHERS[i]);
+    if (!whole) snprintf(out + n, (size_t)(64 - n), "-%012llx", (unsigned long long)(hash_bytes(low.p ? low.p : "", low.n, 7 + (u64)again) & 0xFFFFFFFFFFFF));
+    buf_free(&low);
 }
 static int label_add(const char *name, const char *keyword, u32 color) {
     char kw[64];
     int id = ++m.next_label;
     if (keyword) snprintf(kw, sizeof kw, "%s", keyword);
-    else keyword_of(name, id, kw);
+    else {
+        keyword_of(name, 0, kw);
+        for (int i = 1; label_by_keyword(kw); i++) keyword_of(name, i, kw);
+    }
     char *copy = xstrdup(name);
     Label l = {id, copy, kw, color ? color : INKS[(id - 1) % COUNT(INKS)]};
     change(K_LABEL, id, &l);
@@ -1290,8 +1481,18 @@ int label_for_keyword(const char *kw, const char *name, u32 color) {
 int label_create(const char *name, u32 color) {
     if (!name || !*name) return 0;
     for (int i = 0; i < m.labels.n; i++) if (str_ieq(m.labels.v[i]->name, name)) return m.labels.v[i]->id;
+    char kw[64], shown[64] = "";
+    keyword_of(name, 0, kw);
+    const Label *same = label_by_keyword(kw); // made on another computer, which could not tell its name
+    if (same) name_from(kw, shown);
     act_begin();
-    int id = label_add(name, NULL, color);
+    int id = 0;
+    if (same && str_eq(same->name, shown)) {
+        char *copy = xstrdup(name);
+        Label t = {same->id, copy, same->keyword, color ? color : same->color};
+        change(K_LABEL, id = t.id, &t);
+        free(copy);
+    } else id = label_add(name, NULL, color);
     act_end(tr("Created the label %s"), name);
     return id;
 }
@@ -1362,8 +1563,6 @@ void labels_load(const Json *j) {
 
 // ── From the engine ─────────────────────────────────────────────
 void model_keywords(Email *e, const char *const *kw, int n) {
-    // What other programs set for themselves is no label
-    static const char *const IGNORE[] = {"nonjunk", "notjunk", "junk", "old", "recent", "forwarded", "mdnsent", "redirected", "receipt-handled", "junkrecorded"};
     static const struct { const char *kw, *name; u32 color; } THUNDERBIRD[] = {
         {"$label1", "Important", 0xFFC8385A}, {"$label2", "Work", 0xFFB9791F}, {"$label3", "Personal", 0xFF23806B}, {"$label4", "To do", 0xFF2C5F93},
         {"$label5", "Later", 0xFF7B4A8E}};
@@ -1378,12 +1577,10 @@ void model_keywords(Email *e, const char *const *kw, int n) {
         for (int t = 0; !l && t < COUNT(THUNDERBIRD); t++)
             if (str_ieq(k, THUNDERBIRD[t].kw)) l = label_get(label_add(THUNDERBIRD[t].name, k, THUNDERBIRD[t].color));
         bool skip = *k == '$';
-        for (int t = 0; !skip && t < COUNT(IGNORE); t++) skip = str_ieq(k, IGNORE[t]);
+        for (int t = 0; !skip && t < COUNT(OF_OTHERS); t++) skip = str_ieq(k, OF_OTHERS[t]);
         if (!l && !skip && m.labels.n < 200) {
             char name[64];
-            snprintf(name, sizeof name, "%s", k);
-            for (char *c = name; *c; c++) if (*c == '-' || *c == '_') *c = ' ';
-            if (*name >= 'a' && *name <= 'z') *name -= 32;
+            name_from(k, name);
             l = label_get(label_add(name, k, 0));
         }
         if (l && !ints_has(e->labels.v, e->labels.n, l->id)) vec_push(&e->labels, l->id);
@@ -1393,6 +1590,8 @@ void model_keywords(Email *e, const char *const *kw, int n) {
 // Roles and identities feed the hot copies: a change there means all of them
 static u64 roles_seen, faces_seen;
 void model_changed(u32 what) {
+    for (int i = 1; what & (CH_EMAILS | CH_BOXES) && i < m.n_box; i++) if (m.box[i] && m.box[i]->read_to && loaded(m.box[i]->account) && !box_unfetched(i)) m.box[i]->read_to = 0, keep(KEEP_BOXES); // all is here
+    if (what & CH_BOXES) rules_box_here();
     if (what & CH_SETTINGS && m.ready) rules_news();
     if (m.ready) outbox_check();
     if (what & CH_CONTACTS) { lists_names(); journal_all(); }
@@ -1424,16 +1623,42 @@ void model_changed(u32 what) {
     }
     touch(what);
 }
-void account_say(Account *a, const char *what) {
+static void say_it(Account *a, const char *what, bool letter) {
+    enum { SAYS = 6 }; // each of them stands for 20 s: nobody reads more, and the settings have the last one
     if (!a) return;
     set_str(&a->error, what);
+    bool waits = !what || !*what;
+    for (int i = 0; i < a->says.n && !waits; i++) waits = str_eq(a->says.v[i].text, what);
+    if (!waits && a->says.n == SAYS) { free(a->says.v[0].text); vec_del(&a->says, 0); }
+    if (!waits) vec_push(&a->says, ((Heard){xstrdup(what), letter}));
     a->told = a->news = true;
     touch(CH_ACCOUNTS);
 }
+void account_say(Account *a, const char *what) { say_it(a, what, false); }
+void letter_say(Account *a, const char *subject, const char *what) {
+    Arena words = {0};
+    if (a && what && *what) say_it(a, arena_printf(&words, tr("Your letter “%.120s”: %s"), arena_clip(&words, subject && *subject ? subject : tr("(no subject)"), 120), what), true);
+    arena_free(&words);
+}
+char *account_heard(Account *a, bool *letter) {
+    if (!a->news || !a->says.n) { a->news = false; return NULL; }
+    char *text = a->says.v[0].text;
+    *letter = a->says.v[0].letter;
+    vec_del(&a->says, 0);
+    a->news = a->says.n > 0;
+    return text;
+}
+void model_letters_twice(int account, int n, const char *why) {
+    account_say(account_of(account), n == 1 ? tr("A letter was moved to another account, and it stays here as well: the old one could not be deleted.") : tr("Letters were moved to another account, and they stay here as well: the old ones could not be deleted."));
+    log_msg("bring: %d old letters stay: %s", n, why ? why : "");
+}
 void model_op_failed(const Op *o, const char *why) {
     Account *a = account_of(o->account);
+    if (o->type == OP_BRING) { act_letter_back(o, why); return; }
+    if (o->type == OP_DESTROY && o->name) { model_letters_twice(o->account, o->n, why); return; }
     if (o->type == OP_WITHDRAW) draft_not_taken(o->temp); // its composer, if it is still there, says it as well
     if (o->type == OP_SEND || o->type == OP_FILED) model_sent(o->temp, SENT_NO, why);
+    else if (o->type == OP_UNSEND && taken_subject(o->temp)) letter_say(a, taken_subject(o->temp), why);
     else account_say(a, why);
     char *ref = temp_ref(o->temp);
     if (o->type == OP_PUT && o->from) (str_eq(o->kind, "CalendarEvent") ? event_moved_back : contact_moved_back)(o->account, ref, o->from, o->from_jid);
@@ -1461,7 +1686,8 @@ static const Keeper KEEPERS[KEEP_COUNT] = {
     [KEEP_RECENT] = {"recent", recent_save, recent_load},
     [KEEP_SAVED] = {"searches", saved_save, saved_load}, [KEEP_PEOPLE] = {"people", people_save, people_load},
     [KEEP_BLOCKED] = {"blocked", blocked_save, blocked_load}, [KEEP_TIMES] = {"times", times_save, times_load},
-    [KEEP_OUTBOX] = {"outbox", outbox_save, outbox_load}, [KEEP_SEALS] = {"opened", seals_save, seals_load}};
+    [KEEP_OUTBOX] = {"outbox", outbox_save, outbox_load}, [KEEP_SEALS] = {"opened", seals_save, seals_load},
+    [KEEP_IMPORTS] = {"imports", imports_save, imports_load}};
 static u32 keep_dirty;
 static int keep_timer;
 void keep_with(Keep k, Op *op) {
@@ -1472,6 +1698,7 @@ void keep_with(Keep k, Op *op) {
     keep_dirty &= ~(1u << k);
     engine_push_with(op, KEEPERS[k].key, w.b.p);
     buf_free(&w.b);
+    if (k == KEEP_OUTBOX) outbox_written();
 }
 void keep_now(void) {
     for (int k = 0; k < KEEP_COUNT && !m.demo; k++) {
@@ -1482,6 +1709,7 @@ void keep_now(void) {
         jw_end_obj(&w);
         engine_save_blob(KEEPERS[k].key, w.b.p);
         buf_free(&w.b);
+        if (k == KEEP_OUTBOX) outbox_written();
     }
     keep_dirty = 0;
 }
@@ -1494,7 +1722,9 @@ void keep(Keep k) {
 // The files could not be read at the start and can be now: what they hold joins what
 // has gathered since
 static bool read_again;
-bool mail_read(void) { return m.demo || read_again || engine_locked(); }
+// Locked is not read: who asks has copies of letters that have just been opened, so the keyring is open, and the outbox comes in a moment. Taken for read, a letter
+// that was sent would lie open again, and one that was encrypted would open without that. Without the key, or before there ever was one, nothing will come
+bool mail_read(void) { return m.demo || read_again || engine_key_lost() || engine_key_full(); }
 void model_kept_again(void) {
     if (!m.ready || m.demo) return;
     read_again = true;
@@ -1581,6 +1811,6 @@ void mail_shutdown(void) {
     dict_free(&opened_at);
     free(m.box); free(m.em); free(m.hot); free(m.th); free(kept);
     kept = NULL; n_kept = 0;
-    dict_free(&m.by_jid); dict_free(&m.by_thread); dict_free(&m.by_box);
+    dict_free(&m.by_jid); dict_free(&m.by_thread); dict_free(&m.by_box); dict_free(&m.box_lost);
     m = (Model){.on_change = m.on_change, .change_user = m.change_user, .on_new = m.on_new, .new_user = m.new_user, .posted = m.posted};
 }

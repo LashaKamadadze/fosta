@@ -31,6 +31,11 @@ static void secret_random(void *p, size_t n) {
 #undef random_bytes
 // Both versions of AES and ChaCha20
 #include "../src/crypto/aead.c"
+// What OpenPGP and S/MIME add. Not asked: Triple DES (tables, only for old files), Argon2id (looks where the passphrase
+// tells it, by design), and the padding of CBC, whose length comes out in any case
+#define ct_is_zero prim_is_zero
+#include "../src/pim/pgp_prim.c"
+#undef ct_is_zero
 
 // Made for this test
 static const u8 N[128] = {
@@ -52,7 +57,7 @@ static const u8 D[128] = {
     0xba, 0x47, 0xba, 0x85, 0xbd, 0x54, 0x05, 0x8d,
 };
 static const char *const names[] = {"hash", "hmac, hkdf, pbkdf2", "base64", "chacha20-poly1305", "aes-gcm", "aes-gcm, bitsliced",
-                                    "x25519", "ed25519", "p-256", "p-384", "rsa", "rsa, another exponent"};
+                                    "x25519", "ed25519", "p-256", "p-384", "rsa", "rsa, another exponent", "rsa padding", "eax, ocb, cfb", "key wrap", "pbkdf2, pkcs #12"};
 
 static void with_cipher(bool sliced) {
     u8 key[32] = {1}, msg[700] = {2}, ct[700], tag[16], back[700];
@@ -157,6 +162,43 @@ static void run(int which) {
     case 8: with_curve(EC_P256); break;
     case 9: with_curve(EC_P384); break;
     case 10: case 11: with_rsa(which == 11); break;
+    case 12: // whether it was right may only be known from what is given back, which nobody looks at here
+        for (int k = 0; k < 3; k++) {
+            u8 em[256] = {0, 2, 9, 9, 9, 9, 9, 9, 9, 9, 9};
+            em[k == 1 ? 1 : 255] ^= 1;
+            memset(em + 11, 7, 200);
+            secret(em, sizeof em);
+            pgp_rsa_unpad_pkcs1(em, sizeof em, out, 32);
+            pgp_rsa_unpad_oaep(256, 160, em, sizeof em, out, 32);
+        }
+        break;
+    case 13:
+        for (int alg = AEAD_EAX; alg <= AEAD_OCB; alg++) {
+            Aes a;
+            aes_init(&a, key, 256);
+            public(&a.rounds, sizeof a.rounds);
+            pgp_aead_seal(alg, &a, (const u8[16]){1}, "aad", 3, msg, sizeof msg, out, tag);
+            public(out, sizeof msg);
+            public(tag, sizeof tag);
+            if (!pgp_aead_open(alg, &a, (const u8[16]){1}, "aad", 3, out, sizeof msg, tag, msg)) die("aead");
+            pgp_cfb_encrypt(&a, (const u8[16]){1}, msg, out, sizeof msg);
+            pgp_cfb_decrypt(&a, (const u8[16]){1}, out, msg, sizeof msg);
+        }
+        break;
+    case 14:
+        Aes kek;
+        aes_init(&kek, key, 256);
+        public(&kek.rounds, sizeof kek.rounds);
+        pgp_key_wrap(&kek, msg, 32, out);
+        public(out, 40);
+        if (!pgp_key_unwrap(&kek, out, 40, out)) die("unwrap");
+        out[3] ^= 1;
+        pgp_key_unwrap(&kek, out, 40, out);
+        break;
+    case 15:
+        pgp_pbkdf2(384, msg, 20, (const u8 *)"salt", 4, 3, out, 60);
+        pgp_pkcs12_kdf(160, 1, msg, 20, (const u8 *)"salt", 4, 3, out, 60);
+        break;
     default: // a leak on purpose, to know that the method sees one
         volatile char seen = 0;
         if (which == 101) seen = "ab"[key[0] & 1];

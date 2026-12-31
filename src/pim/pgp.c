@@ -89,34 +89,37 @@ static bool session_open(const PgpKey *k, const Secret *s, int ver, Rd r, Sessio
     Aes kek;
     u8 shared[48], t[64];
     size_t sn, n;
+    bool ok = false;
     *out = (Session){0};
     if (k->algo == ALG_X25519) {
         Bytes eph = pgp_rd_bytes(&r, 32), w = pgp_rd_bytes(&r, pgp_rd_be(&r, 1));
-        if (r.bad || pgp_rd_left(&r) || !w.n) return false;
+        if (r.bad || pgp_rd_left(&r) || !w.n) goto out;
         if (ver == 3) { out->sym = w.p[0]; w.p++; w.n--; }
-        if (w.n > 40 || !agree(k, s->d, eph.p, 32, shared, &sn)) return false;
+        if (w.n > 40 || !agree(k, s->d, eph.p, 32, shared, &sn)) goto out;
         x25519_kek(eph.p, k->point.p, shared, &kek);
         n = w.n - 8;
-        if (!pgp_key_unwrap(&kek, w.p, w.n, t)) return false;
+        if (!pgp_key_unwrap(&kek, w.p, w.n, t)) goto out;
         memcpy(out->key, t, out->n = n);
     } else if (k->algo == ALG_ECDH) {
         Bytes eph = pgp_rd_mpi(&r), w = pgp_rd_bytes(&r, pgp_rd_be(&r, 1));
-        if (r.bad || pgp_rd_left(&r) || w.n < 24 || w.n > sizeof t) return false;
-        if (k->curve == CV_X25519) { if (eph.n != 33 || eph.p[0] != 0x40) return false; eph.p++; eph.n--; }
-        if (!agree(k, s->d, eph.p, eph.n, shared, &sn) || !ecdh_kek(k, shared, sn, &kek) || !pgp_key_unwrap(&kek, w.p, w.n, t)) return false;
+        if (r.bad || pgp_rd_left(&r) || w.n < 24 || w.n > sizeof t) goto out;
+        if (k->curve == CV_X25519) { if (eph.n != 33 || eph.p[0] != 0x40) goto out; eph.p++; eph.n--; }
+        if (!agree(k, s->d, eph.p, eph.n, shared, &sn) || !ecdh_kek(k, shared, sn, &kek) || !pgp_key_unwrap(&kek, w.p, w.n, t)) goto out;
         n = w.n - 8;
         size_t pad = t[n - 1], head = ver == 3;
-        if (!pad || pad > n) return false;
-        for (size_t i = n - pad; i < n; i++) if (t[i] != pad) return false;
+        if (!pad || pad > n) goto out;
+        for (size_t i = n - pad; i < n; i++) if (t[i] != pad) goto out;
         n -= pad;
-        if (n < head + 2 + 16 || n > head + 2 + 32 || sum16(t + head, n - head - 2) != ((u32)t[n - 2] << 8 | t[n - 1])) return false;
+        if (n < head + 2 + 16 || n > head + 2 + 32 || sum16(t + head, n - head - 2) != ((u32)t[n - 2] << 8 | t[n - 1])) goto out;
         if (head) out->sym = t[0];
         memcpy(out->key, t + head, out->n = n - head - 2);
-    } else return false;
+    } else goto out;
+    ok = ver == 6 || pgp_cipher_bits(out->sym) == (int)out->n * 8;
+out:
     wipe(t, sizeof t);
     wipe(shared, sizeof shared);
     wipe(&kek, sizeof kek);
-    return ver == 6 || pgp_cipher_bits(out->sym) == (int)out->n * 8;
+    return ok;
 }
 static bool session_put(const PgpKey *k, const Session *s, bool v6, bool hidden, Buf *out) {
     Buf b = {0};
@@ -179,9 +182,10 @@ static bool session_put(const PgpKey *k, const Session *s, bool v6, bool hidden,
 static bool session_from_pass(Bytes b, const char *pass, Session *out) { // a message locked with a passphrase
     Rd r = pgp_rd_of(b.p, b.n);
     u32 ver = pgp_rd_be(&r, 1);
-    u8 key[32], iv[16] = {0};
+    u8 key[32], t[33], prk[32], kek[32], iv[16] = {0};
     Bytes spec;
     Aes a;
+    bool ok = false;
     if (ver != 4 && ver != 6) return false;
     if (ver == 6) pgp_rd_be(&r, 1);
     int sym = (int)pgp_rd_be(&r, 1), bits = pgp_cipher_bits(sym), aead = ver == 6 ? (int)pgp_rd_be(&r, 1) : 0;
@@ -191,25 +195,32 @@ static bool session_from_pass(Bytes b, const char *pass, Session *out) { // a me
     if (ver == 4) {
         size_t n = pgp_rd_left(&r);
         memcpy(out->key, key, 32);
-        if (!n) return true;
-        u8 t[33];
-        if (n > 33) return false;
+        if (!n) ok = true;
+        if (!n || n > 33) goto out;
         aes_init(&a, key, bits);
         pgp_cfb_decrypt(&a, iv, r.p, t, n);
         out->sym = t[0];
         out->n = n - 1;
         memcpy(out->key, t + 1, n - 1);
-        return pgp_cipher_bits(out->sym) == (int)out->n * 8;
+        ok = pgp_cipher_bits(out->sym) == (int)out->n * 8;
+        goto out;
     }
     Bytes nonce = pgp_rd_bytes(&r, (size_t)pgp_aead_nonce(aead));
     size_t n = pgp_rd_left(&r);
-    if (r.bad || !nonce.n || n < 32 || n > 48) return false;
-    u8 info[4] = {0xC0 | PKT_SKESK, 6, (u8)sym, (u8)aead}, prk[32], kek[32];
+    if (r.bad || !nonce.n || n < 32 || n > 48) goto out;
+    const u8 info[4] = {0xC0 | PKT_SKESK, 6, (u8)sym, (u8)aead};
     hkdf_extract(256, NULL, 0, key, (size_t)bits / 8, prk);
     hkdf_expand(256, prk, info, 4, kek, (size_t)bits / 8);
     aes_init(&a, kek, bits);
     out->n = n - 16;
-    return pgp_aead_open(aead, &a, nonce.p, info, 4, r.p, n - 16, r.p + n - 16, out->key);
+    ok = pgp_aead_open(aead, &a, nonce.p, info, 4, r.p, n - 16, r.p + n - 16, out->key);
+out:
+    wipe(key, sizeof key);
+    wipe(t, sizeof t);
+    wipe(prk, sizeof prk);
+    wipe(kek, sizeof kek);
+    wipe(&a, sizeof a);
+    return ok;
 }
 
 // ── Taking a message apart ──────────────────────────────────────
@@ -256,6 +267,7 @@ static bool unlock_message(Open *o, const Locks *l, int tag, Bytes body) {
             }
     }
     for (int i = 0; i < l->pass.n && o->pass; i++) {
+        if (!l->pass.v[i].n || l->pass.v[i].p[0] != (wanted == 6 ? 6 : 4)) continue;
         Session s;
         bool ok = session_from_pass(l->pass.v[i], o->pass, &s) && try_open(o, tag, body, &s);
         wipe(&s, sizeof s);
@@ -290,7 +302,7 @@ static bool take_message(Open *o, Rd *r, int depth) {
     Pkt k;
     while (pgp_pkt_next(r, &k)) {
         if (k.own.p) { vec_push(&o->keep, k.own); k.own = (Buf){0}; }
-        if (k.tag == PKT_MARKER || k.tag == PKT_PADDING) continue;
+        if (k.tag == PKT_MARKER || k.tag == PKT_PADDING || k.tag >= 40) continue;
         if (done) {
             if (k.tag != PKT_SIG || !one_pass) { ok = false; break; }
             one_pass--;

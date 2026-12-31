@@ -125,7 +125,7 @@ static void put_email(Buf *b, const Email *e) {
     put_str(b, e->subject); put_str(b, e->preview); put_str(b, e->message_id); put_str(b, e->in_reply_to); put_str(b, e->references);
     put_str(b, e->html); put_str(b, e->text); put_str(b, e->headers); put_str(b, e->list_unsub); put_str(b, e->list_unsub_post); put_str(b, e->list_id);
     put_i64(b, e->date); put_i64(b, e->sent); put_i64(b, (i64)e->size); put_i64(b, e->flags); put_i64(b, e->flowed);
-    put_i64(b, e->spf); put_i64(b, e->dkim); put_i64(b, e->dmarc);
+    put_i64(b, e->spf); put_i64(b, e->dkim); put_i64(b, e->dmarc); put_i64(b, e->judged);
     put_i64(b, e->files.n);
     for (int i = 0; i < e->files.n; i++) {
         const Attachment *f = &e->files.v[i];
@@ -141,7 +141,7 @@ static Email *get_email(In *r, int parts) {
     e->html = get_str(r, false); e->text = get_str(r, false); e->headers = get_str(r, true); e->list_unsub = get_line(r); e->list_unsub_post = get_line(r); e->list_id = get_line(r);
     e->date = get_in(r, EARLIEST, LATEST); e->sent = get_in(r, EARLIEST, LATEST); e->size = (u64)get_in(r, 0, 1ll << 40);
     e->flags = (u32)get_in(r, 0, UINT32_MAX) & MIME_FLAGS; e->flowed = get_bool(r);
-    e->spf = (int)get_in(r, 0, 2); e->dkim = (int)get_in(r, 0, 2); e->dmarc = (int)get_in(r, 0, 2);
+    e->spf = (int)get_in(r, 0, 2); e->dkim = (int)get_in(r, 0, 2); e->dmarc = (int)get_in(r, 0, 2); e->judged = get_bool(r);
     e->body = BODY_READY;
     for (int n = get_count(r, 56); n-- > 0 && !r->bad;) {
         Attachment f = {0};
@@ -285,7 +285,7 @@ void vcard_box(BoxEnd *end, const u8 *p, size_t n) {
     Contact **v = NULL;
     int k = vcard_parse((const char *)p, n, &v);
     Buf b = {0};
-    put_i64(&b, k);
+    put_i64(&b, k), put_str(&b, vcard_set()->set), put_i64(&b, vcard_set()->sure);
     for (int i = 0; i < k; i++) {
         put_contact(&b, v[i]);
         vcard_contact_free(v[i]);
@@ -311,15 +311,22 @@ static Contact *get_contact(In *r, int all) {
     if (!c->name) r->bad = true;
     return c;
 }
-static int vcards_from_box(In *r, int *all, int have, void *to) { // one answer; *all is in the first
+static int vcards_from_box(In *r, int *all, int have, void *to) { // one answer; *all is in the first, and the character set
     struct { Contact **v; int n, cap; } *t = to;
-    if (*all < 0) *all = (int)get_in(r, 0, 1 << 24);
+    if (*all < 0) {
+        *all = (int)get_in(r, 0, 1 << 24);
+        char *set = get_line(r);
+        snprintf(vcard_set()->set, sizeof vcard_set()->set, "%.15s", set ? set : "");
+        free(set);
+        vcard_set()->sure = get_bool(r);
+    }
     while (!r->bad && r->p < r->end && t->n < *all) vec_push(t, get_contact(r, *all));
     return !r->bad && r->p == r->end && (t->n > have || !*all);
 }
 int vcard_foreign(const char *p, size_t n, Contact ***out, double seconds) {
     Vec(Contact *) v = {0};
     *out = NULL;
+    *vcard_set() = (VcardSet){.sure = true};
     Box *b = n <= 250u << 20 ? box_take(BOX_TEXT) : NULL;
     if (!b) return -1;
     u32 job = JOB_VCARD;

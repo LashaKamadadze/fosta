@@ -15,6 +15,8 @@ bool jmap_wire(Acc *a, int temp, i64 at);     // its sending begins. False: it h
 void jmap_unwire_told(Acc *a, int temp);       // the interface has heard what came of it
 void jmap_unwire(Acc *a, int temp);            // it certainly has not gone
 void jmap_litter_add(Acc *a, const char *id);  // to be deleted on the server when it can; all of these on the worker
+void jmap_litter_whole(Acc *a, const char *id); // the same for one that is no draft any more, as the server has taken it for sent, and that certainly went to nobody
+bool jmap_litter_is_whole(const Acc *a, const char *id);
 void jmap_litter_gone(Acc *a, const char *id);
 Net jmap_whose(Acc *a);                       // before anything is done after a connection: do the ids here still mean the same letters? If not, they are forgotten (542)
 void jmap_names_forget(Acc *a);               // all that names something on the server by its id: refs, litter, submissions
@@ -28,18 +30,35 @@ void jmap_litter_adopt(Acc *a);
 bool jmap_digits(const char *name); // Stalwart 0.15 refuses "mailboxIds/7" and "keywords/2024": such a name goes only with the whole property
 void jmap_post_made(Acc *a, const char *kind, int temp, const char *jid);
 void jmap_post_sent(Acc *a, int temp, Sent how, const char *why);
+void jmap_post_unsent(Acc *a, Rec *r, Sent how, const char *why); // and the order is over
 void jmap_post_partly(Acc *a, int temp, Sent how, const char *why, bool partly, const char *jid); // partly: To and Cc have it for certain; jid: that one, in Sent, or NULL if it is known already
 void jmap_post_begun(Acc *a, int temp);                 // tells the model so
+void jmap_op_without(Acc *a, Rec *of, const char *jid, const char *why); // this letter is taken out of an order that has not come to it: why, for the person, or NULL. The order may be over with that
 void jmap_submitting(Acc *a, bool on);                  // a letter is on the wire: a program that ends waits for that
 bool jmap_begun(const Rec *r);                          // one of its parts has gone, or may have: there is no way back
 void jmap_set_error_text(const Json *e, char out[ERR_TEXT]);
 const Json *jmap_stored(Acc *a, Arena *arena, Type t, const char *id); // an object as the server last told it
 bool jmap_is_passing(const char *type);
+bool jmap_others_read(Acc *a, const char *jid);         // does the server give any other letter, when it has nothing but an error for this one? False: it does not, or no other is known
 Net jmap_box_resolve(Acc *a, const char *ref, char **jid, char why[ERR_TEXT]); // NET_REFUSED: there is none, and why
 Net jmap_run_draft(Acc *a, Rec *r);
 Net jmap_run_withdraw(Acc *a, Rec *r);
-bool jmap_withdrawn(Acc *a, const Rec *r);              // has the interface said meanwhile that this draft must not go out?
+bool jmap_withdrawn(Acc *a, const Rec *r);              // has the interface said meanwhile that this draft must not go out, or taken this letter back?
 Net jmap_run_send(Acc *a, Rec *r);
 Net jmap_run_filed(Acc *a, Rec *r);
 Net jmap_run_unsend(Acc *a, Rec *r);
+// jmap_bring.c: letters that come from another account
+void jmap_bring_free(Bring *b);
+void jmap_bring_told(Acc *a, Rec *r, Arrived *x);       // what the other account has said
+Net jmap_bring_run(Acc *a);                              // for some seconds at most; nothing else is held up by it
+double jmap_bring_next(const Acc *a);                    // when it wants to go on, monotonic
+bool jmap_behind_bring(Acc *a, const Rec *r);            // names a letter that is still to come, or deletes the mailbox into which one comes
+void jmap_bring_read(Acc *a, HttpClient *h, u64 gen, u64 uid, const char *jid, const char *json); // on a thread of the other account
+void jmap_bring_say(u64 gen, u64 uid, Brought how, const char *why); // from any thread
+// Which mailboxes letters are leaving for another account: they are not deleted before those have gone
+void jmap_leaving_add(const Acc *to, const Rec *r);
+void jmap_leaving_end(int to, u64 key);                  // key 0: all that were to go there
+bool jmap_leaving(int from, const char *box);            // box NULL: any
+void jmap_leaving_named(int to, u64 key, const char *jid); // "#17" has its id by now
+void jmap_leaving_handed(int to, u64 key);               // jmap_leaving_end does nothing for this one: its end is that the old account has the order to delete it
 Net jmap_held_touch(Acc *a);                             // moved or deleted while it waits to be sent: then it is not sent

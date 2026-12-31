@@ -8,7 +8,6 @@
 #include <signal.h>
 #include <unistd.h>
 
-#define VERSION "0.1"
 
 static const char *private_dir;
 static int gone(const char *path, const struct stat *st, int kind, struct FTW *at) { (void)st, (void)kind, (void)at; return remove(path); }
@@ -39,7 +38,7 @@ static void on_signal_fd(int fd, int revents, void *user) {
 }
 
 static const char help[] =
-    APP_NAME " " VERSION ", mail for Wayland\n\n"
+    APP_NAME " " APP_VERSION ", mail for Wayland\n\n"
     "fosta [options] [mailto:address] [file ...]\n\n"
     "  --compose            start with a new letter\n"
     "  --calendar           start with the calendar\n"
@@ -61,7 +60,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *value = i + 1 < argc ? argv[i + 1] : NULL;
         if (str_eq(a, "--help") || str_eq(a, "-h")) return fputs(help, stdout), 0;
-        if (str_eq(a, "--version")) return puts(APP_NAME " " VERSION), 0;
+        if (str_eq(a, "--version")) return puts(APP_NAME " " APP_VERSION), 0;
         if (str_eq(a, "--demo")) demo = true;
         else if (str_eq(a, "--hidden")) app_run.hidden = true;
         else if (str_eq(a, "--compose") || str_eq(a, "--calendar")) continue;
@@ -79,6 +78,7 @@ int main(int argc, char **argv) {
     app_run.headless = script != NULL;
     self_lock();
     if (app_run.headless) private_home();
+    else if (demo) demo_home_begin(); // so the fence below leaves the person's own folders outside
     char handed[1000];
     handed_dir(handed, sizeof handed);
     const char *const ours[] = {dir_config(), dir_data(), dir_cache(), handed};

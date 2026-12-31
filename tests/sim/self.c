@@ -1,6 +1,7 @@
 // The simulator is tested itself: its disk beside a real one, its threads and clock, and that nothing gets past it
 #include "sim.h"
 #include "real.h"
+#include <stdatomic.h>
 #include <sys/syscall.h>
 int self_test(void);
 void guard_on(void);
@@ -105,6 +106,22 @@ static void cuts(void) {
         else { CHECK(is->n >= MIN(n0, 1) && !memcmp(is->p, want[0], MIN(MIN(is->n, n0), 512))); half += !a && !(is->n == n0 + n1 && !memcmp(is->p + n0, want[1], n1)); }
     }
     CHECK(old > 40 && new > 40 && half > 20); // all of it does happen
+    // A name beside it is used twice, the first time for nothing, and then the folder is brought: what has its place now is there after the cut
+    for (int fs = 0; fs < FS_COUNT; fs++) {
+        char path[60], beside[70];
+        snprintf(path, sizeof path, "/cut/twice%d", fs), snprintf(beside, sizeof beside, "%s.new", path);
+        disk_put(path, "old", 3, 0600);
+        sim_on = true;
+        W->mood.fs = (Fs)fs;
+        close(open(beside, O_RDWR | O_CREAT, 0600));
+        CHECK(!unlink(beside));
+        const int in = open(beside, O_RDWR | O_CREAT, 0600), dir = open("/cut", O_RDONLY);
+        CHECK(write(in, "new", 3) == 3 && !fsync(in) && !rename(beside, path) && !fsync(dir));
+        close(in), close(dir);
+        sim_on = false;
+        disk_power_cut();
+        CHECK(disk_find(path) >= 0 && W->disk.inos.v[disk_find(path)].now.n == 3 && !memcmp(W->disk.inos.v[disk_find(path)].now.p, "new", 3));
+    }
 }
 // ── Threads and the clock ───────────────────────────────────────
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -157,6 +174,52 @@ static u64 number_of_it(void) {
     step("font", (i64)hash_bytes(font->p, font->n, 1), (i64)font->n);
     return W->hash;
 }
+// Two bring one file to the disk at the same time, as mail_to_disk and a worker do with local.log. Whoever asked first may be told last; what the other one was promised, and has built on
+// since, stays certain all the same, the file's new name too. Else a letter that was noted as tried goes out twice after a power cut, and only here
+static atomic_bool told;
+static void *asks_first(void *path) {
+    const int fd = open(path, O_RDWR);
+    atomic_store(&told, false);
+    fsync(fd);
+    atomic_store(&told, true);
+    close(fd);
+    return NULL;
+}
+static bool brought(const char *path, const char *want) { // it has this name on the disk, and begins so there
+    const Disk *d = &W->disk;
+    for (int i = 0; i < d->kept.n; i++) if (!strcmp(d->kept.v[i].path, path)) { const Bytes *is = &d->inos.v[d->kept.v[i].ino].kept; return is->n >= strlen(want) && !memcmp(is->p, want, strlen(want)); }
+    return false;
+}
+static void two_at_once(void) {
+    int late = 0;
+    for (int i = 0; i < 300; i++) {
+        char path[60], as[70];
+        snprintf(path, sizeof path, "/cut/two%d", i), snprintf(as, sizeof as, "%s.is", path);
+        W->mood.fs = i % FS_COUNT;
+        const int fd = open(path, O_RDWR | O_CREAT, 0600), dir = open("/cut", O_RDONLY);
+        if (pwrite(fd, "a", 1, 0) != 1) wrong("nothing can be written");
+        pthread_t t;
+        atomic_store(&told, true);
+        pthread_create(&t, NULL, asks_first, path);
+        while (atomic_load(&told)) nanosleep(&(struct timespec){0, 1000}, NULL);
+        nanosleep(&(struct timespec){0, 50000}, NULL);
+        if (pwrite(fd, "b", 1, 1) != 1) wrong("nothing can be written");
+        rename(path, as);
+        fsync(fd);
+        fsync(dir);
+        const i64 sure = W->now;
+        if (!brought(as, "ab")) wrong("what was brought to the disk is not there");
+        if (pwrite(fd, "c", 1, 2) != 1) wrong("nothing can be written"); // from here on it is not all there any more
+        const bool before = atomic_load(&told);
+        pthread_join(t, NULL);
+        late += !before;
+        if (!brought(as, "ab")) wrong("what one fsync has brought to the disk is taken away by an older one that ends later");
+        if (disk_sure_to(as) < sure - SECOND / 50) wrong("it is certain only up to an earlier moment than it was");
+        close(fd), close(dir);
+        unlink(as);
+    }
+    W->requests = late;
+}
 static void sleeps_for_ever(void) { pthread_mutex_lock(&mu); pthread_cond_wait(&cv, &mu); }
 static void sneaks_out(void) { syscall(SYS_fchmodat, AT_FDCWD, "/tmp", 0777); }
 static void takes_time(void) { sleep(1); } // of libc, not one of ours
@@ -183,6 +246,9 @@ int self_test(void) {
     const u64 is = number_of_it();
     if (is != EVERYWHERE) printf("self: the number of the world is %#llx here\n", (unsigned long long)is);
     CHECK(is == EVERYWHERE);
+    CHECK(in_child(two_at_once) == END_DONE || (printf("self: %s\n", W->failed), false));
+    CHECK(W->requests > 10 || (printf("self: only %d times the older one ended later\n", W->requests), false));
+    clear();
     W->loud = false;
     printf("four runs end on purpose now, two of them say so:\n");
     CHECK(in_child(sleeps_for_ever) == END_WRONG && strstr(W->failed, "every thread waits")); clear();

@@ -100,7 +100,7 @@ bool pgp_cert_is_secret(const PgpCert *c);
 bool pgp_cert_has_email(const PgpCert *c, const char *email);
 
 // ── The key ring: never changes; a new one takes its place ──────
-typedef struct { int refs; Vec(PgpCert *) certs; } Ring;
+typedef struct { int refs; const void *dirs; Vec(PgpCert *) certs; } Ring; // dirs: whose folder it was read from, see dirs_here
 Ring *pgp_ring_get(void);
 void pgp_ring_put(Ring *r);
 const PgpCert *pgp_ring_find(const Ring *r, const char *who, int flags, bool secret); // fingerprint or address

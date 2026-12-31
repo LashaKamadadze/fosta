@@ -4,7 +4,7 @@
 
 // ── Numbers modulo 2^255 - 19, in five limbs of 51 bits ─────────
 // What fe_mul, fe_square and fe_sub return has limbs below 2^51 + 2^13. They take
-// limbs up to 2^54, so results may be added up to three times without a carry.
+// limbs up to 2^54 (what fe_sub takes away: up to 8 p, 2^54 - 152), so results may be added up to three times without a carry.
 typedef struct { u64 v[5]; } Fe;
 #define M51 0x7ffffffffffff
 
@@ -241,9 +241,7 @@ void ed25519_public(u8 pub[32], const u8 seed[32]) {
     wipe(s, sizeof s);
     wipe_stack();
 }
-// The public key is worked out again: signing with a wrong one would give the secret away
-void ed25519_sign(u8 sig[64], const void *msg, size_t n, const u8 seed[32], const u8 pub[32]) {
-    (void)pub;
+__attribute__((noinline)) static void ed_sign(u8 sig[64], const void *msg, size_t n, const u8 seed[32]) {
     static const u64 one[4] = {1};
     u8 h[64], a[32], nonce_point[32];
     u64 s[4], nonce[4], plain[4], k[4];
@@ -264,7 +262,12 @@ void ed25519_sign(u8 sig[64], const void *msg, size_t n, const u8 seed[32], cons
     wipe(nonce, sizeof nonce);
     wipe(plain, sizeof plain);
     wipe(&r, sizeof r);
-    wipe_stack();
+}
+// The public key is worked out again: signing with a wrong one would give the secret away
+void ed25519_sign(u8 sig[64], const void *msg, size_t n, const u8 seed[32], const u8 pub[32]) {
+    (void)pub;
+    ed_sign(sig, msg, n, seed);
+    wipe_stack(); // from out here, as the compiler keeps copies in a frame that no wipe by name reaches
 }
 bool ed25519_verify(const u8 sig[64], const void *msg, size_t n, const u8 pub[32]) {
     static const u64 one[4] = {1};

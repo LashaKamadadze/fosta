@@ -19,6 +19,7 @@ struct Window {
     bool ti_enabled;
     Rect ti_caret;
     char *ti_text;          // around the cursor
+    bool ti_secret;         // it is a password: the input method is told so, and learns nothing from it
     int ti_cursor, ti_anchor;
     Window *next;
 };

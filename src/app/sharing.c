@@ -1,13 +1,14 @@
-// Letting others see a calendar, or change it. Nothing of it is kept here: the
+// Letting others see a mailbox, a calendar or an address book, or change it. Nothing of it is kept here: the
 // list is the server's, and what is about to happen is said before it does.
 #include "app/calendar.h"
+#include "app/shell.h"
 #include <math.h>
 
-enum { RIGHTS = 3 }; // SHARE_BUSY, SHARE_READ, SHARE_WRITE
 typedef struct { char *id, *name, *email; int may; } Person;
 static struct {
     bool open, started;
-    int calendar;
+    ShareKind kind;
+    int id;
     int serial;             // of the last question: older answers find nobody
     bool waiting;           // for its answer
     bool adding;            // it was the one from the field
@@ -34,7 +35,7 @@ static void told(const Share *s, int n, const char *err, void *user) {
     sh.trouble = copy(err);
     if (!err) {
         forget();
-        for (int i = 0; i < n; i++) vec_push(&sh.with, ((Person){copy(s[i].id), copy(s[i].name), copy(s[i].email), CLAMP(s[i].may, SHARE_BUSY, SHARE_WRITE)}));
+        for (int i = 0; i < n; i++) vec_push(&sh.with, ((Person){copy(s[i].id), copy(s[i].name), copy(s[i].email), CLAMP(s[i].may, SHARE_BUSY, SHARE_OTHER)}));
         sh.known = true;
         if (sh.adding) cal_set_text(&sh.who, ""), sh.may = SHARE_READ; // the next one begins with little again
     }
@@ -52,26 +53,54 @@ static void *ask_next(bool adding) {
     sh.trouble = NULL;
     return (void *)(intptr_t)++sh.serial;
 }
-void cal_share_open(int calendar) {
+void share_open(ShareKind kind, int id) {
+    if (!may_share(kind, id)) return;
     sh.open = true;
     sh.started = sh.known = sh.asking = false;
-    sh.calendar = calendar;
+    sh.kind = kind;
+    sh.id = id;
     sh.may = SHARE_READ;
-    sh.row = 0;
+    sh.row = -1;
     cal_set_text(&sh.who, "");
     forget();
-    cal_shares(calendar, told, ask_next(false));
+    share_list(kind, id, told, ask_next(false));
     if (app.ui) ui_repaint(app.ui);
 }
 
 // ── In words ────────────────────────────────────────────────────
-static const char *right_name(int may) { return tr(may == SHARE_WRITE ? "Sees and changes events" : may == SHARE_READ ? "Sees all events" : "Sees when you are busy"); }
+static const char *right_name(int may) {
+    static const char *const NAMES[] = {[SHARE_BUSY] = "Can see when you are busy", [SHARE_READ] = "Can read", [SHARE_WRITE] = "Can read and change", [SHARE_ALL] = "Can do everything", [SHARE_OTHER] = "Other rights"};
+    return tr(NAMES[may]);
+}
+static int least(void) { return sh.kind == SHARE_CALENDAR ? SHARE_BUSY : SHARE_READ; } // the choices are from this one to SHARE_ALL
+static int right_names(const char *names[], int now) { // now: what somebody has; other rights stand there only for whoever has them
+    int n = 0;
+    for (int may = least(); may <= SHARE_ALL; may++) names[n++] = right_name(may);
+    if (now == SHARE_OTHER) names[n++] = right_name(now);
+    return n;
+}
+enum { NAMES_MAX = SHARE_OTHER + 1 };
 static const char *what_happens(UI *ui, const char *who, int may) {
-    const char *f = may == SHARE_WRITE ? tr("%s will see every event in this calendar with its place, guests and notes, and can add, change and delete events.")
-                  : may == SHARE_READ ? tr("%s will see every event in this calendar with its place, guests and notes, but cannot change anything.")
-                  : may == SHARE_BUSY ? tr("%s will see at what times you are busy, but not what is planned.")
-                  : tr("%s will no longer see this calendar.");
-    return arena_printf(&ui->frame, f, who); // NOLINT: the four formats above
+    static const char *const SAYS[][SHARE_ALL + 1] = {
+        [SHARE_BOX] = {[SHARE_READ] = "%s will see every letter in this mailbox, also those that come later, but cannot change anything.",
+                       [SHARE_WRITE] = "%s will see every letter in this mailbox, also those that come later, and can mark, move, delete and add letters. What they change is changed for you too.",
+                       [SHARE_ALL] = "%s will see every letter in this mailbox, also those that come later, and can do everything with it that you can: also rename and delete it, make mailboxes inside it, and share it with others."},
+        [SHARE_CALENDAR] = {[SHARE_BUSY] = "%s will see at what times you are busy, but not what is planned.",
+                            [SHARE_READ] = "%s will see every event in this calendar with its place, guests and notes, but cannot change anything.",
+                            [SHARE_WRITE] = "%s will see every event in this calendar with its place, guests and notes, and can add, change and delete events.",
+                            [SHARE_ALL] = "%s will see every event in this calendar with its place, guests and notes, and can do everything with it that you can: also rename and delete it, and share it with others."},
+        [SHARE_BOOK] = {[SHARE_READ] = "%s will see every contact in this address book with its addresses, numbers and notes, but cannot change anything.",
+                        [SHARE_WRITE] = "%s will see every contact in this address book with its addresses, numbers and notes, and can add, change and delete contacts. What they change is changed for you too.",
+                        [SHARE_ALL] = "%s will see every contact in this address book with its addresses, numbers and notes, and can do everything with it that you can: also rename and delete it, and share it with others."}};
+    static const char *const ENDS[] = {[SHARE_BOX] = "%s will no longer see this mailbox.", [SHARE_CALENDAR] = "%s will no longer see this calendar.", [SHARE_BOOK] = "%s will no longer see this address book."};
+    const char *f = tr(may == SHARE_NONE ? ENDS[sh.kind] : SAYS[sh.kind][may]), *said = arena_printf(&ui->frame, f, who); // NOLINT: the formats above
+    if (may == SHARE_NONE) return arena_printf(&ui->frame, "%s %s", said, tr("What they have copied or saved stays with them."));
+    return sh.kind == SHARE_BOX ? arena_printf(&ui->frame, "%s %s", said, tr("Your mailboxes inside it are not shared with it.")) : said;
+}
+static const char *title_of(void) { // of what is shared; NULL: it is gone
+    const Mailbox *b = sh.kind == SHARE_BOX ? box_get(sh.id) : NULL;
+    const Calendar *c = sh.kind == SHARE_CALENDAR ? cal_get(sh.id) : NULL;
+    return b ? box_title(sh.id) : c ? c->name ? c->name : "" : sh.kind == SHARE_BOOK && book_get(sh.id) ? book_title(sh.id) : NULL;
 }
 // "Nino Beridze (nino@post.example)": a name alone could be anybody's
 static const char *said(UI *ui, const char *email, const char *name) {
@@ -80,11 +109,30 @@ static const char *said(UI *ui, const char *email, const char *name) {
     return str_ieq(n, email) ? email : arena_printf(&ui->frame, "%s (%s)", n, email);
 }
 
+int share_here(ShareKind *kind) {
+    int id = 0;
+    *kind = app.view == VIEW_CALENDAR ? SHARE_CALENDAR : app.view == VIEW_CONTACTS ? SHARE_BOOK : SHARE_BOX;
+    if (*kind == SHARE_BOX) id = app.query.box > 0 && !app.query.label && !app.search[0] ? app.query.box : 0;
+    if (*kind == SHARE_CALENDAR) for (int i = -1; i < cal_count() && !may_share(*kind, id); i++) id = i < 0 ? cal_default() : cal_at(i)->id;
+    for (int i = 0; i < 2 * book_count() && *kind == SHARE_BOOK && !may_share(*kind, id); i++) if (i >= book_count() || book_at(i)->is_default) id = book_at(i % book_count())->id;
+    return may_share(*kind, id) ? id : 0;
+}
+const char *book_title(int book) {
+    const AddressBook *b = book_get(book);
+    const Account *a = b ? account_get(b->account) : NULL;
+    int beside = 0;
+    for (int i = 0; i < book_count(); i++) beside += b && book_at(i)->account == b->account;
+    if (!a) return "";
+    if (beside > 1 && *b->name) return b->name;
+    return accounts_own() < 2 ? tr("Contacts") : arena_printf(&app.ui->frame, "%s (%s)", tr("Contacts"), a->email); // servers call the only one what they like
+}
+void shared_sign(float x, float y) { dl_icon(app.ui->d, IC_PEOPLE, x, y, 14, app.ui->t->text2); }
+
 // ── The dialog ──────────────────────────────────────────────────
 enum { ROW = 36, LINE = 48, FOOT = 64 };
 static float rights_width(UI *ui) {
     float w = 0;
-    for (int i = 0; i < RIGHTS; i++) w = MAX(w, text_width_l(ui->d, ui_type(ui, T_BODY), right_name(i), (int)strlen(right_name(i))));
+    for (int may = least(); may <= SHARE_OTHER; may++) w = MAX(w, text_width_l(ui->d, ui_type(ui, T_BODY), right_name(may), -1));
     return ceilf(w) + 48;
 }
 static void who_field(UI *ui, Rect r) {
@@ -96,11 +144,15 @@ static void who_field(UI *ui, Rect r) {
     if (n && ui_has_focus(ui, id)) { // before the field takes them
         if (ui_key(ui, KEY_DOWN, 0)) sh.row++;
         if (ui_key(ui, KEY_UP, 0)) sh.row--;
-        sh.row = CLAMP(sh.row, 0, n - 1);
-        if (ui_key(ui, KEY_ENTER, 0) || ui_key(ui, KEY_TAB, 0)) take = sh.row;
+        sh.row = CLAMP(sh.row, -1, n - 1); // nobody is chosen until somebody is: a wrong one would see it
+        if (sh.row >= 0 && (ui_key(ui, KEY_ENTER, 0) || ui_key(ui, KEY_TAB, 0))) take = sh.row;
     }
-    if (ui_field(ui, id, r, &sh.who, (FieldOpt){.placeholder = tr("Name or address")}) & FIELD_CHANGED) {
-        sh.row = 0;
+    const bool offered = ui_popup_is_open(ui, list);
+    const int got = ui_field(ui, id, r, &sh.who, (FieldOpt){.placeholder = tr("Name or address")});
+    if (got & FIELD_ESC && offered) ui_popup_close(ui, list); // a field keeps Esc from the popup below it, and from the dialog
+    else if (got & FIELD_ESC) sh.open = false;
+    if (got & FIELD_CHANGED) {
+        sh.row = -1;
         free(sh.trouble);
         sh.trouble = NULL;
         ui_repaint(ui); // the sentence below follows what is written
@@ -125,28 +177,30 @@ static void person_row(UI *ui, Rect r, const Person *p, int i, float rw, bool st
     const char *email = p->email ? p->email : "", *name = *email ? person_name(email, p->name) : said(ui, NULL, p->name);
     Addr a = {(char *)name, (char *)(*email ? email : name)};
     stamp_view(rect(r.x, r.y + 7, 28, 34), &a, 0, 0);
-    bool two = *email && !str_ieq(name, email);
+    const char *under = *email ? str_ieq(name, email) ? "" : email : tr("The server does not tell their address");
+    const bool two = *under;
     Rect text = rect(r.x + 40, r.y, r.w - 40 - (stacked ? 0 : rw + 8) - 36, LINE);
     ui_text(ui, two ? rect(text.x, r.y + 5, text.w, 20) : text, T_BODY, t->text, -1, name);
-    if (two) ui_text(ui, rect(text.x, r.y + 24, text.w, 18), T_SMALL, t->text2, -1, email);
-    ui_access(ui, ID("share-name%d", i), text, "label", name, right_name(p->may));
-    const char *names[RIGHTS];
-    for (int k = 0; k < RIGHTS; k++) names[k] = right_name(k);
-    int may = p->may;
+    if (two) ui_text(ui, rect(text.x, r.y + 24, text.w, 18), T_SMALL, t->text2, -1, under);
+    if (text_width_l(ui->d, ui_type(ui, T_SMALL), under, -1) > text.w) ui_tooltip(ui, ID("share-name%d", i), text, under);
+    ui_access(ui, ID("share-name%d", i), text, "label", two ? arena_printf(&ui->frame, "%s, %s", name, under) : name, right_name(p->may));
+    const char *names[NAMES_MAX];
+    const int n = right_names(names, p->may), now = p->may == SHARE_OTHER ? n - 1 : p->may - least();
+    int may = now;
     Rect sr = stacked ? rect(text.x, r.y + LINE, r.w - 40, ROW) : rect(r.x + r.w - rw - 36, r.y + 6, rw, ROW);
     Id sid = ID("share-may%d", i);
-    if (ui_select(ui, sid, sr, names, RIGHTS, &may) && may != p->may && !sh.waiting) ask_about(ui, p, may);
-    ui_access(ui, sid, sr, "combobox", arena_printf(&ui->frame, tr("What %s may do"), name), names[p->may]);
+    if (ui_select(ui, sid, sr, names, n, &may) && may != now && !sh.waiting) ask_about(ui, p, may + least());
+    ui_access(ui, sid, sr, "combobox", arena_printf(&ui->frame, tr("What %s may do"), name), names[now]);
     Rect out = rect(r.x + r.w - 30, r.y + 9, 30, 30);
     if (ui_icon_button(ui, ID("share-out%d", i), out, IC_CLOSE, tr("Stop sharing"), BTN_SMALL) && !sh.waiting) ask_about(ui, p, SHARE_NONE);
     ui_access(ui, ID("share-out%d", i), out, "button", arena_printf(&ui->frame, tr("Stop sharing with %s"), name), NULL);
 }
-void cal_share_view(void) {
+void share_view(void) {
     UI *ui = app.ui;
     if (!sh.open) return;
     const Theme *t = ui->t;
-    const Calendar *c = cal_get(sh.calendar);
-    if (!c || !cal_may_share(sh.calendar)) { sh.open = false; sh.serial++; return; } // deleted, or its account went away
+    const char *called = title_of();
+    if (!called || !may_share(sh.kind, sh.id)) { sh.open = false; sh.serial++; return; } // deleted, or its account went away
     TextStyle body_type = ui_type(ui, T_BODY);
     float w = MIN(560, ui->w - 32), in_w = w - 48, rw = MIN(rights_width(ui), in_w * .6f), list_w = in_w;
     bool stacked = in_w < rw + 220, ready = sh.who.n && addr_valid(sh.who.p);
@@ -156,8 +210,8 @@ void cal_share_view(void) {
     float top = 20 + 28 + 14 + ROW + (stacked ? ROW + 8 : 0) + 10 + th + 14, each = stacked ? LINE + ROW + 12 : LINE, below = 1 + 14 + 28 + (sh.with.n ? (float)sh.with.n * each : LINE) + 10;
     Rect b;
     int press = 0; // 1 share, 2 done
-    char *title = arena_printf(&ui->frame, tr("Share “%s”"), c->name ? c->name : "");
-    if (ui_modal_begin(ui, fixed_id("cal-share"), &sh.open, w, MIN(top + below + FOOT, ui->h - 32), &b)) {
+    char *title = arena_printf(&ui->frame, tr("Share “%s”"), called);
+    if (ui_modal_begin(ui, fixed_id("share"), &sh.open, w, MIN(top + below + FOOT, ui->h - 32), &b)) {
         Rect in = rect(b.x + 24, b.y + 20, in_w, b.h);
         heading_text(ui, cut_top(&in, 28), title);
         cut_top(&in, 14);
@@ -165,10 +219,12 @@ void cal_share_view(void) {
         if (stacked) cut_top(&in, 8), right = cut_top(&in, ROW);
         else line.w -= 8;
         who_field(ui, line);
-        const char *names[RIGHTS];
-        for (int i = 0; i < RIGHTS; i++) names[i] = right_name(i);
-        ui_select(ui, ID("share-may"), right, names, RIGHTS, &sh.may);
-        ui_access(ui, ID("share-may"), right, "combobox", tr("What they may do"), names[sh.may]);
+        const char *names[NAMES_MAX];
+        const int n = right_names(names, SHARE_NONE);
+        int may = sh.may - least();
+        ui_select(ui, ID("share-may"), right, names, n, &may);
+        sh.may = may + least();
+        ui_access(ui, ID("share-may"), right, "combobox", tr("What they may do"), names[may]);
         cut_top(&in, 10);
         Rect tr_ = cut_top(&in, th);
         dl_paragraph(ui->d, body_type, tr_, 20, 0, trouble && sh.known ? t->danger : ready ? t->text : t->text2, text, (int)strlen(text));
@@ -182,6 +238,7 @@ void cal_share_view(void) {
         float y = view.y - *s.offset + 14;
         const char *head = tr("Who sees it now");
         ui_text(ui, rect(in.x, y, list_w, 24), T_BODY_MED, t->text, -1, head);
+        ui_access(ui, ID("share-head"), rect(in.x, y, list_w, 24), "heading", head, NULL);
         if (sh.waiting) ui_spinner(ui, in.x + list_w - 10, y + 12, 7, t->text2);
         y += 28;
         if (!sh.known) {
@@ -189,7 +246,8 @@ void cal_share_view(void) {
                 const char *again = tr("Try again");
                 float bw = ui_button_width(ui, IC_NONE, again, BTN_PLAIN);
                 ui_text(ui, rect(in.x, y, list_w - bw - 12, LINE), T_BODY, t->danger, -1, trouble);
-                if (ui_button(ui, ID("share-again"), rect(in.x + list_w - bw, y + 6, bw, ROW), IC_NONE, again, BTN_PLAIN)) cal_shares(sh.calendar, told, ask_next(false));
+                ui_access(ui, ID("share-trouble"), rect(in.x, y, list_w - bw - 12, LINE), "status", trouble, NULL);
+                if (ui_button(ui, ID("share-again"), rect(in.x + list_w - bw, y + 6, bw, ROW), IC_NONE, again, BTN_PLAIN)) share_list(sh.kind, sh.id, told, ask_next(false));
             } else ui_text(ui, rect(in.x, y, list_w, LINE), T_BODY, t->text2, -1, tr("Asking the server"));
         } else if (!sh.with.n) {
             const char *only = tr("Nobody but you.");
@@ -209,11 +267,11 @@ void cal_share_view(void) {
         if (press == 1 && !can) press = 0;
         ui_modal_end(ui);
     }
-    if (press == 1) cal_share(sh.calendar, arena_printf(&ui->frame, "%s", sh.who.p), sh.may, changed, ask_next(true));
+    if (press == 1) share_set(sh.kind, sh.id, arena_printf(&ui->frame, "%s", sh.who.p), sh.may, changed, ask_next(true));
     if (press == 2) sh.open = false;
     if (!sh.open) { sh.serial++; sh.asking = false; return; } // what was asked for is done all the same
     if (!sh.asking) return;
     bool out = sh.then == SHARE_NONE;
-    if (ui_confirm(ui, fixed_id("cal-share-ask"), &sh.asking, out ? tr("Stop sharing?") : tr("Change what they may do?"), what_happens(ui, sh.whom_said, sh.then), out ? tr("Stop sharing") : tr("Change"), out) == 1)
-        cal_share(sh.calendar, sh.whom, sh.then, changed, ask_next(false));
+    if (ui_confirm(ui, fixed_id("share-ask"), &sh.asking, out ? tr("Stop sharing?") : tr("Change what they may do?"), what_happens(ui, sh.whom_said, sh.then), out ? tr("Stop sharing") : tr("Change"), out) == 1)
+        share_set(sh.kind, sh.id, sh.whom, sh.then, changed, ask_next(false));
 }

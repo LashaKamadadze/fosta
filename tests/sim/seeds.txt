@@ -1,4 +1,4 @@
-# Seeds that are run every time (sim list; the gate does it before the fresh ones): the number, "files" if SIM_FILES=1 belongs to it, and
+# Seeds that are run every time (sim list; the gate does it before the fresh ones): the number, "files", "moves" or "moves+encrypt" if SIM_FILES=1, SIM_MOVES=1, or that and SIM_ENCRYPT=1 belong to it, and
 # what they stand for. Each was found by putting the old fault back (its line in mutants.txt), and broke a rule with it. When src/ or the person changes, a seed may play
 # another story, and then proves nothing about its fault: mutate.sh finds a new one
 808             522: a letter on the wire can be taken back
@@ -8,3 +8,9 @@
 2               528: an older draft stays
 60002920        575: a letter that has gone is deleted by an order that is done late
 72004550 files  576: taken back while the server makes it, and the power goes: a draft stays that nobody finds again
+402264   moves  a copy takes the letter itself, which has come back meanwhile, for its own, and Undo deletes it
+80760    moves  the order is not on the disk for certain before it is on the wire: after a power cut the letter lies in both for good
+103254   moves  a letter that has just got its name there is shown twice for good
+306323   moves  a copy that an earlier run has ordered is refused, and nobody is told
+5027510  moves  an order that knows the new letter by its name comes before one that was given earlier, and that one undoes it
+5102806  moves+encrypt  the old letter stays, for somebody has moved it there, and the list does not show it

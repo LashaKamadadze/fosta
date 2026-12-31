@@ -101,6 +101,7 @@ png=iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9
   part q $'Content-Type: text/html\r\nContent-Disposition: inline' '<p>A second page of words</p>'
   part q 'Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name="smime.p7m"' 'abcdef'
   part q 'Content-Type: application/octet-stream' 'bytes without a name'; } | held "Held everything" >23.eml
+part q 'Content-Type: text/html' '<p>Words beside a picture</p><p><img src="http://far.example/seen?who=mariam" alt="Far picture" width=600 height=300></p>' | held "Far away" >25.eml
 if grep -qi autocrypt 13.eml || ! grep -qi '^autocrypt:' 7.eml; then echo "7 must bring its key along, 13 must not"; exit 1; fi
 
 # ── The program ──────────────────────────────────────────────────

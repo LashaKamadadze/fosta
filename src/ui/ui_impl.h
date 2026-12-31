@@ -222,6 +222,7 @@ struct UIState {
     // State by id
     Kept **tab;
     int ntab, tab_cap;
+    u64 secrets;         // the last frame with a field for a password
     double swept;
 };
 

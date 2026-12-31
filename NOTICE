@@ -10,14 +10,23 @@ programs. Some of its tables are data published by others:
    Copyright 2002-2019 Adobe. BSD 3-Clause, the same terms as below with Adobe in
    Google's place.
 4. Only in the tests, not in the program: test vectors from Project Wycheproof in
-   tests/crypto/vectors.txt, Apache License 2.0
-   (https://www.apache.org/licenses/LICENSE-2.0).
+   tests/crypto/vectors.txt and tests/crypto/published.txt, and certificates from
+   x509-limbo and BetterTLS in tests/crypto/paths.txt, all Apache License 2.0
+   (https://www.apache.org/licenses/LICENSE-2.0). What published.txt has from NIST's
+   Cryptographic Algorithm Validation Program, and paths.txt from its PKITS, is in the
+   public domain. The samples of RFC 8448 (tests/crypto/rfc8448.txt), RFC 9580
+   (tests/pgp/rfc9580.txt), RFC 9216 and RFC 9788 (tests/pgp/smime-samples.txt) and
+   draft-bre-openpgp-samples-03 (tests/pgp/draft-samples.txt) are Copyright (c) IETF
+   Trust and the persons identified as authors of the documents.
 5. Only in the tests: parts of the Liberation fonts inside PDF files (tests/media/cairo.pdf,
    tests/fuzz/pdf.txz), Copyright (c) 2010 Google Corporation, 2012 Red Hat, Inc., SIL Open Font
    License 1.1 (https://openfontlicense.org); keymaps compiled from xkeyboard-config
    (tests/data/keymap), under its MIT/X11 terms
    (https://gitlab.freedesktop.org/xkeyboard-config/xkeyboard-config/-/blob/master/COPYING);
-   and certificates that public authorities have published (tests/fuzz/cert.txz).
+   certificates that public authorities have published (tests/fuzz/cert.txz); and the names of
+   time zones that Windows shows (tests/zone_names.h), from TimeZoneNames, Copyright (c) 2014
+   Matt Johnson-Pint, MIT License (https://github.com/mattjohnsonpint/TimeZoneNames), beside the
+   zones that CLDR gives for them (Unicode License V3, below).
 
 ------------------------------------------------------------------------------
 UNICODE LICENSE V3

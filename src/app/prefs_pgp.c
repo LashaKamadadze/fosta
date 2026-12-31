@@ -35,8 +35,9 @@ static struct {
     bool cert_asking;
     // Autocrypt
     bool auto_known, auto_send, auto_prefer;
-} pg;
+} pg = {.pass.secret = true, .again.secret = true, .old.secret = true, .p12.secret = true, .p12_pass.secret = true};
 
+void pgp_stale(void) { pg.ready = false; }
 static const char *text(const Buf *b) { return b->p ? b->p : ""; }
 static void forms_close(void) {
     pref_wipe(&pg.pass); pref_wipe(&pg.again); pref_wipe(&pg.old);
@@ -72,7 +73,7 @@ static void keys_read(void) {
 }
 
 // ── Work in a thread ────────────────────────────────────────────
-typedef struct { What what; char print[72]; char *pass, *now, *name, *email; i64 expires; int why; bool ok; char err[768]; } Work;
+typedef struct { What what; char print[72]; char *pass, *now, *name, *email; i64 expires; int why; bool ok; char err[768]; const void *dirs; } Work; // dirs: see dirs_stay
 static void drop_secret(char *s) { if (s) wipe(s, strlen(s)); free(s); }
 static void work_done(void *user) {
     static const char *const said[] = {
@@ -83,7 +84,9 @@ static void work_done(void *user) {
     pg.busy = pg.ready = false;
     if (w->ok) {
         forms_close();
-        if (app.ui) ui_toast(app.ui, tr(said[w->what]), NULL, NULL, NULL);
+        bool goes, asks; // with every letter, by itself
+        pgp_autocrypt_get(&goes, &asks);
+        if (app.ui) ui_toast(app.ui, w->what == DO_MAKE && w->err[0] ? w->err : w->what == DO_MAKE && goes ? tr("The key is ready. Its public half goes along with the letters you send.") : tr(said[w->what]), NULL, NULL, NULL);
     } else {
         snprintf(pg.error_text, sizeof pg.error_text, "%s", w->err[0] ? w->err : tr("The key could not be changed."));
         pg.error = pg.error_text;
@@ -93,6 +96,7 @@ static void work_done(void *user) {
 }
 static void *work_run(void *user) {
     Work *w = user;
+    dirs_stay(w->dirs);
     switch (w->what) {
     case DO_MAKE: w->ok = pgp_generate(w->name, w->email, w->now, w->err); break;
     case DO_PASS: w->ok = pgp_set_passphrase(w->print, w->pass, w->now, w->err); break;
@@ -117,6 +121,7 @@ static void work_start(Work *w) {
     pg.busy = true;
     pg.error = NULL;
     pthread_t t;
+    w->dirs = dirs_here();
     if (pthread_create(&t, NULL, work_run, w)) work_run(w);
     else pthread_detach(t);
 }
@@ -131,7 +136,7 @@ static void import_bytes(const void *p, size_t n) {
     ui_repaint(app.ui);
 }
 // S/MIME: a file from whoever issued it. Tried without a passphrase first
-typedef struct { Buf file; char *pass; bool ok; char err[768]; } Cert;
+typedef struct { Buf file; char *pass; const void *dirs; bool ok; char err[768]; } Cert;
 static void cert_done(void *user) {
     Cert *c = user;
     pg.p12_busy = false;
@@ -155,6 +160,7 @@ static void cert_done(void *user) {
 }
 static void *cert_run(void *user) {
     Cert *c = user;
+    dirs_stay(c->dirs);
     c->ok = smime_import((const u8 *)c->file.p, c->file.n, c->pass, c->err);
     loop_post(cert_done, c);
     return NULL;
@@ -162,10 +168,12 @@ static void *cert_run(void *user) {
 static void cert_start(const Buf *file, const char *pass) {
     if (pg.p12_busy || !file->n || file->n > 4 << 20) return;
     Cert *c = xcalloc(1, sizeof *c);
+    c->file.secret = true;
     buf_add(&c->file, file->p, file->n);
     c->pass = pass ? xstrdup(pass) : NULL;
     pg.p12_busy = true;
     pthread_t t;
+    c->dirs = dirs_here();
     if (pthread_create(&t, NULL, cert_run, c)) cert_run(c);
     else pthread_detach(t);
 }
@@ -173,12 +181,11 @@ static void import_paths(char **paths, int n, void *user) {
     (void)user;
     if (!files_given(n)) return;
     for (int i = 0; i < n; i++) {
-        Buf b = {0};
+        Buf b = {.secret = true};
         if (read_file(paths[i], &b) && b.n) {
             if (memmem(b.p, MIN(b.n, 1 << 20), "-----BEGIN PGP", 14)) import_bytes(b.p, b.n);
             else cert_start(&b, NULL);
         }
-        if (b.p) wipe(b.p, b.n);
         buf_free(&b);
     }
 }
@@ -191,12 +198,11 @@ typedef struct { char print[72]; Out out; } Export;
 static bool export_text(const char *print, Out out, Buf *b) { return out == OUT_REVOCATION ? pgp_revocation(print, b) : pgp_export(print, out == OUT_SECRET, b); }
 static void export_path(const char *path, void *user) {
     Export *x = user;
-    Buf b = {0};
+    Buf b = {.secret = x->out != OUT_PUBLIC};
     if (path) {
         bool ok = export_text(x->print, x->out, &b) && write_chosen(path, b.p, b.n, x->out == OUT_PUBLIC ? 0644 : 0600);
         if (app.ui) ui_toast(app.ui, ok ? tr("Saved") : tr("The file could not be written. Choose another folder."), NULL, NULL, NULL);
     }
-    if (b.p) wipe(b.p, b.n);
     buf_free(&b);
     free(x);
 }
@@ -370,7 +376,8 @@ static void certs_section(void) {
         char when[64];
         time_exact(when, sizeof when, c->until);
         if (strrchr(when, ',')) *strrchr(when, ',') = 0;
-        const char *life = c->from > (i64)time(NULL) ? tr("not valid yet") : arena_printf(&ui->frame, c->expired ? tr("expired on %s") : tr("good until %s"), when);
+        if (c->withdrawn) cert_show_day(when, c->withdrawn);
+        const char *life = c->withdrawn ? arena_printf(&ui->frame, tr("withdrawn by its issuer on %s"), when) : c->from > (i64)time(NULL) ? tr("not valid yet") : arena_printf(&ui->frame, c->expired ? tr("expired on %s") : tr("good until %s"), when);
         const char *whose = c->secret ? tr("Your certificate") : *c->name ? c->email : "", *by = *c->issuer ? arena_printf(&ui->frame, tr("issued by %s"), c->issuer) : "";
         const char *hint = arena_printf(&ui->frame, "%s%s%s%s%s", whose, *whose ? ", " : "", by, *by ? ", " : "", life);
         const char *name = c->secret && *c->email ? c->email : *c->name ? c->name : c->email;
@@ -448,6 +455,6 @@ void pgp_section(void) {
     bool changed = false;
     changed |= pref_toggle("Put my public key into letters", "Programs that understand Autocrypt can then answer encrypted by themselves.", "autocrypt openpgp public key", &pg.auto_send);
     if (pg.auto_send) changed |= pref_toggle("Ask others to encrypt", "Their programs then encrypt to you whenever they can.", "autocrypt openpgp prefer mutual", &pg.auto_prefer);
-    if (changed) pgp_autocrypt_set(pg.auto_send, pg.auto_prefer);
+    if (changed && !pgp_autocrypt_set(pg.auto_send, pg.auto_prefer) && app.ui) ui_toast(app.ui, tr("This could not be saved, so it holds only until Fosta closes. Check that there is room on the disk."), NULL, NULL, NULL);
     certs_section();
 }

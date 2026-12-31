@@ -1,0 +1,25 @@
+# What Undo cannot bring back is not called undone
+size 1440 900 1
+wait 300
+click "Tiksha Ceramics, The winter kiln is open"
+key delete
+click "Trash" treeitem
+click "Tiksha Ceramics, The winter kiln is open"
+key delete
+click "Delete" button
+wait 12500
+key ctrl+z
+expect "One letter is no longer there."
+# A letter that was taken out of a mailbox which is gone since: it stays where it is
+click "House" treeitem
+wait 200
+key j
+key e
+check undo Archived 1 conversation
+rclick "House" treeitem
+click "Delete"
+click "Delete" button
+wait 12500
+key ctrl+z
+expect "4 letters stay where they are: they would lie in no mailbox."
+quit

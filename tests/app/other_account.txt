@@ -1,0 +1,92 @@
+# Letters go into a mailbox of another account: by the list, by the keyboard, dragged; and come back
+size 1440 1700 1
+wait 300
+click "All inboxes" treeitem
+# The list: one's own mailboxes first, then those of the other account under its name
+click "Giorgi, me, Bookshelf"
+wait 300
+key v
+wait 200
+expect "House" menuitem
+scroll "House" menuitem 0 400
+wait 200
+expect "Kvali Studio" heading
+expect "Studio" menuitem
+type studio
+wait 100
+key enter
+expect "Moved to Studio (Kvali Studio)" alert
+check undo Moved 1 conversation to Studio (Kvali Studio)
+absent "Giorgi, me, Bookshelf" listitem
+click "Studio" treeitem
+wait 300
+expect "Giorgi Abashidze, Bookshelf" listitem
+# It is the same letter there: it can be starred, and goes on from there
+click "Giorgi Abashidze, Bookshelf"
+wait 300
+key e
+absent "Giorgi Abashidze, Bookshelf" listitem
+key ctrl+z
+expect "Giorgi Abashidze, Bookshelf" listitem
+key ctrl+z
+absent "Giorgi Abashidze, Bookshelf" listitem
+click "All inboxes" treeitem
+expect "Giorgi, me, Bookshelf" listitem
+key ctrl+shift+z
+absent "Giorgi, me, Bookshelf" listitem
+key ctrl+z
+expect "Giorgi, me, Bookshelf" listitem
+# Its inbox, which has the name of its account beside it
+click "Giorgi, me, Bookshelf"
+wait 200
+key v
+wait 200
+type inbox
+wait 100
+key down
+key enter
+check undo Moved 1 conversation to Inbox (Kvali Studio)
+key ctrl+z
+# Dragged, and with Ctrl a copy
+drag "Giorgi, me, Bookshelf" listitem "Studio" treeitem
+check undo Moved 1 conversation to Studio (Kvali Studio)
+absent "Giorgi, me, Bookshelf" listitem
+key ctrl+z
+expect "Giorgi, me, Bookshelf" listitem
+hold ctrl
+drag "Giorgi, me, Bookshelf" listitem "Studio" treeitem
+hold
+wait 200
+check undo Copied
+expect "Giorgi, me, Bookshelf" listitem
+click "Studio" treeitem
+expect "Giorgi Abashidze, Bookshelf" listitem
+key ctrl+z
+absent "Giorgi Abashidze, Bookshelf" listitem
+key ctrl+shift+z
+expect "Giorgi Abashidze, Bookshelf" listitem
+key ctrl+z
+absent "Giorgi Abashidze, Bookshelf" listitem
+# The arrows leave the name of the account out
+click "All inboxes" treeitem
+click "Giorgi, me, Bookshelf"
+wait 200
+key v
+wait 200
+key up
+key enter
+wait 200
+check undo Moved 1 conversation to Studio (Kvali Studio)
+key ctrl+z
+# A draft stays with its account, and it says how it goes over
+click 100 320
+check box Drafts
+wait 200
+key j
+wait 200
+cmd move
+wait 200
+type studio
+key enter
+expect "One letter stays. A draft goes to another account when you choose another sender in it." alert
+quit

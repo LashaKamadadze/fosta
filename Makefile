@@ -9,9 +9,20 @@ B ?= build
 CC = gcc
 CFLAGS = -std=gnu23 -O2 -g -Wall -Wextra -Wshadow -Wno-missing-field-initializers -Isrc -MMD -MP
 LDFLAGS =
+# It reads what strangers send. So memory begins as zeros, a check that fails ends the program, and nobody jumps to where nothing begins.
+# In every build, so that the tests see what is shipped
+ARCH := $(firstword $(subst -, ,$(shell $(CC) -dumpmachine)))
+CFLAGS += -fPIE -fno-strict-aliasing -ftrivial-auto-var-init=zero -fstrict-flex-arrays=3 -fstack-protector-strong -fstack-clash-protection -fno-strict-overflow
+# Also the gaps in a struct and the rest of a union. gcc 15 and later; clang does not know it
+CFLAGS += $(shell $(CC) -fzero-init-padding-bits=all -E -x c /dev/null >/dev/null 2>&1 && echo -fzero-init-padding-bits=all)
+CFLAGS += $(if $(filter x86_64,$(ARCH)),-fcf-protection=full) $(if $(filter aarch64,$(ARCH)),-mbranch-protection=standard)
+LDFLAGS += -pie -Wl,-z,relro,-z,now,-z,noexecstack
 ifdef SAN
 CFLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer -O1
 LDFLAGS += -fsanitize=address,undefined
+else
+CFLAGS += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3
+CFLAGS += -fno-asynchronous-unwind-tables -fno-unwind-tables # nothing here unwinds; a debugger reads the debug information
 endif
 # The same code as above, so that what the tests see is what we ship; only the linker packs it tighter
 ifdef RELEASE
@@ -30,8 +41,12 @@ $(B)/%.o: src/%.c
 R = $(B)/release
 release:
 	+$(MAKE) B=$(R)/obj RELEASE=1 $(R)/obj/fosta
+ifdef NOSTRIP # whoever packs it takes the debug information out
+	cp $(R)/obj/fosta $(R)/fosta
+else
 	objcopy --only-keep-debug $(R)/obj/fosta $(R)/fosta.debug
 	objcopy --strip-all --add-gnu-debuglink=$(R)/fosta.debug $(R)/obj/fosta $(R)/fosta
+endif
 
 # A test names the source files it needs in its first line: // uses: base/base.c draw/*.c
 # They are compiled once and shared by all tests; SAN=1 keeps its own set.

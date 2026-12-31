@@ -39,7 +39,7 @@ def in_by_code(a, d, who="ana"):
     a.do(f"type {who}@example.org", "key enter"); until(lambda: a.tell('expect "Use this server"')[0] or a.tell('expect "Your name"')[0], 20)
     a.do("wait 900");
     a.tell('click "Set up by hand"'); a.do("wait 400", 'click "Server"', "key ctrl+a", f"type {d.base}/jmap/session", "key enter", "wait 800"); a.shot("ending-hand")
-    a.tell('click "Continue"'); until(lambda: a.tell('expect "Get a code"')[0], 15) or a.shot("ending-no-code")
+    a.tell('click "Continue"'); until(lambda: a.tell('click "Code" tab')[0], 15); until(lambda: a.tell('expect "Get a code"')[0], 15) or a.shot("ending-no-code")
     a.do('click "Get a code"'); ok = until(lambda: a.tell('expect "Open the inbox"')[0], 25); a.shot("ending-in"); check(ok, f"{who} is signed in with a code")
     a.do("wait 300", 'click "Open the inbox"', "wait 500")
 def state(a): return [(x["email"], x["state"], x.get("error")) for x in a.model("none")["accounts"] if "@" in x["email"]]
@@ -99,7 +99,7 @@ def added_and_ended():
             check(not s or s[0][1] == 0, f"{way}, {wait} ms: there and signed in, or not there", s); a.quit()
 def code_begun(a, d):
     a.do("type ana@example.org", "key enter"); until(lambda: a.tell('expect "Use this server"')[0] or a.tell('expect "Your name"')[0], 20); a.do("wait 900"); a.tell('click "Set up by hand"'); a.do("wait 400", 'click "Server"', "key ctrl+a", f"type {d.base}/jmap/session", "key enter", "wait 800"); a.tell('click "Continue"')
-    until(lambda: a.tell('expect "Get a code"')[0], 15); a.do('click "Get a code"'); until(lambda: d.given, 15)
+    until(lambda: a.tell('click "Code" tab')[0], 15); until(lambda: a.tell('expect "Get a code"')[0], 15); a.do('click "Get a code"'); until(lambda: d.given, 15)
 
 @test("486")
 def written_and_ended():

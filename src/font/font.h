@@ -54,6 +54,7 @@ const GlyphImage *glyph_image(Face *f, u16 glyph, float size, float frac, u16 we
 const u8 *text_coverage(u32 rgb); // 256 entries
 bool text_rough(bool on); // measures by size alone, without a font: for a box that has none and only wants to know where things are, roughly. Returns what it was. Such runs are never drawn
 void text_gc(void); // once per frame: drops runs not used lately
+void text_wipe(void); // drops all of them, and nothing stays of what they were made of: a password was shown. No Run is valid any more
 const char *font_describe(int family); // the family that was found
 
 // ── Characters as people see them ───────────────────────────────
@@ -71,6 +72,8 @@ int text_next_break(const char *s, int n, int i);
 //   text_run_in(piece, style)         one run; cut a piece where the style
 //                                     changes, last part first if it is rtl
 int text_base_dir(const char *s, int n); // 1 right to left, 0 left to right or nothing to tell by
+void text_count(char kind, int n, char out[32]);  // the number of an item in a list: kind '1', 'a', 'A', 'i' or 'I'. Without its dot
+void text_script(const char *s, int n, bool sup, Buf *out); // an exponent or an index in plain text: ²³ where there are such signs, else ^(ab) or _(ab)
 // One level per byte; odd ones run right to left. dir: 0, 1, or -1 to find out.
 // Returns false when all are 0: nothing to reorder.
 bool text_levels(const char *s, int n, int dir, u8 *level);

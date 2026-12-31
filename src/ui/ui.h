@@ -203,10 +203,12 @@ int ui_confirm(UI *ui, Id id, bool *open, const char *title, const char *text, c
 typedef struct { Id id; const char *label; int flags; } Choice; // flags: BTN_*
 float ui_answers_width(UI *ui, const Choice *v, int n);                    // that they need beside each other
 float ui_answers_height(UI *ui, const Choice *v, int n, float w, float h); // in this width, each h high
-int ui_answers(UI *ui, const Choice *v, int n, Rect r, float h);           // which was pressed, or -1
+int ui_answers(UI *ui, const Choice *v, int n, Rect r, float h);           // which was pressed, or -1. Enter is the yellow one, if that is no danger
+bool ui_enter_is(UI *ui, Id id); // in a dialog, before the button: it has the focus where the keyboard is in use. True: Enter was pressed, and the focus is on no other button
 int ui_confirm_ex(UI *ui, Id id, bool *open, const char *title, const char *text, const char *yes, const char *no, bool danger); // no: what the safe answer does, "Keep editing"; NULL: "Cancel"
 
-void ui_toast(UI *ui, const char *text, const char *action, void (*fn)(void *), void *user); // bottom centre, 6 s; action may be NULL
+void ui_toast(UI *ui, const char *text, const char *action, void (*fn)(void *), void *user); // bottom centre, 6 s, or as long as it takes to read; action may be NULL
+float ui_reading(const char *text); // so many seconds it takes to read, 6 at least
 bool ui_toast_fits(UI *ui, const char *text, const char *action); // whole, in the lines a toast has
 // Stays for `seconds` whether or not the pointer rests on it, with a small ring that shows them running out
 void ui_toast_for(UI *ui, const char *text, const char *action, double seconds, void (*fn)(void *), void *user);

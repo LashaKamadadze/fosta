@@ -5,7 +5,7 @@
 #include <pthread.h>
 
 static Keeping kp;
-typedef struct { Keeping k; bool move, ok; char why[768]; } Task;
+typedef struct { Keeping k; const void *dirs; bool move, ok; char why[768]; } Task;
 
 static void task_done(void *user) {
     Task *t = user;
@@ -20,6 +20,7 @@ static void task_done(void *user) {
 }
 static void *task_run(void *user) {
     Task *t = user;
+    dirs_stay(t->dirs);
     if (t->move) {
         t->ok = secret_migrate();
         if (!t->ok) snprintf(t->why, sizeof t->why, "%s", secret_why()); // belongs to this thread
@@ -35,6 +36,7 @@ static void task_start(bool move) {
     kp.busy = true;
     Task *t = xcalloc(1, sizeof *t);
     t->move = move;
+    t->dirs = dirs_here();
     pthread_t th;
     if (pthread_create(&th, NULL, task_run, t)) { free(t); kp.busy = false; }
     else pthread_detach(th);

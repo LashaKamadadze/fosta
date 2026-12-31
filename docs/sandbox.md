@@ -12,6 +12,7 @@ HTML, CSS, MIME, calendar or contact files on such bytes.
 | PDF through it | src/pim/box_pdf.c |
 | MIME, calendar and contact files, the same way | src/pim/box_text.c |
 | Address books as tables (.csv, .ldif) | src/app/contacts_table.c |
+| Lists of withdrawn certificates | src/pim/smime_crl.c |
 | Letters: html.h is answered from outside, the engine runs in the box; what comes back is checked | src/html/doc_box.c, doc_serve.c, doc_wire.c, show.c |
 | What is pasted, and HTML that comes back into the editor | src/ui/edit_wire.c |
 | The callers, and what is shown when a box dies | src/app/reader*, preview, compose_files, prefs |

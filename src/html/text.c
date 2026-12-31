@@ -112,6 +112,11 @@ static int first_word(const TextLine *l) {
     const char *sp = memchr(l->s, ' ', (size_t)l->n);
     return sp ? (int)(sp - l->s) : l->n;
 }
+static bool stands_alone(const TextLine *l, const TextLine *next) { // nobody's program has broken this one: it announces what follows, or an address stands beside it
+    const char *s = next->s;
+    const int n = next->n, word = first_word(l);
+    return l->s[l->n - 1] == ':' || (n > 8 && (!memcmp(s, "https://", 8) || !memcmp(s, "http://", 7) || !memcmp(s, "www.", 4))) || (word == l->n && l->n > 8 && (!memcmp(l->s, "http", 4) || !memcmp(l->s, "www.", 4)));
+}
 static void join_wrapped(TextLine *l, int n) {
     int widest = 0, full = 0;
     for (int i = 0; i < n; i++) widest = MAX(widest, letters(l[i].s, l[i].n));
@@ -124,7 +129,7 @@ static void join_wrapped(TextLine *l, int n) {
         int word = first_word(&l[i + 1]);
         bool list = *next == ' ' || *next == '\t' || ((*next == '-' || *next == '*' || *next == '+') && word == 1) || (u8)*next == 0xE2 ||
                     (*next >= '0' && *next <= '9' && word > 1 && word < 5 && (next[word - 1] == '.' || next[word - 1] == ')'));
-        if (!list && l[i].s[0] != ' ' && letters(l[i].s, l[i].n) + 1 + letters(next, word) > limit) l[i].soft = true;
+        if (!list && l[i].n && !stands_alone(&l[i], &l[i + 1]) && l[i].s[0] != ' ' && letters(l[i].s, l[i].n) + 1 + letters(next, word) > limit) l[i].soft = true;
     }
 }
 static bool patch_starts(const TextLine *l, int n) { // "diff --git a/x b/x", "@@ -1,4 +1,5 @@"

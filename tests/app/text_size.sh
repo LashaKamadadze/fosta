@@ -14,4 +14,9 @@ press() { # NAME X Y, four times: by its name, then where the pointer is
 says() { grep -qx "$1" "$file" || { echo "the settings do not say $1:"; grep -E "text_scale|density" "$file"; exit 1; }; }
 press "Larger text" 1040 132; says "text_scale = 1.5"; says "density = normal"
 press "Smaller text" 936 132; says "text_scale = 1"; says "density = normal"
+# In large text the four buttons of the list stand two and two (1051), so the third one is under the first, and all of them can be read
+printf 'text_scale = 1.5\nlanguage = en\n' >"$file"
+printf '%s\n' "size 1280 900 1" "wait 300" "cmd settings" "wait 300" "scroll 800 500 0 3000" "wait 400" "click 640 741" "wait 300" 'click "Star" menuitem' "wait 600" quit >"$d/s.txt"
+"$program" --demo --headless "$d/s.txt"
+says "list.buttons = toggle-read snooze star archive"
 echo ok

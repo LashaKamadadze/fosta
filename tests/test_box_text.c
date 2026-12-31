@@ -235,7 +235,7 @@ static void lies(void) {
     buf_add(&ask, letter_, sizeof letter_ - 1);
     box_do_mime((const u8 *)ask.p, ask.n, &good);
     box_do_ics((const u8 *)dates_, sizeof dates_ - 1, &cal);
-    put_i64(&card, 1); put_str(&card, "Ana"); for (int i = 0; i < 4; i++) put_str(&card, NULL); // one person, as vcard_box writes it
+    put_i64(&card, 1); put_str(&card, "utf-8"); put_i64(&card, 1); put_str(&card, "Ana"); for (int i = 0; i < 4; i++) put_str(&card, NULL); // one person, as vcard_box writes it
     Field f[] = {{(char *)"work", (char *)"a@x.ge"}};
     put_fields(&card, f, 1); put_fields(&card, NULL, 0); put_fields(&card, NULL, 0); put_fields(&card, NULL, 0);
     put_i64(&card, 19900524); put_i64(&card, 1); put_i64(&card, 0); put_i64(&card, 1); put_i64(&card, -1);

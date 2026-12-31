@@ -18,7 +18,7 @@ static int bad;
 static struct {
     Vec(Account *) accounts; Vec(Mailbox *) boxes; Vec(Email *) emails; Vec(Calendar *) calendars; Vec(CalEvent *) events; Vec(int) event_account; Vec(Contact *) contacts; Vec(Label *) labels;
     Vec(int) by_hash; // open addressing over emails
-    u32 changed; int kept_again, news, failed, sent_ok, sent_bad, last_sent, search_token, found; bool search_done;
+    u32 changed; int kept_again, news, failed, sent_ok, sent_bad, last_sent, search_token, found; bool search_done; SearchEnd search_end;
     char refused[256], why[256], made_kind[40], made_jid[300], box_jid[300]; int made_temp;
     pthread_t thread; bool demo;
 } M;
@@ -29,9 +29,9 @@ void demo_fill(void) {}
 void addrs_free(Addrs *a) { for (int i = 0; i < a->n; i++) { free(a->v[i].name); free(a->v[i].email); } vec_free(a); }
 void draft_free(Draft *d) {
     addrs_free(&d->to); addrs_free(&d->cc); addrs_free(&d->bcc); addrs_free(&d->reply_to);
-    for (int i = 0; i < d->files.n; i++) { OutFile *f = &d->files.v[i]; free(f->name); free(f->type); free(f->cid); free(f->path); free(f->blob); free(f->error); buf_free(&f->data); }
+    for (int i = 0; i < d->files.n; i++) { OutFile *f = &d->files.v[i]; free(f->name); free(f->type); free(f->cid); free(f->path); free(f->blob); free(f->error); free(f->kept); buf_free(&f->data); }
     vec_free(&d->files);
-    free(d->identity); free(d->subject); free(d->html); free(d->text); free(d->sealed); free(d->mark);
+    free(d->identity); free(d->subject); free(d->html); free(d->text); free(d->sealed); free(d->mark); free(d->from);
 }
 static void account_free(Account *a) {
     for (int k = 0; k < a->identities.n; k++) { Identity *d = &a->identities.v[k]; free(d->id); free(d->name); free(d->email); free(d->signature_html); addrs_free(&d->reply_to); addrs_free(&d->bcc); }
@@ -57,13 +57,15 @@ int label_count(void) { return M.labels.n; }
 Label *label_at(int i) { return M.labels.v[i]; }
 static UNUSED Mailbox *box_named(int account, const char *name) { for (int i = 0; i < M.boxes.n; i++) if (M.boxes.v[i]->account == account && str_eq(M.boxes.v[i]->name, name)) return M.boxes.v[i]; return NULL; }
 static Mailbox *box_by_id(int id) { for (int i = 0; i < M.boxes.n; i++) if (M.boxes.v[i]->id == id) return M.boxes.v[i]; return NULL; }
-Mailbox *box_get(int id) { return box_by_id(id); }
+static UNUSED int box_away; // deleted here a moment ago: its number is known, and there is no such mailbox (723)
+Mailbox *box_get(int id) { return id && id == box_away ? NULL : box_by_id(id); }
 int model_box_id(int account, const char *jid) { for (int i = 0; i < M.boxes.n; i++) if (M.boxes.v[i]->account == account && str_eq(M.boxes.v[i]->jid, jid)) return M.boxes.v[i]->id; return 0; }
+Mailbox *act_box_held(int account, const char *jid) { (void)account; (void)jid; return NULL; }
 Mailbox *model_box(int account, const char *jid) {
     static int next = 1;
     here();
     int id = model_box_id(account, jid);
-    if (id) return box_by_id(id);
+    if (id && id != box_away) return box_by_id(id);
     Mailbox *b = xcalloc(1, sizeof *b);
     b->id = next++; b->account = account; b->jid = xstrdup(jid); b->name = xstrdup("");
     vec_push(&M.boxes, b);
@@ -74,11 +76,13 @@ void model_box_gone(int account, const char *jid) {
     for (int i = 0; i < M.boxes.n; i++) if (M.boxes.v[i]->account == account && str_eq(M.boxes.v[i]->jid, jid)) { free(M.boxes.v[i]->jid); free(M.boxes.v[i]->name); free(M.boxes.v[i]); vec_del(&M.boxes, i); return; }
 }
 Email *email_get(int id) { for (int i = 0; i < M.emails.n; i++) if (M.emails.v[i] && M.emails.v[i]->id == id) return M.emails.v[i]; return NULL; }
+Email *email_known(int id) { return email_get(id); }
 static u32 email_slot(int account, const char *jid) {
     u32 mask = (u32)M.by_hash.n - 1, i = (u32)(hash_str(jid) + (u64)account * 977) & mask;
     while (M.by_hash.v[i] && !(M.by_hash.v[i] > 0 && M.emails.v[M.by_hash.v[i] - 1]->account == account && str_eq(M.emails.v[M.by_hash.v[i] - 1]->jid, jid))) i = (i + 1) & mask;
     return i;
 }
+const Email *model_draft_was(const Draft *d) { return d->draft_email ? email_get(d->draft_email) : NULL; }
 Email *model_find(int account, const char *jid) {
     if (!M.by_hash.n) return NULL;
     int k = M.by_hash.v[email_slot(account, jid)];
@@ -133,6 +137,21 @@ void model_keywords(Email *e, const char *const *kw, int n) {
     for (int i = 0; i < n; i++) { u32 f = flag_of_kw(kw[i]); e->flags |= f; if (!f && !kw_snooze_time(kw[i]) && !str_istarts(kw[i], "$has")) vec_push(&e->labels, label_id(kw[i])); }
 }
 void model_body(Email *e, BodyState st) { here(); e->body = st; }
+static Vec(AddressBook *) M_books;
+int book_count(void) { return M_books.n; }
+AddressBook *book_at(int i) { return i >= 0 && i < M_books.n ? M_books.v[i] : NULL; }
+AddressBook *book_get(int id) { for (int i = 0; i < M_books.n; i++) if (M_books.v[i]->id == id) return M_books.v[i]; return NULL; }
+AddressBook *model_book(int account, const char *jid) {
+    for (int i = 0; i < M_books.n; i++) if (M_books.v[i]->account == account && str_eq(M_books.v[i]->jid, jid)) return M_books.v[i];
+    static int last;
+    AddressBook *b = xcalloc(1, sizeof *b);
+    *b = (AddressBook){.id = ++last, .account = account, .jid = xstrdup(jid), .name = xstrdup("")};
+    vec_push(&M_books, b);
+    return b;
+}
+void model_book_gone(int account, const char *jid) {
+    for (int i = M_books.n; i-- > 0;) if (M_books.v[i]->account == account && str_eq(M_books.v[i]->jid, jid)) { free(M_books.v[i]->jid); free(M_books.v[i]->name); free(M_books.v[i]); vec_del(&M_books, i); }
+}
 Calendar *model_calendar(int account, const char *jid) {
     here();
     for (int i = 0; i < M.calendars.n; i++) if (M.calendars.v[i]->account == account && str_eq(M.calendars.v[i]->jid, jid)) return M.calendars.v[i];
@@ -183,14 +202,22 @@ void model_sent(int outbox, Sent how, const char *err) { here(); M.last_sent = o
 static struct { int begun, partly; char jid[80]; } in_parts; // letters that leave as several
 void model_begun(int outbox) { here(); in_parts.begun = outbox; }
 void model_partly(int outbox, const char *jid) { here(); in_parts.partly = outbox; if (jid) snprintf(in_parts.jid, sizeof in_parts.jid, "%s", jid); }
-static struct { int n, temp; char subject[60]; } outgoing;
+static struct { int n, temp; char subject[60], *whole; } outgoing; // whole: its finished message, of what is neither signed nor encrypted
 static int temp_most, undone_temp;
+static int no_account; // the letter that was told so last
+void model_no_account(int temp) { here(); no_account = temp; }
 void model_called_off(int temp) { here(); if (temp == outbox_kept) engine_save_blob("outbox", "undone"); }
 bool model_undone(int temp) { if (outbox_kept) { char *is = engine_load_blob("outbox"); const bool yes = str_eq(is, "undone"); free(is); return yes; } here(); return temp == undone_temp; }
 void model_temp_used(int temp) { here(); temp_most = MAX(temp_most, temp); }
+static UNUSED int letters_gone; // of so many removed accounts
+static UNUSED unsigned letters_of; // and which: a bit for each
+static UNUSED unsigned traces_of; // a bit for each removed account whose rules, reminders and the like were to go
+void model_account_gone(int id) { here(); traces_of |= 1u << id; }
+void outbox_account_gone(int id) { letters_gone++, letters_of |= 1u << id; }
 void model_outgoing(int account, int temp, const Draft *d, i64 made, i64 when, const char *answers, const char *forwards) { here(); if (outbox_kept == temp && model_undone(temp)) { Op *o = op_new(OP_UNSEND, account); o->temp = temp; engine_push(o); } // as the real one: that order was lost
-    (void)account; (void)made; (void)when; (void)answers; (void)forwards; outgoing.n++; outgoing.temp = temp; snprintf(outgoing.subject, sizeof outgoing.subject, "%s", d->subject); }
+    (void)account; (void)made; (void)when; (void)answers; (void)forwards; outgoing.n++; outgoing.temp = temp; snprintf(outgoing.subject, sizeof outgoing.subject, "%s", d->subject); free(outgoing.whole); outgoing.whole = d->sealed ? xstrdup(d->sealed) : NULL; }
 static struct { int temp, n; } watched; // refusals of one op
+void model_letters_twice(int account, int n, const char *why) { here(); (void)account; (void)n; (void)why; }
 void model_op_failed(const Op *o, const char *why) { here(); watched.n += o->temp && o->temp == watched.temp; Account *a = account_get(o->account); if (a) { free(a->error); a->error = xstrdup(why); a->told = true; } M.failed++; snprintf(M.why, sizeof M.why, "%s", why); snprintf(M.refused, sizeof M.refused, "%s", why); }
 static struct { int temp, n, dropped, lacks; char why[1024]; } refusal; // of a draft
 static struct { int temp, n; char was[60], is[60]; } naming;
@@ -201,13 +228,18 @@ void model_draft_news(int account, int temp, DraftNews what, const char *why) {
     refusal.temp = temp; if (what == DRAFT_LACKS) refusal.lacks++; else refusal.n++;
     snprintf(refusal.why, sizeof refusal.why, "%s", why);
 }
+static UNUSED int box_called, boxes_called; // the last one that is called otherwise, and how many times that was said
+void model_box_called(int id) { here(); box_called = id; boxes_called++; }
 void model_box_made(int temp, const char *jid) { here(); M.made_temp = temp; snprintf(M.box_jid, sizeof M.box_jid, "%s", jid); }
 void model_put_made(const char *kind, int temp, const char *jid) { here(); M.made_temp = temp; snprintf(M.made_kind, sizeof M.made_kind, "%s", kind); snprintf(M.made_jid, sizeof M.made_jid, "%s", jid); }
-void model_search_result(int token, int account, const char *const *jids, int n, bool done) {
+typedef struct { int token; SearchEnd end; } SearchOver;
+static Vec(SearchOver) search_ends;
+void model_search_result(int token, int account, const char *const *jids, int n, SearchEnd end) {
     here();
+    if (end) vec_push(&search_ends, ((SearchOver){token, end}));
     if (token != M.search_token) return;
     for (int i = 0; i < n; i++) if (!model_find(account, jids[i])) { bad++; printf("  search named a letter that is not there\n"); }
-    M.found += n; M.search_done = done;
+    M.found += n; M.search_done |= end != SEARCH_GOES_ON; M.search_end = end;
 }
 static void (*outbox_read)(void);
 void model_kept_again(void) { here(); M.kept_again++; if (outbox_read) outbox_read(); }
@@ -227,6 +259,7 @@ void account_remove(int id) { // as model.c does it: the engine first, then ever
     for (int i = M.boxes.n; i-- > 0;) if (M.boxes.v[i]->account == id) model_box_gone(id, M.boxes.v[i]->jid);
     for (int i = 0; i < M.emails.n; i++) if (M.emails.v[i] && M.emails.v[i]->account == id) model_email_gone(id, M.emails.v[i]->jid);
     for (int i = M.calendars.n; i-- > 0;) if (M.calendars.v[i]->account == id) model_calendar_gone(id, M.calendars.v[i]->jid);
+    for (int i = M_books.n; i-- > 0;) if (M_books.v[i]->account == id) model_book_gone(id, M_books.v[i]->jid);
     for (int i = 0; i < M.accounts.n; i++) if (M.accounts.v[i]->id == id) { account_free(M.accounts.v[i]); vec_del(&M.accounts, i); break; }
 }
 void model_changed(u32 what) { here(); M.changed |= what; }
@@ -236,6 +269,8 @@ static void model_clear(void) { // as a new start of the program
     while (M.boxes.n) model_box_gone(M.boxes.v[0]->account, M.boxes.v[0]->jid);
     for (int i = 0; i < M.emails.n; i++) if (M.emails.v[i]) email_free(M.emails.v[i]);
     while (M.calendars.n) model_calendar_gone(M.calendars.v[0]->account, M.calendars.v[0]->jid);
+    while (M_books.n) model_book_gone(M_books.v[0]->account, M_books.v[0]->jid);
+    vec_free(&M_books);
     while (M.events.n) event_drop_at(0);
     while (M.contacts.n) contact_drop(0);
     for (int i = 0; i < M.labels.n; i++) { free(M.labels.v[i]->name); free(M.labels.v[i]->keyword); free(M.labels.v[i]); }
@@ -258,6 +293,9 @@ static UNUSED bool secrets_shut;
 static atomic_bool secrets_wait; // the keyring asks for its password, and nobody answers
 bool secret_set(const char *a, const char *k, const char *v) { return !secrets_shut && write_file(secret_path(a, k), v, strlen(v), 0600); }
 char *secret_get(const char *a, const char *k) { Buf b = {0}; while (atomic_load(&secrets_wait)) usleep(5000); if (secrets_shut) return NULL; if (read_file(secret_path(a, k), &b) && b.n) return b.p; buf_free(&b); return NULL; }
-char *secret_read(const char *a, const char *k, SecretStatus *st) { char *s = secret_get(a, k); *st = s ? SECRET_READ : secrets_shut ? SECRET_LATER : SECRET_ABSENT; return s; }
+static atomic_int secret_reads;
+char *secret_read(const char *a, const char *k, SecretStatus *st) { atomic_fetch_add(&secret_reads, 1); char *s = secret_get(a, k); *st = s ? SECRET_READ : secrets_shut ? SECRET_LATER : SECRET_ABSENT; return s; }
 const char *secret_why(void) { return secrets_shut ? "The keyring is locked." : ""; }
-void secret_del(const char *a, const char *k) { unlink(secret_path(a, k)); }
+static atomic_int secret_reads, secret_dels, secret_slow; // slow: ms that a deletion takes
+void secret_del(const char *a, const char *k) { atomic_fetch_add(&secret_dels, 1); usleep((unsigned)atomic_load(&secret_slow) * 1000); if (!secrets_shut) unlink(secret_path(a, k)); }
+SecretStore secret_where(const char *a, const char *k) { return access(secret_path(a, k), F_OK) ? SECRET_NOWHERE : SECRET_SERVICE; }

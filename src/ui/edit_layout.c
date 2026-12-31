@@ -65,6 +65,7 @@ TextStyle lay_style(const Editor *e, const Para *p, int sty) {
         t.size = roundf(size * ratio * 2) / 2;
     }
     if (s->size > 0) { t.size = s->size * e->ui->text_scale; t.track = 0; }
+    if (s->flags & (ST_SUP | ST_SUB)) t.size = roundf(t.size * 1.5f) / 2, t.track = 0;
     if (s->flags & ST_BOLD) t.weight = heading ? 700 : 600;
     if (s->flags & ST_ITALIC) t.italic = true;
     return t;
@@ -181,6 +182,7 @@ static Lay *wrap(Editor *e, const Para *p, float most) {
         v.v[i].y = l->h;
         l->h += v.v[i].h;
     }
+    if (e->opt.secret) explicit_bzero(adv, (size_t)(p->n + 1) * sizeof *adv); // how wide each character is says which one it is
     return l;
 }
 static u64 lay_key(const Editor *e, const Para *p, float most) {

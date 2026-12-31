@@ -100,12 +100,12 @@ def reply_and_back():
 @test("530")
 def the_lock_opens():
     """The passphrase is typed once more while the first is still being checked: when it opens in the middle of that, the rest is no shortcut for the list (e is Archive) and lands in no letter"""
-    a = app[0]; a.do("cmd settings", "wait 300", 'click "Privacy" tab', "wait 300", 'click "Set a passphrase"', "type correct horse", "key tab", "type correct horse", "key enter", "wait 1500", "key esc", "wait 300")
+    a = app[0]; a.do("cmd settings", "wait 300", 'click "Privacy" tab', "wait 300", *DOWN, 'click "Set a passphrase"', "type correct horse", "key tab", "type correct horse", "key enter", "wait 1500", "key esc", "wait 300")
     inbox = lies(); a.do("cmd go-inbox", "wait 200", 'click "Outside, Own 3" listitem', "wait 600", "cmd settings", "wait 300", 'click "Privacy" tab', "wait 200", 'click "Lock now"', "wait 300", 'expect "Unlock"', "type correct horse", "key enter")
     n = 0
     while n < 40: a.do("type e", "wait 40"); n += 1
     a.do("wait 1500"); a.shot("turns-lock"); check(a.tell('absent "Unlock"')[0], "it is open"); check(lies() == inbox, "nothing was archived", (len(inbox), len(lies()))); check(not writing(), "no letter was begun", writing())
-    a.do("cmd settings", "wait 300", 'click "Privacy" tab', "wait 300", 'click "Change" button', "wait 300", "type correct horse", "key enter", "wait 1500", "key esc", "wait 300"); clear()
+    a.do("cmd settings", "wait 300", 'click "Privacy" tab', "wait 300", *DOWN, 'click "Change" button', "wait 300", "type correct horse", "key enter", "wait 1500", "key esc", "wait 300"); clear()
 
 def behind(subject, mood):
     """Sent with a picture, and locked before that has got through"""
@@ -115,7 +115,7 @@ def opens(): app[0].do("type correct horse", "key enter", "type correct horse");
 @test("530")
 def behind_the_lock():
     """What a letter has to say while Fosta is locked waits, unnamed, and is said when it is open again: then the letter comes, or a message if another one is open"""
-    a = app[0]; a.do("cmd settings", "wait 300", 'click "Privacy" tab', "wait 300", 'click "Set a passphrase"', "type correct horse", "key tab", "type correct horse", "key enter", "wait 1500", "key esc", "wait 300")
+    a = app[0]; a.do("cmd settings", "wait 300", 'click "Privacy" tab', "wait 300", *DOWN, 'click "Set a passphrase"', "type correct horse", "key tab", "type correct horse", "key enter", "wait 1500", "key esc", "wait 300")
     behind("Lambda", "upload:hang"); time.sleep(9); check(not seen("“Lambda”") and not seen("Lambda") and not seen("Keep writing", "button"), "nothing of it on the lock"); a.shot("turns-behind"); opens()
     becomes(lambda: seen("Keep writing", "button"), "unlocked it comes forward and asks", 12); check(text("Lambda") == "Lambdawords", "without a key of the passphrase", text("Lambda")); mm.moody.set(""); a.do("wait 1200", 'click "Keep writing" button', "wait 300"); clear()
     begin("Open one", "Ownwords"); behind("Mu", "upload:hang"); time.sleep(9); check(not seen("“Mu”"), "nothing on the lock"); opens(); a.do("wait 500"); a.shot("turns-behind-busy")
@@ -123,7 +123,7 @@ def behind_the_lock():
     becomes(lambda: says("Mu"), "a message says it", 8); a.do("wait 3000"); check(not seen("Keep writing", "button") and a.tell('tells "Mu" was not sent yet')[0], "and its tab; no question over the other one"); check((text("Open one"), text("Mu")) == ("Ownwords", "Muwords"), "no key of the passphrase in either", (text("Open one"), text("Mu")))
     mm.moody.set(""); a.do('click "Open" button', "wait 500"); check(seen("Keep writing", "button"), "Open brings it"); a.do('click "Keep writing" button', "wait 300"); clear()
     behind("Nu", "upload:late"); arrives("Nu", "Nuwords"); check(not seen("Sent to"), "it goes while Fosta is locked, and the lock names nobody"); opens()
-    a.do("wait 500", "cmd settings", "wait 300", 'click "Privacy" tab', "wait 300", 'click "Change" button', "wait 300", "type correct horse", "key enter", "wait 1500", "key esc", "wait 300"); clear()
+    a.do("wait 500", "cmd settings", "wait 300", 'click "Privacy" tab', "wait 300", *DOWN, 'click "Change" button', "wait 300", "type correct horse", "key enter", "wait 1500", "key esc", "wait 300"); clear()
 
 if __name__ == "__main__":
     kit.tests[:] = [t for t in kit.tests if t[0].__name__ == "begins" or t[0].__module__ == "__main__"]

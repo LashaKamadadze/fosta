@@ -26,7 +26,7 @@ unit.*:(wayland|keymap|headless)\b  wl
 unit.*:(dbus|sys)\b  sys
 unit.*:(model)\b  model
 unit.*:(jmap|store|http|tls|x509|crypto|crypto_ct|crypto_portable|json|public)\b  engine
-unit.*:(ics|vcard|mime|pgp|smime|sieve|spell)\b  pim
+unit.*:(ics|vcard|mime|pgp|smime|crl|sieve|spell)\b  pim
 unit.*:(settings|tr|lock)\b  settings
 unit.*:(review_letter|review_unsub)\b  reader
 unit.*:(review_lock)\b  settings
@@ -41,7 +41,7 @@ app.*:audit/write  compose
 app.*:(audit/read|crash/(77|113)\b)  reader
 app.*:(keys)\b  settings
 desk:(compose_lost|closing|withdraw|killed|ways_\w+)  compose
-desk:(names|desks|posting|copies|let_be|quick|sealed_doubt)  engine
+desk:(names|desks|posting|copies|let_be|quick|sealed_doubt|year)  engine
 desk:calendar_server  calendar
 desk:clipboard  reader
 desk:letters  reader

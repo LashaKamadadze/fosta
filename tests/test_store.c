@@ -1,8 +1,10 @@
 // uses: base/base.c mail/store.c crypto/aead.c crypto/hash.c crypto/base64.c crypto/curve.c
 #define _GNU_SOURCE
 #include "mail/store.h"
+#include "crypto/crypto.h"
 #include "sys/sys.h"
 #include "steady.h"
+#include "lock_order.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
@@ -22,7 +24,9 @@ static int bad;
 static char *kept; // stands in for the Secret Service
 static bool full_disk; // the file that stands in for it
 static bool half_kept; // it is written, and not on the disk for certain
-bool secret_set(const char *a, const char *k, const char *v) { CHECK(str_eq(a, "cache") && str_eq(k, "key")); if (full_disk) return false; free(kept); kept = xstrdup(v); return !half_kept; }
+static int sets; // so often it was to be saved
+static bool sealed_before; // and something was sealed by then
+bool secret_set(const char *a, const char *k, const char *v) { CHECK(str_eq(a, "cache") && str_eq(k, "key")); sets++, sealed_before |= jmap_anything_kept(); if (full_disk) return false; free(kept); kept = xstrdup(v); return !half_kept; }
 static bool closed; // the keyring
 bool secret_full(void) { return full_disk; }
 char *secret_get(const char *a, const char *k) { (void)a; (void)k; return kept && !closed ? xstrdup(kept) : NULL; }
@@ -35,16 +39,49 @@ ssize_t pread(int fd, void *p, size_t n, off_t at) {
     return real(fd, p, n, at);
 }
 
-static i64 renamed; // how large the last file was that took another one's place
+static ino_t synced, named_file; // the file that was brought to the disk last, and the one that got a name last
+static _Atomic i64 renamed; // how large the last file was that took another one's place
+static bool dies_anew; // killed in the moment when a store that was written anew has taken the place of the old one
 int rename(const char *a, const char *b) {
     static int (*real)(const char *, const char *);
     if (!real) real = (int (*)(const char *, const char *))dlsym(RTLD_NEXT, "rename");
     struct stat st;
+    named_file = lstat(a, &st) ? 0 : st.st_ino;
     renamed = stat(a, &st) ? 0 : (i64)st.st_blocks * 512; // what the disk has set aside, not what it is called to have
-    return real(a, b);
+    const int done = real(a, b);
+    if (dies_anew && !done && strstr(a, ".log.new")) kill(getpid(), SIGKILL);
+    return done;
 }
-static bool no_sync; // the disk takes it, and cannot say that it has it
-int fdatasync(int fd) { return no_sync ? (errno = EIO, -1) : fsync(fd); }
+static atomic_bool no_sync; // the disk takes it, and cannot say that it has it
+// A slow disk: whoever waits for it waits, for a store or for one that is written anew. Not for ever: a wrong program is to be found, and not to stand still
+static atomic_bool hangs, hangs_anew, hangs_out;
+static atomic_int waiting, syncs;
+static void hang(atomic_bool *on) { if (!*on) return; waiting++; for (double end = now_s() + 5; *on && now_s() < end;) usleep(1000); waiting--; }
+int fdatasync(int fd) { syncs++; hang(&hangs); return no_sync ? (errno = EIO, -1) : fsync(fd); }
+static Buf box_sure; // what a power cut would leave of the box: its content when it was last brought to the disk
+static int box_fails; // so many times that fails
+int fsync(int fd) {
+    static int (*real)(int);
+    if (!real) real = (int (*)(int))dlsym(RTLD_NEXT, "fsync");
+    struct stat of;
+    if (!fstat(fd, &of) && S_ISREG(of.st_mode)) synced = of.st_ino;
+    char link[40], path[300] = "";
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    const bool named = readlink(link, path, sizeof path - 1) > 0;
+    if (named && strstr(path, ".log.new")) hang(&hangs_anew);
+    if (named && strstr(path, "/out/")) hang(&hangs_out);
+    if (named && strstr(path, "/early.box")) {
+        if (box_fails && box_fails--) { errno = EIO; return -1; }
+        struct stat st;
+        char *all = !fstat(fd, &st) && st.st_size ? malloc((size_t)st.st_size) : NULL; // by the name: it may be open only for writing
+        int in = all ? open(link, O_RDONLY) : -1;
+        box_sure.n = 0;
+        if (in >= 0 && read(in, all, (size_t)st.st_size) == st.st_size) buf_add(&box_sure, all, (size_t)st.st_size);
+        if (in >= 0) close(in);
+        free(all);
+    }
+    return real(fd);
+}
 
 static char dir[] = "/tmp/fosta-store-XXXXXX";
 static const char *file(const char *name) {
@@ -86,7 +123,7 @@ static void basics(void) {
         snprintf(k, sizeof k, "k%d", i % 300);
         snprintf(v, 20, "%d", i);
         jmap_db_put(s, k, v, sizeof v);
-        if (i % 10 == 0) jmap_db_commit(s, false);
+        if (i % 10 == 0) jmap_db_commit(s, false), jmap_db_tidy(s);
     }
     jmap_db_commit(s, true);
     struct stat st;
@@ -122,7 +159,7 @@ static void room_put_by(void) {
         memset(v, 'x', sizeof v);
         renamed = 0;
         int i = 0;
-        for (; i < 40000 && !renamed; i++) { jmap_db_put(s, "op/1", v, sizeof v); if (i % 10 == 0) jmap_db_commit(s, false); }
+        for (; i < 40000 && !renamed; i++) { jmap_db_put(s, "op/1", v, sizeof v); if (i % 10 == 0) jmap_db_commit(s, false), jmap_db_tidy(s); }
         CHECK(renamed && (dear ? renamed >= 1 << 20 : renamed < 1 << 19));
         put(s, "op/2", "after it"); CHECK(jmap_db_commit(s, true));
         jmap_db_close(s);
@@ -155,6 +192,7 @@ static void unread(void) {
         for (int i = 0; i < 200 && fail_after >= 0; i++) {
             jmap_db_put(s, "x", v, sizeof v);
             CHECK(jmap_db_commit(s, false));
+            jmap_db_tidy(s);
         }
         failed += fail_after < 0;
         fail_after = -1;
@@ -428,8 +466,177 @@ static void before_the_key(void) {
     s = jmap_db_open("early");
     CHECK(jmap_db_has(s, "op/1") && jmap_db_has(s, "op/2"));
     jmap_db_loaded(s);
+    // One is carried out. Then the power goes, and the box is there again, for nobody was certain that it had gone: it is not done a second time
+    jmap_db_del(s, "op/1");
+    jmap_db_close(s);
+    write_file(path, raw.p, raw.n - 9, 0600);
+    s = jmap_db_memory("early");
+    CHECK(jmap_db_unlock(s, "op", NULL) && !jmap_db_has(s, "op/1") && jmap_db_has(s, "op/2") && access(path, F_OK));
+    jmap_db_loaded(s);
     jmap_db_close(s);
     buf_free(&raw);
+}
+// What belongs together is one entry of the box: cut off anywhere, all of it is there or nothing (613). Beside it lie entries of one record each, as before
+static void box_as_one(void) {
+    char box[200];
+    snprintf(box, sizeof box, "%s/data/fosta/early.box", dir);
+    for (int cut = 0; cut < 2; cut++) {
+        closed = true;
+        jmap_key_forget();
+        Db *s = jmap_db_memory("asone");
+        jmap_db_early(s, "op");
+        put(s, "op/alone", "before");
+        struct stat was, is;
+        CHECK(!stat(box, &was));
+        jmap_db_together(s, true);
+        put(s, "op/one", "do this");
+        put(s, "label", "not for the box");
+        put(s, "op/two", "and this");
+        jmap_db_del(s, "op/alone");
+        CHECK(!stat(box, &is) && is.st_size == was.st_size); // not before the end
+        jmap_db_together(s, false);
+        CHECK(jmap_db_kept(s) && !stat(box, &is) && is.st_size > was.st_size);
+        jmap_db_close(s);
+        if (cut) CHECK(!truncate(box, is.st_size - 1));
+        closed = false;
+        s = jmap_db_memory("asone");
+        CHECK(jmap_db_unlock(s, "op", NULL));
+        CHECK(jmap_db_has(s, "op/one") == !cut && jmap_db_has(s, "op/two") == !cut && jmap_db_has(s, "op/alone") == cut);
+        jmap_db_loaded(s);
+        jmap_db_del(s, "op/one"); jmap_db_del(s, "op/two"); jmap_db_del(s, "op/alone");
+        jmap_db_close(s);
+    }
+}
+// The keyring opens, and the disk does not take a file that the box has: the box stays, for that file is nowhere else. What it orders is done once all the same
+static void box_and_full_disk(void) {
+    char box[200], out[200], aside[220];
+    snprintf(box, sizeof box, "%s/data/fosta/early.box", dir); snprintf(out, sizeof out, "%s/data/fosta/out", dir); snprintf(aside, sizeof aside, "%s.aside", out);
+    closed = true;
+    jmap_key_forget();
+    Db *s = jmap_db_memory("fullbox");
+    jmap_db_early(s, "op");
+    put(s, "op/first", "do this");
+    CHECK(jmap_kept_put("the only one", "content", 7) && jmap_kept_put("sent soon", "content too", 11));
+    jmap_db_close(s);
+    CHECK((!rename(out, aside) || errno == ENOENT) && write_file(out, "", 0, 0600)); // no file can be put there
+    closed = false;
+    s = jmap_db_memory("fullbox");
+    CHECK(jmap_db_unlock(s, "op", NULL) && is(s, "op/first", "do this") && !access(box, F_OK));
+    jmap_db_loaded(s);
+    Buf f = {0};
+    CHECK(jmap_kept_has("the only one") && jmap_kept_get("the only one", &f) && f.n == 7 && !memcmp(f.p, "content", 7)); // or the letter would be refused: "The attachment is no longer there" (645)
+    f.n = 0;
+    CHECK(jmap_kept_get("sent soon", &f) && f.n == 11);
+    f.n = 0;
+    jmap_kept_del("sent soon"); // it has gone, from the box as it is
+    CHECK(!jmap_kept_has("sent soon"));
+    jmap_db_del(s, "op/first"); // carried out
+    jmap_db_close(s);
+    CHECK(!unlink(out) && (!rename(aside, out) || errno == ENOENT));
+    s = jmap_db_memory("fullbox");
+    CHECK(!jmap_kept_has("sent soon") && jmap_db_unlock(s, "op", NULL) && !jmap_db_has(s, "op/first") && access(box, F_OK) && jmap_kept_get("the only one", &f) && f.n == 7 && !jmap_kept_has("sent soon"));
+    buf_free(&f);
+    jmap_db_loaded(s);
+    jmap_kept_del("the only one");
+    jmap_db_close(s);
+}
+static void shut_again(void) { closed = true; jmap_key_forget(); } // the next start, with the keyring closed
+static Db *start(const char *name, bool open) {
+    if (open) closed = false; else shut_again();
+    Db *s = jmap_db_memory(name);
+    jmap_db_early(s, "op");
+    if (open) { CHECK(jmap_db_unlock(s, "op", NULL)); jmap_db_loaded(s); }
+    return s;
+}
+// The keyring opens, and the power goes when the log has the mark and the box is not certain to be gone. It is there again as the disk had it, and to that comes what is done
+// before the keyring opens the next time: a letter among it, which must not count as taken (638)
+static void box_cut_short(void) {
+    char box[200];
+    struct stat st;
+    snprintf(box, sizeof box, "%s/data/fosta/early.box", dir);
+    Db *s = start("cut", false);
+    put(s, "op/1", "one");
+    CHECK(sync_path(box)); // some other time it was
+    put(s, "op/2", "two");
+    jmap_db_close(s);
+    s = start("cut", true);
+    CHECK(access(box, F_OK) && is(s, "op/1", "one") && is(s, "op/2", "two"));
+    jmap_db_del(s, "op/1"), jmap_db_del(s, "op/2"); // done
+    jmap_db_close(s);
+    CHECK(write_file(box, box_sure.p, box_sure.n, 0600)); // the power is back
+    s = start("cut", false);
+    put(s, "op/3", "a letter");
+    CHECK(jmap_db_kept(s));
+    jmap_db_close(s);
+    s = start("cut", true);
+    CHECK(is(s, "op/3", "a letter") && !jmap_db_has(s, "op/1") && !jmap_db_has(s, "op/2") && access(box, F_OK));
+    jmap_db_close(s);
+    // The disk fails with the box: it stays, nothing of it is taken or marked, and everything goes on as with a closed keyring
+    s = start("cut", false);
+    put(s, "op/4", "four");
+    CHECK(jmap_kept_put("file/4", "old", 3) && !stat(box, &st));
+    closed = false;
+    box_fails = 2; // also with a new file in its place
+    CHECK(!jmap_db_unlock(s, "op", NULL) && !box_fails && jmap_db_in_memory(s) && jmap_key_known() && !access(box, F_OK));
+    put(s, "op/5", "five");
+    CHECK(jmap_kept_put("file/4", "new", 3) && jmap_db_kept(s)); // into the box, behind the older one
+    const ino_t first = st.st_ino;
+    CHECK(jmap_db_unlock(s, "op", NULL) && access(box, F_OK) && is(s, "op/4", "four") && is(s, "op/5", "five")); // the second time the disk says yes, and has forgotten what it lost
+    Buf f = {0};
+    CHECK(jmap_kept_get("file/4", &f) && f.n == 3 && !memcmp(f.p, "new", 3) && st.st_ino == first);
+    buf_free(&f);
+    jmap_kept_del("file/4");
+    jmap_db_loaded(s);
+    jmap_db_close(s);
+}
+// With the keyring closed and a full disk an order is deleted: it is not there again when the keyring opens (641)
+static void deleted_on_full_disk(void) {
+    char box[200], aside[220];
+    snprintf(box, sizeof box, "%s/data/fosta/early.box", dir); snprintf(aside, sizeof aside, "%s.aside", box);
+    static char big[1 << 20];
+    for (int how = 0; how < 4; how++) {
+        Db *s = start("gone", false);
+        put(s, "op/1", "send this");
+        CHECK(jmap_db_kept(s) && !rename(box, aside) && !mkdir(box, 0700));
+        jmap_db_del(s, "op/1");
+        CHECK(!jmap_db_kept(s));
+        for (int i = 0; how & 1 && i < 8; i++) { jmap_db_put(s, "outbox", big, sizeof big - 100 + (size_t)i); jmap_db_commit(s, false); } // what is overwritten is thrown away
+        if (how & 1) put(s, "outbox", "");
+        for (int i = 0; how & 1 && i < 3000; i++) { char k[20]; snprintf(k, sizeof k, "other/%d", i); put(s, k, "x"); } // the table of the keys grows
+        CHECK(!rmdir(box) && !rename(aside, box));
+        if (how & 2) { // there is room again: now it is written down, and the program ends
+            CHECK(jmap_db_settled(s) && jmap_db_kept(s));
+            jmap_db_close(s);
+            s = start("gone", true);
+        } else { closed = false; CHECK(jmap_db_unlock(s, "op", NULL)); jmap_db_loaded(s); }
+        CHECK(!jmap_db_has(s, "op/1"));
+        jmap_db_close(s);
+        jmap_db_remove("gone");
+    }
+}
+// The box is there again after everything in it was done: the file of a letter that has gone does not come back, and one that was kept since then stays (644)
+static void files_of_old(void) {
+    char box[200];
+    snprintf(box, sizeof box, "%s/data/fosta/early.box", dir);
+    Buf raw = {0}, f = {0};
+    Db *s = start("files", false);
+    put(s, "op/1", "send this");
+    CHECK(jmap_kept_put("of 1", "attachment", 10) && jmap_kept_put("again", "old", 3));
+    jmap_kept_del("again");
+    jmap_db_close(s);
+    CHECK(read_file(box, &raw));
+    s = start("files", true);
+    CHECK(jmap_kept_has("of 1") && !jmap_kept_has("again"));
+    jmap_kept_del("of 1"); jmap_db_del(s, "op/1"); // it has gone
+    CHECK(jmap_kept_put("again", "new", 3));
+    jmap_db_close(s);
+    CHECK(write_file(box, raw.p, raw.n, 0600));
+    jmap_key_forget();
+    s = start("files", true);
+    CHECK(!jmap_kept_has("of 1") && !jmap_db_has(s, "op/1") && jmap_kept_get("again", &f) && f.n == 3 && !memcmp(f.p, "new", 3) && access(box, F_OK));
+    jmap_kept_del("again");
+    jmap_db_close(s);
+    buf_free(&raw); buf_free(&f);
 }
 // ── Two things in one step ──────────────────────────────────────
 static atomic_bool stop_it;
@@ -602,7 +809,12 @@ static void sweeping(void) {
     // Whole, still needed, and the finished one is not there: killed just before it got its name. Not needed: it goes
     CHECK(!unlink(out(name[0])));
     lay(half, whole.p, whole.n);
-    CHECK(jmap_kept_sweep(s, KEYS, 3) == 0 && lies(half));
+    Buf found = {0};
+    CHECK(jmap_kept_sweep(s, KEYS, 3) == 0 && !lies(half) && lies(name[0]) && jmap_kept_get(KEYS[0], &found) && found.n == 5 && !memcmp(found.p, "whole", 5)); // it gets it now (588)
+    CHECK(named_file && synced == named_file); // but not before the disk has it: after a power cut an empty file with its name would be taken for the copy (1100)
+    buf_free(&found);
+    CHECK(!unlink(out(name[0])));
+    lay(half, whole.p, whole.n);
     CHECK(jmap_kept_sweep(s, KEYS + 1, 2) == 1 && !lies(half));
     lay(half, whole.p, whole.n - 1); // needed, but not whole
     CHECK(jmap_kept_sweep(s, KEYS, 3) == 1 && !lies(half));
@@ -722,6 +934,38 @@ static void sweeping(void) {
     for (int i = 0; i < 3; i++) jmap_kept_del(KEYS[i]);
     buf_free(&log); buf_free(&whole);
 }
+// The run that made the key was killed between the renaming of its file and the sync of the folder (612). It can be read, and nobody knows that it is not certain: so it is
+// saved once more before anything is sealed with it, and if that fails nothing is. Only at the very first: key_unsure says it within one run
+static void made_and_killed(void) {
+    u8 key[32];
+    Buf text = {0};
+    char path[200];
+    random_bytes(key, 32);
+    base64_encode(key, 32, false, &text);
+    kept = xstrdup(text.p);
+    half_kept = true;
+    Db *s = jmap_db_open("first");
+    CHECK(sets == 1 && jmap_db_in_memory(s) && !jmap_key_known() && !jmap_anything_kept());
+    CHECK(!jmap_kept_put("a file", "x", 1) && !jmap_anything_kept());
+    half_kept = false;
+    full_disk = true; // the keyring is open, and it is the disk that has no room: that is said, and not that the keyring is locked (678)
+    CHECK(!jmap_db_unlock(s, "", NULL) && !jmap_key_known() && jmap_key_full());
+    full_disk = false;
+    const int sets_ = sets;
+    CHECK(jmap_db_unlock(s, "", NULL) && sets == sets_ + 1 && !sealed_before && jmap_key_known() && str_eq(kept, text.p));
+    jmap_db_close(s);
+    jmap_key_forget();
+    s = jmap_db_open("first"); // from then on it is known to be the one
+    CHECK(!jmap_db_in_memory(s) && sets == sets_ + 1);
+    jmap_db_close(s);
+    jmap_db_remove("first"); // and all is as before for those that follow
+    static const char *const FILES[] = {"key.check", "key.public"};
+    for (int i = 0; i < 2; i++) { snprintf(path, sizeof path, "%s/data/fosta/%s", dir, FILES[i]); unlink(path); }
+    jmap_key_forget();
+    free(kept), kept = NULL;
+    buf_free(&text);
+    CHECK(!jmap_anything_kept());
+}
 static void no_room_for_the_key(void) { // it is the disk, and no keyring that is locked; with room on it there is a key (564)
     full_disk = true;
     Db *s = jmap_db_open("first");
@@ -736,11 +980,270 @@ static void no_room_for_the_key(void) { // it is the disk, and no keyring that i
     free(same);
     jmap_db_close(s);
 }
+// ── Nobody but who wants it waits for the disk (890) ────────────
+#define QUICK(what) do { const double t_ = now_s(); what; const double took = now_s() - t_; CHECK(took < 1 || (printf("    %s: %.0f ms\n", #what, took * 1000), false)); } while (0)
+typedef struct { Db *s; const char *key; atomic_bool ok, done; } Sure;
+static void *makes_sure(void *u) { Sure *w = u; if (w->key) put(w->s, w->key, "1"); w->ok = jmap_db_commit(w->s, true); w->done = true; return NULL; }
+static void *writes_it(void *u) { Sure *w = u; put(w->s, w->key, "1"); w->ok = jmap_db_commit(w->s, false); w->done = true; return NULL; }
+static void *tidies(void *s) { jmap_db_tidy(s); return NULL; }
+static void order_of(const char *k, const char *v, size_t n, void *user) { (void)v; (void)n; buf_fmt(user, "%s ", k); }
+static void slow_disk(void) {
+    Db *s = jmap_db_open("slow");
+    jmap_db_early(s, "op");
+    jmap_db_loaded(s);
+    put(s, "op/1", "one"); CHECK(jmap_db_commit(s, true));
+    for (int way = 0; way < 4; way++) { // the disk says that it has it, or that it has not; and the second one has something of his own, or wants what is there already to be certain
+        const bool fails = way % 2, own = way < 2;
+        Sure a = {.s = s, .key = "op/a"}, b = {.s = s, .key = own ? "op/b" : NULL};
+        pthread_t t[2];
+        hangs = true; no_sync = fails;
+        pthread_create(&t[0], NULL, makes_sure, &a);
+        CHECK(HAPPENS(waiting == 1));
+        // The window goes on, and what it does is in the file, in its order, as if nothing were
+        QUICK(CHECK(is(s, "op/1", "one") && is(s, "op/a", "1") && jmap_db_count(s) >= 2 && !jmap_db_in_memory(s)));
+        QUICK(put(s, "op/2", "two"); CHECK(jmap_db_commit(s, false) && jmap_db_kept(s)));
+        QUICK(jmap_db_together(s, true); put(s, "op/3", "three"); jmap_db_del(s, "op/2"); put(s, "outbox", "three"); jmap_db_together(s, false); CHECK(jmap_db_kept(s)));
+        // Somebody else who wants to be certain is not told so before it is true, also when it is the first one's disk that he waits for
+        pthread_create(&t[1], NULL, makes_sure, &b);
+        usleep(50000);
+        CHECK(!a.done && !b.done);
+        int n = syncs;
+        hangs = false;
+        pthread_join(t[0], NULL), pthread_join(t[1], NULL);
+        CHECK(a.ok == !fails && b.ok == !fails && syncs == n + 1); // the second one had it done again, for the window has written meanwhile
+        no_sync = false;
+        n = syncs;
+        if (!fails) put(s, "op/4", "four"), CHECK(jmap_db_commit(s, false)); // and then the disk is asked once more, and not a second time
+        CHECK(jmap_db_commit(s, true) && syncs == n + 1 && jmap_db_commit(s, true) && syncs == n + 1);
+    }
+    Buf all = {0};
+    jmap_db_close(s);
+    s = jmap_db_open("slow");
+    jmap_db_each(s, "", order_of, &all);
+    CHECK(str_eq(all.p, "op/1 op/b op/4 op/a op/3 outbox ") || (printf("    %s\n", all.p), false));
+    buf_free(&all);
+    jmap_db_loaded(s);
+    jmap_db_close(s);
+}
+// What the window does while a store is written anew: it does not wait, the old file stays, whole, and the next time all of it is in the new one. Killed when that has just taken
+// the old one's place, everything is there (1060)
+static void swell(Db *s) { // most of it is history now
+    static const char big[3 << 20];
+    for (int i = 0; i < 2; i++) jmap_db_put(s, "big", big, sizeof big), CHECK(jmap_db_commit(s, false));
+    put(s, "big", ""); CHECK(jmap_db_commit(s, false));
+}
+static void slow_and_anew(void) {
+    for (int way = 0; way < 4; way++) { // 0: nobody comes in between. 1: something is written. 2: only put. 3: two things in one step, and written
+        const pid_t pid = fork();
+        if (!pid) {
+            bad = 0;
+            Db *s = jmap_db_open("anew-slow");
+            jmap_db_early(s, "op");
+            jmap_db_loaded(s);
+            put(s, "op/1", "send this"); put(s, "outbox", "one letter"); CHECK(jmap_db_commit(s, false));
+            swell(s);
+            hangs_anew = true; renamed = 0;
+            pthread_t t;
+            pthread_create(&t, NULL, tidies, s);
+            CHECK(HAPPENS(waiting == 1));
+            QUICK(CHECK(is(s, "op/1", "send this") && jmap_db_kept(s)));
+            if (way == 1) QUICK(put(s, "op/2", "and this"); CHECK(jmap_db_commit(s, false)));
+            if (way == 2) QUICK(jmap_db_del(s, "op/1"));
+            if (way == 3) QUICK(jmap_db_together(s, true); put(s, "op-sent/1", "it has failed"); jmap_db_del(s, "op/1"); put(s, "outbox", "it has failed"); jmap_db_together(s, false));
+            hangs_anew = false;
+            pthread_join(t, NULL);
+            CHECK(!renamed == (way > 0));
+            if (way == 2) CHECK(jmap_db_commit(s, false));
+            dies_anew = true;
+            if (!bad && !way) kill(getpid(), SIGKILL);
+            if (!bad) jmap_db_tidy(s);
+            _exit(1);
+        }
+        int st;
+        waitpid(pid, &st, 0);
+        CHECK(WIFSIGNALED(st));
+        Db *s = jmap_db_open("anew-slow");
+        jmap_db_loaded(s);
+        CHECK(is(s, "op/1", way < 2 ? "send this" : NULL) && is(s, "op/2", way == 1 ? "and this" : NULL) && is(s, "op-sent/1", way == 3 ? "it has failed" : NULL)
+            && is(s, "outbox", way == 3 ? "it has failed" : "one letter") && is(s, "big", "") && !jmap_db_damaged(s));
+        jmap_db_close(s);
+        jmap_db_remove("anew-slow");
+    }
+}
+// The file of a letter goes to a slow disk, and meanwhile the window deletes it, or asks for it: it counts as gone at once, and does not come back when it gets there. Written anew after that
+// it stays, whichever is done first
+typedef struct { const char *key, *text; atomic_bool ok, done; } Keeps;
+static void *keeps(void *u) { Keeps *k = u; k->ok = jmap_kept_put(k->key, k->text, strlen(k->text)); k->done = true; return NULL; }
+static void slow_files(void) {
+    Db *s = jmap_db_memory("files-slow"); // opened by hand: from then on the box has been taken
+    CHECK(jmap_db_unlock(s, "op", NULL));
+    jmap_db_loaded(s);
+    CHECK(jmap_kept_put("back/a", "older", 5) && jmap_kept_put("back/other", "paper", 5));
+    for (int way = 0; way < 4; way++) { // nothing more; written anew at once; deleted twice, and written anew; not deleted, and written anew
+        Keeps one = {.key = "back/a", .text = "paper"}, two = {.key = "back/a", .text = "newer"}, far = {.key = "back/b", .text = "b"};
+        pthread_t t, u, v;
+        hangs_out = true;
+        pthread_create(&t, NULL, keeps, &one);
+        CHECK(HAPPENS(waiting == 1));
+        if (way < 3) QUICK(jmap_kept_del("back/a"); CHECK(!jmap_kept_has("back/a") && jmap_kept_has("back/other")));
+        if (way == 2) QUICK(jmap_kept_del("back/a"));
+        if (way) pthread_create(&u, NULL, keeps, &two);
+        pthread_create(&v, NULL, keeps, &far); // another one does not wait for it
+        CHECK(HAPPENS(waiting == 2));
+        usleep(20000);
+        CHECK(!one.done && !two.done && !jmap_kept_has("back/a") == (way < 3));
+        hangs_out = false;
+        pthread_join(t, NULL), pthread_join(v, NULL);
+        if (way) pthread_join(u, NULL);
+        Buf b = {0};
+        CHECK(one.ok && far.ok && jmap_kept_has("back/b") && jmap_kept_get("back/a", &b) == (way > 0) && (!way || str_eq(b.p, "newer")));
+        buf_free(&b);
+        jmap_kept_del("back/b");
+        CHECK(!jmap_kept_has("back/b"));
+    }
+    jmap_kept_del("back/a"), jmap_kept_del("back/other");
+    jmap_db_close(s);
+    jmap_db_remove("files-slow");
+}
+// Somebody comes in between every time: when so much has come together, he waits, or it would never be done
+static void anew_at_last(void) {
+    static const char big[3 << 20];
+    Db *s = jmap_db_open("at-last");
+    jmap_db_loaded(s);
+    put(s, "op/1", "one");
+    pthread_t t, w;
+    for (int way = 0; way < 2; way++) { // not enough yet, and enough
+        for (int i = 0; i < (way ? 22 : 3); i++) jmap_db_put(s, "big", big, sizeof big), CHECK(jmap_db_commit(s, false));
+        put(s, "big", ""); CHECK(jmap_db_commit(s, false));
+        Sure a = {.s = s, .key = way ? "op/3" : "op/2"};
+        renamed = 0;
+        hangs_anew = true;
+        pthread_create(&t, NULL, tidies, s);
+        CHECK(HAPPENS(waiting == 1));
+        pthread_create(&w, NULL, writes_it, &a);
+        if (way) usleep(50000), CHECK(!a.done); else CHECK(HAPPENS(a.done));
+        hangs_anew = false;
+        pthread_join(t, NULL), pthread_join(w, NULL);
+        CHECK(!renamed == !way && is(s, "op/1", "one") && is(s, "op/2", "1") && is(s, "op/3", way ? "1" : NULL) && is(s, "big", ""));
+    }
+    jmap_db_close(s);
+    s = jmap_db_open("at-last");
+    CHECK(is(s, "op/1", "one") && is(s, "op/2", "1") && is(s, "op/3", "1") && is(s, "big", "") && !jmap_db_damaged(s));
+    jmap_db_loaded(s);
+    jmap_db_close(s);
+}
+// The file is written anew again and again while others go on putting, taking away and reading: nothing gets lost, and nothing old comes back
+static atomic_bool calm;
+static void *works(void *arg) {
+    Db *s = arg;
+    char v[3000];
+    memset(v, 'w', sizeof v);
+    for (int i = 0; !atomic_load(&enough); i++) {
+        char k[20];
+        snprintf(k, sizeof k, "w%d", i % 50), snprintf(v, 20, "%d", i);
+        jmap_db_put(s, k, v, sizeof v);
+        if (i % 7 == 0) jmap_db_commit(s, i % 70 == 0);
+        if (i % 11 == 0) { jmap_db_del(s, k); CHECK(!jmap_db_has(s, k)); }
+        if (calm) for (jmap_db_commit(s, false); calm;) usleep(1000);
+    }
+    return NULL;
+}
+static void *tidies_always(void *s) { while (!atomic_load(&enough)) jmap_db_tidy(s), usleep(500); return NULL; }
+static void anew_among_others(void) {
+    Db *s = jmap_db_open("anew");
+    jmap_db_early(s, "op");
+    jmap_db_loaded(s);
+    pthread_t t[2];
+    atomic_store(&enough, false);
+    pthread_create(&t[0], NULL, works, s), pthread_create(&t[1], NULL, tidies_always, s);
+    char v[3000], now[100][24] = {{0}};
+    memset(v, 'x', sizeof v);
+    int times = 0;
+    for (int i = 0; i < 20000; i++) {
+        char k[20];
+        const int at = i * 7 % 100, look = i * 31 % 100;
+        snprintf(k, sizeof k, "op/%d", at);
+        if (i % 13 == 0) jmap_db_del(s, k), now[at][0] = 0;
+        else snprintf(now[at], 24, "%d", i), snprintf(v, 24, "%d", i), jmap_db_put(s, k, v, sizeof v);
+        if (i % 3 == 0) jmap_db_commit(s, false);
+        snprintf(k, sizeof k, "op/%d", look);
+        CHECK(is(s, k, now[look][0] ? now[look] : NULL));
+        if (i % 2000 == 1999) { calm = true; jmap_db_commit(s, false); for (int ms = 0; ms < 500 && !renamed; ms++) usleep(1000); calm = false; }
+        if (renamed) times++, renamed = 0;
+    }
+    atomic_store(&enough, true);
+    pthread_join(t[0], NULL), pthread_join(t[1], NULL);
+    jmap_db_commit(s, false);
+    jmap_db_tidy(s);
+    CHECK(times > 4 || (printf("    written anew %d times\n", times), false));
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < 100; i++) { char k[20]; snprintf(k, sizeof k, "op/%d", i); CHECK(is(s, k, now[i][0] ? now[i] : NULL)); }
+        jmap_db_close(s);
+        s = jmap_db_open("anew");
+        CHECK(!jmap_db_damaged(s));
+        jmap_db_loaded(s);
+    }
+    jmap_db_close(s);
+}
+// The person gives the old key up, and the program ends before a new one is there. What is done with the keyring closed after that is not written down for the old key,
+// which nobody has: it counts as not kept, and that is said
+static void gave_the_key_up(void) {
+    char public[200];
+    snprintf(public, sizeof public, "%s/data/fosta/key.public", dir);
+    CHECK(!access(public, F_OK));
+    closed = full_disk = true;
+    jmap_key_forget();
+    CHECK(!jmap_key_afresh(NULL) && access(public, F_OK));
+    Db *s = jmap_db_memory("early");
+    jmap_db_early(s, "op");
+    put(s, "op/1", "do this");
+    CHECK(!jmap_db_kept(s));
+    jmap_db_close(s);
+    closed = full_disk = false;
+}
+static void read_far_and_wide(void) { // thousands, each from another place, between writings: each is what was put last
+    enum { KEYS = 3000 };
+    static int is[KEYS];
+    Db *s = jmap_db_open("wide");
+    jmap_db_loaded(s);
+    u32 luck = 5;
+    int other = 0, anew = 0;
+    char *pad = xmalloc(4001);
+    memset(pad, 'x', 4000), pad[4000] = 0;
+    for (int round = 1; round <= 40; round++) {
+        for (int i = 0; i < 400; i++) {
+            char k[20];
+            luck = luck * 1103515245u + 12345u;
+            const int at = (int)((luck >> 16) % KEYS);
+            Buf b = {0};
+            buf_fmt(&b, "%d %d %.*s", at, round, (int)(luck >> 20), pad);
+            snprintf(k, sizeof k, "k%d", at);
+            if (luck >> 28) jmap_db_put(s, k, b.p, b.n), is[at] = round; else jmap_db_del(s, k), is[at] = 0;
+            buf_free(&b);
+            if (i % 37 == 0) jmap_db_commit(s, false);
+        }
+        if (round % 13 == 0) jmap_db_close(s), s = jmap_db_open("wide"), jmap_db_loaded(s);
+        for (int i = 0; i < 2 * KEYS; i++) {
+            if (i == KEYS) { jmap_db_commit(s, false); renamed = 0; jmap_db_tidy(s); anew += renamed > 0; } // and once more out of the file that was written anew: what was kept of the old one is of no use there
+            char k[20], want[40];
+            Buf b = {0};
+            const int at = (i * 1237) % KEYS;
+            snprintf(k, sizeof k, "k%d", at); snprintf(want, sizeof want, "%d %d ", at, is[at]);
+            const bool there = jmap_db_get(s, k, &b);
+            other += there != (is[at] > 0) || (there && !str_starts(b.p, want));
+            buf_free(&b);
+        }
+    }
+    CHECK(!other && anew > 0);
+    free(pad);
+    jmap_db_close(s);
+}
 int main(void) {
     char env[200];
     if (!mkdtemp(dir)) return 1;
     snprintf(env, sizeof env, "%s/data", dir); setenv("XDG_DATA_HOME", env, 1);
     snprintf(env, sizeof env, "%s/cache", dir); setenv("XDG_CACHE_HOME", env, 1);
+    made_and_killed();
     no_room_for_the_key();
     basics(); room_put_by();
     killed();
@@ -748,14 +1251,18 @@ int main(void) {
     unread();
     not_certain();
     opened_among_others();
-    before_the_key();
+    before_the_key(); box_as_one(); box_and_full_disk(); box_cut_short(); deleted_on_full_disk(); files_of_old();
+    read_far_and_wide();
     large();
     blobs();
     sweeping();
     one_step_only();
+    slow_disk(); slow_and_anew(); slow_files(); anew_at_last(); anew_among_others();
+    gave_the_key_up();
     snprintf(env, sizeof env, "rm -rf %s", dir);
     if (system(env)) bad++;
     free(kept);
+    buf_free(&box_sure);
     printf(bad ? "%d wrong\n" : "store: good\n", bad);
     return bad != 0;
 }

@@ -1,6 +1,7 @@
 // The composer: letters being written, on sheets of paper that stand docked in
 // the main window, lie enlarged over it, or have a window of their own.
 #include "app/compose.h"
+#include "app/reader_look.h"
 #include "app/shell.h"
 #include "base/loop.h"
 #include "mail/draft_json.h"
@@ -9,7 +10,6 @@
 #include <math.h>
 
 enum { STRIP = 40, FOOT = 56, FORMAT = 36, DOCK_W = 568, DOCK_H = 660, TAB_W = 236, LARGE_W = 800, MARGIN = 16 };
-enum { LEAVE_CLOSE = 1, LEAVE_QUIT };
 static int count;          // numbers given out
 static Composer *front;    // the one the keyboard means
 
@@ -40,6 +40,7 @@ static u64 fingerprint(Composer *c) {
     h = hash_bytes(more, sizeof more, h);
     return hash_bytes(d->identity ? d->identity : "", d->identity ? strlen(d->identity) : 0, h);
 }
+u64 compose_state(Composer *c) { return fingerprint(c); }
 static void save_later(void *user) {
     Composer *c = of_user(user);
     if (!c) return;
@@ -124,6 +125,7 @@ Composer *compose_open(Draft *d) {
     if (d->draft_email) for (int i = 0; i < app.composers.n; i++) { // it is open already
         Composer *o = app.composers.v[i];
         if (o->dead || o->d.draft_email != d->draft_email) continue;
+        if (*o->d.letter && *d->letter && !str_eq(o->d.letter, d->letter)) { d->draft_email = 0; break; } // another letter, whatever the number says: this one would be thrown away (622)
         draft_free(d);
         *d = (Draft){0};
         if (o->win) win_activate(o->win, NULL);
@@ -134,13 +136,35 @@ Composer *compose_open(Draft *d) {
     }
     return begin(d, 0);
 }
+static bool came_elsewhere(Composer *c) { // the letter was sent to levan+shop@, and nobody of ours is called that: the answer would show another address, so one sees which (661)
+    const Email *e = email_get(c->d.reply_to_email > 0 ? c->d.reply_to_email : c->d.forward_email);
+    const Identity *me = letter_identity(c);
+    if (!e || !me) return false;
+    bool other = false;
+    const Addrs *l[] = {&e->to, &e->cc};
+    for (int k = 0; k < 2; k++) for (int i = 0; i < l[k]->n; i++) {
+        const char *to = l[k]->v[i].email, *plus = to ? strchr(to, '+') : NULL, *at = to ? strrchr(to, '@') : NULL, *mine = strrchr(me->email, '@');
+        if (str_ieq(to, me->email)) return false;
+        other |= plus && at && mine && plus < at && str_ieq(at, mine) && mine - me->email == plus - to && !strncasecmp(to, me->email, (size_t)(plus - to));
+    }
+    return other;
+}
+// The account that a letter was written in is not here any more: it may have been signed in to anew, and then its sender is there, under another number (793). Else the first one
+static int account_of_sender(const char *from) {
+    for (int way = 0; from && way < 2; way++) for (int i = 0; i < account_count(); i++) { // by its senders; before those have come, by its own address
+        const Account *a = account_at(i);
+        if (!a->parent && (way ? str_ieq(a->email, from) : draft_sender(&(Draft){.account = a->id, .from = (char *)from}) != NULL)) return a->id;
+    }
+    return account_count() ? account_at(0)->id : 0;
+}
 static Composer *begin(Draft *d, int under) {
     Composer *c = xcalloc(1, sizeof *c);
+    c->seal_pass.secret = true;
     c->num = ++count;
     c->d = *d;
     *d = (Draft){0};
     c->ui = app.ui;
-    if (!account_get(c->d.account)) c->d.account = account_count() ? account_at(0)->id : 0;
+    if (!account_get(c->d.account)) c->d.account = account_of_sender(c->d.from);
     buf_str(&c->subject, c->d.subject ? c->d.subject : "");
     for (int f = 0; f < FL_N; f++) {
         c->f[f].sel_a = c->f[f].sel_b = -1;
@@ -152,9 +176,12 @@ static Composer *begin(Draft *d, int under) {
     for (int i = 0; i < account_count(); i++) choices += account_at(i)->identities.n;
     c->show_from = choices > 1;
     bool isnew = !c->d.draft_email && !(c->d.mark && *c->d.mark);
+    if (letter_nobody(c) || came_elsewhere(c)) c->show_from = true;
+    letter_writes(c);
+    if (isnew) letter_answers_to(c); else letter_answers_known(c);
+    letter_load(c); // a letter without a name has never been kept: it gets the signature
     draft_name(&c->d); // by which its versions are found on the server, also after a crash
-    letter_load(c);
-    if ((c->d.forward_email && !c->d.draft_email) || c->redirect) letter_unfold(c); // what is passed on is the letter itself
+    if ((c->d.forward_email && !c->d.draft_email) || c->redirect || (!isnew && letter_answered(c))) letter_unfold(c); // what is passed on is the letter itself; and nobody shall take his answer for lost, or send it unseen (925)
     for (int i = 0; i < c->d.files.n; i++) {
         OutFile *f = &c->d.files.v[i];
         if (!f->type) f->type = xstrdup(compose_type_of(f->name));
@@ -229,9 +256,9 @@ static void composer_free(Composer *c) {
     for (int i = 0; i < c->problems.n; i++) { free(c->problems.v[i].title), free(c->problems.v[i].text), free(c->problems.v[i].better); }
     vec_free(&c->problems);
     for (int i = 0; i < LINKS; i++) free(c->links[i]);
-    free(c->body_raw), free(c->sig_raw), free(c->quote_raw), free(c->quote_text), free(c->quote_seal), free(c->sig_of), free(c->rich_html), free(c->rich_text);
+    free(c->body_raw), free(c->sig_raw), free(c->quote_raw), free(c->quote_text), free(c->quote_seal), free(c->sig_of), free(c->answers_to), free(c->rich_html), free(c->rich_text);
     buf_free(&c->subject), buf_free(&c->link_text), buf_free(&c->link_url), buf_free(&c->plus);
-    buf_free(&c->tpl_search), buf_free(&c->tpl_name), buf_free(&c->pick_time), buf_free(&c->seal_pass);
+    buf_free(&c->tpl_search), buf_free(&c->tpl_name), buf_free(&c->pick_time), pass_forget(c);
     draft_free(&c->d);
     free(c);
 }
@@ -304,7 +331,9 @@ static const char *title_of(Composer *c);
 static const char *speaks_of(Composer *c) { // what has happened, in a line
     const char *why = c->asking ? keep_trouble(c->num) : c->checking && c->problems.n ? c->problems.v[0].title : c->seal_ask && !crypt_asks_pass(c->seal_error) ? c->seal_error : NULL;
     static char said[900];
-    snprintf(said, sizeof said, c->asking ? tr("“%.120s” is still open.") : tr("“%.120s” was not sent yet."), title_of(c));
+    Arena words = {0};
+    snprintf(said, sizeof said, c->asking ? tr("“%.120s” is still open.") : tr("“%.120s” was not sent yet."), arena_clip(&words, title_of(c), 120));
+    arena_free(&words);
     if (why) { const size_t n = strlen(said); snprintf(said + n, sizeof said - n, " %.700s", why); }
     return said;
 }
@@ -403,7 +432,7 @@ void compose_leave(Composer *c, bool keep) {
     }
     if (c->save_timer) { loop_cancel(c->save_timer); c->save_timer = 0; }
     // Else its only copy waits for the next start. Without the key of our files the engine forgets drafts as well
-    if (!keep || !(c->let_go || only_here(c) || (mail_locked() && !draft_safe(&c->d)))) keep_drop(c->num);
+    if (!keep || !(c->let_go || only_here(c) || c->unsent == UNSENT_LEFT || (mail_locked() && !draft_safe(&c->d)))) keep_drop(c->num);
     c->dead = true;
     compose_step_back(c);
     loop_post(bury, NULL);
@@ -493,7 +522,7 @@ static void leaving_view(Composer *c, UI *ui) {
     c->leaving = 0, c->asking = false;
     if (say == 1 && how == LEAVE_QUIT) c->let_go = true, loop_post(quit_again, NULL);
     else if (say == 1) compose_leave(c, true);
-    else for (int i = 0; i < app.composers.n; i++) app.composers.v[i]->let_go = false;
+    else for (int i = 0; i < app.composers.n; i++) app.composers.v[i]->let_go = app.composers.v[i]->quits = false;
 }
 
 // Drafts would show it to the server: a letter to be encrypted lies ready as a tab instead, and so does one without an account
@@ -522,6 +551,13 @@ static void closing_look(void *user) {
 }
 static void close_letter(Composer *c) {
     if (c->sent_at > 0) { sent_now(c); return; } // it is sent already, only the postmark was still landing
+    if (c->sends && c->place != PLACE_TAB) { // the same, for the person: it waits for a file, or is being signed. It goes on aside, and its tab, closed as well, makes a draft of it (1001)
+        if (c->win) loop_post(move_aside, as_user(c)); else c->back = c->place, c->place = PLACE_TAB;
+        if (front == c) front = NULL;
+        if (app.ui) ui_focus(app.ui, 0);
+        if (app.ui && c->wait_files && !c->wait_look) ui_toast(app.ui, tr("It goes as soon as its files are there."), NULL, NULL, NULL);
+        return;
+    }
     if (links_find(c, true)) c->dirty = true;
     bool nothing = compose_empty(c) && (c->quote_gone || !c->touched) && !c->saved_once;
     if (nothing || (!c->touched && !c->saved_once)) { draft_discard(&c->d); compose_leave(c, false); return; }
@@ -540,20 +576,18 @@ static void throw_away(Composer *c) {
     if (compose_empty(c)) { draft_discard(&c->d); compose_leave(c, false); return; }
     // The copy that undoing opens again
     letter_collect(c);
-    Buf b = {0};
-    draft_to_json(&c->d, &b);
     Draft copy;
-    bool ok = draft_from_json(b.p, b.n, &copy);
-    copy.reply_to_email = c->d.reply_to_email, copy.forward_email = c->d.forward_email;
+    draft_copy(&copy, &c->d); // all of it: a large file is in no JSON (634)
+    free(copy.sealed), copy.sealed = NULL;
+    copy.id = copy.draft_email = 0;
     void *user = as_user(c);
-    buf_free(&b);
     int email = c->d.draft_email;
     const char *before = act_last();
     closed.email = 0;
     draft_discard(&c->d);
     compose_leave(c, false);
     if (act_last() == before) email = 0;
-    if (!ok || !app.ui) { draft_free(&copy); return; }
+    if (!app.ui) { draft_free(&copy); return; }
     enum { SECONDS = 10 };
     vec_push(&bin, ((Binned){(int)(intptr_t)user, loop_timer(SECONDS + 1, bin_empty, user), copy, email, act_last(), now_s()}));
     ui_toast_for(app.ui, tr("Threw the letter away"), tr("Undo"), SECONDS, bring_again, user);
@@ -590,16 +624,44 @@ static void post_view(UI *ui) {
     post.since = 0, post.asking = false;
     if (say == 1) post.let_go = true, loop_post(quit_again, NULL);
 }
-static bool at_stake(Composer *c) { return !c->dead && !c->let_go && !app.demo && (c->touched || only_here(c)) && !(compose_empty(c) && !c->saved_once); }
-bool compose_close_all(void) {
-    // Leave no sooner than each letter has a copy, or the person lets it go
+static bool at_stake(Composer *c) { return !c->dead && !c->let_go && !app.demo && (c->touched || c->unsent == UNSENT_LEFT || only_here(c)) && !(compose_empty(c) && !c->saved_once); }
+void compose_let_go(void) {
+    for (int i = 0; i < app.composers.n; i++) compose_leave(app.composers.v[i], false);
+    bin_empty(NULL);
+    keep_flush(1); // what is being written just now
+}
+// Who presses Send and quits has sent it, for all he knows. While it is still being signed or encrypted, or waits for a file, the end waits for it, but not for long (778)
+static void rest_look(void *user) { *(int *)user = 0; app_quit(); }
+bool compose_send_rest(bool waits) {
+    enum { SECONDS = 5, ANOTHER = 60 };
+    static double since;
+    static int timer;
+    bool any = false;
     for (int i = 0; i < app.composers.n; i++) {
         Composer *c = app.composers.v[i];
-        if (c->dead || c->sent_at <= 0) continue;
-        keep_flush(1);
-        sent_now(c);
-        c->sent_at = 0; // if it did not go it is a letter like the others
+        if (!c->dead && c->sent_at > 0) keep_flush(1), sent_now(c);
+        any |= !c->dead && c->sends;
     }
+    if (any && waits) {
+        if (!since || now_s() - since > ANOTHER) since = now_s(); // it was not left after all, back then
+        if (now_s() - since < SECONDS) {
+            for (int i = 0; i < app.composers.n; i++) app.composers.v[i]->quits |= app.composers.v[i]->sends;
+            if (!timer) timer = loop_timer(.1, rest_look, &timer);
+            return false;
+        }
+    }
+    since = 0;
+    for (int i = 0; i < app.composers.n; i++) { // also what has a question that nobody has seen yet
+        Composer *c = app.composers.v[i];
+        if (c->dead || !(c->sends || c->unsent == UNSENT_ASKS)) continue;
+        c->unsent = UNSENT_LEFT, c->sends = false;
+        c->sent_at = 0, c->dirty = true; // a letter like the others
+    }
+    return true;
+}
+bool compose_close_all(void) {
+    // Leave no sooner than each letter has a copy, or the person lets it go
+    if (!compose_send_rest(true)) return false;
     for (int i = 0; i < app.composers.n; i++) {
         Composer *c = app.composers.v[i];
         if (!at_stake(c)) continue;
@@ -736,7 +798,9 @@ static void strip_view(Composer *c, UI *ui, Rect r, float margin) {
     }
     char title[400];
     const Email *re = c->d.reply_to_email ? email_get(c->d.reply_to_email) : NULL;
-    if (re && re->from.n) snprintf(title, sizeof title, tr("Reply to %s"), person_name(re->from.v[0].email, re->from.v[0].name));
+    char words[400];
+    if (re && recipients(c)) snprintf(title, sizeof title, tr("Reply to %s"), answer_words(re, &c->d.to, &c->d.cc, &c->d.bcc, words));
+    else if (re) snprintf(title, sizeof title, "%s", tr("Reply"));
     else snprintf(title, sizeof title, "%s", c->redirect ? tr("Redirected letter") : c->d.forward_email ? tr("Forwarded letter") : c->was_draft ? tr("Draft") : tr("New letter"));
     ui_text(ui, (Rect){r.x + margin, r.y, b.x - r.x - margin - 8, r.h}, T_BODY_MED, t->text2, -1, title);
     ui_access(ui, comp_id(c, "title"), (Rect){r.x + margin, r.y, b.x - r.x - margin - 8, r.h}, "heading", title, NULL);
@@ -761,6 +825,7 @@ static float options_view(Composer *c, UI *ui, float x0, float y, float w, bool 
         o[n].ic = ok ? IC_LOCK : IC_UNLOCK, o[n].col = ok ? 0 : t->warn, o[n].what = 3;
         if (ok) snprintf(o[n].text, 160, "%s", tr("Encrypted"));
         else if (missing && c->advice >= AC_DOUBTFUL) snprintf(o[n].text, 160, "%s", tr("Not encrypted yet"));
+        else if (missing && key_withdrawn(missing->email)) snprintf(o[n].text, 160, "%s", tr("Certificate withdrawn")); // whose: behind the mark, and when it is sent
         else if (missing) snprintf(o[n].text, 160, tr("%s has no key"), person_name(missing->email, missing->name));
         else snprintf(o[n].text, 160, "%s", tr("Some use OpenPGP, others S/MIME"));
         n++;
@@ -802,9 +867,14 @@ static float options_view(Composer *c, UI *ui, float x0, float y, float w, bool 
 
 // What has to be known about this letter, in plain words beside the switch that it is about; waved away it stays away until it says something else
 typedef struct { const char *text, *id; bool warns; } LetterNote;
+static void unsent_read(void *user) { // once: the next start has nothing to say any more
+    Composer *c = of_user(user);
+    if (c && c->unsent == UNSENT_SAY) c->unsent = UNSENT_SAID, keep_write(c);
+}
 static int notes_of(const Composer *c, UI *ui, LetterNote v[5]) {
     int n = 0;
     if (letter_rough(c)) v[n++] = (LetterNote){tr("Only the words of this letter can be shown here. It keeps its looks and pictures until you change them."), "rough", true};
+    if (c->unsent >= UNSENT_SAY) v[n++] = (LetterNote){tr("This letter was not sent: Fosta closed before it could go."), "unsent", true};
     const char *secret = compose_secret_note(c);
     if (c->d.encrypt && !can_encrypt(c, NULL)) secret = NULL; // the mark above says who has no key
     if (secret && hash_str(secret) != c->note_off) v[n++] = (LetterNote){arena_strndup(&ui->frame, secret, strlen(secret)), "secret", true};
@@ -817,6 +887,7 @@ static float notes_view(Composer *c, UI *ui, float x, float y, float w, bool dra
     LetterNote v[5];
     // Body, signature and quotation are one letter: what has not been loaded of them is said once
     float h = editor_late_bar(ui, comp_id(c, "late"), comp_id(c, "letter"), (Editor *[]){c->ed, c->sig, c->quote}, 3, (Rect){x, y + 10, w, 0}, true, draw);
+    if (draw && c->unsent == UNSENT_SAY && !c->unsent_shown) c->unsent_shown = true, loop_timer(2, unsent_read, as_user(c)); // a program that is killed right after its start has told nobody
     for (int i = 0, n = notes_of(c, ui, v); i < n; i++) {
         Rect r = {x + 24, y + h + 10, w - 24 - 32, 0};
         r.h = dl_paragraph(NULL, ui_type(ui, T_SMALL), r, 18, 5, 0, v[i].text, -1);
@@ -831,6 +902,7 @@ static float notes_view(Composer *c, UI *ui, float x, float y, float w, bool dra
         if (!ui_icon_button(ui, comp_id(c, off), (Rect){x + w - 28, r.y - 5, 28, 28}, IC_CLOSE, tr("Close"), BTN_SMALL)) continue;
         if (!strcmp(v[i].id, "secret")) c->note_off = hash_str(v[i].text);
         else if (!strcmp(v[i].id, "before")) c->said_before = false;
+        else if (!strcmp(v[i].id, "unsent")) c->unsent = UNSENT_NOT, keep_write(c);
         else c->shut = SHUT_NOT;
     }
     return h;
@@ -885,7 +957,7 @@ static void foot_view(Composer *c, UI *ui, Rect r, float margin) {
     float cy = r.y + (r.h - 34) / 2;
 
     // Send, and beside it, on the same button, when
-    const char *label = c->wait_files ? tr("Waiting for files") : c->sealing ? c->d.encrypt ? tr("Encrypting") : tr("Signing") : tr("Send");
+    const char *label = c->wait_files ? tr("Waiting for files") : c->sealing ? c->d.encrypt ? tr("Encrypting") : c->d.sign ? tr("Signing") : tr("Loading the letter") : tr("Send");
     float w = ui_button_width(ui, IC_NONE, label, BTN_PRIMARY) + 4;
     Rect all = {in.x, cy, w + 30, 34}, send = {in.x, cy, w, 34}, later = {in.x + w, cy, 30, 34};
     Id sid = comp_id(c, "send"), lid = comp_id(c, "later");
@@ -955,11 +1027,13 @@ static void foot_view(Composer *c, UI *ui, Rect r, float margin) {
         state = FITS(whole) ? whole : tr("Saved here");
         if (c->d.encrypt) ui_tooltip(ui, comp_id(c, "state"), at, tr("Drafts of encrypted letters stay on this computer"));
     }
+    const bool sign = warns && !FITS(state); // cut short it could say the opposite: "On the server..." is how "Not on the server yet" begins in Georgian
 #undef FITS
     if (is != SAFE) ui_repaint_in(ui, .5f); // nobody tells when the server has it
-    if (state && room > 44) {
+    if (state && room > (sign ? 14 : 44)) {
         float a = ui_anim(ui, comp_id(c, "saved"), c->dirty ? .55f : 1, .2f);
-        ui_text(ui, at, T_SMALL, warns ? t->warn : with_alpha(t->text2, a), 1, state);
+        if (sign) dl_icon(ui->d, IC_WARNING, at.x + at.w - 16, at.y + (at.h - 16) / 2, 16, t->warn);
+        else ui_text(ui, at, T_SMALL, warns ? t->warn : with_alpha(t->text2, a), 1, state);
         ui_access(ui, comp_id(c, "state"), at, "status", whole, NULL);
     }
 }
@@ -1119,7 +1193,7 @@ static void paper_view(Composer *c, UI *ui, Rect view, const Look *k) {
         if (c->quote_open) {
             Rect x_ = {x + 44, y + 12, 28, 28};
             if (ui_icon_button(ui, comp_id(c, "quote-off"), x_, IC_CLOSE, tr("Leave the quoted text out"), BTN_SMALL)) {
-                c->quote_gone = true;
+                letter_unquoted(c);
                 compose_touch(c);
             }
             dl_rect(ui->d, (Rect){x, y + 48, 2, quote - 52}, with_alpha(t->text, .18f), 1);
@@ -1148,7 +1222,7 @@ static void paper_view(Composer *c, UI *ui, Rect view, const Look *k) {
         c->scroll_caret = false;
     }
     c->caret_seen[0] = from, c->caret_seen[1] = to;
-    if (changed) ui_repaint(ui); // the lists under the caret look at the text once more
+    if (changed) files_from_text(c), ui_repaint(ui); // the lists under the caret look at the text once more
     ui_scroll_end(ui, &sc);
     if (*sc.offset > 1) dl_rect(ui->d, (Rect){view.x, view.y, view.w, 1}, t->line, 0);
 }
@@ -1175,10 +1249,11 @@ static void sheet_view(Composer *c, UI *ui, Rect r, const Look *k) {
     const Theme *t = ui->t;
     c->sheet = r;
     c->esc = false;
+    not_held(ui);
     SheetKey key = KEY_NOTHING;
     if (!account_get(c->d.account) && account_count()) { // written before the first account was there
-        compose_sender(c, account_at(0)->id, NULL);
-        c->show_from = account_at(0)->identities.n > 1 || account_count() > 1;
+        compose_sender(c, account_of_sender(c->d.from), NULL); // or its account was removed: it does not go out as somebody else (920)
+        c->show_from |= account_at(0)->identities.n > 1 || account_count() > 1;
     }
     if (compose_front(c) && !c->checking && !c->asking && !c->seal_ask && c->sent_at <= 0) key = keys_of_sheet(c, ui);
     Rect in = r;
@@ -1372,6 +1447,13 @@ static void look_for_front(UI *ui) {
     }
 }
 
+bool compose_lies_here(const UI *ui) { // as it was drawn last
+    for (int i = 0; i < app.composers.n; i++) {
+        const Composer *c = app.composers.v[i];
+        if (!c->dead && !c->win && !c->under && !c->squeezed && c->place != PLACE_TAB && inside(c->sheet, ui->mx, ui->my)) return true;
+    }
+    return false;
+}
 void compose_views(Rect area) {
     UI *ui = app.ui;
     static bool restored;

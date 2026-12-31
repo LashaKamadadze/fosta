@@ -2,6 +2,7 @@
 // Every string of the interface has a Georgian translation that fits it: reads
 // the sources, finds what goes through tr(), and checks each against the table.
 // With an argument ("list") it prints what is missing, ready to paste.
+#include <errno.h>
 #include "app/settings.h"
 #include "app/tr.h"
 #include <dirent.h>
@@ -178,7 +179,7 @@ static const struct { const char *fn; int args[3]; } wrappers[] = {
 };
 static void scan(const char *path) {
     Buf b = {0};
-    if (!read_file(path, &b) || !b.n) { buf_free(&b); return; }
+    if (!read_file(path, &b) || !b.n) { printf("%s cannot be read: %s\n", path, strerror(errno)); buf_free(&b); return; } // else its sentences would only seem to be gone
     Toks t = lex(b.p);
     bool commands = str_ends(path, "commands.c");
     for (int i = 0; i < t.n; i++) {

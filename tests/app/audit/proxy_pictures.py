@@ -1,4 +1,4 @@
-"""346: pictures at http:// addresses go through the proxy as well, and nowhere else when it does not answer.  RUN=../audit/proxy_pictures.py tests/app/withdraw.sh"""
+"""346, 671: pictures go through the proxy as well, and nowhere else when it does not answer; those at http:// addresses are asked for at https:// only.  RUN=../audit/proxy_pictures.py tests/app/withdraw.sh"""
 import os, socket, sys, threading, time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../live"))
@@ -32,6 +32,7 @@ def pictures_behind_a_proxy():
     page = '<p>Look</p>' + "".join(f'<img width=200 height=100 src="{u}">' for u in ("http://pics.example.net/one.png", "http://pics.example.net/again", "https://sealed.example.net/two.png"))
     for n, env in enumerate(({"ALL_PROXY": "http://127.0.0.1:3131"}, {"http_proxy": "http://127.0.0.1:3131"}, {"all_proxy": "http://127.0.0.1:3199"})):
         seen.clear(); asked.clear()
+        env = {**env, "NO_PROXY": "example.org"} # past a proxy nobody is asked where the server of an address is, so that has to be allowed here
         os.environ.update(env)
         try: a = App(f"pics{n}", size="1280x860")
         finally:
@@ -43,6 +44,7 @@ def pictures_behind_a_proxy():
         a.do('click "Show pictures"', "wait 3500"); a.shot(f"pics-{n}")
         note(f"{env}: the proxy was asked {seen}; past it {asked}")
         check(not asked, "nobody is asked past the proxy", asked)
-        if n < 2: check(any("one.png" in x for x in seen) and not any("there.png" in x for x in seen), "the proxy fetches them; a redirection is never followed", seen)
+        check(not any("GET" in x for x in seen), "nothing is asked for in the clear", seen)
+        if n == 0: check(any("CONNECT pics.example.net:443" in x for x in seen) and any("CONNECT sealed.example.net:443" in x for x in seen), "the proxy is asked for them, and only so that it cannot read along", seen)
         a.quit()
 sys.exit(kit.run([]))

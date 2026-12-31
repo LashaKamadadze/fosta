@@ -17,8 +17,8 @@ enum { SLOW = 12 };
 enum { SLOW = 1 };
 #endif
 // Seconds: how long the interface may stand still, for all letters together, of which a tenth comes back; until a box that does not
-// answer is ended; for a selection, within a frame; for some HTML on its own, when the interface waits for it
-static const double HOLD = 0.1 * SLOW, END = 8 * SLOW, MOMENT = 0.001, HOLD_JOB = 0.25 * SLOW;
+// answer is ended; for what is found while somebody types; for a selection, within a frame; for some HTML on its own, when the interface waits for it
+static const double HOLD = 0.1 * SLOW, END = 8 * SLOW, HOLD_FIND = 0.012 * SLOW, MOMENT = 0.001, HOLD_JOB = 0.25 * SLOW;
 
 // ── The box, from here ──────────────────────────────────────────
 static void *real_open(void) { return box_take(BOX_LETTER); }
@@ -401,9 +401,10 @@ static void take(Doc *d, int about, Wire *w) {
 
 static double held, held_at; // seconds the interface has stood still for boxes lately
 static double may_hold(const DocBox *b) {
-    double now = now_s(), left = HOLD - (now - b->asked_at);
+    const double most = b->about == ASK_FIND ? HOLD_FIND : HOLD; // somebody types meanwhile, and what is found may come a moment after the letter: in a very long one it takes longer than a frame
+    double now = now_s(), left = most - (now - b->asked_at);
     held = MAX(held - (now - held_at) / 10, 0), held_at = now;
-    return patient ? END : left <= 0 ? 0 : CLAMP(HOLD - held, MOMENT, left);
+    return patient ? END : left <= 0 ? 0 : CLAMP(most - held, MOMENT, left);
 }
 static void tick(void *user);
 static void tick_in(DocBox *b, double seconds) {
@@ -588,6 +589,15 @@ static Doc *doc_new(int say, const char *s, size_t n, bool flowed, const DocOpti
 }
 Doc *doc_html(const char *html, size_t n, const DocOptions *o) { return doc_new(SAY_HTML, html, n, false, o); }
 Doc *doc_text(const char *text, size_t n, bool flowed, const DocOptions *o) { return doc_new(SAY_TEXT, text, n, flowed, o); }
+Doc *doc_lines(const char *text, size_t n, const DocOptions *o) { // doc_text makes a letter of it: it joins lines, takes ">" for a quotation and leaves out what is empty at the ends
+    Buf b = {0};
+    buf_str(&b, "<pre style=\"white-space:pre-wrap;margin:0\">\n"); // a line end right after the tag is not text
+    html_escape(&b, text, (int)MIN(n, (size_t)WIRE_TEXT / 6));
+    buf_str(&b, "</pre>");
+    Doc *d = doc_html(b.p, b.n, o);
+    buf_free(&b);
+    return d;
+}
 void doc_free(Doc *d) {
     if (!d) return;
     DocBox *b = d->box;

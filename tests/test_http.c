@@ -318,6 +318,7 @@ static bool meter(size_t done, size_t total, void *user) {
     m->total = total;
     return !m->stop_at || done < m->stop_at;
 }
+static bool no_more(size_t done, size_t total, void *user) { (void)total; size_t *most = user; *most = MAX(*most, done); return false; }
 static void test_transfers(HttpClient *h) {
     enum { N = 5000000 };
     char *big = xmalloc(N);
@@ -330,6 +331,10 @@ static void test_transfers(HttpClient *h) {
     m = (Meter){.stop_at = 1000000};
     CHECK(!http_do(h, &(HttpReq){.url = at_("/plain"), .method = "POST", .body = big, .body_n = N, .progress = meter, .user = &m}, &r) && str_eq(r.err, "Cancelled."), "%s", r.err);
     CHECK(m.last < 2000000);
+    http_res_free(&r);
+    // Whoever sends is asked before the first byte: a letter may have been encrypted meanwhile (583)
+    size_t most = 0;
+    CHECK(!http_do(h, &(HttpReq){.url = at_("/plain"), .method = "POST", .body = "secret", .body_n = 6, .progress = no_more, .user = &most}, &r) && str_eq(r.err, "Cancelled.") && r.unsent && !most, "%s, %zu", r.err, most);
     http_res_free(&r);
     m = (Meter){0};
     CHECK(http_do(h, &(HttpReq){.url = at_("/big"), .progress = meter, .user = &m}, &r) && m.last == 3000000 && m.total == 3000000);
@@ -498,6 +503,22 @@ static void test_https(void) {
     http_res_free(&r);
     http_free(h);
     srv_wait(&s);
+    // The host of a picture must not know who comes back: no ticket goes along and none is kept, and the program does not say its name (667)
+    tls_forget_tickets();
+    s = (Server){.key = &key, .chain = {&cert}, .serve = serve_web, .tickets = 1, .conns = 5};
+    srv_start(&s);
+    behind_proxy = s.port;
+    static const struct { bool picture, forget, known; } COMES[] = {{false}, {.known = true}, {.picture = true}, {.picture = true, .forget = true}, {false}};
+    for (int i = 0; i < COUNT(COMES); i++) {
+        if (COMES[i].forget) tls_forget_tickets();
+        h = http_new();
+        CHECK(http_do(h, &(HttpReq){.url = "https://behind.test/echo", .public_only = COMES[i].picture}, &r) && r.status == 200, "%d: %s", i, r.err);
+        CHECK(r.body.p && !strstr(r.body.p, "User-Agent:") == COMES[i].picture && !strstr(r.body.p, "Cookie") && !strstr(r.body.p, "Referer"), "%d: %s", i, r.body.p);
+        CHECK(s.saw_psk == COMES[i].known, "%d: the server %s", i, s.saw_psk ? "knows who comes" : "does not know who comes");
+        http_res_free(&r);
+        http_free(h);
+    }
+    srv_wait(&s);
     h = http_new();
     // Without encryption, as pictures in letters are asked for: past HTTPS_PROXY, but not past one that is meant for all
     CHECK(!http_do(h, &(HttpReq){.url = "http://behind.test/a/b.png?c"}, &r) && !str_starts(proxied_to, "http:"), "%s", r.err); http_res_free(&r);
@@ -626,6 +647,12 @@ static void test_dns(void) {
     const char *name = "_jmap._tcp.Example.com";
     CHECK(dns_srv(name, s, 4) == 2 && str_eq(s[0].target, "first.example") && s[0].port == 443 && str_eq(s[1].target, "second.example") && s[1].port == 4443 && s[1].prio == 20);
     CHECK(dns_srv(name, s, 1) == 1);
+    // Whoever has to go through a proxy does not want the name server at home to hear with whom he has his mail (671)
+    setenv("ALL_PROXY", "http://127.0.0.1:1", 1);
+    CHECK(dns_srv(name, s, 4) == 0);
+    setenv("NO_PROXY", "example.com", 1);
+    CHECK(dns_srv(name, s, 4) == 2);
+    unsetenv("ALL_PROXY"), unsetenv("NO_PROXY");
     dns_mood = D_TCP;
     CHECK(dns_srv(name, s, 4) == 2 && str_eq(s[0].target, "first.example"), "over TCP");
     dns_mood = D_ALIAS;

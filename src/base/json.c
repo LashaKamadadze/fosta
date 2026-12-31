@@ -262,7 +262,8 @@ static void write_string(Buf *b, const char *s, size_t n) {
             run = s;
             continue;
         }
-        buf_add(b, run, (size_t)(s - run));
+        if (s > run) buf_add(b, run, (size_t)(s - run));
+        if (c == '"' || c == '\\') { buf_ch(b, '\\'); buf_ch(b, (char)c); run = ++s; continue; } // JSON in JSON is full of them
         char esc[6] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 15]};
         const char *shorts = "\"\\\b\f\n\r\t", *names = "\"\\bfnrt", *at = c ? strchr(shorts, c) : NULL;
         if (at) { esc[1] = names[at - shorts]; buf_add(b, esc, 2); }

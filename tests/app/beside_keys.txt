@@ -1,0 +1,64 @@
+# The calendar beside the mail without a mouse: Tab leads into it, there the arrows go through the day and the days, and
+# Delete means an event and never the letter beside it.
+size 1440 900 1
+wait 500
+key ctrl+shift+\
+wait 300
+click "Giorgi, me, Bookshelf"
+wait 300
+check letter Bookshelf
+# from the letter backwards: the button, the edge, the day
+key shift+tab
+key shift+tab
+key shift+tab
+key right
+wait 300
+expect "Bookshelf: Giorgi measures the wall" event
+check letter Bookshelf
+key t
+wait 300
+expect "Dinner at Nino's" event
+# with nothing chosen Delete and E do nothing at all
+key delete
+key e
+wait 100
+check undo nothing
+check letter Bookshelf
+# the last one of the day, its card, and away with it
+key up
+key enter
+expect "Dinner at Nino's" heading
+key esc
+wait 200
+key delete
+wait 200
+check undo Deleted Dinner at Nino's
+absent "Dinner at Nino's" event
+key delete
+key delete
+check undo Deleted Dinner at Nino's
+check letter Bookshelf
+key ctrl+z
+expect "Dinner at Nino's" event
+# Enter where nothing is chosen: something new
+key pagedown
+wait 300
+key pageup
+wait 300
+key esc
+key ctrl+shift+e
+expect "What and when" text
+type Chess at 9pm
+key enter
+check undo Added Chess
+key ctrl+z
+# J walks on through the letters; the way back to them is Esc, and what is open stays open
+check open yes
+# Whoever types "calendar" among the commands means the calendar itself first
+wait 200
+key ctrl+k
+wait 300
+type calendar
+wait 300
+key enter
+check view calendar

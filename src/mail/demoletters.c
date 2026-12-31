@@ -336,7 +336,7 @@ static void house(void) {
     mail(ME, demo_day(-16, 10, 20),
          "Hello Giorgi,\n\nI need a shelf for the long wall, floor to almost ceiling. About 2.80 wide and 2.35 high, for books that are heavier than they look. The floor is not straight, nothing here is.\n\n"
          "Could you come and have a look?\n\nMariam");
-    C.open->to.n = 0; // written before he ever wrote to us
+    addrs_free(&C.open->to), C.open->to = (Addrs){0}; // written before he ever wrote to us
     to(GIORGI);
     mail(GIORGI, demo_day(-15, 19, 3), "Hello. I know that wall. It is 4 cm lower on the window side.\n\nAsh, not oak. Oak would shout. Drawing comes tomorrow.\n\nGiorgi");
     mail(GIORGI, demo_day(-14, 17, 46),

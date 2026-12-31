@@ -91,6 +91,7 @@ void chacha20(const u8 key[32], u32 counter, const u8 nonce[12], const u8 *in, u
 #endif
         chacha_plain(s, in, out, n);
     wipe(s, sizeof s);
+    wipe_stack(); // the key and the stream lay there in lanes
 }
 
 // ── Poly1305: numbers of 44, 44 and 42 bits ─────────────────────

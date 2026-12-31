@@ -55,6 +55,32 @@ def gone_for_good():
     mm.moody.set(""); time.sleep(8); check(not gone("Lost one"), "it was not sent behind one's back")
     back("quit"); m = app[0].model("none"); check(not m["accounts"] and not m["outbox"], "nor is it there after another start", m["outbox"]); app[0].quit()
 
+def beka_in(): # a second account, whose server is another one as far as the program knows
+    a = app[0]; a.do("key esc", "wait 200", "cmd settings", "wait 300", 'click "Accounts" tab', "wait 300", 'click "Add an account" button', "wait 400"); sign_in(a, "beka"); until(lambda: a.tell('expect "Open the inbox"')[0], 20)
+    a.do("wait 300", 'click "Open the inbox"', "wait 300"); check(until(lambda: len([x for x in a.model("none")["accounts"] if x["email"] in ("ana@example.org", "beka@example.org")]) >= 2, 20) and steady(), "beka is in")
+
+@test("1040")
+def one_of_two():
+    """Two accounts, and the server of one cannot be reached: it is said, and by its name; when it is back nothing is said any more. By its name only, for beka stays signed in"""
+    a = app[0]; beka_in(); check(a.tell('absent "Mail for ana@example.org"')[0], "both are connected: nothing is said")
+    mm.moody.set("all:hang"); mm.moody.hang = .1; a.do("key ctrl+r"); down = until(lambda: [x["state"] for x in a.model("none")["accounts"] if x["email"] == "ana@example.org"] == [2], 60)
+    check(down, "ana's server cannot be reached, beka's can", a.model("none")["accounts"]); time.sleep(12)
+    check(a.tell('expect "Mail for ana@example.org cannot be fetched just now. Fosta keeps trying." alert')[0], "the bar says whose mail does not come"); a.shot("goes-one-of-two")
+    mm.moody.set(""); check(steady(90), "it is back"); check(until(lambda: a.tell('absent "Mail for ana@example.org"')[0], 5), "and the bar is gone")
+    mm.moody.set("all:401"); a.do("key ctrl+r"); until(lambda: [x["state"] for x in a.model("none")["accounts"] if x["email"] == "ana@example.org"] == [3], 60)
+    check(any(a.tell(f'expect "{n}: " alert')[0] for n in ("ana@example.org", "Ana Test")), "a sign-in that is refused has a name, too", a.tell("print")[1]); a.shot("goes-one-refused")
+    mm.moody.set(""); a.do("key ctrl+r"); check(steady(90), "all is well")
+
+@test("1041")
+def held_by_server():
+    """A letter for later that the server has: it goes at its time although the account is removed, and that is said, not that it is lost. By its name only: it takes the
+    account away, and three minutes, since the program keeps a letter itself that goes within two"""
+    a = app[0]; a.do('do send "Later one" beka@example.org later 170'); check(until(lambda: "scheduled" in str(ana.where("Later one")).lower(), 20), "the server has it", ana.where("Later one")); steady(5); a.quiet()
+    at = time.time(); the_question(a); a.shot("goes-held"); note(a.tell(f'tells "{Q}" x')[1])
+    check(not tells(a, "will be lost"), "it is not called lost"); check(tells(a, "1 scheduled letter is on the server and will still be sent at its time."), "it is said that it goes")
+    a.do("key tab", 'click "Remove" button', "wait 800"); check(until(lambda: len(gone("Later one")) == 1, 200), "and it goes", len(gone("Later one"))); note(f"after {time.time() - at:.0f} s")
+    app[0].quit()
+
 if __name__ == "__main__":
     names = sys.argv[1:]
     code = kit.run(["begins"] + (names or ["named_and_kept", "refused_sign_in", "gone_for_good"]))

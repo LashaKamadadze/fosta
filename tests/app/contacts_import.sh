@@ -128,4 +128,51 @@ expect "petra@example.de"
 expect "+49 171 3"
 X
 [ -n "${SHOTS:-}" ] && cp "$dir/twice.png" "$SHOTS/" 2>/dev/null
+# A file that does not say its character set (969). Where there is no doubt nobody is asked; else the person sees the names and chooses, and until then nothing is brought in
+card() { printf 'BEGIN:VCARD\r\nVERSION:2.1\r\nN:%s;%s\r\nTEL;CELL:%s\r\nEND:VCARD\r\n' "$2" "$1" "$3"; }
+{ card Иван Петров 1; card Мария Смирнова 2; } | iconv -t KOI8-R >"$dir/koi.vcf"
+{ card Karel Čapek 1; card Anna Smith 2; } | iconv -t CP1250 >"$dir/czech.vcf"
+{ card Şule Yıldız 1; card Иван Петров 2; card Jan Kamiński 3; } >"$dir/utf8.vcf"
+try set_sure <<X
+drop 700 500 $dir/koi.vcf
+expect "Imported 2 contacts"
+never "Can you read these names?"
+click "Search contacts"
+type Петров
+expect "Иван Петров" listitem
+X
+try set_utf8 <<X
+drop 700 500 $dir/utf8.vcf
+expect "Imported 3 contacts"
+never "Can you read these names?"
+click "Search contacts"
+type Kamiński
+expect "Jan Kamiński" listitem
+X
+try set_asked <<X
+drop 700 500 $dir/czech.vcf
+expect "Can you read these names?"
+expect "Karel Èapek"
+never "Imported 2 contacts"
+click "Character set" combobox
+type Central European (Win
+key enter
+expect "Karel Čapek"
+key enter
+expect "Imported 2 contacts"
+never "Can you read these names?"
+click "Search contacts"
+type Čapek
+expect "Karel Čapek" listitem
+X
+try set_not_wanted <<X
+drop 700 500 $dir/czech.vcf
+expect "Can you read these names?"
+key esc
+absent "Can you read these names?"
+wait 300
+never "Imported 2 contacts"
+drop 700 500 $dir/koi.vcf
+expect "Imported 2 contacts"
+X
 exit $bad

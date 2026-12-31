@@ -293,6 +293,32 @@ static void test_secret_calls(void) {
     SECRET("a@b.c", "password", "changed");
     free(big);
 }
+// The demo has a place of its own: nothing of it reaches the keyring or the person's file, and a thread that began there ends there
+static void *of_the_demo(void *here) { dirs_stay(here); return (void *)(intptr_t)secret_set("late", "k", "of the demo"); }
+static void test_apart(void) {
+    OK(secret_set("mine", "k", "real"));
+    char own[1024], *where = xstrdup(dir_data());
+    dirs_apart(in_tmp("apart"));
+    dir_own(own, DIR_DATA);
+    OK(str_eq(own, where) && !str_eq(dir_data(), where) && str_starts(dir_data(), tmp) && str_starts(dir_config(), tmp) && str_starts(dir_cache(), tmp));
+    SECRET("mine", "k", NULL);
+    OK(secret_store() == SECRET_FILE && secret_set("mine", "k", "made up") && !secret_can_migrate());
+    SECRET("mine", "k", "made up");
+    secret_del("mine", "k");
+    SECRET("mine", "k", NULL);
+    autostart_set(true, false);
+    OK(autostart_get());
+    const void *here = dirs_here();
+    dirs_apart(NULL);
+    OK(!autostart_get() && !dirs_here() && str_eq(dir_data(), where));
+    pthread_t t;
+    void *ok = NULL;
+    OK(!pthread_create(&t, NULL, of_the_demo, (void *)here) && !pthread_join(t, &ok) && ok);
+    SECRET("late", "k", NULL);
+    SECRET("mine", "k", "real");
+    secret_del("mine", "k");
+    free(where);
+}
 static void *many(void *user) {
     char name[32], v[32];
     for (int i = 0; i < 10; i++) {
@@ -503,6 +529,8 @@ static void test_locked(void) { // the mock: speaks plain only, keeps its collec
     ask("setattr(secrets, 'dismiss', False)");
     OK(secret_set("l", "k", "väl"));
     IS(ask("(secrets.prompts, [i.secret[2].decode() for i in secrets.items.values()])"), "(2, ['väl'])");
+    test_apart();
+    IS(ask("(secrets.prompts, [i.secret[2].decode() for i in secrets.items.values()])"), "(2, ['väl'])"); // it has seen none of the demo's
     ask("setattr(secrets, 'locked', True)");
     ask("setattr(secrets, 'dismiss', True)");
     STATUS("l", "k", SECRET_LATER, "was not unlocked"); // there, but not to be had: not the same as absent
@@ -567,6 +595,15 @@ static void test_late(void) { // a keyring that starts after us and that the bus
     OK(!secret_set("new@post.example", "password", "x"));
     secret_del("nina@post.example", "token");
     OK(strstr(secret_why(), "not running"));
+    // The notes are there and cannot be read just now: that is not "never had one" (649)
+    if (geteuid()) {
+        OK(!chmod(where, 0));
+        STATUS("nina@post.example", "password", SECRET_LATER, "cannot be read just now");
+        OK(secret_store() == SECRET_UNKNOWN && !secret_unlocked() && !secret_set("new@post.example", "password", "x") && secret_where("nina@post.example", "password") == SECRET_UNKNOWN);
+        secret_del("nina@post.example", "token");
+        OK(strstr(secret_why(), "cannot be read just now") && !chmod(where, 0600));
+        REMEMBERS(2);
+    }
     SECRET("f", "k", "in the file"); // what lies in the file is still at hand, and may change there
     read_file(file, &after);
     OK(before.n == after.n && !memcmp(before.p, after.p, before.n));
@@ -597,6 +634,13 @@ static void test_late(void) { // a keyring that starts after us and that the bus
     ask("[secrets.items.pop(p) for p, i in list(secrets.items.items()) if i.attrs['kind'] == 'token']");
     STATUS("nina@post.example", "token", SECRET_ABSENT, "");
     REMEMBERS(1);
+    if (geteuid()) { // with the keyring there: nothing is written over them, and nothing is put where it may lie twice
+        OK(!chmod(where, 0) && !secret_set("late@post.example", "password", "x") && strstr(secret_why(), "cannot be read just now"));
+        STATUS("late@post.example", "password", SECRET_LATER, "cannot be read just now");
+        SECRET("nina@post.example", "password", "pärl"); // it is there, whatever they say
+        OK(!chmod(where, 0600));
+        REMEMBERS(1);
+    }
     secret_del("nina@post.example", "password");
     REMEMBERS(0);
     OK(!*secret_why() && !secret_get("nina@post.example", "password"));
@@ -1062,6 +1106,7 @@ int main(int argc, char **argv) {
     test_dialogs_alone(); lap("test_dialogs_alone()");
     test_instance(false); lap("test_instance(false)");
     test_file(); lap("test_file()");
+    test_apart(); lap("test_apart()");
     sys_stop();
     test_liar(); lap("test_liar()");
 

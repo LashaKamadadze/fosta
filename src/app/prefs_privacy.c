@@ -12,9 +12,9 @@ static struct {
     Buf allow;
     const char *allow_error;
     bool more, no_box; // about the box: the details are open; none could be asked
-} pr;
+} pr = {.old.secret = true, .pass.secret = true, .again.secret = true};
 
-void pref_wipe(Buf *b) { if (b->p) wipe(b->p, b->n); b->n = 0; if (b->p) b->p[0] = 0; }
+void pref_wipe(Buf *b) { if (b->p) wipe(b->p, b->cap); b->n = 0; } // all of the room: it may have been longer a moment ago
 static void box_asked(void);
 void privacy_leave(void) {
     pr.more = pr.no_box = false;
@@ -191,6 +191,7 @@ void page_privacy(void) {
     static const char *const ask[] = {"Ask", "Always", "Never"};
     const char *items[] = {tr(ask[0]), tr(ask[1]), tr(ask[2])};
     pref_choice("Load pictures from the internet", "Loading them tells the sender that you opened the letter, when, and roughly where.", "remote images tracking pixels", items, 3, &cfg.images);
+    pref_toggle("Check for withdrawn certificates", "Loads the whole list from whoever issued an S/MIME certificate. They see that someone looks, but not at whose.", "smime signature revoked revocation crl issuer authority", &cfg.withdrawn);
     pref_toggle("Clean links", "Takes out the parts of a link that only follow you around.", "tracking parameters utm", &cfg.clean_links);
     pref_choice("Confirm that a letter was read", "When a sender asks for it.", "read receipts mdn", items, 3, &cfg.receipts);
     if (cfg.images != 1) allowed_section();

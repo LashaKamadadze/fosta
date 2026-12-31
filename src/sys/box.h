@@ -34,7 +34,7 @@ void box_allow_cpu(Box *b, double seconds);           // from now on; the kernel
 // "Run this function in a box on these bytes and give me the answer": a fresh box for every call.
 // true: *out is what box_do_...() wrote. false: it died, took longer, wrote nothing, or *stop became true
 // (looked at every few milliseconds; may be NULL). cpu: the processor seconds it took; may be NULL. It blocks: call it on a thread
-typedef enum { JOB_IMAGE, JOB_SVG, JOB_MIME, JOB_ICS, JOB_VCARD, JOB_PASTE, JOB_HTML_CLEAN, JOB_HTML_TEXT, JOB_TABLE, JOB_KINDS } BoxJob;
+typedef enum { JOB_IMAGE, JOB_SVG, JOB_MIME, JOB_ICS, JOB_VCARD, JOB_PASTE, JOB_HTML_CLEAN, JOB_HTML_TEXT, JOB_TABLE, JOB_CRL, JOB_KINDS } BoxJob;
 bool box_job(BoxJob job, const void *p, size_t n, const bool *stop, double seconds, Buf *out, double *cpu);
 // The same for a file that somebody chose: it may work for so many seconds, but on a busy machine that takes longer, and a good
 // file is not refused for it (496): by the clock it gets at least BOX_PATIENCE
@@ -75,6 +75,7 @@ __attribute__((weak)) void box_do_mime(const u8 *p, size_t n, Buf *out);
 __attribute__((weak)) void box_do_ics(const u8 *p, size_t n, Buf *out);
 __attribute__((weak)) void vcard_box(BoxEnd *e, const u8 *p, size_t n); // JOB_VCARD: answers in several messages, so it is not for box_job
 __attribute__((weak)) void box_do_table(const u8 *p, size_t n, Buf *out); // contacts as .csv or .ldif
+__attribute__((weak)) void box_do_crl(const u8 *p, size_t n, Buf *out); // a list of withdrawn certificates (pim/smime_crl.c)
 __attribute__((weak)) void box_do_paste(const u8 *p, size_t n, Buf *out);
 __attribute__((weak)) void box_do_html_clean(const u8 *p, size_t n, Buf *out);
 __attribute__((weak)) void box_do_html_text(const u8 *p, size_t n, Buf *out);

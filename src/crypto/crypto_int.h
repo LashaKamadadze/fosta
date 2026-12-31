@@ -29,12 +29,6 @@ static inline UNUSED u64 ct_mask(u64 bit) { return ct_hide(0 - bit); }
 static inline UNUSED u64 ct_is_zero(u64 x) { return ct_mask(1 ^ ((x | (0 - x)) >> 63)); }
 static inline UNUSED u64 ct_same(u64 a, u64 b) { return ct_is_zero(a ^ b); }
 
-// Overwrites the stack that the functions just called have used
-static UNUSED __attribute__((noinline)) void wipe_stack(void) {
-    u8 below[12288];
-    wipe(below, sizeof below);
-}
-
 // ── Numbers of n words, least significant first ─────────────────
 #define BIG_MAX 128 // 8192 bits
 typedef struct { int n; u64 inv, m[BIG_MAX], rr[BIG_MAX]; } Mod; // inv = -1/m mod 2^64, rr = R² mod m, R = 2^(64 n)

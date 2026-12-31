@@ -1,5 +1,5 @@
 #!/bin/sh
-# bash tests/letter/fuzz.sh html|text|wire|talk|answers|mime|header|cal|card|image|svg|pdf|json|bus|link|pgp|words|parts|split [seconds]: needs clang, from PATH or nixpkgs
+# bash tests/letter/fuzz.sh html|text|wire|talk|answers|mime|header|cal|card|crl|image|svg|pdf|json|bus|link|pgp|words|parts|split [seconds]: needs clang, from PATH or nixpkgs
 # B: where to build. DIR: what it finds and keeps (B/fuzz/NAME). CORPUS: more examples, only read. seconds 0: only build
 set -e
 cd "$(dirname "$0")/../.."
@@ -18,7 +18,9 @@ for c in src/base/*.c src/crypto/*.c src/draw/*.c src/font/*.c src/html/*.c src/
 done
 cat > "$out/rest.c" <<'C'
 #include "mail/mail.h"
+#include "sys/sys.h"
 __attribute__((weak)) char *secret_get(const char *a, const char *k) { (void)a; (void)k; return NULL; }
+__attribute__((weak)) char *secret_read(const char *a, const char *k, SecretStatus *is) { char *s = secret_get(a, k); if (is) *is = s ? SECRET_READ : SECRET_ABSENT; return s; }
 __attribute__((weak)) bool secret_set(const char *a, const char *k, const char *v) { (void)a; (void)k; (void)v; return false; }
 __attribute__((weak)) void secret_del(const char *a, const char *k) { (void)a; (void)k; }
 __attribute__((weak)) void draft_free(Draft *d) { (void)d; } // no op with a draft is made here

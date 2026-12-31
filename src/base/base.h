@@ -22,6 +22,7 @@ typedef int64_t i64;
 
 #define APP_NAME "Fosta"
 #define APP_ID "ge.fosta.Mail"
+#define APP_VERSION "0.2" // nix/package.nix and packaging/ say it too
 
 #define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -53,11 +54,12 @@ typedef struct { ArenaBlock *head; } Arena;
 void *arena_alloc(Arena *a, size_t n); // zeroed, 16-byte aligned
 char *arena_strndup(Arena *a, const char *s, size_t n);
 char *arena_printf(Arena *a, const char *fmt, ...) PRINTF(2, 3);
+const char *arena_clip(Arena *a, const char *s, size_t n); // in n bytes at most, whole letters, "…" at the end where something is left out
 void arena_reset(Arena *a); // keeps the largest block
 void arena_free(Arena *a);
 
 // ── Byte buffer; always has a NUL after the last byte ───────────
-typedef struct { char *p; size_t n, cap; } Buf;
+typedef struct { char *p; size_t n, cap; bool secret; } Buf; // secret: holds a key or a passphrase, so nothing of it stays in memory that is given back
 void buf_add(Buf *b, const void *p, size_t n);
 void buf_str(Buf *b, const char *s);
 void buf_ch(Buf *b, char c);
@@ -109,11 +111,20 @@ bool make_dirs(const char *path);
 // attachment for one, writes over somebody's files. What a person asks for elsewhere goes by these; errno is as usual
 extern void (*run_outside)(void (*fn)(void *user), void *user); // runs fn without that lock, and waits for it
 bool write_chosen(const char *path, const void *p, size_t n, int mode); // write_file
+bool write_linked(const char *path, const void *p, size_t n, int mode); // a link (dotfiles kept elsewhere) stays one: written is what it points to. False with ENOENT when that is not there just now
 FILE *open_chosen(const char *path, const char *mode);                  // fopen
 bool make_dirs_chosen(const char *path);
 const char *dir_config(void); // ~/.config/fosta
 const char *dir_data(void);   // ~/.local/share/fosta
 const char *dir_cache(void);  // ~/.cache/fosta
+// The demo has folders of its own, which go away with it, and the keyring is not asked there (secret.c): nothing that is done in it
+// may touch what is the person's. A thread that begins in the one place ends its work there, wherever the program is by then:
+// it is given dirs_here() at the start, and says dirs_stay() with it first of all
+void dirs_apart(const char *root); // from now on they lie in root; NULL: where they were
+const void *dirs_here(void);       // NULL: the person's own. Else the demo's, and never the same for two of them
+void dirs_stay(const void *here);
+typedef enum { DIR_CONFIG, DIR_DATA, DIR_CACHE } OwnDir;
+void dir_own(char out[1024], OwnDir which); // the person's own, also from within the demo; it is not made
 
 void random_bytes(void *p, size_t n);
 void log_msg(const char *fmt, ...) PRINTF(1, 2); // stderr, with FOSTA_LOG=1

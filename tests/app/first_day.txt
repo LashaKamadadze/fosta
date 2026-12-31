@@ -1,0 +1,30 @@
+# What a new person met on the first day (880 and up)
+size 1280 800 1
+wait 300
+# A search opens the letter that it has found, not only the newest of its conversation (888)
+key /
+type twelve
+wait 400
+key enter
+wait 200
+click "Davit, Ketevan"
+wait 500
+expect "Ketevan" article
+expect "Davit" article
+never "Mariam" article
+key esc
+key esc
+key esc
+# Without a key of one's own there is a button that leads to it, not a switch that springs back (883)
+cmd compose
+wait 300
+type nino
+key enter
+click "More"
+click "Sign and encrypt" menuitem
+wait 200
+expect "Create a key" button
+click "Create a key" button
+wait 400
+check settings open
+expect "Encryption keys"

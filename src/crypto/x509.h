@@ -19,6 +19,7 @@ typedef struct {
     Der constraints;               // the body of NameConstraints
     int version, pss_hash;         // pss_hash: the only hash a PK_RSA_PSS key may be used with, or 0
     int pss_salt;                  // of the signature, if sig_alg is PK_RSA_PSS
+    Der places;                    // the body of CRLDistributionPoints: where its issuer says which certificates it has withdrawn
     bool eku_ocsp, must_staple;    // eku_ocsp: may speak for its issuer about what is revoked; must_staple: good only with a stapled answer (RFC 7633)
 } Cert;
 // issuer, subject, tbs and spki are whole elements, tag included; serial is the
@@ -38,6 +39,19 @@ bool pem_next(const char **p, const char *end, const char *label, Buf *der); // 
 const char *cert_check(const Der *chain, int n, const char *host, i64 now);
 // The same; *why gets the TLS alert that fits: 42 bad, 43 unsupported, 45 expired, 46 other, 48 unknown issuer
 const char *cert_check_why(const Der *chain, int n, const char *host, i64 now, int *why);
+// The same for a mail certificate, and the way that was found: path[0] is chain[0], each is signed by the next, the last is a root.
+// They point into what was given, those of roots stay for ever. *steps: how many, 0 when it is not good
+enum { CERT_PATH = 11 };
+const char *cert_check_path(const Der *chain, int n, i64 now, int *why, Der path[CERT_PATH], int *steps);
+// A revocation list (CRL, RFC 5280, 5): in two parts, so that nothing of it is looked at in earnest before it is certain who wrote it.
+// The first is small, and says whether this issuer signed the list and may; *tbs is what the signature covers
+bool crl_signed(Der list, const Cert *issuer, Der *tbs);
+// The second reads that, and belongs into a box. False: damaged, of another issuer, a delta or an indirect list, for another place than one of
+// `places` (GeneralNames, as the certificate names them), or with a rule that is not known here; then nothing that fn was told counts.
+// reason: 0 when none is given; entries that say removeFromCRL (8) mean something only in a delta, and are left out
+typedef struct { i64 from, to; bool people, authorities, partly; } CrlHead; // only about certificates of people, or of authorities; partly: only for some reasons
+bool crl_read(Der tbs, Der issuer, Der places, CrlHead *h, void (*fn)(Der serial, i64 when, int reason, void *user), void *user);
+void cert_show_day(char out[60], i64 t); // "3 December 2026"
 // The same for a server, with the answer about revocation that it brought along (an OCSPResponse; n 0: none). A signed
 // "revoked" refuses the certificate, alert 44; one that must come with an answer is refused without a good one, alert 113.
 // Any other answer that is of no use is passed over: who holds a stolen key would not send one at all.

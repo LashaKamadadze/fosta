@@ -267,12 +267,12 @@ def not_under_the_fingers():
 def two_and_the_lock():
     """An event and a contact wait at once, and the lock is on"""
     t = "Both"; large(f"{t} tomorrow 9:00"); a = app[0]; a.do("wait 900"); d = a.home + "/data/fosta/letters/"; f = kept()[0]; whole = open(d + f, "rb").read(); away()
-    a.do("cmd settings", "wait 300", 'click "Privacy" tab', "wait 300", 'click "Set a passphrase"', "type correct horse", "key tab", "type correct horse", "key enter", "wait 1500", "key esc", "wait 300")
+    a.do("cmd settings", "wait 300", 'click "Privacy" tab', "wait 300", *DOWN, 'click "Set a passphrase"', "type correct horse", "key tab", "type correct horse", "key enter", "wait 1500", "key esc", "wait 300")
     a.do("cmd new-contact", "wait 300", 'click "Name" text', "type Second", "wait 900"); ends("kill"); open(d + "0badcafe-16777299", "wb").write(whole)
     a = app[0] = App("one"); check(until(lambda: seen("Unlock"), 20), "it starts locked"); time.sleep(3); check(not seen(BACK["event"]) and not seen(BACK["contact"]), "nothing is said of them before the lock"); a.do("type correct horse", "key enter", "key ctrl+enter", "wait 100", "key enter")
     becomes(lambda: "Title" in fields() or "Name" in fields(), "one of them", 20); a.do("key ctrl+enter", "wait 100", "key enter", "wait 1500"); f = fields(); check(("Title" in f) != ("Name" in f), "not both", f); check(not events(title=t) and not cards("Second"), "nothing is saved"); first = "Title" if "Title" in f else "Name"
     a.do("key esc", "wait 300", 'click "Leave" button', "key ctrl+enter"); second = "Name" if first == "Title" else "Title"; comes_back("then the other", second); a.do("key ctrl+enter", "wait 1500"); time.sleep(2); check(second in fields() and not events(title=t) and not cards("Second"), "it is not saved by the keys that closed the first"); away()
-    a.do("cmd settings", "wait 300", 'click "Privacy" tab', "wait 300", 'click "Change" button', "wait 300", "type correct horse", "key enter", "wait 1500"); check(not os.path.exists(a.home + "/data/fosta/lock"), "the lock is off again"); a.tell("key esc"); a.tell("wait 300")
+    a.do("cmd settings", "wait 300", 'click "Privacy" tab', "wait 300", *DOWN, 'click "Change" button', "wait 300", "type correct horse", "key enter", "wait 1500"); check(not os.path.exists(a.home + "/data/fosta/lock"), "the lock is off again"); a.tell("key esc"); a.tell("wait 300")
 
 @test("407")
 def account_gone():

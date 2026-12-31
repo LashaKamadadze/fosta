@@ -2,7 +2,9 @@
 and addresses, light and dark, starting at login. Run by desktop.sh.
 What waits for somebody else's change is printed as OPEN and only fails with
 STRICT=1."""
+import hashlib
 import os
+import subprocess
 import sys
 import time
 import traceback
@@ -273,27 +275,194 @@ def test_colours(d):
     holds(soon(lambda: at() == (0x17, 0x20, 0x2C), 3), 'and dark again')
 
 
+def belongings(d):
+    """What is the person's: settings, keys, lock, words, the start at login, each with what is in it and when it was written"""
+    out = {}
+    for top in ('config', 'data', 'cache', 'home'):
+        for at, dirs, files in os.walk(d.path(top)):
+            for n in dirs + files:
+                p = os.path.join(at, n)
+                if 'fontconfig' in p: continue  # not ours: other programs of the desktop write it when they first start
+                out[os.path.relpath(p, d.dir)] = 'folder' if n in dirs else (hashlib.sha256(open(p, 'rb').read()).hexdigest(), os.stat(p).st_mtime_ns, oct(os.stat(p).st_mode))
+    return out
+
+
+def person(d, lock=False):
+    """Somebody who has used Fosta before, without an account just now"""
+    def put(name, text):
+        os.makedirs(os.path.dirname(d.path(name)), exist_ok=True)
+        open(d.path(name), 'w').write(text)
+        os.chmod(d.path(name), 0o600)
+    put('config/fosta/settings', '# mine\ntheme = light\ntext_scale = 1.15\nclock = 12\nmine.own = yes\n')
+    put('config/fosta/allowed-senders', '# Pictures in letters from these senders load without asking\n@far.example\n')
+    put('config/fosta/words.txt', 'kvali\n')
+    put('config/autostart/ge.fosta.Mail.desktop', '[Desktop Entry]\nType=Application\nName=Fosta\nExec=fosta\n')
+    put('data/fosta/keys/autocrypt', '11\n')
+    put('data/fosta/keys/0123456789ABCDEF0123456789ABCDEF01234567.pgp', 'not a key that anybody could read, but mine')
+    put('data/fosta/emoji', '3\n')
+    if lock:
+        salt = bytes(range(16))
+        put('data/fosta/lock', 'pbkdf2-sha256 1000 %s %s\n' % (salt.hex(), hashlib.pbkdf2_hmac('sha256', b'real one', salt, 1000).hex()))
+
+
+def differ(was, now):
+    return ', '.join(sorted(k for k in was.keys() | now.keys() if was.get(k) != now.get(k)))
+
+
+def test_demo_alone(d):
+    """--demo: whatever is turned, made or deleted in it stays in it, and goes with it"""
+    desktop(d)
+    d.ask('start_secrets()')
+    person(d, lock=True)
+    was = belongings(d)
+    p = d.fosta('--demo')
+    d.see('New letter')  # it is not locked: that lock is not the demo's
+    own = d.path('run/fosta-open/%d-0' % p.pid)
+    holds(os.path.isdir(own + '/config'), 'it has folders of its own')
+    holds('text_scale = 1.15' in open(own + '/config/settings').read(), 'and begins with the settings of the person')
+    d.press('Settings')
+    holds(d.see('Start when you log in', 'switch') and not d.find('Start when you log in', 'switch')[3] & 1 << 4, 'nothing in it starts at login')
+    d.press('Start when you log in', 'switch')
+    d.press('Start without a window', 'switch')
+    holds(soon(lambda: os.path.exists(own + '/config/autostart/ge.fosta.Mail.desktop')), 'what it writes for the login lies there')
+    d.press('Look', 'page tab')
+    d.press('Dark')
+    holds(soon(lambda: 'theme = dark' in open(own + '/config/settings').read()), 'its settings are written there')
+    holds(not d.has('ge.fosta.Mail'), 'it is not taken for the running Fosta')
+    q = d.fosta('--calendar')  # the real one starts beside it, and is locked
+    holds(soon(lambda: d.has('ge.fosta.Mail')) and q.poll() is None, 'the real one starts beside it')
+    holds(soon(lambda: d.find('Unlock')), 'and is locked')
+    holds(d.stop(q) == 0, 'the real one ends')
+    now = belongings(d)
+    for k in ('cache/fosta', 'cache/fosta/fonts', 'data/fosta/local.log', 'data/fosta/letters'):
+        now.pop(k, None)  # of the real one
+    d.press('About', 'page tab')
+    holds(d.stop(p) == 0, 'the demo ends')
+    holds(not differ(was, now), 'nothing of the person has changed: ' + differ(was, now))
+    holds(not os.path.exists(own), 'and nothing is left of the demo')
+    holds(d.ask('len(secrets.items), secrets.prompts') == '(0, 0)', 'the keyring was left alone')
+
+
+def test_look_around(d):
+    """Looking around, and then a real account: a passphrase, a key, a word and a sender are of the demo, and the real ones are there again"""
+    d.ask('start_secrets()')
+    d.ask('secrets.lock(False)')
+    person(d, lock=True)
+    was = belongings(d)
+    script = d.path('script.txt')
+    open(script, 'w').write(LOOK)
+    r = subprocess.run([d.program, '--headless', script, 'mailto:nino@post.example?subject=Before'], env=dict(d.env, FOSTA_HOME_OK='1', FOSTA_PATIENCE='5'), capture_output=True, text=True, timeout=120)
+    holds(r.returncode == 0, 'the script: ' + (r.stdout + r.stderr)[-600:])
+    now = belongings(d)
+    for k in ('cache/fosta', 'cache/fosta/fonts', 'data/fosta/accounts.json', 'data/fosta/local.log', 'data/fosta/key.public', 'data/fosta/key.check', 'data/fosta/secrets', 'data/fosta/secrets/where', 'data/fosta/secrets/where.lock'):
+        now.pop(k, None)  # of the real one, which begins and ends here
+    holds(not differ(was, now), 'nothing of the person has changed: ' + differ(was, now))
+    holds(not [n for n in os.listdir(d.path('run/fosta-open')) if n[0].isdigit()], 'and nothing is left of the demo')
+    holds("smime" not in d.ask('[i.attrs for i in secrets.items.values()]'), 'the keyring was left alone: ' + d.ask('[i.attrs for i in secrets.items.values()]'))
+
+
+LOOK = '''
+expect "Unlock"
+type real one
+key enter
+wait 600
+absent "Unlock"
+click "Look around first"
+expect "New letter"
+# What was begun before is there; what is written now is the demo's
+expect "Subject" text
+cmd settings
+click "Look" tab
+click "Dark"
+check theme dark
+# A passphrase, and the lock that comes of it
+click "Privacy" tab
+scroll 640 400 0 2000
+wait 300
+click "Set a passphrase"
+type demo phrase
+key tab
+type demo phrase
+key enter
+expect "Lock now"
+click "Lock now"
+expect "Unlock"
+type demo phrase
+key enter
+wait 2500
+absent "Unlock"
+# A key
+cmd settings
+click "Privacy" tab
+wait 200
+scroll 800 500 0 3000
+wait 300
+click "Create" button
+wait 200
+scroll 800 500 0 3000
+wait 300
+click "Passphrase" password
+type abc defg
+click "The same again" password
+type abc defg
+key enter
+wait 3000
+absent "Create the key"
+expect "Open" button
+click "Accounts" tab
+click "Add an account"
+expect "Another account"
+type ana@example.com
+click "Set up by hand"
+wait 500
+click "Server" text
+type 127.0.0.1:1
+key tab
+key tab
+type not a real one
+wait 300
+click "Sign in"
+wait 3000
+expect "Sign in"
+# The demo is over: the person's own settings, and the letter from before, with nothing of the demo in it
+check theme light
+check writing 1
+print over
+click "Another address"
+wait 300
+click "Look around first"
+expect "New letter"
+check theme light
+cmd settings
+click "Privacy" tab
+scroll 640 400 0 2000
+wait 300
+expect "Set a passphrase"
+quit
+'''
+
+
 def test_login(d):
     desktop(d)
     p = begin(d)
-    file = d.path('config/autostart/ge.fosta.Mail.desktop')
+    file = d.path('run/fosta-open/%d-0/config/autostart/ge.fosta.Mail.desktop' % p.pid)  # what is turned on while looking around stays there
     line = lambda: next((l[5:].strip() for l in open(file) if l.startswith('Exec=')), '') if os.path.exists(file) else ''
     d.press('Settings')
     d.press('Start when you log in', 'switch')
     holds(soon(lambda: line() == 'fosta'), 'an autostart file: ' + line())
     d.press('Start without a window', 'switch')
     holds(soon(lambda: line() == 'fosta --hidden'), 'that starts it hidden: ' + line())
+    args = line().split()[1:]
+    d.press('Start when you log in', 'switch')
+    holds(soon(lambda: not os.path.exists(file)), 'and off again')
+    holds(not os.path.exists(d.path('config/autostart')), 'nothing of it is where the desktop looks')
     holds(d.stop(p) == 0, 'it ends well when told to')
     d.ask('watcher.items.clear()')
-    p = d.fosta(*line().split()[1:])
+    p = d.fosta(*args)
     holds(soon(lambda: d.ask('len(watcher.items)') == '1') and not d.windows() and p.poll() is None, 'started at login: an icon and no window')
     d.ask('item.open(watcher.items[-1])')
     d.ask('item.sni.call_activate(0, 0)')
     holds(soon(d.windows), 'a click opens the window')
-    d.press('Look around first')
-    d.press('Settings')
-    d.press('Start when you log in', 'switch')
-    holds(soon(lambda: not os.path.exists(file)), 'and off again')
 
 
 def test_activation(d):

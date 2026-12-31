@@ -1,0 +1,5 @@
+# size 1280 800
+# lang ka_GE
+click "Giorgi, მე, Bookshelf"
+key ctrl+shift+\
+wait 1500

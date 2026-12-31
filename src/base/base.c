@@ -64,6 +64,12 @@ char *arena_printf(Arena *a, const char *fmt, ...) {
     va_end(ap2);
     return p;
 }
+const char *arena_clip(Arena *a, const char *s, size_t n) {
+    if (!s || strlen(s) <= n) return s;
+    n -= strlen("…");
+    while (n && ((u8)s[n] & 0xC0) == 0x80) n--;
+    return arena_printf(a, "%.*s…", (int)n, s);
+}
 void arena_reset(Arena *a) {
     if (!a->head) return;
     ArenaBlock *b = a->head->next;
@@ -80,8 +86,14 @@ void arena_free(Arena *a) {
 // ── Buffer ──────────────────────────────────────────────────────
 static void buf_room(Buf *b, size_t more) {
     if (b->n + more + 1 <= b->cap) return;
+    const size_t had = b->cap;
     b->cap = MAX(b->cap * 2, b->n + more + 64);
-    b->p = xrealloc(b->p, b->cap);
+    if (!b->secret || !b->p) { b->p = xrealloc(b->p, b->cap); return; }
+    char *p = xmalloc(b->cap); // realloc would leave the old place as it was
+    memcpy(p, b->p, MIN(had, b->n + 1));
+    explicit_bzero(b->p, had);
+    free(b->p);
+    b->p = p;
 }
 void buf_add(Buf *b, const void *p, size_t n) {
     buf_room(b, n);
@@ -90,23 +102,35 @@ void buf_add(Buf *b, const void *p, size_t n) {
     b->p[b->n] = 0;
 }
 void buf_str(Buf *b, const char *s) { if (s) buf_add(b, s, strlen(s)); }
-void buf_ch(Buf *b, char c) { buf_add(b, &c, 1); }
+void buf_ch(Buf *b, char c) { // letters come one by one, and very many
+    if (b->n + 2 > b->cap) buf_room(b, 1);
+    b->p[b->n++] = c;
+    b->p[b->n] = 0;
+}
 void buf_fmt(Buf *b, const char *fmt, ...) {
-    va_list ap, ap2;
+    va_list ap;
+    buf_room(b, 40); // mostly it is a number, and fits at once
+    const size_t left = b->cap - b->n;
     va_start(ap, fmt);
-    va_copy(ap2, ap);
-    int n = vsnprintf(NULL, 0, fmt, ap);
+    const int n = vsnprintf(b->p + b->n, left, fmt, ap);
     va_end(ap);
-    buf_room(b, (size_t)n);
-    vsnprintf(b->p + b->n, (size_t)n + 1, fmt, ap2);
-    va_end(ap2);
+    if ((size_t)n >= left) {
+        buf_room(b, (size_t)n);
+        va_start(ap, fmt);
+        vsnprintf(b->p + b->n, (size_t)n + 1, fmt, ap);
+        va_end(ap);
+    }
     b->n += (size_t)n;
 }
 void buf_utf8(Buf *b, u32 cp) {
     char t[4];
     buf_add(b, t, (size_t)utf8_put(t, cp));
 }
-void buf_free(Buf *b) { free(b->p); *b = (Buf){0}; }
+void buf_free(Buf *b) {
+    if (b->secret && b->p) explicit_bzero(b->p, b->cap);
+    free(b->p);
+    *b = (Buf){.secret = b->secret};
+}
 void buf_drop(Buf *b, size_t n) {
     if (n >= b->n) { b->n = 0; if (b->p) b->p[0] = 0; return; }
     memmove(b->p, b->p + n, b->n - n + 1);
@@ -137,7 +161,11 @@ const char *str_ifind(const char *hay, const char *needle) {
     const char *hend = hay + strlen(hay), *nend = needle + strlen(needle);
     const char *n1 = needle;
     u32 first = cp_lower(utf8_next(&n1, nend));
+    const char low = first < 0x80 ? (char)first : 0, high = low >= 'a' && low <= 'z' ? (char)(low - 32) : low; // no other character has one of ASCII as its small letter
     for (const char *h = hay; h < hend;) {
+        if (low) while (h < hend && *h != low && *h != high) h++; // most of what is asked, and of most texts: thousands of them with every letter typed
+        else while (h < hend && (u8)*h < 0x80) h++;
+        if (h == hend) return NULL;
         const char *start = h;
         if (cp_lower(utf8_next(&h, hend)) != first) continue;
         const char *a = h, *b = n1;
@@ -303,6 +331,7 @@ bool read_file(const char *path, Buf *out) {
     buf_add(out, "", 0); // an empty file is an empty text, not NULL
     while ((r = read(fd, tmp, sizeof tmp)) > 0) buf_add(out, tmp, (size_t)r);
     close(fd);
+    if (out->secret) explicit_bzero(tmp, sizeof tmp);
     return r == 0;
 }
 static bool write_beside(const char *path, const void *p, size_t n, int mode, bool held) {
@@ -343,6 +372,17 @@ static void chosen_write(void *user) { Chosen *c = user; errno = 0; c->ok = writ
 static void chosen_open(void *user) { Chosen *c = user; errno = 0; c->f = fopen(c->path, c->how); c->err = errno; }
 static void chosen_dirs(void *user) { Chosen *c = user; errno = 0; c->ok = make_dirs(c->path); c->err = errno; }
 bool write_chosen(const char *path, const void *p, size_t n, int mode) { Chosen c = {.path = path, .p = p, .n = n, .mode = mode}; run_outside(chosen_write, &c); errno = c.err; return c.ok; }
+bool write_linked(const char *path, const void *p, size_t n, int mode) {
+    struct stat st;
+    char *real = realpath(path, NULL);
+    const int why = errno;
+    if (!real && !lstat(path, &st) && S_ISLNK(st.st_mode)) { errno = why; return false; } // as a folder that is mounted later: in its place there would be a file that knows nothing of what stands there
+    const bool ok = real && !str_eq(real, path) ? write_chosen(real, p, n, mode) : write_file(path, p, n, mode);
+    const int no = errno;
+    free(real);
+    errno = no;
+    return ok;
+}
 FILE *open_chosen(const char *path, const char *mode) { Chosen c = {.path = path, .how = mode}; run_outside(chosen_open, &c); errno = c.err; return c.f; }
 bool make_dirs_chosen(const char *path) { Chosen c = {.path = path}; run_outside(chosen_dirs, &c); errno = c.err; return c.ok; }
 bool make_dirs(const char *path) {
@@ -352,17 +392,39 @@ bool make_dirs(const char *path) {
         if (*s == '/') { *s = 0; mkdir(t, 0700); *s = '/'; }
     return !mkdir(t, 0700) || errno == EEXIST;
 }
-static const char *xdg(char *out, const char *env, const char *fallback) {
-    if (*out) return out;
-    const char *e = getenv(env), *home = getenv("HOME");
+typedef struct Dirs { char d[3][1024]; struct Dirs *before; } Dirs; // config, data, cache
+static _Atomic(const Dirs *) apart;
+static _Thread_local const Dirs *stays_in;
+static _Thread_local bool stays;
+void dir_own(char out[1024], OwnDir which) {
+    static const char *const names[][2] = {{"XDG_CONFIG_HOME", ".config"}, {"XDG_DATA_HOME", ".local/share"}, {"XDG_CACHE_HOME", ".cache"}};
+    const char *e = getenv(names[which][0]), *home = getenv("HOME");
     if (e && *e == '/') snprintf(out, 1024, "%s/fosta", e);
-    else snprintf(out, 1024, "%s/%s/fosta", home ? home : "/tmp", fallback);
-    make_dirs(out);
-    return out;
+    else snprintf(out, 1024, "%s/%s/fosta", home ? home : "/tmp", names[which][1]);
 }
-const char *dir_config(void) { static char d[1024]; return xdg(d, "XDG_CONFIG_HOME", ".config"); }
-const char *dir_data(void) { static char d[1024]; return xdg(d, "XDG_DATA_HOME", ".local/share"); }
-const char *dir_cache(void) { static char d[1024]; return xdg(d, "XDG_CACHE_HOME", ".cache"); }
+void dirs_apart(const char *root) {
+    static const char *const names[] = {"config", "data", "cache"};
+    Dirs *now = NULL;
+    if (root) {
+        static Dirs *all;
+        now = xcalloc(1, sizeof *now); // never freed: threads may still be in there
+        now->before = all, all = now;
+        for (int i = 0; i < 3; i++) snprintf(now->d[i], sizeof now->d[i], "%.1000s/%s", root, names[i]), make_dirs(now->d[i]);
+    }
+    atomic_store(&apart, now);
+    stays = false; // a thread that could not be started was run here
+}
+const void *dirs_here(void) { return stays ? stays_in : atomic_load(&apart); }
+void dirs_stay(const void *here) { stays = true, stays_in = here; }
+static const char *dir_of(char *own, OwnDir which) {
+    const Dirs *other = dirs_here();
+    if (other) return other->d[which];
+    if (!*own) dir_own(own, which), make_dirs(own);
+    return own;
+}
+const char *dir_config(void) { static char d[1024]; return dir_of(d, DIR_CONFIG); }
+const char *dir_data(void) { static char d[1024]; return dir_of(d, DIR_DATA); }
+const char *dir_cache(void) { static char d[1024]; return dir_of(d, DIR_CACHE); }
 
 void random_bytes(void *p, size_t n) {
     u8 *s = p;

@@ -71,7 +71,7 @@ static size_t ber_copy(const u8 *p, size_t n, Buf *out, int depth) {
         buf_add(out, p + b.head, b.len);
         return b.head + b.len;
     }
-    Buf in = {0};
+    Buf in = {.secret = out->secret};
     const u8 *s = p + b.head, *end = s + b.len;
     bool ended = !b.open;
     while (s < end) {
@@ -82,7 +82,7 @@ static size_t ber_copy(const u8 *p, size_t n, Buf *out, int depth) {
     }
     bool ok = ended && (b.open || s == end);
     if (ok && b.tag == 0x24) { // an OCTET STRING in pieces. Under an implicit tag they stay: there only the reader knows
-        Buf all = {0};
+        Buf all = {.secret = out->secret};
         Der d = {(u8 *)in.p, in.n};
         DerItem it;
         while (d.n && (ok = smime_der_take(&d, 0x04, &it))) buf_add(&all, it.body.p, it.body.n);

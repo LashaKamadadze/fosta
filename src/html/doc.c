@@ -189,7 +189,8 @@ static void find_trackers(Page *d) {
 
 // What styles alone do not tell: a picture may lie outside of the letter, or inside of a box that is clear, clipped or has no
 // size. So the boxes are laid out once without the pictures from the web, and only those that somebody can see are asked for
-typedef struct { Page *d; float x0, y0, x1, y1, alpha; bool leafs; } Eye; // the part that can be seen; leafs: only looks which of them can
+typedef struct { float from, to; } Lies;
+typedef struct { Page *d; float x0, y0, x1, y1, alpha; bool leafs; struct Along { Vec(Lies) v; } *along; } Eye; // the part that can be seen; leafs: only looks which of them can. along: only notes where they lie
 static void spy(Page *d, Node *n, bool ground) {
     if (ground) n->ground_spy = true; else n->tracker = true;
     d->trackers++;
@@ -209,6 +210,7 @@ static void look(const Box *b, float x, float y, Eye e) {
             for (int k = l->frag; k < l->frag + l->nfrag; k++) {
                 const Frag *f = &b->lines->frags.v[k];
                 if (f->kind == FR_TEXT && !f->box->st->hidden && f->box->st->size >= 1 && in_sight(&e, x + f->x, y + l->y, MAX(f->w, 1), l->h)) {
+                    if (e.along) { vec_push(&e.along->v, ((Lies){x + f->x, x + f->x + f->w})); continue; }
                     if (f->box->unseen) f->box->begins = y + l->y;
                     f->box->unseen = false;
                     f->box->ends = y + l->y + l->h;
@@ -224,6 +226,7 @@ static void look(const Box *b, float x, float y, Eye e) {
     if (s->cut && b->abs) e.alpha = 0;
     e.alpha *= s->opacity;
     bool seen = in_sight(&e, x, y, b->w, b->h) && !s->hidden;
+    if (e.along && b->kind == BX_IMAGE) { if (seen) vec_push(&e.along->v, ((Lies){x, x + b->w})); return; }
     if (e.leafs && b->kind == BX_IMAGE) { Box *p = (Box *)b; p->unseen = !seen; p->begins = y, p->ends = y + b->h; return; }
     if (!e.leafs && n && s->bg_url && from_web(s->bg_url) && !n->ground_spy && !n->ground_cleared) { if (seen || b == d->root) n->ground_cleared = true; else spy(d, n, true); }
     if (b->kind == BX_IMAGE) {
@@ -239,13 +242,22 @@ static void look(const Box *b, float x, float y, Eye e) {
 static void decide_pictures(Page *d, float width) {
     layout_root(d, width);
     // One can scroll to the right and down, but not that far; and never to the left or up
-    look(d->root, 0, 0, (Eye){d, 0, 0, width + 2000 * d->zoom, 1e9f, 1, false});
+    look(d->root, 0, 0, (Eye){d, 0, 0, width + 2000 * d->zoom, 1e9f, 1, false, NULL});
 }
+static int by_place(const void *a, const void *b) { const float x = ((const Lies *)a)->from, y = ((const Lies *)b)->from; return (x > y) - (x < y); }
 void sight_mark(Page *d) {
     if (d->sighted || !d->laid) return;
     d->sighted = true;
     for (int i = 0; i < d->leafs.n; i++) d->leafs.v[i]->unseen = d->leafs.v[i]->kind == BX_TEXT;
-    look(d->root, 0, 0, (Eye){d, 0, 0, d->width + 2000 * d->zoom, 1e9f, 1, true});
+    // A table of forty columns is wider than one scrolls to a word that stands alone. One goes on as long as something follows: its last column is no secret (854)
+    const float gap = 2000 * d->zoom;
+    float right = d->width + gap;
+    struct Along all = {0};
+    look(d->root, 0, 0, (Eye){d, 0, 0, 1e9f, 1e9f, 1, true, &all});
+    if (all.v.n) qsort(all.v.v, (size_t)all.v.n, sizeof *all.v.v, by_place);
+    for (int i = 0; i < all.v.n && all.v.v[i].from < right; i++) right = MAX(right, all.v.v[i].to + gap);
+    vec_free(&all.v);
+    look(d->root, 0, 0, (Eye){d, 0, 0, right, 1e9f, 1, true, NULL});
 }
 
 // A bar code made of table cells: dark ones without words, with gaps between them. No scanner reads it dark on dark

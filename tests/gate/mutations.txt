@@ -18,7 +18,7 @@ engine | HTTP: an answer cut short counts as whole | net/http.c | if (!r) return
 engine | HTTP: callers may smuggle our own headers | net/http.c | for (int i = 0; i < COUNT(ours); i++) if (is_header(h, ours[i])) return false; | 
 settings | any passphrase opens the lock | app/lock.c | bool ok = ct_equal(got, l.hash, 32); | bool ok = true;
 settings | a damaged lock file opens the program | app/lock.c | if (!lock_read(&l)) return false; | if (!lock_read(&l)) return true;
-calendar | reminders are told again and again | app/calendar_remind.c | rem.told.v[i].at == at) return true; | rem.told.v[i].at == at) return false;
+calendar | reminders are told again and again | app/calendar_remind.c | str_eq(v[i].uid, e->uid ? e->uid : "")) return true; | str_eq(v[i].uid, e->uid ? e->uid : "")) return false;
 calendar | every other week becomes every week | app/calendar_repeat.c | r->every = CLAMP(atoi(val), 1, 999); return true; | r->every = 1; return true;
 calendar | a birthday in the future is taken | app/contacts_data.c | if (has_year && w.date > today()) return false; | 
 calendar | the 31st of February is a date | app/calendar_words.c | if (!real_date(c, b, a)) return false; | 
@@ -55,7 +55,7 @@ wl | a window closed with a key held leaves the repeat running | wl/input.c | s-
 calendar | an import counts the contacts of the one before | app/contacts_table.c | \n    memset(&brought, 0, sizeof brought); | 
 settings | what came while no window was there counts for the next import | app/prefs.c | contacts_brought(NULL, 0);\n    brought.letters | brought.letters
 settings | an import counts the letters of the one before | app/prefs.c | brought.letters = brought.box = 0, | brought.box = 0,
-model | an import counts the events of the one before | mail/calmodel.c | \n    imported.n = 0; | 
+model | an import counts the events of the one before | mail/calmodel.c | imported.n = imported_series.n = came_new = came_newer = 0; | imported_series.n = 0;
 ui | redo is gone | ui/edit.c | { editor_redo(e); return true; } | { return true; }
 ui | a letter that may only be read can be changed | ui/edit.c | if (!e \|\| !data \|\| e->opt.readonly) return; | if (!e \|\| !data) return;
 ui | Enter breaks the line in a field of one line | ui/edit.c | if (e->opt.single_line) return false; | 
@@ -63,8 +63,8 @@ ui | what lies under a menu can be pressed | ui/ui.c | if (under_popup(ui, key =
 ui | the popup timer is lost | ui/ui.c | if (s->timer && s->timer_due <= due + .001 && s->timer_due > ui_clock()) return; | if (s->timer) return;
 engine | a certificate that has run out is accepted | crypto/x509.c | if (k->now > c->not_after) { | if (0) {
 engine | a certificate that is not valid yet is accepted | crypto/x509.c | if (k->now < c->not_before) { | if (0) {
-engine | a store that was made shorter loses the old one before the new is safe | mail/store.c | ok = ok && !fsync(fd) && !rename(tmp.p, s->path); | ok = !rename(tmp.p, s->path);
-engine | the store never becomes shorter | mail/store.c | s->end > 2 * s->live_bytes + 4 * SMALL) compact(s); | 0) compact(s);
+engine | a store that was made shorter loses the old one before the new is safe | mail/store.c | ok = ok && same && !fsync(fd); | ok = ok && same;
+engine | the store never becomes shorter | mail/store.c | s->end > 2 * s->live_bytes + STORE_SPARE, much | 0, much
 sys | a signal of a stranger on the bus is believed | sys/bus.c | (!x->sender \|\| (from && str_eq(from, m->sender))) | true
 sys | the program starts a second time | sys/instance.c | if (passed > 0) return 0; | if (passed > 0) return 1;
 draw | text stands without kerning | font/shape.c | {"kern", "mark", | {"xxxx", "mark",
@@ -83,3 +83,12 @@ pim | a private key is deleted without asking | pim/smime_store.c | if (key && !
 pim | many huge photos in one file hold the program up | pim/vcard.c | if (b.n && t->spent < .4 + (double)t->bytes * 400e-9) { | if (b.n) {
 pim | a passphrase is no longer asked for in another language | pim/pgp_say.c | const char *s = k ? asks[i] : tr(asks[i]), | const char *s = asks[i],
 pim | a genuine SHA-1 signature over a letter counts as good | pim/pgp.c | if (s.hash == 2) { | if (0) {
+pim | a signature of a certificate that was withdrawn is good | pim/smime_crl.c | if (w->is != LIST_WITHDRAWN) return true; | return true;
+pim | a date that a thief may have written counts | pim/smime_crl.c | return harmless && before; | return before;
+pim | a list that nobody signed is believed | crypto/x509.c | return strong_key(issuer) && check_sig(issuer, how.sig_alg, how.sig_hash, how.pss_salt, body.whole, sig); | return true;
+pim | a list of an authority that may not sign lists is believed | crypto/x509.c | if (issuer->key_usage >= 0 && !(issuer->key_usage & KU_CRL)) return false; | 
+pim | a list for another place says that all is well | crypto/x509.c | if (!fits) return false; | 
+pim | a delta says that all is well | crypto/x509.c | else if (!reason && which == 27) return false; | else if (!reason && which == 27) continue;
+pim | a list that has run out says that all is well | pim/smime_crl.c | if (fits && current && !h.partly | if (fits && !h.partly
+pim | a list is loaded although the person does not want it | pim/smime_crl.c | go = !lately && allowed; | go = !lately;
+pim | a letter is encrypted for a certificate that was withdrawn | pim/smime_store.c | && !withdrawn(s, x) == !gone) best | ) best

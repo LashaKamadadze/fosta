@@ -24,6 +24,7 @@ typedef struct {
     bool roused, loose;      // loose: nobody will join it
     struct pollfd *poll; nfds_t polls;
     int rank;
+    pthread_mutex_t *lock;   // it waits for whoever holds this
 } Th;
 static Th th[THREADS];
 static int threads;          // so many entries were ever used
@@ -177,9 +178,25 @@ static bool take(pthread_mutex_t *m) {
     m->__data.__count++;
     return true;
 }
+// The window may never wait until the disk says that it has something for certain: neither itself, nor for a lock whose holder does, however many others wait in between
+// (890). Counted from one look at what there is to do (poll) to the next. Not at the start and at the end, where nobody has a window that he could press anything in
+static struct { i64 since, stood; } still;
+void still_disk(i64 from) { // the disk has kept this thread since then
+    const Th *t = &th[0];
+    i64 since = from;
+    while (t != me && t->state == WAITS && t->lock && held(t->lock)) since = MAX(since, t == &th[0] ? still.since : 0), t = &th[t->lock->__data.__owner - 1];
+    if (t != me || !window_up()) return;
+    still.stood += W->now - since;
+    if (still.stood <= SECOND / 2) return;
+    still.stood = 0;
+    wrong(me->no ? "the window stands still for more than half a second, for a lock whose holder waits for the disk" : "the window stands still for more than half a second, for it waits for the disk itself");
+}
 static void lock(pthread_mutex_t *m) {
     if (m->__data.__owner == me->no + 1 && (m->__data.__kind & 3) != AGAIN) wrong("a thread waits for a lock that it holds itself: addr2line %#lx", (long)__builtin_return_address(0));
+    if (!me->no) still.since = W->now;
+    me->lock = m;
     while (!take(m)) sleep_on(m, 0);
+    me->lock = NULL;
 }
 static void unlock(pthread_mutex_t *m) {
     if (m->__data.__owner != me->no + 1) wrong("a lock is opened by a thread that does not hold it");
@@ -263,6 +280,7 @@ void polls_look(void) { // something about a descriptor has changed
 int __wrap_poll(struct pollfd *p, nfds_t n, int ms) {
     if (!sim_on) return __real_poll(p, n, ms);
     turn();
+    if (!me->no) still.stood = 0;
     i64 until = ms > 0 ? W->now + (i64)ms * 1000000 : 0;
     int r = fds_ready(p, n);
     while (!r && ms && !(until && until <= W->now)) {

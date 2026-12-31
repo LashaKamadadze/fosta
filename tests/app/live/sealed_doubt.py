@@ -100,7 +100,9 @@ def a_file_in_it():
         if who:
             kind, text, files = opened(who, s)
             check(kind == "multipart/encrypted" and w in text and files.get(name.lower() + ".txt") == data, f"{order}: the letter lies there encrypted, with its words and its file", (kind, text[:200], {k: len(v) for k, v in files.items()}))
-        check(not set(kept(d)) - set(before), f"{order}: no finished message is left here", kept(d))
+        left = sorted(set(kept(d)) - set(before))
+        if who: check(not left, f"{order}: no finished message is left here", left)
+        else: check(len(left) <= 1 and not any(f"{name.lower()}secretline".encode() in open(f, "rb").read() for f in left), f"{order}: only the sealed copy of its file, for the letter is open again and the file is gone (573)", left)
     reset()
 @test()
 def the_finished_one_is_lost():

@@ -329,8 +329,9 @@ static void job_done(void *user) {
     else if (!j->to_printer) save_bytes(j->name, j->pdf.p, j->pdf.n);
     else {
         char path[2048];
-        bool ok = hand_file(j->name, j->pdf.p, j->pdf.n, path, sizeof path);
-        char *argv[] = {"lp", "-t", j->name, path, NULL};
+        // Whoever uses this computer can see how programs were started, and the printer keeps a list of its jobs: neither gets the subject
+        bool ok = hand_file("letter.pdf", j->pdf.p, j->pdf.n, path, sizeof path);
+        char *argv[] = {"lp", "-t", APP_NAME, path, NULL};
         if (plat_headless()) log_msg("print: %s", path); // a script must not use up somebody's paper
         if (ok && (plat_headless() || sys_spawn(argv, NULL))) ui_toast(app.ui, tr("Sent to the printer"), NULL, NULL, NULL);
         else ui_toast(app.ui, tr("Printing did not work. Save it as a PDF instead."), NULL, NULL, NULL);

@@ -1,4 +1,4 @@
-// uses: app/[b-l]*.c app/[n-r]*.c app/se*.c app/shell.c app/sidebar.c app/[t-z]*.c base/*.c crypto/*.c draw/*.c font/*.c html/*.c mail/*.c net/*.c pim/*.c sys/*.c ui/*.c wl/*.c
+// uses: app/[b-l]*.c app/[n-r]*.c app/se*.c app/sharing.c app/shell.c app/sidebar.c app/[t-z]*.c base/*.c crypto/*.c draw/*.c font/*.c html/*.c mail/*.c net/*.c pim/*.c sys/*.c ui/*.c wl/*.c
 // The app lock has to cover a letter that stands in a window of its own.
 #include "../src/app/shared.c"
 #include "app_alone.h"

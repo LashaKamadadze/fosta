@@ -44,6 +44,13 @@ static void op_take(int i) { // this one alone is on the disk
     memmove(D.ops.v + i, D.ops.v + i + 1, (size_t)(--D.ops.n - i) * sizeof o);
     w_free(o.path), w_free(o.to);
 }
+static bool same_name(const NameOp *a, const NameOp *b) { return !strcmp(a->path, b->path) || (a->to && !strcmp(a->to, b->path)) || (b->to && (!strcmp(a->path, b->to) || (a->to && !strcmp(a->to, b->to)))); }
+static int op_take_after(int i) { // and before it what was done to the same names earlier: else a name that was used before, for a file that is gone, would take away the one that stands there now. How many went
+    int gone = 0;
+    for (int k = 0; k < i - gone;) if (same_name(&D.ops.v[k], &D.ops.v[i - gone])) gone += op_take_after(k), k = 0; else k++;
+    op_take(i - gone);
+    return gone + 1;
+}
 // btrfs writes to its log what concerns this file: its birth, its renaming, and the folders above it. Of other files only what the log has already:
 // a file that was brought to the disk not long ago and renamed since is noted there anew (btrfs_log_new_name), and the log goes out as a whole
 static void names_of(int what) {
@@ -55,7 +62,7 @@ static void names_of(int what) {
             const char *p = k ? o->to : o->path, *end = p ? strrchr(p, '/') : NULL;
             for (int d = 0; d < D.now.n && end; d++) above |= D.now.v[d].ino == what && strlen(D.now.v[d].path) == (size_t)(end - p) && !strncmp(D.now.v[d].path, p, (size_t)(end - p));
         }
-        if (above || (W->mood.fs == FS_BTRFS && o->noted) || (o->ino == what && !(W->mood.fs == FS_ANY && o->to))) op_take(i); else i++;
+        if (above || (W->mood.fs == FS_BTRFS && o->noted) || (o->ino == what && !(W->mood.fs == FS_ANY && o->to))) i += 1 - op_take_after(i); else i++;
     }
 }
 static const char *plain(const char *path, char out[1200]) { // no slash at the end, and none twice
@@ -100,6 +107,7 @@ bool disk_has_copy(i64 since) { // and the store with its key: without that nobo
 }
 void disk_power_cut(void) {
     disk_tick();
+    const int secrets = disk_find(DATA "secrets/store");
     W->log_sure = disk_sure_to(DATA "local.log");
     ops_keep(dice(R_DISK, D.ops.n + 1));
     for (int i = 0; i < D.inos.n; i++) {
@@ -147,6 +155,7 @@ void disk_power_cut(void) {
     for (int i = 0; i < D.kept.n; i++) name_set(&D.now, D.kept.v[i].path, D.kept.v[i].ino);
     for (int i = 0; i < D.ops.n; i++) w_free(D.ops.v[i].path), w_free(D.ops.v[i].to);
     D.ops.n = 0;
+    if (disk_find(DATA "secrets/store") != secrets) W->key_old = true;
 }
 bool disk_full(void) { return W->now < D.full_until; }
 static size_t room_for(size_t n) {
@@ -155,9 +164,11 @@ static size_t room_for(size_t n) {
     D.room -= n;
     return n;
 }
-static void takes(double a, double b) { // milliseconds, or seconds while it is slow
+static void takes(double a, double b, bool sure) { // milliseconds, or seconds while it is slow. sure: it is waited for until it has it for certain
     double ms = W->now < D.slow_until ? between(R_DISK, 200, 4000) : between(R_DISK, a, b);
+    const i64 from = W->now;
     pass_time((i64)(ms * 1e6));
+    if (sure) still_disk(from);
 }
 
 // ── With descriptors ────────────────────────────────────────────
@@ -176,7 +187,16 @@ int disk_flock(Fd *f, int how) {
         sleep_on(locks, 0);
     }
 }
-void disk_closed(Fd *f) { disk_flock(f, LOCK_UN); }
+static void freed(int i) { // it has lost its last name, or was closed: its room is there for others once it has neither a name nor anybody who has it open
+    if (!disk_full()) return;
+    for (int k = 0; k < D.now.n; k++) if (D.now.v[k].ino == i) return;
+    const int error = errno; // fd_of says EBADF where there is none
+    bool open_ = false;
+    for (int fd = FD_FIRST; fd < FD_FIRST + FDS; fd++) open_ |= fd_of(fd) && fd_of(fd)->kind == FD_FILE && fd_of(fd)->ino == i;
+    errno = error;
+    if (!open_) D.room += ino(i)->now.n;
+}
+void disk_closed(Fd *f) { disk_flock(f, LOCK_UN); const int i = f->ino; f->kind = FD_FREE; freed(i); }
 ssize_t disk_pread(Fd *f, void *p, size_t n, off_t at) {
     const Bytes *b = &ino(f->ino)->now;
     if ((size_t)at >= b->n) return 0;
@@ -201,15 +221,25 @@ ssize_t disk_pwrite(Fd *f, const void *p, size_t n, off_t at) {
     watch_bytes("the disk", p, got);
     if (got) put(i, p, got, (size_t)at);
     effect_end(h);
-    takes(.004, .05);
+    takes(.004, .05, false);
     if (!got && n) { step("full", (i64)n, 0); errno = ENOSPC; return -1; }
     return (ssize_t)got;
 }
 int disk_sync(Fd *f) {
     Strike h = effect("fsync", 0);
-    takes(.2, 6);
-    keep(ino(f->ino)), ino(f->ino)->synced = W->now;
-    if (W->mood.fs == FS_EXT4) ops_keep(D.ops.n); // the journal has one order: all names so far
+    // What others write while the disk is busy with it may be there or not, and nobody has been promised it: only what stood there when it was asked for is certain (890)
+    Bytes was = {0};
+    bytes_set(&was, ino(f->ino)->now.p, ino(f->ino)->now.n);
+    const i64 from = W->now;
+    takes(.2, 6, true);
+    Ino *i = ino(f->ino);
+    // Two may wait for the same file, and the one that asked first be told last: what the other one was promised meanwhile stays certain
+    if (i->dirty && from >= i->synced) bytes_set(&i->kept, was.p, was.n), i->dirty = i->now.n != was.n || memcmp(i->now.p, was.p, was.n), i->dirtied = from;
+    bytes_free(&was);
+    i->synced = MAX(i->synced, from);
+    int names = 0;
+    while (names < D.ops.n && D.ops.v[names].at <= from) names++;
+    if (W->mood.fs == FS_EXT4) ops_keep(names); // the journal has one order: all names up to then
     else names_of(f->ino);
     effect_end(h);
     return 0;
@@ -295,7 +325,9 @@ int __wrap_rename(const char *from, const char *to) {
     if (disk_find(plain(from, a)) < 0 || !parent_there(plain(to, b))) return none();
     Strike h = effect("rename", 0);
     say("rename %s to %s", a, b);
+    const int old = disk_find(b);
     op_note(a, b, disk_find(a));
+    if (old >= 0) freed(old);
     effect_end(h);
     return 0;
 }
@@ -305,7 +337,9 @@ static int gone(const char *path) {
     if (disk_find(plain(path, p)) < 0) return none();
     Strike h = effect("unlink", 0);
     say("unlink %s", p);
+    const int old = disk_find(p);
     op_note(p, NULL, -1);
+    freed(old);
     effect_end(h);
     return 0;
 }

@@ -45,7 +45,8 @@ Three rules keep this simple:
    number (`Acc.gen`, `Letter.serial`, `Composer.num`), looked up on arrival: the thing
    may be gone by then.
 3. No lock that the interface thread takes is held while somebody waits for the network
-   or the keyring. (The store's lock is held while it writes; `secret.c` holds its own
+   or the keyring. (The store's lock is held while it writes into the kernel's memory, not while the disk makes it
+   certain: that is the pen's, which the interface never takes; `secret.c` holds its own
    while the keyring asks for a password, so its calls belong on another thread.)
 
 ## Who owns what
@@ -68,6 +69,15 @@ Three rules keep this simple:
   texts being written to their `Composer`.
 - `app.ui` and `app.win` are **NULL while the program sits in the tray**. Whatever comes
   back later than the frame that asked for it has to look.
+- The calendar's state (`cal`) is lent to the column beside the mail while that is drawn (`lend`, `give_back` in calendar_beside.c):
+  nothing may keep a pointer into it.
+- The demo has folders of its own, which go when it ends (`dirs_apart`, app/demo_home.c). A thread that may outlive it says `dirs_stay` first of all.
+- Photos: compose_photos.c takes out where they were taken before anything goes up; the engine reads the files of a draft only by
+  `draft_path` and `draft_photo_get`.
+- A letter that goes into another account is one order in the queue of the new one (`OP_BRING`, jmap_bring.c). It is shown there at once
+  under a name of our own. Within one session the server copies it; else the worker of the old account fetches the bytes and that of the
+  new one uploads and imports them. When the server has said twice that it is there and it lies in our own store, one record ends this
+  order and puts the deletion of the old one into the queue of the old account. Whatever breaks off, it lies in the old place or in both.
 
 ## Life of a letter, from the socket to the pixel
 
@@ -118,6 +128,12 @@ the server brings along what its authority has signed about it.
 - A good answer limits how long the connection may be taken up again without a new look.
 - An answer that is damaged, out of date or signed by a stranger is passed over like none.
 
+Certificates of people, in signed letters (S/MIME), have no server that could bring an answer. For them the whole list of what their
+issuer has withdrawn is fetched (`pim/smime_crl.c`), never a question about one: so it learns that somebody looks, not at whom. Only
+for a certificate that leads to a root of this computer, only until the next list is due, and not at all when Settings, Privacy says no.
+A signature that is older than the withdrawal counts only where the reason leaves the key in the right hands, for its date is the
+signer's own word. A list that cannot be had is no news, neither good nor bad.
+
 Not covered:
 
 - A server that sends no answer, with a certificate that does not ask for one. That is most of
@@ -129,8 +145,6 @@ Not covered:
 - The lists that browsers bring along (CRLSets, CRLite). They come from the maker of the browser
   every day; we have no such service, and ask nobody but the mail server.
 - The authorities between the server and the root: their answers are not looked at.
-- Certificates of people, in signed letters (S/MIME): there is no server that could bring an
-  answer, and to ask would tell the authority who reads whose letters.
 - Certificates trusted by name on this very computer: nobody else has a say in them.
 
 ## Where to look first

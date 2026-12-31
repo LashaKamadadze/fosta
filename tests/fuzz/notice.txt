@@ -27,7 +27,7 @@ split	html_closed: a tag that never ends	mail/plain.c	        if (s >= end || *s
 split	html_closed: a mark in the person's own part	mail/plain.c	if (!marks && (quotes_ours(&z) || quotes(&z) || signs(&z))) return false;	
 split	html_closed: deeper than the scan can count	mail/plain.c	char open[250][sizeof ((Scan *)0)->tag];	char open[400][sizeof ((Scan *)0)->tag];
 split	the quotation is put in as it came (359)	app/compose_split.c	if (ours && q.end == n && html_closed(quote, n, true)) return xstrdup(quote);	if (ours && q.end == n) return xstrdup(quote);
-split	own words are put in as they came	app/compose_split.c	    if (html_closed(html, n, marks)) return xstrdup(html);	    return xstrdup(html);
+split	own words are put in as they came	app/compose_split.c	    if (!foreign && html_closed(html, n, marks)) return xstrdup(html);	    return xstrdup(html);
 split	what stands behind the early end of a quotation is lost	app/compose_split.c	size_t end = q.end == n ? q.in_end : n;	size_t end = q.in_end;
 split	a line of the quotation gets no sign	app/compose_split.c	buf_str(&out, *l == '>' ? ">" : "> ");	buf_str(&out, *l == '>' ? ">" : *l == ' ' || *e == 0 ? "" : "> ");
 split	a line of text becomes HTML	app/compose_split.c	        else html_escape(out, l, (int)(e - l));\n        buf_str(out, "</div>");	        else buf_add(out, l, (size_t)(e - l));\n        buf_str(out, "</div>");

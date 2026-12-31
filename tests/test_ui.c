@@ -707,6 +707,8 @@ static void test_toast_buttons(void) {
 static bool whole = true;
 static Rect whole_r;
 static Buf pw1, pw2;
+static char primary_is[40];
+static void primary_got(const char *mime, const void *data, size_t n, void *user) { (void)mime, (void)user; snprintf(primary_is, sizeof primary_is, "%.*s", (int)n, data ? (const char *)data : ""); }
 static void whole_view(void) {
     if (!ui_modal_begin(ui, ID("w"), &whole, 5000, 5000, &whole_r)) return;
     ui_field(ui, ID("p1"), rect(20, 20, 200, 32), &pw1, (FieldOpt){.password = true});
@@ -719,6 +721,23 @@ static void test_whole(void) {
     CHECK(ui_has_focus(ui, ID("p1")), "first field");
     key(KEY_TAB, 0);
     CHECK(ui_has_focus(ui, ID("p2")), "Tab goes from password to password, not to the eye");
+    // The eye shows it to the person and to nobody else: neither the input method nor the marked text gets it (672)
+    clip_set_primary("before");
+    for (int open = 0; open < 2; open++) {
+        Rect eye;
+        CHECK(ui_access_find(ui, "Show password", NULL, &eye), "the eye"); // that of the second field
+        if (open) click(eye.x + eye.w / 2, eye.y + eye.h / 2);
+        click(40, 76);
+        type("tea");
+        CHECK(ui_access_find(ui, "Hide password", NULL, &eye) == !!open, "the eye was pressed");
+        CHECK(win->ti_enabled && win->ti_secret && win->ti_text && !*win->ti_text, "the input method hears \"%s\"", win->ti_text);
+        key('a', MOD_CTRL);
+        key(KEY_LEFT, MOD_SHIFT);
+        move(30, 76); press(BTN_LEFT, 2); release(BTN_LEFT, 2);
+        clip_get_primary(primary_got, NULL);
+        loop_step(0);
+        CHECK(str_eq(primary_is, "before"), "marked: %s", primary_is);
+    }
 }
 
 // ── Popups ──────────────────────────────────────────────────────

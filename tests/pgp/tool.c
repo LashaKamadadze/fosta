@@ -7,6 +7,7 @@
 //   seen FILE | peer EMAIL | field EMAIL | setup FILE CODE        Autocrypt: read a letter, what we know, our field, a key handed over
 //   p12 FILE PASS | smime-sign EMAIL < part | smime-encrypt TO... < part
 #include "pim/pgp_mail.h"
+#include "sys/sys.h"
 #include <time.h>
 
 // Letters inside of letters are read in a box (pim/box_text.c); here without one
@@ -31,6 +32,7 @@ char *secret_get(const char *account, const char *kind) {
     snprintf(path, sizeof path, "%s/%s-%s", dir_config(), account, kind);
     return read_file(path, &b) ? b.p : NULL;
 }
+char *secret_read(const char *a, const char *k, SecretStatus *is) { char *s = secret_get(a, k); if (is) *is = s ? SECRET_READ : SECRET_ABSENT; return s; }
 bool secret_set(const char *account, const char *kind, const char *value) {
     char path[2048];
     snprintf(path, sizeof path, "%s/%s-%s", dir_config(), account, kind);
@@ -42,7 +44,15 @@ void secret_del(const char *account, const char *kind) {
     remove(path);
 }
 #endif
+// What is known of others outlives a run: here in the clear, a file for each. The program itself seals it (mail/jmap.c)
+static bool pe_open(void) { return true; }
+static const char *pe_path(const char *addr) { static char p[2048]; snprintf(p, sizeof p, "%s/tool-peers", dir_data()); make_dirs(p); snprintf(p, sizeof p, "%s/tool-peers/%s", dir_data(), addr); return p; }
+static bool pe_get(const char *addr, Buf *out) { return read_file(pe_path(addr), out) && out->n; }
+static bool pe_put(const char *addr, const void *p, size_t n) { if (p) return write_file(pe_path(addr), p, n, 0600); remove(pe_path(addr)); return true; }
+static bool pe_late(const char *addr, const void *p, size_t n) { (void)addr, (void)p, (void)n; return true; } // it is always open
+static bool pe_waits(int i, Buf *out) { (void)i, (void)out; return false; }
 int main(int argc, char **v) {
+    pgp_autocrypt_store(&(PeerStore){pe_open, pe_get, pe_put, pe_open, pe_open, pe_late, pe_waits});
     const char *cmd = argc > 1 ? v[1] : "", *pass = NULL;
     char err[CRYPT_ERR] = "";
     Buf in = {0}, out = {0};

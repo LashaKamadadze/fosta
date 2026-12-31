@@ -7,6 +7,7 @@
 #include "app/reader.h"
 #include "app/shell.h"
 #include "base/loop.h"
+#include "pim/pim.h"
 #include <math.h>
 #include <sys/stat.h>
 
@@ -38,7 +39,7 @@ static void typed_kept(bool ends) {
     sidebar_names_leave();
     calendar_names_leave();
 }
-static void letters_away(void *user) { (void)user; if (app.locked) typed_kept(false), reader_away(NULL), toasts_away(); }
+static void letters_away(void *user) { (void)user; if (app.locked) typed_kept(false), reader_away(NULL), toasts_away(), notes_away(), reminders_away(); }
 static void lock_now(void *user) {
     (void)user;
     app.locked = true;
@@ -174,6 +175,7 @@ static void on_change(u32 what, void *user) {
     (void)user;
     if (what & (CH_BOXES | CH_EMAILS | CH_ACCOUNTS | CH_SETTINGS)) tray_update();
     if (what & CH_OUTBOX) stuck_check();
+    if (what & CH_CERTS) letters_look_again(), pgp_stale();
     views_repaint();
 }
 static void on_settings(void *user) {
@@ -181,6 +183,7 @@ static void on_settings(void *user) {
     app_theme_apply();
     tray_update();
     idle_arm();
+    smime_lists_allow(cfg.withdrawn);
 }
 static void on_clock(void *user) {
     (void)user;
@@ -209,7 +212,9 @@ static void argument_read(char **paths, int n, void *user) {
     char err[256] = "", said[400] = "";
     contacts_brought(NULL, 0);
     if (!(dates ? cal_import(paths[0], 0, err) : contacts_bring(paths[0], err))) { shell_error(err[0] ? err : tr("This file could not be read.")); return; }
-    if (!dates) contacts_brought(said, sizeof said); // how many there were, and what was left out
+    int fresh = 0, newer = 0, known = 0;
+    if (dates) cal_brought(&fresh, &newer, &known), events_said(fresh, newer, known, said, sizeof said);
+    else contacts_brought(said, sizeof said); // how many there were, and what was left out
     if (!app.ui) return;
     ui_toast(app.ui, *said ? said : tr("Imported"), NULL, NULL, NULL);
     if (compose_busy(NULL)) return; // reading took a while, and something is being written by now: it stays in view
@@ -239,10 +244,12 @@ static void open_argument(const char *a) {
         Mailbox *inbox = account_first() ? box_role(account_first()->id, ROLE_INBOX) : NULL;
         int before = inbox ? newest_in(inbox->id) : 0;
         if (!mail_import(a, inbox ? inbox->id : 0, err)) { shell_error(err[0] ? err : tr("This file could not be read.")); return; }
-        ui_toast(app.ui, tr("Imported"), NULL, NULL, NULL);
+        if (mail_imported()) ui_toast(app.ui, tr("Imported"), NULL, NULL, NULL); // else it was there already, which is said (mail_imports_over)
         go_box(inbox->id);
         int now = newest_in(inbox->id);
+        const Email *there = email_get(mail_import_there()); // it was here already (788)
         if (now > before) open_thread(email_get(now)->thread); // it may lie far down by its date
+        else if (there) open_thread(there->thread);
     } else {
         struct stat st;
         char *path = realpath(a, NULL);
@@ -277,9 +284,10 @@ void second_start(int argc, char **argv, const char *token, void *user) {
 // ── Beginning and end ───────────────────────────────────────────
 static double sure; // until then nobody is asked about forms: it has been answered, or nobody is there to answer
 static void quit_now(void *user) { (void)user; app_quit(); }
+static bool say_unsaved(const char *why) { if (!app.ui) return false; ui_toast(app.ui, why, NULL, NULL, NULL); return true; }
 void app_quit_sure(bool nobody) { sure = nobody ? INFINITY : now_s() + 30; app_quit(); }
 void app_quit(void) {
-    if (app_run.quitting) return;
+    if (app_run.quitting || wipe_running(sure == INFINITY)) return; // it ends by itself when everything is deleted
     if (!ui_finish_all(quit_now, NULL)) return; // what was typed before it comes first, in every window
     if (now_s() > sure && forms_unsaved()) { // as Esc asks in each of them
         app_raise(NULL);
@@ -298,13 +306,7 @@ void app_quit(void) {
 static void screen_gone(void) {
     ui_finish_now(); // what was typed and not looked at yet
     answers_flush();
-    for (int i = 0; i < app.composers.n; i++) { // sent, and only the postmark was still landing
-        Composer *c = app.composers.v[i];
-        if (c->dead || c->sent_at <= 0) continue;
-        keep_flush(1);
-        sent_now(c);
-        c->sent_at = 0; // if it did not go it is a letter like the others
-    }
+    compose_send_rest(false);
     for (int i = 0; i < app.composers.n; i++) {
         Composer *c = app.composers.v[i];
         if (c->dead || !(c->touched || c->dirty) || (compose_empty(c) && !c->saved_once)) continue;
@@ -337,8 +339,10 @@ void app_begin(bool demo, int argc, char **argv) {
     app.query = (Query){.box = SMART_ALL_INBOXES, .threads = cfg.threads};
     app.locked = lock_enabled();
     settings_on_change(on_settings, NULL);
+    settings_on_unsaved(say_unsaved);
     mail_on_change(on_change, NULL);
     mail_on_new(on_new, NULL);
+    smime_lists_allow(cfg.withdrawn);
     mail_init(demo);
     cache_limit_apply();
     log_msg("mail after %.1f ms", (now_s() - app_run.start) * 1000);

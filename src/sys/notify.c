@@ -256,6 +256,7 @@ int notify(const Note *n, void (*fn)(const char *, const char *, const char *, v
     send_waiting();
     return id;
 }
+bool notify_there(int id) { const Live *l = by_id(id); return l && !l->closing; }
 void notify_close(int id) {
     Live *l = by_id(id);
     if (!l) return;

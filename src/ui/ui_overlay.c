@@ -276,10 +276,18 @@ float ui_answers_width(UI *ui, const Choice *v, int n) {
     return w;
 }
 float ui_answers_height(UI *ui, const Choice *v, int n, float w, float h) { return ui_answers_width(ui, v, n) > w + .5f ? (float)n * h + (float)(n - 1) * 8 : h; }
+bool ui_enter_is(UI *ui, Id id) {
+    const UIState *s = ui->s;
+    const Overlay *o = s->ctx.n ? s->ctx.v[s->ctx.n - 1].ov : NULL;
+    if (!o || ui_typing(ui)) return false;
+    if (o->born == s->frame) { if (s->kbd && !s->focus) ui_set_focus(ui, id, true); return false; } // the key that opened it is not its answer
+    return !s->focus_vis && ui_key_raw(ui, KEY_ENTER, 0);
+}
 int ui_answers(UI *ui, const Choice *v, int n, Rect r, float h) {
     float all = ui_answers_width(ui, v, n), x = r.x + r.w - all, y = r.y;
     bool under = all > r.w + .5f;
     int got = -1;
+    for (int i = 0; i < n; i++) if ((v[i].flags & (BTN_PRIMARY | BTN_DANGER | BTN_DISABLED)) == BTN_PRIMARY) { if (ui_enter_is(ui, v[i].id)) got = i; break; }
     for (int i = 0; i < n; i++) {
         float w = under ? r.w : answer_w(ui, &v[i]);
         if (ui_button(ui, v[i].id, rect(under ? r.x : x, y, w, h), IC_NONE, v[i].label, v[i].flags)) got = i;
@@ -310,7 +318,7 @@ int ui_confirm_ex(UI *ui, Id id, bool *open, const char *title, const char *text
     if (!was && ui->s->kbd) ui_set_focus(ui, v[!danger].id, true);
     int said = ui_answers(ui, v, 2, rect(b.x + 20, b.y + b.h - 20 - ah, b.w - 40, ah), 32);
     if (said >= 0) res = said ? 1 : 2;
-    if (!res && was && !danger && !ui->s->focus_vis && ui_key_raw(ui, KEY_ENTER, 0)) res = 1;
+    if (!res && was && !ui->s->focus_vis && ui_key_raw(ui, KEY_ENTER, 0)) res = danger ? 2 : 1;
     ui_pop_id(ui);
     ui_modal_end(ui);
     if (!*open) return 2;
@@ -326,6 +334,11 @@ int ui_confirm_ex(UI *ui, Id id, bool *open, const char *title, const char *text
 #define TOAST_MAX 3
 #define TOAST_LINES 6
 
+float ui_reading(const char *text) {
+    int letters = 0;
+    for (const char *c = text; *c; c++) letters += (*c & 0xC0) != 0x80;
+    return MAX(TOAST_S, .07f * (float)letters);
+}
 static Toast *toast_add(UI *ui, Id key, const char *text, const char *action, void (*fn)(void *), void *user) {
     UIState *s = ui->s;
     int live = 0;
@@ -334,7 +347,7 @@ static Toast *toast_add(UI *ui, Id key, const char *text, const char *action, vo
         if (!t->leaving && ++live >= TOAST_MAX && t->progress < 0 && !t->key) { t->leaving = true; t->leave_at = ui_clock(); }
     }
     vec_push(&s->toasts, ((Toast){.key = key, .text = xstrdup(text), .action = action ? xstrdup(action) : NULL, .fn = fn, .user = user,
-                                  .left = TOAST_S, .progress = -1, .serial = ++s->toast_serial, .leave_at = ui_clock()}));
+                                  .left = ui_reading(text), .progress = -1, .serial = ++s->toast_serial, .leave_at = ui_clock()}));
     ui_a11y_say(text);
     ui_repaint(ui);
     return &s->toasts.v[s->toasts.n - 1];

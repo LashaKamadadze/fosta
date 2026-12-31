@@ -102,6 +102,7 @@ void privacy_leave(void);
 void pgp_section(void);                   // on the privacy page
 bool pgp_page(void);                      // true while one key has the whole page
 void pgp_leave(void);
+void pgp_stale(void);                     // keys and certificates are read anew before they are shown
 void pref_error(const char *s);           // a line in red under a form; NULL: nothing
 void pref_password(const char *label, const char *hint, Id id, Buf *b, int *f);
 bool pref_form(const char *go, bool can, bool *cancelled); // the buttons under it
@@ -116,10 +117,13 @@ void keeping_section(void);
 // lock.c
 bool lock_check(const char *pass);
 bool lock_set(const char *pass);          // NULL or "" takes it away
-// prefs.c: letters, contacts and calendars of another program
+// prefs.c
+bool wipe_running(bool nobody);         // "Delete everything" is at work, and ends the program itself
+// Letters, contacts and calendars of another program
 void bring_choose(void);                 // a dialog for the files, then the next one
 void bring_over(char **paths, int n);   // .ics, .vcf, .csv, .ldif, .eml, and mbox whatever its name: into a mailbox named like it; says what became of it
 void import_row(void);
+void export_to(const char *folder, void *user); // everything, each mailbox and calendar into a file of its own
 // setup.c
 void setup_dialog(void);                  // another account
 void setup_again(int account);            // the password of this one

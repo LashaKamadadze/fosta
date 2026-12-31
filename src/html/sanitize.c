@@ -199,15 +199,40 @@ static void plain_words(Plain *p, const char *s, int n, bool pre) {
         for (int k = i; k < j; k++) {
             if (k + 1 < j && (u8)s[k] == 0xC2 && (u8)s[k + 1] == 0xA0) buf_ch(p->out, ' '), k++;
             else if (k + 1 < j && (u8)s[k] == 0xC2 && (u8)s[k + 1] == 0xAD) k++;
-            else if (k + 2 < j && (u8)s[k] == 0xE2 && (u8)s[k + 1] == 0x80 && (u8)s[k + 2] >= 0x8B && (u8)s[k + 2] <= 0x8D) k += 2;
+            else if (k + 2 < j && (u8)s[k] == 0xE2 && (u8)s[k + 1] == 0x80 && (u8)s[k + 2] == 0x8B) k += 2; // but not the joiners behind it: emoji and Persian words are made with them
             else buf_ch(p->out, s[k]);
         }
         i = j;
     }
 }
+static bool keeps_lines(const char *style, bool pre) { // white-space, where a style attribute says it
+    const char *name, *v;
+    size_t nn, vn;
+    bool imp;
+    for (const char *s = style, *end = s ? s + strlen(s) : s; s && decl_next(&s, end, &name, &nn, &v, &vn, &imp);)
+        if (nn == 11 && !strncasecmp(name, "white-space", 11)) pre = (vn >= 3 && !strncasecmp(v, "pre", 3)) || (vn == 12 && !strncasecmp(v, "break-spaces", 12));
+    return pre;
+}
+static char list_kind(const Node *li) { // 'a' for a, b, c: somebody may have written "see b"
+    for (const Node *n = li; n && (n == li || n == li->parent); n = n->parent) {
+        const char *type = attr_get(n, A_type), *style = attr_get(n, A_style), *is = style ? strcasestr(style, "list-style") : NULL;
+        const char *end = is ? strchrnul(is, ';') : NULL;
+        static const struct { char name[12]; char kind; } kinds[] = {{"lower-alpha", 'a'}, {"lower-latin", 'a'}, {"upper-alpha", 'A'}, {"upper-latin", 'A'}, {"lower-roman", 'i'}, {"upper-roman", 'I'}, {"decimal", '1'}};
+        for (int i = 0; is && i < COUNT(kinds); i++) { const char *at = strcasestr(is, kinds[i].name); if (at && at < end) return kinds[i].kind; }
+        if (type && *type && !type[1] && strchr("1aAiI", *type)) return *type;
+    }
+    return '1';
+}
+static bool struck_out(const Node *n, const char *style) {
+    const char *is = style ? strcasestr(style, "line-through") : NULL;
+    return n->tag == T_s || n->tag == T_strike || n->tag == T_del || (is && !(tag_flags(n->tag) & TF_B));
+}
 static void plain_node(Plain *p, const Node *n, bool pre, int level) {
     if (level > MAX_DEPTH + 4) return;
-    if (n->tag == T_TEXT) { plain_words(p, n->text, n->n, pre); return; }
+    if (n->tag == T_TEXT) {
+        if (!(pre && n->ws && (p->breaks || !p->any) && memchr(n->text, '\n', (size_t)n->n))) plain_words(p, n->text, n->n, pre); // else it only sets the source in lines
+        return;
+    }
     if (dropped(n) && n->tag != T_button) return;
     const char *st = attr_get(n, A_style);
     if (st && css_declares_hidden(st)) return;
@@ -227,12 +252,33 @@ static void plain_node(Plain *p, const Node *n, bool pre, int level) {
     if (n->tag == T_li) {
         plain_flush(p);
         for (const Node *a = n->parent; a; a = a->parent) if ((a->tag == T_ul || a->tag == T_ol) && a->parent && a->parent->tag == T_li) buf_str(p->out, "  ");
-        if (n->parent && n->parent->tag == T_ol) buf_fmt(p->out, "%d.", li_number((Node *)n));
+        if (n->parent && n->parent->tag == T_ol) {
+            char no[32];
+            text_count(list_kind(n), li_number((Node *)n), no);
+            buf_fmt(p->out, "%s.", no);
+        }
         else buf_str(p->out, "*");
         p->gap = true;
     }
+    const bool up = n->tag == T_sup, script = (up || n->tag == T_sub) && n->first, struck = struck_out(n, st) && n->first;
+    const Node *word = script ? n->first : NULL;
+    while (word && word->tag != T_TEXT && !(tag_flags(word->tag) & TF_B)) word = word->first;
+    if (((script || struck) && p->gap) || (word && word->tag == T_TEXT && !word->ws)) plain_flush(p); // the space, the line end and the sign of a quotation stand before it, not in it (853)
     size_t from = p->out->n;
-    for (const Node *c = n->first; c; c = c->next) plain_node(p, c, pre || n->tag == T_pre || (own && !str_eq(n->text, "x-quote")), level + 1);
+    pre = keeps_lines(st, pre || n->tag == T_pre || (own && !str_eq(n->text, "x-quote")));
+    for (const Node *c = n->first; c; c = c->next) plain_node(p, c, pre, level + 1);
+    if (script && p->out->n > from && !memchr(p->out->p + from, '\n', p->out->n - from)) {
+        char *words = xstrndup(p->out->p + from, p->out->n - from);
+        p->out->p[p->out->n = from] = 0;
+        text_script(words, (int)strlen(words), up, p->out);
+        free(words);
+    }
+    if (struck && p->out->n > from && !memchr(p->out->p + from, '\n', p->out->n - from)) { // what no longer counts must not read as if it did
+        char *words = xstrndup(p->out->p + from, p->out->n - from);
+        p->out->n = from;
+        buf_fmt(p->out, "~%s~", words);
+        free(words);
+    }
     if (n->tag == T_a) { // where it leads, unless that is what it says
         const char *href = attr_get(n, A_href);
         if (href && link_ok(href) && p->out->n > from) {

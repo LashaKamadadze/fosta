@@ -128,7 +128,11 @@ def play(s):
     title, r = one("one for later", ("EmailSubmission/set", {"create": {"s": {"identityId": me, "emailId": third, "envelope": hold}}}))
     later = made(r, "s"); yield title, r
     yield one("it waits", ("EmailSubmission/get", {"ids": [later], "properties": ["id", "undoStatus"]}), ("EmailSubmission/query", {"filter": {"undoStatus": "pending"}}))
+    yield one("asked for in other ways", ("EmailSubmission/query", {"filter": {"undoStatus": "final"}}), ("EmailSubmission/query", {"limit": 500}), ("EmailSubmission/query", {"position": 1, "limit": 500}), ("EmailSubmission/get", {"ids": None, "properties": ["id", "undoStatus"]}))
     yield one("and is called off", ("EmailSubmission/set", {"update": {later: {"undoStatus": "canceled"}}}), ("EmailSubmission/get", {"ids": [later], "properties": ["id", "undoStatus"]}))
+    yield one("found by what became of it", ("EmailSubmission/query", {"filter": {"undoStatus": "canceled"}}), ("EmailSubmission/query", {"filter": {"undoStatus": "final"}}), ("EmailSubmission/query", {}))
+    yield one("and once more", ("EmailSubmission/set", {"update": {later: {"undoStatus": "canceled"}}}), ("EmailSubmission/get", {"ids": [later], "properties": ["id", "undoStatus"]}))
+    yield one("its note goes, and once more", ("EmailSubmission/set", {"destroy": [later]}), ("EmailSubmission/set", {"update": {later: {"undoStatus": "canceled"}}}), ("EmailSubmission/get", {"ids": [later], "properties": ["id", "undoStatus"]}))
     yield one("all that is left", ("Email/changes", {"sinceState": state, "maxChanges": 500}), ("Mailbox/get", {"ids": [box["drafts"], box["sent"]], "properties": ["id", "name", "role", "totalEmails", "unreadEmails"]}))
     yield "without a password", [["session", {}, str(s.http("GET", "/jmap/session", auth="Basic eDp5")[0])]]
 

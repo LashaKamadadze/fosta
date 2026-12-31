@@ -224,12 +224,60 @@ static bool pictures(const char *head) {
     buf_free(&b);
     return !blocked;
 }
+// "Save the picture" fetches it once more (664)
+static void saving(void) {
+    static const char URL[] = "https://x.test/a.png", LETTER[] = "From: mail@far.test\nContent-Type: text/html\n\n<img src=\"https://x.test/a.png\">\n";
+    Letter *l = bring(LETTER, strlen(LETTER));
+    HOLDS(!letter_picture_may(l, URL), "a picture that is kept back can be saved, and is fetched for that");
+    HOLDS(letter_picture_may(l, "cid:a@b") && letter_picture_may(l, "data:image/png;base64,AA"), "what came with the letter can be saved");
+    const int was = cfg.images;
+    cfg.images = 1;
+    HOLDS(letter_picture_may(l, URL), "where pictures load they can be saved");
+    l->sec = xcalloc(1, sizeof *l->sec);
+    l->sec->encrypted = l->sec->decrypted = true;
+    HOLDS(!letter_picture_may(l, URL), "\"Save the picture\" in an encrypted letter gives its text away (EFAIL)");
+    cfg.images = was;
+    free(l->sec), l->sec = NULL;
+    LetterPic *p = xcalloc(1, sizeof *p);
+    *p = (LetterPic){.url = xstrdup(URL), .im = image_new(2, 2), .state = PIC_READY, .next = l->pics};
+    l->pics = p;
+    HOLDS(letter_picture_may(l, URL), "one that is here can be saved");
+    letter_free(l);
+}
+// Whom a receipt tells (665)
+static void receipts(void) {
+    static const struct { const char *head, *who; } T[] = {
+        {"From: Shop <news@shop.test>\nDisposition-Notification-To: <collector@far.test>\n", "collector@far.test"},
+        {"From: Shop <news@shop.test>\nDisposition-Notification-To: Shop <NEWS@shop.test>\n", NULL}, {"From: news@shop.test\n", NULL},
+        {"From: news@shop.test\nDisposition-Notification-To: collector@far.test, news@shop.test\n", "collector@far.test"}};
+    for (int i = 0; i < COUNT(T); i++) {
+        Buf b = {0};
+        buf_fmt(&b, "%sContent-Type: text/plain\n\nx\n", T[i].head);
+        Letter *l = bring(b.p, b.n);
+        const char *who = letter_receipt_to(l);
+        HOLDS(T[i].who ? str_eq(who, T[i].who) : !who, "a receipt goes to somebody who is not named");
+        letter_free(l);
+        buf_free(&b);
+    }
+}
+static void passphrases(void) { // of a letter, and the code of a key that comes in one (776)
+    Letter *l = bring("From: mail@far.test\nContent-Type: text/plain\n\nx\n", 47);
+    HOLDS(l->pass.secret && l->code.secret, "what is typed to open a letter stays in memory that is given back");
+    letter_free(l);
+}
 static void remote_pictures(void) {
     HOLDS(!pictures("From: news@shop.test\n"), "pictures from the web load without having been allowed");
     sender_allow("news@shop.test", true);
     HOLDS(pictures("From: news@shop.test\n"), "pictures of an allowed sender");
     for (double end = now_s() + 1; now_s() < end;) loop_step(.05); // the one that was asked for comes back
     HOLDS(!pictures("From: news@shop.test\nAuthentication-Results: x; dmarc=fail\n"), "pictures load for a forged letter in the name of an allowed sender");
+    // The server has looked, and nothing speaks for the sender: anybody may have written his name (668)
+    HOLDS(!pictures("From: news@shop.test\nAuthentication-Results: x; spf=none; dkim=none; dmarc=none\n"), "pictures load for a letter in the name of an allowed sender that nobody vouches for");
+    HOLDS(!pictures("From: news@shop.test\nAuthentication-Results: x; spf=fail smtp.mailfrom=shop.test\n"), "the same when only SPF was looked at, and failed");
+    HOLDS(pictures("From: news@shop.test\nAuthentication-Results: x; spf=fail smtp.mailfrom=lists.test; dkim=pass header.d=shop.test\n"), "one good proof is enough");
+    HOLDS(pictures("From: news@shop.test\nAuthentication-Results: x; none\n"), "a server that says nothing about it leaves it to the person");
+    for (double end = now_s() + 1; now_s() < end;) loop_step(.05);
+    saving();
     Letter *l = bring("From: news@shop.test\nContent-Type: text/plain\n\nx\n", 47);
     l->sec = xcalloc(1, sizeof *l->sec);
     l->sec->encrypted = l->sec->decrypted = true;
@@ -492,6 +540,43 @@ static void mailto(void) {
     draft_free(&d);
 }
 
+// ── A stranger who could be taken for one of many contacts ───────
+static u32 roll(int n) { static u32 luck = 7; luck = luck * 1103515245u + 12345u; return (luck >> 16) % (u32)n; }
+static void many_known(void) { // held against each of them, one after the other: the first one counts
+    static const char *const SITES[] = {"paypal.com", "paypa1.com", "bank.ge", "bank.com.ge", "arnazon.com", "amazon.com", "xn--pypal-4ve.com", "post.example", "Post.example", "studio.co.uk", "a.ge", ""},
+        *const NAMES[] = {"Nino Beridze", "nino beridze", "Ana", "", "Bank"}, *const HOSTS[] = {"mail.paypal.com.evil.test", "bank.com.ge.x.test", "paypal.co", "bamk.ge", "studio.co.uk", "mail.studio.co.uk", "post.example", "poet.example", "news.arnazon.com"};
+    int other = 0, found = 0;
+    for (int round = 0; round < 25; round++) {
+        for (int i = 0; i < 12; i++) {
+            char mail[80];
+            snprintf(mail, sizeof mail, "%c%u@%s%s", roll(2) ? 'a' : 'b', roll(50), roll(4) ? "" : "mail.", SITES[roll(COUNT(SITES))]);
+            Contact c = {.name = (char *)NAMES[roll(COUNT(NAMES))]};
+            Field f = {(char *)"work", mail};
+            if (roll(8)) c.emails.v = &f, c.emails.n = 1;
+            contact_save(&c);
+        }
+        if (round % 5 == 4) for (int i = 0; i < 20; i++) contact_delete(contact_at((int)roll(contact_count()))->id);
+        for (int t = 0; t < 40; t++) {
+            char mail[100], site[256], its[256];
+            snprintf(mail, sizeof mail, "x@%s", roll(2) ? HOSTS[roll(COUNT(HOSTS))] : SITES[roll(COUNT(SITES))]);
+            const Addr from = {(char *)NAMES[roll(COUNT(NAMES))], mail};
+            site_of(domain_of(mail), site, sizeof site);
+            const Contact *like = NULL;
+            bool named = false, by_name = false;
+            for (int i = 0; i < contact_count() && !like; i++) {
+                const Contact *c = contact_at(i);
+                if (!c->emails.n) continue;
+                site_of(domain_of(c->emails.v[0].value), its, sizeof its);
+                if (*from.name && str_ieq(c->name, from.name) && !str_ieq(its, site)) like = c, named = true;
+                else if (imitates(site, its) || in_front(domain_of(mail), its)) like = c;
+            }
+            other += taken_for(&from, site, &by_name) != like || by_name != named;
+            found += like != NULL;
+        }
+    }
+    HOLDS(!other && found > 100 && found < 1000, "who is like one of many contacts is not the one that is found first when all are asked");
+}
+
 int main(void) {
     char env[200];
     if (!mkdtemp(dir)) return 1;
@@ -515,6 +600,8 @@ int main(void) {
     many_pictures();
     hollow();
     remote_pictures();
+    receipts();
+    passphrases();
     places();
     subjects();
     signatures();
@@ -523,6 +610,7 @@ int main(void) {
     long_names();
     long_addresses();
     mailto();
+    many_known();
     mail_shutdown();
     snprintf(env, sizeof env, "rm -rf %s", dir);
     if (system(env)) puts("could not clean up");

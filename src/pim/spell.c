@@ -3,6 +3,7 @@
 #include "pim/spell_int.h"
 #include <dirent.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 enum { MAX_LOADED = 8 };
@@ -95,7 +96,7 @@ static void look_in(const char *dir, void *user) { // en_US, or en-US; else a va
 
 // ── The user's own words ────────────────────────────────────────
 static struct { char **v; int n, cap; } own; // in small letters where that is how they were learned; sorted
-static bool own_read;
+static bool own_read, own_due; // due: what is in memory is not in the file
 static void own_path(char out[1200]) { snprintf(out, 1200, "%s/words.txt", dir_config()); }
 static int own_at(const char *w) { // where it is, or -1 - where it belongs
     int lo = 0, hi = own.n;
@@ -111,13 +112,25 @@ static bool own_add(const char *w) {
     own.v[at] = xstrdup(w);
     return true;
 }
-static void own_load(void) { // one word to a line; may be edited by hand
-    if (own_read) return;
-    own_read = true;
+static void own_save(void) {
     char path[1200];
     own_path(path);
     Buf b = {0};
-    if (read_file(path, &b)) {
+    for (int i = 0; i < own.n; i++) { buf_str(&b, own.v[i]); buf_ch(&b, '\n'); }
+    own_due = !write_linked(path, b.p, b.n, 0600);
+    if (own_due) log_msg("spelling: cannot write %s", path);
+    buf_free(&b);
+}
+static void own_load(void) { // one word to a line; may be edited by hand
+    if (own_read) return;
+    char path[1200];
+    own_path(path);
+    Buf b = {0};
+    struct stat st;
+    const bool got = read_file(path, &b);
+    if (!got && !lstat(path, &st)) { buf_free(&b); return; } // it is there, and cannot be read just now: tried again with the next word, and not written over (646)
+    own_read = true;
+    if (got) {
         char *rest = b.p;
         for (char *w; rest && (w = strsep(&rest, "\r\n"));) {
             while (*w == ' ') w++;
@@ -127,6 +140,7 @@ static void own_load(void) { // one word to a line; may be edited by hand
         }
     }
     buf_free(&b);
+    if (own_due) own_save(); // learned meanwhile
 }
 static bool own_has(const char *w, size_t n) { // nino also as Nino and NINO; Fosta as FOSTA, but not as fosta
     char t[900], low[900];
@@ -141,18 +155,22 @@ static bool own_has(const char *w, size_t n) { // nino also as Nino and NINO; Fo
     spell_title(low, k, t);
     return how == CASE_ALL && own_at(t) >= 0;
 }
+void spell_words_anew(void) {
+    pthread_rwlock_wrlock(&lock);
+    for (int i = 0; i < own.n; i++) free(own.v[i]);
+    vec_free(&own);
+    own_read = own_due = false;
+    own_load();
+    pthread_rwlock_unlock(&lock);
+}
 void spell_learn(const char *word) {
     size_t n = strlen(word);
     if (!n || n > 200 || strpbrk(word, "\r\n")) return;
     pthread_rwlock_wrlock(&lock);
     own_load();
     if (own_add(word)) {
-        char path[1200];
-        own_path(path);
-        Buf b = {0};
-        for (int i = 0; i < own.n; i++) { buf_str(&b, own.v[i]); buf_ch(&b, '\n'); }
-        write_file(path, b.p, b.n, 0600);
-        buf_free(&b);
+        own_due = true;
+        if (own_read) own_save();
     }
     pthread_rwlock_unlock(&lock);
 }

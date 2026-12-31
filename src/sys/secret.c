@@ -159,7 +159,14 @@ static bool file_save(const Buf *text, u8 *head) {
     store_path(path, "");
     if (!make_dirs(path) || chmod(path, 0700)) return false;
     store_path(path, "store");
-    if (!text->n) return !unlink(path) || errno == ENOENT;
+    if (!text->n) {
+        const bool gone = !unlink(path) || errno == ENOENT;
+        const int no = errno;
+        store_path(path, "");
+        if (gone) names_sure(path); // or it is there again after a power cut, and what it says hides what the keyring has by now
+        errno = no;
+        return gone;
+    }
     if (head[9] != 'T') { // new, or from when there was no chip
         memcpy(head, "FOSTASEC\1T", HEAD);
         random_bytes(head + HEAD, SALT);
@@ -261,14 +268,17 @@ static bool file_put(const char *account, const char *kind, const char *value) {
 // had never been one. So we remember, without the secrets, which ones were put into a
 // keyring or seen in one: <data>/secrets/where, a line with a random salt, then for
 // each a hash of its name and the collection it was in. No names in the clear.
-typedef struct { Buf text; char salt[33]; } Where;
+// When it is there and cannot be read just now (unread), that is not "nothing": a key would count as lost, and a new list have one line (649)
+typedef struct { Buf text; char salt[33]; bool unread; } Where;
 
 static void where_load(Where *w) {
     char path[1100];
     struct stat st;
     *w = (Where){0};
     store_path(path, "where");
-    if (lstat(path, &st) || !S_ISREG(st.st_mode) || st.st_size > 1 << 20 || !read_file(path, &w->text)) return;
+    if (lstat(path, &st)) { w->unread = errno != ENOENT; return; }
+    if (!S_ISREG(st.st_mode) || st.st_size > 1 << 20) return;
+    if (!read_file(path, &w->text)) { w->unread = errno != ENOENT; buf_free(&w->text); return; }
     if (sscanf(w->text.p ? w->text.p : "", "fosta-where 1 %32[0-9a-f]", w->salt) == 1 && strlen(w->salt) == 32) return;
     buf_free(&w->text);
     w->salt[0] = 0;
@@ -284,10 +294,12 @@ static void where_id(const Where *w, const char *account, const char *kind, char
     buf_free(&b);
 }
 static char *line_after(const char *s) { return *(s = strchrnul(s, '\n')) ? (char *)s + 1 : (char *)s; }
-static char *where_get(const char *account, const char *kind) { // the collection it was last in, or NULL
+static void where_unread(void) { because("%s", say("The list of what is in the keyring cannot be read just now. Try again in a moment.")); }
+static char *where_get(const char *account, const char *kind, bool *unread) { // the collection it was last in, or NULL
     Where w;
     char id[33], *found = NULL;
     where_load(&w);
+    *unread = w.unread;
     where_id(&w, account, kind, id);
     for (const char *s = w.text.p ? line_after(w.text.p) : ""; *s && !found; s = line_after(s))
         if (!strncmp(s, id, 32) && s[32] == ' ') found = xstrndup(s + 33, strcspn(s + 33, "\n"));
@@ -297,19 +309,25 @@ static char *where_get(const char *account, const char *kind) { // the collectio
 static bool where_any(void) { // this computer has a keyring with something of ours, whether it runs or not
     Where w;
     where_load(&w);
-    bool any = w.text.p && *line_after(w.text.p);
+    bool any = w.unread || (w.text.p && *line_after(w.text.p));
     buf_free(&w.text);
     return any;
 }
 static void where_put(const char *account, const char *kind, const char *collection) { // NULL: no longer in any
-    char *was = where_get(account, kind), id[33], path[1100];
+    bool unread;
+    char *was = where_get(account, kind, &unread), id[33], path[1100];
     bool same = str_eq(was, collection);
     free(was);
-    if (same) return;
+    if (same && !unread) return;
     int guard = file_lock("where.lock");
     Where w;
     Buf out = {0};
     where_load(&w);
+    if (w.unread) {
+        log_msg("secrets: cannot read where they are, so nothing is written over it");
+        if (guard >= 0) close(guard);
+        return;
+    }
     if (!w.salt[0]) {
         u8 r[16];
         random_bytes(r, sizeof r);
@@ -326,7 +344,13 @@ static void where_put(const char *account, const char *kind, const char *collect
     buf_free(&out);
     if (guard >= 0) close(guard);
 }
-static void not_running(void) { because("%s", say("Your passwords are in a keyring that is not running. Start it, then try again.")); }
+static void not_running(void) {
+    Where w;
+    where_load(&w);
+    buf_free(&w.text);
+    if (w.unread) { where_unread(); return; }
+    because("%s", say("Your passwords are in a keyring that is not running. Start it, then try again."));
+}
 
 // ── The service ─────────────────────────────────────────────────
 #define SERVICE "org.freedesktop.secrets"
@@ -457,6 +481,7 @@ static bool open_session(Svc *s) {
 typedef enum { SVC_NONE, SVC_OPEN, SVC_FAILED } SvcState; // none: there is no such service
 static SvcState svc_reach(Svc *s) { // connected, no session yet
     *s = (Svc){0};
+    if (dirs_here()) return SVC_NONE; // the demo: what is kept in it lies in its own folder, and goes with that
     char *address = dbus_session_address();
     s->c = address ? conn_open(address, 2) : NULL;
     int there = s->c ? service_there(s) : address && dbus_there(address) ? -1 : 0;
@@ -550,7 +575,9 @@ static Coll collection_state(Svc *s, const char *path) {
 // KeePassXC does not name the items of a locked database at all. ABSENT, READ (there are some), LATER
 static char **seek(Svc *s, const char *account, const char *kind, int *n, SecretStatus *status) {
     int shut;
-    char **items = find(s, account, kind, true, n, &shut), *known = where_get(account, kind);
+    bool unread;
+    char **items = find(s, account, kind, true, n, &shut), *known = where_get(account, kind, &unread);
+    if (!*n && !shut && unread) shut++, where_unread();
     if (!*n && !shut && known) {
         Coll c = collection_state(s, known);
         if (c == COLL_GONE) because("%s", say("The keyring that is running does not have it. Open the one with your passwords, then try again."));
@@ -631,7 +658,9 @@ static char *default_collection(Svc *s) {
     return NULL;
 }
 static bool svc_set(Svc *s, const char *account, const char *kind, const char *value) {
-    char *collection = where_get(account, kind), label[300]; // where it is already, or there would be two
+    bool unread;
+    char *collection = where_get(account, kind, &unread), label[300]; // where it is already, or there would be two
+    if (unread) { where_unread(); return false; }
     if (collection && collection_state(s, collection) == COLL_GONE) free(collection), collection = NULL;
     if (!collection) collection = default_collection(s);
     if (!collection) return false;
@@ -739,8 +768,9 @@ void secret_del(const char *account, const char *kind) {
     bool ok = file_put(account, kind, NULL);
     SvcState there = svc_open(&s);
     ok = ok && there != SVC_FAILED;
-    char *known = there == SVC_NONE ? where_get(account, kind) : NULL;
-    if (known) ok = false, not_running();
+    bool unread = false;
+    char *known = there == SVC_NONE ? where_get(account, kind, &unread) : NULL;
+    if (known || unread) ok = false, not_running();
     free(known);
     if (there == SVC_OPEN) {
         ok = svc_del(&s, account, kind) && ok;
@@ -754,7 +784,8 @@ SecretStore secret_where(const char *account, const char *kind) {
     FileState f;
     char *v = file_get(account, kind, &f);
     SecretStore r = v ? SECRET_FILE : f == FILE_NO_CHIP || f == FILE_LATER ? SECRET_UNKNOWN : SECRET_NOWHERE;
-    char *known = v ? NULL : where_get(account, kind);
+    bool unread = false;
+    char *known = v ? NULL : where_get(account, kind, &unread);
     if (known) r = SECRET_SERVICE;
     else if (!v) {
         SvcState there = svc_reach(&s);
@@ -767,6 +798,7 @@ SecretStore secret_where(const char *account, const char *kind) {
             else if (n < 0) r = SECRET_UNKNOWN;
             svc_close(&s);
         }
+        if (unread && r != SECRET_SERVICE) r = SECRET_UNKNOWN;
     }
     wipe_free(v);
     free(known);
@@ -791,6 +823,7 @@ bool secret_unlocked(void) {
         Where w;
         bool any = false, seen = false;
         where_load(&w);
+        yes &= !w.unread;
         for (char *l = w.text.p ? line_after(w.text.p) : ""; yes && *l; l = line_after(l)) {
             size_t n = strcspn(l, "\n");
             char *path = xstrndup(l + MIN(n, 32), n - MIN(n, 32) + (l[n] == '\n')); // " /path\n"
@@ -862,7 +895,7 @@ bool secret_migrate(void) {
         }
         svc_close(&s);
         store_path(path, "store");
-        if (ok) unlink(path);
+        if (ok && !unlink(path)) store_path(path, ""), names_sure(path); // as in file_save
     }
     buf_wipe(&t);
     if (guard >= 0) close(guard);

@@ -6,14 +6,23 @@
 #include <strings.h>
 #include <time.h>
 
-#define S (W->server)
+static Server *at_; // whom this request is for: W->server, or W->far
+#define S (at_ ? at_ : W->server)
 #define ACCOUNT "b"
+#define SHARED "s" // what somebody shares with ana, W->far where it is no server of its own
 static const struct { const char *name, *role; } BOXES[] = {{"Inbox", "inbox"}, {"Deleted Items", "trash"}, {"Junk Mail", "junk"}, {"Drafts", "drafts"}, {"Sent Items", "sent"}};
 void server_new(void) {
+    at_ = NULL;
     W->server = w_alloc(sizeof *S);
     for (int i = 0; i < COUNT(BOXES); i++) w_push(&S->boxes, ((Mbox){w_dup(BOXES[i].name), w_dup(BOXES[i].role)}));
     S->seq = 4;
     for (int i = 0; i < COUNT(S->at); i++) S->at[i] = i == S_BOX || i == S_MAIL ? 4 : 0;
+}
+void server_far(bool shared) {
+    Server *first = W->server;
+    server_new();
+    W->far = W->server, W->server = first;
+    W->far->shared = shared, W->far->style = first->style;
 }
 
 // ── Names of things ─────────────────────────────────────────────
@@ -32,7 +41,7 @@ static i64 wall(void) { return (W->now + W->wall) / SECOND; }
 static void tell(u32 types) {
     for (int i = 0; i < W->wires.n; i++) {
         Wire *w = W->wires.v[i];
-        if (!w->stream || w->told) continue;
+        if (!w->stream || w->told || w->far != (S == W->far)) continue;
         w->owed |= types;
         if (!w->pushing) w->pushing = true, due_add(W->now + 50 * 1000000, EV_PUSH, w->id, 0, NULL);
     }
@@ -194,8 +203,22 @@ static void head_ids(Buf *o, const char *name, const J *list) {
 }
 
 // ── Making a letter ─────────────────────────────────────────────
+enum { FAR = 1000000 }; // where both accounts are in one session their files have different names
+static int blob_no(int id) { return W->far && W->far->shared && S == W->far ? id + FAR : id; }
 static const Bytes *blob_of(const char *id, Buf *made) { // an upload, a letter, or a part of one: "p<letter>-<part>"
     int i = number(id, 'u'), part;
+    Server *const was = at_;
+    if (id && *id && W->far && W->far->shared && S == W->far && atoi(id + 1) < FAR) { // one of the other account in this session. Files that were uploaded into this one are not found again, as with 0.15
+        at_ = W->server;
+        const Bytes *b = blob_of(id, made);
+        at_ = was;
+        return b;
+    }
+    if (id && *id && W->far && W->far->shared && atoi(id + 1) >= FAR) {
+        if (*id != 'r' || atoi(id + 1) - FAR > W->far->mails.n) return NULL;
+        const Mail *m = &W->far->mails.v[atoi(id + 1) - FAR - 1];
+        return m->gone ? NULL : &m->raw;
+    }
     if (i > 0 && i <= S->blobs.n) return S->forgets && S->blobs.v[i - 1].at + S->forgets < W->now ? NULL : &S->blobs.v[i - 1].data;
     i = number(id, 'r');
     if (i > 0 && i <= S->mails.n && !S->mails.v[i - 1].gone) return &S->mails.v[i - 1].raw;
@@ -296,6 +319,7 @@ static Mail *mail_add(const void *raw, size_t n, u32 boxes, const J *keywords, c
     w_push(&S->mails, m);
     return &S->mails.v[S->mails.n - 1];
 }
+void server_letter(bool far, const void *raw, size_t n, int box) { js_reset(); at_ = far ? W->far : W->server; mail_add(raw, n, 1u << box, NULL, NULL); at_ = NULL; }
 void server_post(int n) { // letters from somebody else
     js_reset();
     for (int i = 0; i < n; i++) {
@@ -318,7 +342,7 @@ static void part_json(Buf *b, const Mail *m, const Part *t, const J *props) {
         if (n++) buf_ch(b, ',');
         js_str(b, want), buf_ch(b, ':');
         if (str_eq(want, "partId")) js_str(b, fmt("%lld", t->no));
-        else if (str_eq(want, "blobId")) { char id[40]; snprintf(id, sizeof id, "p%d-%d", m->id, t->no); js_str(b, id); }
+        else if (str_eq(want, "blobId")) { char id[40]; snprintf(id, sizeof id, "p%d-%d", blob_no(m->id), t->no); js_str(b, id); }
         else if (str_eq(want, "size")) { Buf d = {0}; decoded(t, &d); buf_fmt(b, "%zu", d.n); buf_free(&d); }
         else if (str_eq(want, "name")) js_str(b, t->name);
         else if (str_eq(want, "type")) js_str(b, t->type);
@@ -386,7 +410,7 @@ static void mail_json(Buf *b, const Mail *m, const J *args) {
         }
         if (done) continue;
         if (str_eq(w, "id")) js_str(b, mail_id(m->id));
-        else if (str_eq(w, "blobId")) js_str(b, fmt("r%lld", m->id));
+        else if (str_eq(w, "blobId")) js_str(b, fmt("r%lld", blob_no(m->id)));
         else if (str_eq(w, "threadId")) js_str(b, fmt("t%lld", m->thread));
         else if (str_eq(w, "mailboxIds")) { int k = 0; buf_ch(b, '{'); for (int x = 0; x < S->boxes.n; x++) if (m->boxes & 1u << x) buf_fmt(b, "%s\"%s\":true", k++ ? "," : "", box_id(x)); buf_ch(b, '}'); }
         else if (str_eq(w, "keywords")) {
@@ -447,6 +471,7 @@ static void hand_on(Sub *s) { // to everybody in the envelope: from here on nobo
 
 // ── Methods ─────────────────────────────────────────────────────
 typedef struct { Buf *b; bool half; bool stop; } Call; // half: the connection has gone in the middle of it
+static void error(Call *c, const char *type);
 static void old_new(Buf *b, int t, u64 was) { (void)was; buf_fmt(b, "\"newState\":\"%s\"", state(t)); }
 static bool patch_ok(Mail *m, const J *patch, u32 *boxes, const char **bad) { // looked at as a whole before anything is changed
     *boxes = m->boxes;
@@ -470,7 +495,7 @@ static bool patch(Mail *m, const J *p, const char **bad) {
     m->changed = S->seq;
     return true;
 }
-static void invalid(Buf *b, const char *what) { buf_str(b, "{\"type\":\"invalidProperties\",\"properties\":["), js_str(b, what), buf_str(b, "]}"); }
+static void invalid(Buf *b, const char *what) { W->refused = W->now; buf_str(b, "{\"type\":\"invalidProperties\",\"properties\":["), js_str(b, what), buf_str(b, "]}"); }
 static u32 boxes_in(const J *set) { u32 v = 0; for (const J *x = set ? set->kid : NULL; x; x = x->next) { int i = box_of(x->key); if (i < 0) return 0; if (x->t == 'T') v |= 1u << i; } return v; }
 static void email_set(Call *c, const J *a) {
     Buf ok = {0}, no = {0}, up = {0}, noup = {0}, del = {0}, nodel = {0};
@@ -487,10 +512,11 @@ static void email_set(Call *c, const J *a) {
         if (good) {
             Mail *m = mail_add(raw.p, raw.n, boxes, js_get(k, "keywords"), js_s(k, "receivedAt"));
             if (nn[0]++) buf_ch(&ok, ',');
-            js_str(&ok, k->key), buf_fmt(&ok, ":{\"id\":\"%s\",\"threadId\":\"t%d\",\"blobId\":\"r%d\",\"size\":%zu}", mail_id(m->id), m->thread, m->id, m->raw.n);
+            js_str(&ok, k->key), buf_fmt(&ok, ":{\"id\":\"%s\",\"threadId\":\"t%d\",\"blobId\":\"r%d\",\"size\":%zu}", mail_id(m->id), m->thread, blob_no(m->id), m->raw.n);
         } else {
             if (nn[1]++) buf_ch(&no, ',');
             js_str(&no, k->key), buf_ch(&no, ':');
+            W->refused = W->now;
             if (lost) buf_str(&no, "{\"type\":\"blobNotFound\",\"notFound\":["), js_str(&no, lost), buf_str(&no, "]}");
             else invalid(&no, boxes ? "bodyStructure" : "mailboxIds");
         }
@@ -509,6 +535,7 @@ static void email_set(Call *c, const J *a) {
         if (m) {
             change(1u << S_BOX | 1u << S_MAIL | 1u << S_THREAD);
             m->gone = true, m->went = S->seq;
+            if (W->far) moves_gone(m);
             if (nn[4]++) buf_ch(&del, ',');
             js_str(&del, k->s);
         } else { if (nn[5]++) buf_ch(&nodel, ','); js_str(&nodel, k->s), buf_str(&nodel, ":{\"type\":\"notFound\"}"); }
@@ -524,6 +551,36 @@ static void email_set(Call *c, const J *a) {
     Buf *all[] = {&ok, &no, &up, &noup, &del, &nodel};
     for (int i = 0; i < 6; i++) buf_free(all[i]);
 }
+static void full(Buf *no) { S->full_said++, W->bad_server = W->now; buf_str(no, "{\"type\":\"overQuota\"}"); }
+static void email_copy(Call *c, const J *a) { // 0.15 finds no letter where one of the two accounts is a shared one
+    const char *from = js_s(a, "fromAccountId"), *was = state(S_MAIL);
+    Server *const to = S, *const of = !W->far || !W->far->shared ? NULL : str_eq(from, SHARED) ? W->far : str_eq(from, ACCOUNT) ? W->server : NULL;
+    Buf ok = {0}, no = {0};
+    int n = 0, bad = 0;
+    const J *all = js_get(a, "create");
+    if (!of || of == to) { error(c, "fromAccountNotFound"); return; }
+    for (const J *k = all ? all->kid : NULL; k; k = k->next) {
+        at_ = of;
+        const Mail *m = S->style ? mail_of(js_s(k, "id")) : NULL;
+        const Bytes raw = m ? m->raw : (Bytes){0};
+        at_ = to;
+        const u32 boxes = boxes_in(js_get(k, "mailboxIds"));
+        if (raw.p && boxes && S->full <= W->now) {
+            m = mail_add(raw.p, raw.n, boxes, js_get(k, "keywords"), js_s(k, "receivedAt"));
+            if (n++) buf_ch(&ok, ',');
+            js_str(&ok, k->key), buf_fmt(&ok, ":{\"id\":\"%s\",\"threadId\":\"t%d\",\"blobId\":\"r%d\",\"size\":%zu}", mail_id(m->id), m->thread, blob_no(m->id), m->raw.n);
+            continue;
+        }
+        if (bad++) buf_ch(&no, ',');
+        js_str(&no, k->key), buf_ch(&no, ':');
+        if (raw.p && boxes) full(&no); else buf_str(&no, "{\"type\":\"notFound\"}");
+    }
+    buf_fmt(c->b, "[\"Email/copy\",{\"fromAccountId\":\"%s\",\"accountId\":\"%s\",\"oldState\":\"%s\",", from, js_s(a, "accountId"), was), old_new(c->b, S_MAIL, 0);
+    if (n) buf_fmt(c->b, ",\"created\":{%s}", ok.p);
+    if (bad) buf_fmt(c->b, ",\"notCreated\":{%s}", no.p);
+    buf_ch(c->b, '}');
+    buf_free(&ok), buf_free(&no);
+}
 static void email_import(Call *c, const J *a) {
     const char *was = state(S_MAIL);
     Buf ok = {0}, no = {0};
@@ -534,11 +591,12 @@ static void email_import(Call *c, const J *a) {
         const char *blob = js_s(k, "blobId");
         const Bytes *raw = blob_of(blob, &made);
         u32 boxes = boxes_in(js_get(k, "mailboxIds"));
-        if (raw && boxes) {
+        if (raw && boxes && S->full > W->now) { if (bad++) buf_ch(&no, ','); js_str(&no, k->key), buf_ch(&no, ':'), full(&no); }
+        else if (raw && boxes) {
             Mail *m = mail_add(raw->p, raw->n, boxes, js_get(k, "keywords"), js_s(k, "receivedAt"));
             if (n++) buf_ch(&ok, ',');
-            js_str(&ok, k->key), buf_fmt(&ok, ":{\"id\":\"%s\",\"threadId\":\"t%d\",\"blobId\":\"r%d\",\"size\":%zu}", mail_id(m->id), m->thread, m->id, m->raw.n);
-        } else { if (bad++) buf_ch(&no, ','); js_str(&no, k->key), buf_ch(&no, ':'); if (raw || !blob || !*blob || blob[1] < '0' || blob[1] > '9') invalid(&no, raw ? "mailboxIds" : "blobId"); else buf_str(&no, "{\"type\":\"blobNotFound\",\"description\":\"BlobId not found.\"}"); }
+            js_str(&ok, k->key), buf_fmt(&ok, ":{\"id\":\"%s\",\"threadId\":\"t%d\",\"blobId\":\"r%d\",\"size\":%zu}", mail_id(m->id), m->thread, blob_no(m->id), m->raw.n);
+        } else { W->refused = W->now; if (bad++) buf_ch(&no, ','); js_str(&no, k->key), buf_ch(&no, ':'); if (raw || !blob || !*blob || blob[1] < '0' || blob[1] > '9') invalid(&no, raw ? "mailboxIds" : "blobId"); else buf_str(&no, "{\"type\":\"blobNotFound\",\"description\":\"BlobId not found.\"}"); }
         buf_free(&made);
     }
     buf_fmt(c->b, "[\"Email/import\",{\"accountId\":\"" ACCOUNT "\",\"oldState\":\"%s\",", was), old_new(c->b, S_MAIL, 0);
@@ -570,6 +628,7 @@ static void email_query(Call *c, const J *a) {
     bool up = sort && sort->kid && js_true(sort->kid, "isAscending");
     for (int i = 0; i < S->mails.n; i++) {
         const Mail *m = &S->mails.v[i];
+        if ((i64)m->raw.n < (i64)js_n(f, "minSize", 0) || (i64)m->raw.n >= (i64)js_n(f, "maxSize", 1e15)) continue;
         if (m->gone || (in && (box < 0 || !(m->boxes & 1u << box))) || (kw && !mail_has(m, kw)) || (not && mail_has(m, not))) continue;
         int at = n++;
         while (at && S->mails.v[v[at - 1]].received < m->received) v[at] = v[at - 1], at--; // the newest first; of the same second the older one
@@ -668,8 +727,11 @@ static void sub_get(Call *c, const J *a, const J *want) {
     int n = 0;
     const J *props = js_get(a, "properties");
     get_begin(c->b, "EmailSubmission/get", S_SUB);
-    for (const J *k = want ? want->kid : NULL; k; k = k->next) {
-        const Sub *s = sub_of(k->s);
+    const bool every = S->style && (!want || want->t == '0'); // without ids 1.3 gives all, 0.15 none
+    const J *k = want ? want->kid : NULL;
+    for (int at = 0; every ? at < S->subs.n : k != NULL; at++, k = every ? NULL : k->next) {
+        if (every && S->subs.v[at].gone) continue;
+        const Sub *s = every ? &S->subs.v[at] : sub_of(k->s);
         if (!s) { lost_id(&lost, k->s); continue; }
         static const char *const all[] = {"id", "emailId", "identityId", "threadId", "sendAt", "undoStatus", "deliveryStatus"};
         buf_str(c->b, n++ ? ",{" : "{");
@@ -680,7 +742,7 @@ static void sub_get(Call *c, const J *a, const J *want) {
             if (!in) continue;
             if (x++) buf_ch(c->b, ',');
             js_str(c->b, all[i]), buf_ch(c->b, ':');
-            if (i == 0) js_str(c->b, k->s); else if (i == 1) js_str(c->b, mail_id(s->mail)); else if (i == 2) js_str(c->b, "b"); else if (i == 3) js_str(c->b, fmt("t%lld", S->mails.v[s->mail - 1].thread));
+            if (i == 0) js_str(c->b, fmt("q%d", s->id)); else if (i == 1) js_str(c->b, mail_id(s->mail)); else if (i == 2) js_str(c->b, "b"); else if (i == 3) js_str(c->b, fmt("t%lld", S->mails.v[s->mail - 1].thread));
             else if (i == 4) iso(c->b, s->send_at); else if (i == 5) js_str(c->b, undo_status(s));
             else {
                 buf_ch(c->b, '{');
@@ -701,14 +763,15 @@ static void sub_get(Call *c, const J *a, const J *want) {
 static void sub_query(Call *c, const J *a) {
     const J *f = js_get(a, "filter"), *mails = js_get(f, "emailIds");
     const char *st = js_s(f, "undoStatus");
-    int k = 0, limit = (int)js_n(a, "limit", 5000);
-    buf_fmt(c->b, "[\"EmailSubmission/query\",{\"accountId\":\"" ACCOUNT "\",\"queryState\":\"%s\",\"canCalculateChanges\":true,\"position\":0,\"ids\":[", state(S_SUB));
+    int k = 0, from = (int)js_n(a, "position", 0), limit = (int)js_n(a, "limit", 5000);
+    buf_fmt(c->b, "[\"EmailSubmission/query\",{\"accountId\":\"" ACCOUNT "\",\"queryState\":\"%s\",\"canCalculateChanges\":true,\"position\":%d,\"ids\":[", state(S_SUB), from);
     for (int i = 0; i < S->subs.n && k < limit; i++) {
         const Sub *s = &S->subs.v[i];
         bool in = !mails;
         for (const J *m = mails ? mails->kid : NULL; m; m = m->next) in |= str_eq(m->s, mail_id(s->mail));
         if (!S->style && str_eq(st, "pending")) in = false; // 0.15 finds none, also when one waits
-        if (!s->gone && in && (!st || str_eq(st, undo_status(s)))) buf_fmt(c->b, "%s\"q%d\"", k++ ? "," : "", s->id);
+        const bool is = !st || str_eq(st, undo_status(s)) || (!S->style && str_eq(st, "final") && !s->canceled); // 0.15 counts those that wait among the final ones
+        if (!s->gone && in && is && from-- <= 0) buf_fmt(c->b, "%s\"q%d\"", k++ ? "," : "", s->id);
     }
     buf_str(c->b, "]}");
 }
@@ -754,7 +817,7 @@ static void sub_set(Call *c, const J *a) {
     }
     for (const J *k = update ? update->kid : NULL; k; k = k->next) {
         Sub *s = sub_of(k->key);
-        if (s && !s->sent && str_eq(js_s(k, "undoStatus"), "canceled")) { change(1u << S_SUB); s->canceled = true; if (up.n) buf_ch(&up, ','); js_str(&up, k->key), buf_str(&up, ":null"); }
+        if (s && !s->sent && !s->canceled && str_eq(js_s(k, "undoStatus"), "canceled")) { change(1u << S_SUB); s->canceled = true; if (up.n) buf_ch(&up, ','); js_str(&up, k->key), buf_str(&up, ":null"); }
         else { if (noup.n) buf_ch(&noup, ','); js_str(&noup, k->key), buf_str(&noup, s ? ":{\"type\":\"cannotUnsend\",\"description\":\"The requested message is no longer in the queue.\"}" : ":{\"type\":\"notFound\"}"); }
     }
     for (const J *k = destroy ? destroy->kid : NULL; k; k = k->next) {
@@ -807,16 +870,19 @@ static void api(Buf *out, const J *req, bool half) {
         const char *m = name->s;
         if (k.half && !str_eq(m, "EmailSubmission/set")) { say("server: the connection went, %s and what follows is not done", m); break; }
         const J *wants = js_get(a, "properties");
-        if (str_eq(m, "Email/get") && wants && wants->len == 3 && wants->kid->next && str_eq(wants->kid->next->s, "messageId")) S->looked = W->now; // find_letter. Also when it gets no answer to that: then it does not know
+        if (str_eq(m, "Email/get") && wants && wants->len == 3 && wants->kid->next && str_eq(wants->kid->next->s, "messageId") && !S->alone) S->looked = W->now; // find_letter. Also when it gets no answer to that: then it does not know. Not a question that is done late, when the program has long asked again
         const bool wont = S->stubborn > 0 && !W->quiet_faults && str_eq(m, "Email/set") && js_get(a, "destroy") && chance(R_SERVER, S->stubborn);
+        Server *const whose = at_;
+        if (W->far && W->far->shared && str_eq(js_s(a, "accountId"), SHARED)) at_ = W->far;
         S->refusals += wont;
         if (at == fails || wont) error(&k, "serverUnavailable"), S->kept_one |= str_eq(m, "Email/set");
         else if (!resolved(a, done, &want)) error(&k, "invalidResultReference");
-        else if (!str_eq(js_s(a, "accountId"), ACCOUNT)) error(&k, "accountNotFound");
+        else if (!str_eq(js_s(a, "accountId"), ACCOUNT) && !(W->far && W->far->shared && str_eq(js_s(a, "accountId"), SHARED))) error(&k, "accountNotFound");
         else if (str_eq(m, "Email/get")) email_get(&k, a, want);
         else if (str_eq(m, "Email/set") && js_s(a, "ifInState") && !str_eq(js_s(a, "ifInState"), state(S_MAIL))) buf_str(&b, "[\"error\",{\"type\":\"stateMismatch\"}"); // as both Stalwarts do: a request that is done late does not delete what has changed since
         else if (str_eq(m, "Email/set")) email_set(&k, a);
         else if (str_eq(m, "Email/import")) email_import(&k, a);
+        else if (str_eq(m, "Email/copy")) email_copy(&k, a);
         else if (str_eq(m, "Email/query")) email_query(&k, a);
         else if (str_eq(m, "Email/changes")) changes(&k, a, false);
         else if (str_eq(m, "Thread/changes")) changes(&k, a, true);
@@ -828,6 +894,7 @@ static void api(Buf *out, const J *req, bool half) {
         else if (str_eq(m, "EmailSubmission/query")) sub_query(&k, a);
         else if (str_eq(m, "EmailSubmission/set")) sub_set(&k, a);
         else error(&k, "unknownMethod");
+        at_ = whose;
         say("server: %s %s -> %.300s", m, id->s, b.p ? b.p : "");
         if (k.stop) { buf_free(&b); break; }
         for (char *p = b.p, *next; p; p = next) {
@@ -873,6 +940,20 @@ static void trouble(Wire *w, int status, const char *detail) {
     answer(w, status, "application/problem+json", b.p, b.n);
     buf_free(&b);
 }
+static void session(Wire *w, bool dato) {
+    Buf b = {0};
+    const char *s = SESSION;
+    for (const char *t; dato && (t = strstr(s, "ana")); s = t + 3) buf_add(&b, s, (size_t)(t - s)), buf_str(&b, "dato");
+    if (W->far && W->far->shared) {
+        const char *at = strstr(s, "\"accounts\":{") + 12;
+        buf_add(&b, s, (size_t)(at - s));
+        buf_str(&b, "\"" SHARED "\":{\"name\":\"team@example.org\",\"isPersonal\":false,\"isReadOnly\":false,\"accountCapabilities\":{\"urn:ietf:params:jmap:mail\":{\"maxMailboxesPerEmail\":100,\"maxMailboxDepth\":10,\"maxSizeMailboxName\":255,\"maxSizeAttachmentsPerEmail\":50000000,\"emailQuerySortOptions\":[\"receivedAt\"],\"mayCreateTopLevelMailbox\":true}}},");
+        s = at;
+    }
+    buf_str(&b, s);
+    answer(w, 200, "application/json", b.p, b.n);
+    buf_free(&b);
+}
 static void serve(Wire *w, const char *req, size_t n, bool half) { // one whole request
     size_t h = head_end(req, n);
     char method[8] = "", path[600] = "";
@@ -885,14 +966,17 @@ static void serve(Wire *w, const char *req, size_t n, bool half) { // one whole 
     step("serves", w ? w->id : 0, (i64)n);
     Wire none = {.told = true};
     if (!w) w = &none;
-    if (!str_eq(auth, "Basic YW5hOmFuYS1zZWNyZXQ=")) { trouble(w, 401, "You have to authenticate first."); return; }
-    if (str_starts(path, "/jmap/session") || str_starts(path, "/.well-known/jmap")) answer(w, 200, "application/json", SESSION, sizeof SESSION - 1);
+    const bool dato = W->far && !W->far->shared && str_eq(auth, "Basic ZGF0bzpkYXRvLXNlY3JldA==");
+    at_ = dato ? W->far : W->server;
+    if (!dato && !str_eq(auth, "Basic YW5hOmFuYS1zZWNyZXQ=")) { trouble(w, 401, "You have to authenticate first."); return; }
+    if (str_starts(path, "/jmap/session") || str_starts(path, "/.well-known/jmap")) session(w, dato);
+    else if (str_starts(path, "/jmap/upload/" SHARED) && S->style) trouble(w, 403, "Files can only be uploaded to your own account. Upload to your account and use the returned blobId in the shared account.");
     else if (str_starts(path, "/jmap/upload/")) {
         Blob u = {.id = S->blobs.n + 1, .at = W->now};
         bytes_set(&u.data, body, n);
         w_push(&S->blobs, u);
         Buf b = {0};
-        buf_fmt(&b, "{\"accountId\":\"" ACCOUNT "\",\"blobId\":\"u%d\",\"type\":\"application/octet-stream\",\"size\":%zu}", u.id, n);
+        buf_fmt(&b, "{\"accountId\":\"" ACCOUNT "\",\"blobId\":\"u%d\",\"type\":\"application/octet-stream\",\"size\":%zu}", u.id + (str_starts(path, "/jmap/upload/" SHARED) ? FAR : 0), n);
         answer(w, 200, "application/json", b.p, b.n);
         buf_free(&b);
     } else if (str_starts(path, "/jmap/download/")) {
@@ -904,7 +988,7 @@ static void serve(Wire *w, const char *req, size_t n, bool half) { // one whole 
         buf_free(&made);
     } else if (str_starts(path, "/jmap/eventsource/")) {
         static const char head[] = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream; charset=utf-8\r\ncache-control: no-store\r\ntransfer-encoding: chunked\r\n\r\n";
-        w->stream = true;
+        w->stream = true, w->far = dato;
         wire_answer(w, head, sizeof head - 1, false);
         due_add(W->now + 30 * SECOND, EV_PUSH, w->id, 1, NULL);
     } else if (str_starts(path, "/jmap/")) {
@@ -939,6 +1023,7 @@ void server_bytes(Wire *w) { // is a request complete?
 void server_gone(Wire *w) { bytes_free(&w->up); }
 void server_ev(const Ev *e) {
     Wire *w = wire_of(e->wire);
+    at_ = w && w->far ? W->far : W->server;
     if (e->kind == EV_WORK && !e->data) { // a letter that was held until now
         Sub *s = &S->subs.v[e->n - 1];
         if (!s->canceled && !s->gone) { js_reset(); change(1u << S_SUB); hand_on(s); }

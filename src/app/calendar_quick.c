@@ -78,6 +78,7 @@ CalEvent *event_from_said(const Said *w, const Span *base, int calendar) {
 void cal_quick_open(Rect anchor, const Span *s) {
     if (!cal_default()) { ui_toast(app.ui, tr("Add a calendar first. The ones you have are read-only."), NULL, NULL, NULL); return; }
     if (anchor.w <= 0) anchor = cal.new_at;
+    if (cal.beside) anchor = cal_aside(app.ui, anchor, MIN(372, app.ui->w - 16), ui_line(app.ui, 180));
     q.open = true;
     q.started = false;
     q.drawn = s != NULL;

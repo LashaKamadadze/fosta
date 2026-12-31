@@ -4,6 +4,7 @@
 #include "app/contacts.h"
 #include "pim/pim.h"
 #include "sys/box.h"
+#include <time.h>
 
 enum { MAX_COLS = 400, MAX_PEOPLE = 200000, MAX_INDEX = 10, PLACES = 3 };
 typedef enum {
@@ -29,7 +30,7 @@ static const struct { const char *name; What what; int at; const char *type; } n
     {"phone", PHONE}, {"telephone", PHONE}, {"landline", PHONE}, {"phonenumber", PHONE}, {"primaryphone", PHONE}, {"otherphone", PHONE, 0, "OTHER"}, {"mobile", PHONE, 0, "CELL"}, {"mobilephone", PHONE, 0, "CELL"},
     {"mobilenumber", PHONE, 0, "CELL"}, {"cell", PHONE, 0, "CELL"}, {"cellphone", PHONE, 0, "CELL"}, {"homephone", PHONE, 0, "HOME"}, {"homephone2", PHONE, 0, "HOME"},
     {"workphone", PHONE, 0, "WORK"}, {"businessphone", PHONE, 0, "WORK"}, {"businessphone2", PHONE, 0, "WORK"}, {"telephonenumber", PHONE, 0, "WORK"}, {"companymainphone", PHONE, 0, "WORK"},
-    {"fax", PHONE, 0, "FAX"}, {"faxnumber", PHONE, 0, "FAX"}, {"facsimiletelephonenumber", PHONE, 0, "FAX"}, {"homefax", PHONE, 0, "FAX"}, {"businessfax", PHONE, 0, "FAX"},
+    {"fax", PHONE, 0, "FAX"}, {"faxnumber", PHONE, 0, "FAX"}, {"facsimiletelephonenumber", PHONE, 0, "FAX"}, {"homefax", PHONE, 0, "HOME,FAX"}, {"businessfax", PHONE, 0, "WORK,FAX"},
     {"pager", PHONE, 0, "PAGER"}, {"pagernumber", PHONE, 0, "PAGER"}, {"pagerphone", PHONE, 0, "PAGER"},
     // Pages
     {"website", LINK}, {"webpage", LINK}, {"url", LINK}, {"webpage1", LINK, 0, "WORK"}, {"webpage2", LINK, 0, "HOME"}, {"mozillaworkurl", LINK, 0, "WORK"}, {"workurl", LINK, 0, "WORK"},
@@ -169,7 +170,8 @@ static const char *value_of(const Person *p, What what, int at) {
 }
 static const char *type_said(const char *s) { // "* Work", "Mobile", "Home Fax"
     if (!s) return NULL;
-    static const struct { const char *word, *type; } known[] = {{"fax", "FAX"}, {"mobile", "CELL"}, {"cell", "CELL"}, {"home", "HOME"}, {"work", "WORK"}, {"pager", "PAGER"}, {"main", "MAIN"}, {"other", "OTHER"}};
+    if (str_ifind(s, "fax")) return str_ifind(s, "work") ? "WORK,FAX" : str_ifind(s, "home") ? "HOME,FAX" : "FAX";
+    static const struct { const char *word, *type; } known[] = {{"mobile", "CELL"}, {"cell", "CELL"}, {"home", "HOME"}, {"work", "WORK"}, {"pager", "PAGER"}, {"main", "MAIN"}, {"other", "OTHER"}};
     for (int i = 0; i < COUNT(known); i++) if (str_ifind(s, known[i].word)) return known[i].type;
     return NULL;
 }
@@ -184,10 +186,50 @@ static bool a_date(int y, int m, int d) { return y > 1000 && m >= 1 && m <= 12 &
 static void add_note(Buf *note, const char *title, const char *value) {
     buf_fmt(note, "%s%s%s%s", note->n ? "\n" : "", title ? title : "", title ? ": " : "", value);
 }
+// "24 May 1990", "May 24, 1990", "24 мая 1990": the month by how its name begins, in the languages of the headings
+static int month_said(const char *word) {
+    static const char *const MONTHS[12] = {"jan ene gen янв січ sty oca იან styc jän", "feb fév fev фев лют lut şub თებ", "mar mär maa мар бер mrt მარ", "apr avr abr апр кві kwi nis აპრ", "may mai mag май мая тра maj mei მაი", "jun juin giu июн чер cze haz ივნ",
+        "jul juil lug июл лип lip tem ივლ", "aug aoû ago авг сер sie ağu აგვ", "sep set сен вер wrz eyl სექ", "oct okt out ott окт жов paź eki ოქტ", "nov ноя лис lis kas ნოე", "dec dez déc dic дек гру gru ara დეკ"};
+    int best = 0;
+    size_t len = 0;
+    for (int i = 0; i < 12; i++) for (const char *s = MONTHS[i]; *s;) {
+        const size_t n = strcspn(s, " ");
+        if (n > len && !strncmp(word, s, n)) best = i + 1, len = n; // "juin", "juil"
+        s += n + (s[n] == ' ');
+    }
+    return best;
+}
+static int whole_year(int y) { // "90" is 1990, "05" 2005: nobody is born later than now
+    const int now = (int)(1970 + time(NULL) / 31556952);
+    return y >= 100 ? y : y + now / 100 * 100 > now ? y + now / 100 * 100 - 100 : y + now / 100 * 100;
+}
+static bool words_date(const char *s, int *y, int *m, int *d) {
+    int n[3], k = 0, month = 0;
+    for (const char *end = s + strlen(s); s < end;) {
+        if (*s >= '0' && *s <= '9') { char *stop; long v = strtol(s, &stop, 10); if (k == 3 || stop - s > 4) return false; n[k++] = (int)v; s = stop; continue; }
+        char word[64];
+        size_t len = 0;
+        while (s < end && !(*s >= '0' && *s <= '9')) {
+            const char *was = s;
+            const u32 c = cp_lower(utf8_next(&s, end));
+            if (!cp_is_word(c)) { if (len) { s = was; break; } continue; }
+            if (len < sizeof word - 5) len += (size_t)utf8_put(word + len, c);
+        }
+        word[len] = 0;
+        if (len < 3) continue; // "24th", "de", "г"
+        if (month) return false;
+        if (!(month = month_said(word))) return false;
+    }
+    if (!month || k < 1 || k > 2) return false;
+    *m = month, *y = 0, *d = n[0];
+    if (k == 2) { if (n[0] > 31) *y = n[0], *d = n[1]; else *y = whole_year(n[1]); }
+    return *d >= 1 && *d <= 31 && (k == 1 || *y > 1000);
+}
 static void put_birthday(Buf *out, Buf *note, const Person *p) {
     const char *s = value_of(p, BIRTH, -1), *ys = value_of(p, BIRTH_YEAR, -1), *ms = value_of(p, BIRTH_MONTH, -1);
     int v[3], y = ys ? atoi(ys) : 0, m = ms ? atoi(ms) : 0, d = 0;
     char sep;
+    bool known = false;
     if (ms) d = s ? atoi(s) : 0; // Thunderbird: three columns, "birthday" is the day
     else if (!s) return;
     else if (three_numbers(s, v, &sep)) {
@@ -196,11 +238,15 @@ static void put_birthday(Buf *out, Buf *note, const Person *p) {
         else if (v[1] > 12 || w.order_known) m = v[0], d = v[1], y = v[2];
         else { // 4/5/1990 can be either: rather in the notes than wrong
             if (v[2]) add_note(note, "Birthday", s);
-            return;
+            return; // said
         }
     } else if (sscanf(s, "--%2d-%2d", &m, &d) == 2 || sscanf(s, " --%2d-%2d", &m, &d) == 2) y = 0;
-    if (y > 0 && a_date(y, m, d)) buf_fmt(out, "BDAY:%04d-%02d-%02d\r\n", y, m, d);
-    else if (a_date(2000, m, d)) buf_fmt(out, "BDAY:--%02d%02d\r\n", m, d);
+    else words_date(s, &y, &m, &d);
+    if (!ms && y > 0 && y < 100) y = whole_year(y);
+    if (y > 0 && a_date(y, m, d)) buf_fmt(out, "BDAY:%04d-%02d-%02d\r\n", y, m, d), known = true;
+    else if (a_date(2000, m, d)) buf_fmt(out, "BDAY:--%02d%02d\r\n", m, d), known = true;
+    if (known || !s || !strpbrk(s, "123456789")) return; // "0/0/00" is Outlook's word for nothing
+    if (ms || ys) { char t[80]; snprintf(t, sizeof t, "%.20s.%.20s.%.20s", s, ms ? ms : "", ys ? ys : ""); add_note(note, "Birthday", t); } else add_note(note, "Birthday", s);
 }
 static void put_place(Buf *out, const Person *p, int at) {
     static const What order[] = {STREET, TOWN, REGION, CODE, COUNTRY};
@@ -556,10 +602,30 @@ static bool ldif_cards(const char *p, const char *end, Buf *out) {
 }
 
 // ── The file ────────────────────────────────────────────────────
+// Outlook writes in the character set of its Windows and does not say which. The right one is that in which the first line says what its columns are
+static const char *table_charset(const char *data, size_t size) {
+    static const char *const SETS[] = {"cp1252", "cp1251", "cp1250", "cp1254", "cp1253", "cp1257", "geostd8"};
+    const char *best = charset_likely(data, size), *nl = memchr(data, '\n', size);
+    if (str_eq(best, "utf-8")) return best;
+    const size_t line = nl ? (size_t)(nl - data) : size;
+    int most = 0;
+    for (int i = -1; i < COUNT(SETS); i++) {
+        const char *set = i < 0 ? best : SETS[i];
+        Buf t = {0};
+        charset_to_utf8(set, data, line, &t);
+        const char *p = t.p, *end = t.p + t.n;
+        const char sep = separator(p, end);
+        int known = 0;
+        for (bool row = false; !row;) { char *title = field_next(&p, end, sep, 0, &row); known += column_of(title, strlen(title), false).what != NOTHING; free(title); }
+        buf_free(&t);
+        if (known > most) most = known, best = set;
+    }
+    return best;
+}
 bool contacts_table_cards(const char *data, size_t size, bool ldif, Buf *out, TableLeft *left) {
     Buf text = {0};
     bool wide = size >= 2 && (!memcmp(data, "\xFF\xFE", 2) || !memcmp(data, "\xFE\xFF", 2));
-    charset_to_utf8(wide ? "utf-16" : "utf-8", data, size, &text);
+    charset_to_utf8(wide ? "utf-16" : ldif ? "utf-8" : table_charset(data, size), data, size, &text);
     w = (typeof(w)){0};
     bool ok = ldif ? ldif_cards(text.p, text.p + text.n, out) : table_cards(text.p, text.p + text.n, out);
     buf_free(&text);
@@ -592,6 +658,19 @@ static void count_in(const TableLeft *left) {
     if (left) brought.left.lines += CLAMP(left->lines, 0, 1 << 28), brought.left.exchange += CLAMP(left->exchange, 0, 1 << 28); // it came out of the box
 }
 typedef struct { ContactFile f; TableLeft left; bool table; } PeopleRead;
+ContactFile *contacts_read_in(void *read) { return &((PeopleRead *)read)->f; }
+void contacts_read_drop(void *read) { contacts_read_free(contacts_read_in(read)); free(read); }
+void *contacts_bring_read_as(const char *path, const char *set) {
+    PeopleRead *r = xcalloc(1, sizeof *r);
+    Map m = map_file(path);
+    Buf b = {0};
+    buf_fmt(&b, VCARD_AS ":%s\r\n", set);
+    if (m.p && m.n <= 200u << 20) buf_add(&b, m.p, m.n), contacts_read_text(b.p, b.n, &r->f);
+    else r->f.n = -1;
+    unmap(m);
+    buf_free(&b);
+    return r;
+}
 void *contacts_bring_read(const char *path) {
     PeopleRead *r = xcalloc(1, sizeof *r);
     const bool ldif = is_ldif(path);

@@ -18,6 +18,7 @@ void hkdf_expand(int kind, const u8 *prk, const void *info, size_t in, u8 *out, 
 void pbkdf2_sha256(const char *pass, const u8 *salt, size_t sn, int rounds, u8 *out, size_t n);
 bool ct_equal(const void *a, const void *b, size_t n);
 void wipe(void *p, size_t n);
+void wipe_stack(void); // the 12 KB of stack that the functions just called have used. For what the compiler has put there by itself
 
 void chacha20(const u8 key[32], u32 counter, const u8 nonce[12], const u8 *in, u8 *out, size_t n);
 void chapoly_seal(const u8 key[32], const u8 nonce[12], const void *aad, size_t an, const u8 *in, size_t n, u8 *out, u8 tag[16]);

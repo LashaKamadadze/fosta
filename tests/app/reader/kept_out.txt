@@ -1,0 +1,23 @@
+# A letter that wants to know: its picture is not fetched by saving it either, and a receipt for somebody else than the sender
+# is never sent by itself, but asked for by his address
+size 1400 900 1
+wait 300
+click "Shop, Three offers"
+wait 600
+expect "Show pictures"
+expect "The sender wants collector@far.example to be told when you have read this."
+rclick 1000 420
+expect "Copy its address"
+never "Save the picture"
+key esc
+key ctrl+,
+wait 300
+click "Privacy" tab
+wait 300
+click "Always" tab
+click "Close"
+wait 300
+expect "The sender wants collector@far.example to be told when you have read this."
+click "Tell"
+expect "collector@far.example will be told that you have read this."
+quit

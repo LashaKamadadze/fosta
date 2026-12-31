@@ -561,3 +561,21 @@ float search_strip(Rect r, int found, bool searching) {
     dl_rect(ui->d, rect(r.x, r.y + r.h - 1, r.w, 1), t->line, 0);
     return r.h;
 }
+float search_part(Rect r, SearchPart part) {
+    UI *ui = app.ui;
+    const char *say = part == PART_HERE ? tr("Only letters on this computer were searched.")
+                    : part == PART_FAILED ? tr("The server could not search, so only letters on this computer were searched.")
+                    : part == PART_SOME ? tr("Not every account could be searched. Of the others, only letters on this computer were.")
+                    : part == PART_MOST ? tr("More than 1000 found, the newest are shown.")
+                    : part == PART_LOOKED ? tr("More than 1000 letters could fit. The newest of them were looked through.")
+                    : part == PART_UNSEEN ? tr("Some letters could not be loaded to look through them. They are not shown.") : NULL;
+    if (!say) return 0;
+    const float lh = roundf(17 * ui->text_scale), w = MAX(r.w - 32, 40);
+    const Rect at = rect(r.x + 20, r.y + 8, w, dl_paragraph(NULL, ui_type(ui, T_SMALL), rect(0, 0, w, 0), lh, 0, 0, say, -1));
+    dl_paragraph(ui->d, ui_type(ui, T_SMALL), at, lh, 0, ui->t->text2, say, -1);
+    ui_access(ui, ID("search part"), at, "paragraph", say, NULL);
+    static u64 heard;
+    const u64 now = hash_str(app.search) * 31 + part;
+    if (ui_access_wanted(ui) && now != heard) heard = now, a11y_say(say, false);
+    return at.h + 14;
+}

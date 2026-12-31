@@ -176,6 +176,43 @@ def sealed_and_sent():
             check(b"multipart/encrypted" in raw and b"BEGIN PGP MESSAGE" in raw and words.encode() not in raw, f"sealed in the mailbox of {s.user}", raw[:300])
     same(lambda: ana.where("Sealed"), ["sent"], "in ana's sent mail")
 
+@test("killed")
+def encrypted_after_a_kill():
+    """Each version of a draft has its files under names of its own, and with the version they go. The copy on this computer may say those of the version before (1005).
+    The picture that is quoted and the file that is passed on come home all the same, also where their bytes lie nowhere but on the server"""
+    import shutil
+    from email.message import EmailMessage
+    png, tide = open(f"{TOP}/tests/media/n2-8.png", "rb").read(), os.urandom(30000)
+    m = EmailMessage(); m["From"], m["To"], m["Subject"], m["Message-ID"] = "Outside <outside@example.net>", "ana@example.org", "Quoted", "<quoted@example.net>"
+    m.set_content("quoted words"); m.add_alternative('<p>quoted <b>words</b></p><p><img src="cid:one@x" width=20></p>', subtype="html")
+    m.get_payload()[1].add_related(png, "image", "png", cid="<one@x>", filename="one.png"); m.add_attachment(tide, maintype="application", subtype="octet-stream", filename="tide.bin")
+    deliver("ana", "Quoted", raw=m.as_bytes(policy=m.policy.clone(linesep="\r\n")))
+    make_keys("ana", "beka")
+    for how, kept in (("reply", True), ("reply", False), ("forward", True), ("forward", False)):
+        a = app[0]; until(lambda: a.email("Quoted", "ana"), 15); subject = f"Named {how} {kept}"; files = 1 if how == "reply" else 2
+        a.do("key esc", "cmd go-inbox", "wait 300", 'click "Outside, Quoted" listitem', "wait 900", f"cmd {how}", "wait 600")
+        if how == "reply": a.do('click "To" text', "key backspace", "key backspace")
+        a.do("type beka@example.org", "key enter")
+        a.do('click "Subject"', "key ctrl+a", f"type {subject}")
+        for i in range(3): # each time a version is saved, and the one before it goes
+            a.do('click "Letter" text', "key ctrl+home", f"type turn{i} ", "wait 3000"); a.quiet()
+        was = a.json("writing")
+        there = until(lambda: next((e for e in ana.emails(subject, full=True) if "$draft" in e["keywords"]), None), 10)
+        note(f"{subject}: here {was and was[-1]['each']}, there {there and [(x['name'], x['blobId']) for x in there['attachments']]}")
+        a.kill()
+        if not kept: shutil.rmtree(a.home + "/cache", ignore_errors=True)
+        app[0] = a = App("one"); until(lambda: [x["state"] for x in a.model("none")["accounts"]] == [0, 0], 20)
+        if a.tell(f'expect "{subject}" tab')[0]: a.do(f'click "{subject}" tab', "wait 500")
+        if not check(until(lambda: a.json("writing"), 6), f"{subject}: it lies open again"): continue
+        note(f"{subject}: after the kill {a.json('writing')[-1]['each']}")
+        a.do('click "More" button', "wait 200", 'click "Sign and encrypt" menuitem', "wait 200", 'click "Encrypt" switch', "key esc", "wait 4000"); a.shot(f"withdraw-killed-{how}-{kept}")
+        w = a.json("writing")[-1]
+        check(w["encrypt"] and len(w["each"]) == files and all("error -" in f and "data 0" not in f for f in w["each"]), f"{subject}: Encrypt is on, and every file is here", (w["encrypt"], w["each"]))
+        until(lambda: a.pending() == 0, 10)
+        a.do("key ctrl+enter"); sent = until(lambda: not a.json("writing"), 10)
+        if not check(sent, f"{subject}: it goes", a.tell("sheet")[1][-900:]): a.shot(f"withdraw-killed-stays-{how}-{kept}"); a.do("key esc", "wait 300"); clean(); continue
+        check(until(lambda: beka.email(subject), 20) and b"multipart/encrypted" in beka.source(subject), f"{subject}: it arrives, encrypted")
+
 if __name__ == "__main__":
     names = sys.argv[1:]
     mine = [t for t in kit.tests if t[0].__module__ == "__main__"]

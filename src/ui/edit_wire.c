@@ -15,7 +15,7 @@
 //   WIRE, how many links, pictures, styles, paragraphs
 //   a link: its address. A picture: src, alt, w, h. Number 0 of both means none and is not written
 //   a style: flags, color, back, size, link, picture, width of the picture
-//   a paragraph: kind, level, quote, align, start, table, row, column, mirrored, weight, style, how many spans, its text; then
+//   a paragraph: kind, level, quote, align, start, how it counts, table, row, column, mirrored, goes on, ground, weight, style, how many spans, its text; then
 //   the spans: end, style
 #define WIRE 0x31454C50u
 enum { ASK_PASTE = 1, ASK_RICH = 2 };
@@ -35,8 +35,10 @@ void box_do_paste(const u8 *p, size_t n, Buf *out) {
     if (!n || n > INT32_MAX) return;
     char *html = xstrndup((const char *)p + 1, n - 1); // the parser may look at the byte behind the end
     Editor *e = editor_new(p[0] & ASK_RICH);
-    Paras v = html_parse(e, html, (int)(n - 1), p[0] & ASK_PASTE);
+    bool whole;
+    Paras v = html_parse(e, html, (int)(n - 1), p[0] & ASK_PASTE, &whole);
     free(html);
+    if (!whole) { paras_free(&v), editor_free(e); return; } // no answer: all the words stand there then, and it is said that the looks are missing (850)
     int links = MAX(e->links.n - 1, 0), pics = MAX(e->pics.n - 1, 0);
     const u32 head[] = {WIRE, (u32)links, (u32)pics, (u32)e->stys.n, (u32)v.n};
     buf_add(out, head, sizeof head);
@@ -55,7 +57,7 @@ void box_do_paste(const u8 *p, size_t n, Buf *out) {
     }
     for (int i = 0; i < v.n; i++) {
         const Para *q = v.v[i];
-        const u32 w[] = {q->kind, q->level, q->quote, (u32)q->align, (u32)q->start, (u32)q->tab, (u32)q->row, (u32)q->col, q->mirror};
+        const u32 w[] = {q->kind, q->level, q->quote, (u32)q->align, (u32)q->start, (u32)q->count, (u32)q->tab, (u32)q->row, (u32)q->col, q->mirror, q->over, q->ground};
         buf_add(out, w, sizeof w);
         put_float(out, q->weight);
         put32(out, (u32)q->sty), put32(out, (u32)q->nspan), put32(out, (u32)q->n);
@@ -157,7 +159,7 @@ bool wire_take(Editor *e, const u8 *p, size_t size, Paras *v) {
     *v = (Paras){0};
     if (word(&in) != WIRE) return false;
     // The least that each of them takes: see above
-    int nlink = count(&in, 4), npic = count(&in, 16), nsty = count(&in, 28), npara = count(&in, 52);
+    int nlink = count(&in, 4), npic = count(&in, 16), nsty = count(&in, 28), npara = count(&in, 64);
     int *link = xcalloc((size_t)nlink + 1, sizeof *link), *pic = xcalloc((size_t)npic + 1, sizeof *pic), *sty = xcalloc((size_t)nsty + 1, sizeof *sty);
     Sty *stys = xcalloc((size_t)nsty + 1, sizeof *stys);
     for (int i = 1; i <= nlink && !in.bad; i++) {
@@ -194,7 +196,9 @@ bool wire_take(Editor *e, const u8 *p, size_t size, Paras *v) {
         q->level = (u8)number(&in, 0, 8);
         q->quote = (u8)number(&in, 0, 8);
         q->align = (i8)number(&in, -1, 1);
-        q->start = number(&in, 0, 99999);
+        q->start = number(&in, 0, JUMP | START_MOST);
+        q->count = (char)number(&in, 0, 'z');
+        if ((q->start & ~JUMP) > START_MOST || (q->count && !strchr("aAiI", q->count))) in.bad = true;
         int id = number(&in, 0, INT32_MAX);
         if (id && id != was) tab = ++e->next_tab;
         was = id;
@@ -202,6 +206,9 @@ bool wire_take(Editor *e, const u8 *p, size_t size, Paras *v) {
         q->row = number(&in, 0, ROWS_MOST);
         q->col = number(&in, 0, COLS_MOST - 1);
         q->mirror = number(&in, 0, 1);
+        q->over = (u8)number(&in, 0, 3);
+        q->ground = word(&in);
+        if ((q->over && !id) || (q->ground && q->ground >> 24 != 255)) in.bad = true;
         q->weight = real(&in, 100);
         int z = number(&in, 0, MAX(nsty - 1, 0)), nspan = count(&in, 8), n = count(&in, 1);
         if (!nsty) in.bad = true;
@@ -233,6 +240,7 @@ static Paras words_only(Editor *e, const char *s, size_t n) {
             if (k < sizeof tag) memcpy(tag, name, k), tag[k] = 0;
             if (skip && closes && str_ieq(tag, skip)) skip = NULL;
             else for (int i = 0; !skip && !closes && i < COUNT(unseen); i++) if (str_ieq(tag, unseen[i])) skip = unseen[i];
+            if (!skip && (str_ieq(tag, "td") || str_ieq(tag, "th")) && b.n && b.p[b.n - 1] != '\n' && b.p[b.n - 1] != ' ') buf_ch(&b, ' '); // 10 and 20 are not 1020
             for (int i = 0; !skip && i < COUNT(lines); i++) if (str_ieq(tag, lines[i]) && b.n && b.p[b.n - 1] != '\n') { buf_ch(&b, '\n'); break; }
             s = to ? to + 1 : end;
             continue;
@@ -510,7 +518,7 @@ float editor_late_bar(UI *ui, Id id, Id text, Editor *const *v, int n, Rect r, b
     if (reads && !kept && !lost && wait > 0) { if (draw) ui_repaint_in(ui, wait + .01); return 0; }
     if (!reads && !kept && !lost) return 0;
     const Theme *t = ui->t;
-    const char *say = kept ? letter ? ui_tr("The formatting and the pictures could not be loaded here. They are still in the letter and will be sent.")
+    const char *say = kept ? letter ? ui_tr("The formatting and the pictures could not be loaded here. They are still in the letter.")
                                     : ui_tr("The formatting and the pictures could not be loaded here. They are kept as they were.")
                     : lost ? ui_tr("Only the words were put in. The formatting and the pictures are missing.") : ui_tr("The formatting and the pictures are still being loaded.");
     TextStyle st = ui_type(ui, T_SMALL);

@@ -14,6 +14,10 @@ void wipe(void *p, size_t n) {
     if (n) memset(p, 0, n);
     __asm__("" : : "r"(p) : "memory"); // the memset may not be dropped
 }
+__attribute__((noinline)) void wipe_stack(void) {
+    u8 below[12288];
+    wipe(below, sizeof below);
+}
 
 // ── The compression functions ───────────────────────────────────
 // The first 64 bits of the fractions of the cube roots of the first 80 primes;

@@ -1,0 +1,7 @@
+# size 1440 900
+key ctrl+shift+\
+wait 400
+@tall
+click "Ketevan Japaridze"
+@back
+wait 1500

@@ -1,4 +1,4 @@
-// uses: app/[a-l]*.c app/[n-r]*.c app/s[ce]*.c app/she*.c app/si*.c app/[t-z]*.c base/*.c crypto/*.c draw/*.c font/*.c html/*.c mail/*.c net/*.c pim/*.c sys/*.c ui/*.c wl/*.c
+// uses: app/[a-l]*.c app/[n-r]*.c app/s[ce]*.c app/sharing.c app/she*.c app/si*.c app/[t-z]*.c base/*.c crypto/*.c draw/*.c font/*.c html/*.c mail/*.c net/*.c pim/*.c sys/*.c ui/*.c wl/*.c
 // Answers typed into a notification: whatever has happened meanwhile, the words are sent or stand in an open letter.
 #include "sys/sys.h"
 static struct { char title[320], body[768]; const Image *icon; char actions[200]; } told; // the last notification
@@ -11,9 +11,15 @@ static int test_notify(const Note *n, void (*fn)(const char *action, const char 
     for (int i = 0; n->actions && n->actions[i]; i++) strncat(told.actions, n->actions[i], sizeof told.actions - strlen(told.actions) - 1);
     return 7;
 }
+static int closed[64], closes;
+static void test_notify_close(int id) { closed[closes++ % 64] = id; }
+static bool test_notify_there(int id) { return id; }
 #define notify test_notify
+#define notify_close test_notify_close
+#define notify_there test_notify_there
 #include "app/shared.c"
 #include "app/prefs.h"
+#include "app/contacts.h"
 #include "mail/engine.h"
 #include "steady.h"
 #include <unistd.h>
@@ -105,6 +111,84 @@ static bool stands_in(const char *name, const char *words) { // a field
     for (int i = 0; i < n; i++) if (str_eq(v[i].role, "text") && str_eq(v[i].name, name)) return v[i].value && str_eq(v[i].value, words);
     return false;
 }
+static bool in(const Contact *group, int id) { for (int i = 0; i < group->members.n; i++) if (group->members.v[i] == id) return true; return false; }
+static Contact *put_in_book(const char *jid, const char *name, bool group) { // by another computer
+    Contact *c = model_contact(account_first()->id, jid);
+    free(c->name), c->name = xstrdup(name), c->is_group = group;
+    free(c->card), c->card = NULL; // as contact_clear does
+    model_changed(CH_CONTACTS);
+    return c;
+}
+// A contact is open in its form, and another computer is at work: what was not touched here is not changed by "Save"
+static void card_form(void) {
+    contacts_show(put_in_book("form-1", "Form Person", false)->id);
+    const int id = put_in_book("form-1", "Form Person", false)->id;
+    Contact *choir = put_in_book("form-g1", "Form choir", true), *club = put_in_book("form-g2", "Form club", true), *band = put_in_book("form-g3", "Form band", true);
+    const int g[] = {choir->id, club->id, band->id};
+    run(.1);
+    vec_push(&band->members, id);
+    contact_editor_open(id, NULL, NULL);
+    run(.2);
+    CHECK(press("Form club", "button")); // into this one, here
+    vec_push(&contact_get(g[0])->members, id); // and into and out of the others, there (860)
+    contact_get(g[2])->members.n = 0;
+    CHECK(press("Save", "button"));
+    SOON(!contact_editor_unsaved() && in(contact_get(g[1]), id));
+    CHECK(in(contact_get(g[0]), id) && !in(contact_get(g[2]), id));
+    // The same when the contact itself has changed there too, and the form has followed
+    contact_editor_open(id, NULL, NULL);
+    run(.2);
+    CHECK(press("Form club", "button"));
+    contact_get(g[0])->members.n = 0;
+    vec_push(&contact_get(g[2])->members, id);
+    put_in_book("form-1", "Form Personage", false);
+    run(.2);
+    CHECK(press("Save", "button"));
+    SOON(!contact_editor_unsaved() && !in(contact_get(g[1]), id));
+    CHECK(!in(contact_get(g[0]), id) && in(contact_get(g[2]), id) && str_eq(contact_get(id)->name, "Form Personage"));
+    // A birthday that nobody would type here stays as it is, and is no reason not to save (861)
+    static const int DAYS[] = {19900230, 850504, 120504, 21900524};
+    for (int i = 0; i < COUNT(DAYS); i++) {
+        put_in_book("form-1", "Form Person", false)->birthday = DAYS[i];
+        contact_editor_open(id, NULL, NULL);
+        run(.2);
+        CHECK(press("Birthday", "text") && press("Company", "text"));
+        type("Post");
+        CHECK(press("Save", "button"));
+        run(.2);
+        const Contact *c = contact_get(id);
+        CHECK(c->birthday == DAYS[i] && c->company && str_starts(c->company, "Post"));
+        contact_form_shut();
+        free(put_in_book("form-1", "Form Person", false)->company), contact_get(id)->company = NULL;
+    }
+    contact_get(id)->birthday = 0;
+    // "Save" while a photo is being read, and it is fitted into the stamp: what comes meanwhile stays (868)
+    char path[] = "/tmp/fosta-stamp-XXXXXX.png", uri[80];
+    Buf png = {0};
+    Image *im = image_new(2400, 2880); // so large that it is still being read when "Save" is pressed
+    for (int i = 0; i < 2400 * 2880; i++) im->px[i] = 0xFF2040C0 ^ (u32)(i * 7 & 31);
+    png_encode(im->px, 2400, 2880, 2400, &png);
+    image_free(im);
+    CHECK(close(mkstemps(path, 4)) == 0 && write_file(path, png.p, png.n, 0600));
+    buf_free(&png);
+    contact_editor_open(id, NULL, NULL);
+    run(.3);
+    Rect r;
+    CHECK(ui_access_find(app.ui, "Choose a photo", "button", &r));
+    snprintf(uri, sizeof uri, "file://%s\r\n", path);
+    headless_event(app.win, &(Event){.type = EV_DROP, .x = r.x + 40, .y = r.y + 40, .mime = "text/uri-list", .data = uri, .size = strlen(uri)});
+    headless_event(app.win, &(Event){.type = EV_KEY, .key = KEY_ENTER, .mods = MOD_CTRL, .down = true});
+    SOON(shows("Use this photo"));
+    put_in_book("form-1", "Form Person, renamed there", false);
+    run(.1);
+    CHECK(press("Use this photo", "button"));
+    SOON(contact_get(id)->photo && !contact_form_open());
+    CHECK(str_eq(contact_get(id)->name, "Form Person, renamed there"));
+    unlink(path);
+    contact_form_shut();
+    app.view = VIEW_MAIL;
+    run(.1);
+}
 static bool template_named(const char *name) {
     for (int i = 0; i < template_count(); i++) if (str_eq(template_at(i)->name, name)) return true;
     return false;
@@ -153,6 +237,25 @@ static void test_earlier(int id, const char *from) {
     }
     CHECK(outbox_count() == was + 1);
     o->body = BODY_READY, e->references = before, e->thread = thread;
+}
+// The notification names him who wrote. An answer that goes to a list, or to anybody else, is not typed there: one could not see it (651)
+static void test_to_others(int id) {
+    Email *e = email_get(id);
+    const Addrs was = e->reply_to;
+    const int n = outbox_count();
+    e->reply_to = (Addrs){0};
+    CHECK(offers(id));
+    for (int k = 0; k < 2; k++) {
+        e->reply_to = (Addrs){0};
+        addrs_parse(k ? e->from.v[0].email : "Hill walkers <hill@list.example>", &e->reply_to); if (k) addrs_parse("hill@list.example", &e->reply_to);
+        CHECK(!offers(id) && strstr(told.actions, "answer"));
+        note_clicked("reply", NULL, "Ivory teapot", (void *)(intptr_t)id); // from an older one that still stands there
+        SOON(!note_answers.n);
+        CHECK(outbox_count() == n && open_with("Ivory teapot", k ? e->from.v[0].email : "hill@list.example"));
+        put_away();
+        addrs_free(&e->reply_to);
+    }
+    e->reply_to = was;
 }
 // A long letter answered from its notification: nobody opens that answer, so it has the quotation whole, and as text too (458)
 static void test_long_answer(int id) {
@@ -245,6 +348,7 @@ static void test_not_known(int id, const char *from) {
         put_away();
     }
     test_earlier(id, from);
+    test_to_others(id);
     test_long_answer(id);
     // An Outlook letter as a file, which nobody can read: never answered unseen, and Encrypt stays as it is
     vec_push(&e->files, ((Attachment){.part = "9", .name = (char *)"Old letter.msg", .type = (char *)"application/octet-stream", .size = 9}));
@@ -449,6 +553,28 @@ int main(void) {
     e->from.v[0].name = own, e->dmarc = dmarc;
     e->flags &= ~(u32)F_ENCRYPTED;
 
+    // Locked: what the desktop still shows of letters, one or several, goes; that a letter has not gone is said without its name (670)
+    {
+        extern int lock_rounds;
+        lock_rounds = 1;
+        lock_set("tea");
+        vec_push(&fresh, e->id), notes_show(NULL);
+        for (int i = 0; i < 4; i++) vec_push(&fresh, e->id);
+        notes_show(NULL);
+        CHECK(strstr(told.title, "4 new letters") && *told.body);
+        int still = 0;
+        for (int i = 0; i < COUNT(shown_notes); i++) still += shown_notes[i].note != 0;
+        CHECK(still >= 2);
+        closes = 0;
+        app_lock();
+        run(.2);
+        CHECK(app.locked && closes == still);
+        for (int i = 0; i < COUNT(shown_notes); i++) CHECK(!shown_notes[i].note);
+        lock_set(NULL);
+        app.locked = false;
+        run(.1);
+    }
+
     // a sent letter comes back when nobody has answered, and stays away when somebody has. In the demo Nino answers
     for (int i = outbox_count(); i-- > 0;) mail_unsend(outbox_at(i).id, NULL); // she answers once, and not to what was written to her above
     CHECK(!outbox_count());
@@ -573,10 +699,10 @@ int main(void) {
     model_sent(out, SENT_DOUBT, "Nobody can tell.");
     run(.2);
     CHECK(str_eq(told.title, "A letter may not have arrived"));
-    CHECK(ui_access_find(app.ui, "Your letter “Perhaps” may not have arrived: the connection broke while it was being sent.", "alert", &(Rect){0}));
+    CHECK(ui_access_find(app.ui, "Your letter “Perhaps” may not have arrived.", "alert", &(Rect){0}));
     CHECK(mail_unsend(out, NULL));
     run(.2);
-    CHECK(!ui_access_find(app.ui, "Your letter “Perhaps” may not have arrived: the connection broke while it was being sent.", "alert", &(Rect){0}));
+    CHECK(!ui_access_find(app.ui, "Your letter “Perhaps” may not have arrived.", "alert", &(Rect){0}));
     draft_free(&d);
 
     // What the server refuses for good is said in the bar, but not to an empty chair (347)
@@ -594,7 +720,23 @@ int main(void) {
     shell_error(NULL);
     run(.2);
     CHECK(!acc->news && ui_access_find(app.ui, "The server did not take the date.", "alert", &(Rect){0}));
+    // The same again while it stands there is said already. What is newer comes first, and what it cut short comes back (681)
+    account_say(acc, "The server did not take the date.");
+    run(.2);
+    CHECK(!acc->news);
+    account_say(acc, "The server did not take the name.");
+    shell_error("This file could not be read.");
+    run(.2);
+    CHECK(ui_access_find(app.ui, "This file could not be read.", "alert", &(Rect){0}) && acc->news);
+    CHECK(press("Close", "button"));
+    run(.2);
+    CHECK(ui_access_find(app.ui, "The server did not take the date.", "alert", &(Rect){0}) && acc->news);
+    CHECK(press("Close", "button")); // closed by the person: that one has been read
+    run(.2);
+    CHECK(ui_access_find(app.ui, "The server did not take the name.", "alert", &(Rect){0}) && !acc->news);
     shell_error(NULL);
+    run(.2);
+    CHECK(!ui_access_find(app.ui, "The server did not take", "alert", &(Rect){0}));
 
     // What is typed in the settings, .8 s before it is written: another page, or the lock comes in between (371)
     const char *const typed[] = {"on another page", "before the lock"};
@@ -628,6 +770,7 @@ int main(void) {
     app.locked = false;
     views_repaint();
     SOON(shows("Name of the rule") && prefs_unfinished());
+    card_form();
     // Two forms at once: one question, that names neither; then one alone, by its name, but not while Fosta is locked
     const char *const ask_title = "Leave without saving?", *const lost = "What you have not saved will be lost.";
     contact_editor_open(0, NULL, NULL);

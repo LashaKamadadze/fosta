@@ -4,7 +4,7 @@
 
 typedef struct Editor Editor;
 
-enum { ST_BOLD = 1, ST_ITALIC = 2, ST_UNDERLINE = 4, ST_STRIKE = 8, ST_CODE = 16, ST_LINK = 32 };
+enum { ST_BOLD = 1, ST_ITALIC = 2, ST_UNDERLINE = 4, ST_STRIKE = 8, ST_CODE = 16, ST_LINK = 32, ST_SUP = 64, ST_SUB = 128 }; // sup and sub: never both
 typedef enum { P_BODY, P_H1, P_H2, P_H3, P_BULLET, P_NUMBER, P_QUOTE, P_CODE, P_TABLE, P_IMAGE, P_RULE } ParaKind;
 typedef struct { u32 flags; Color color, back; float size; const char *link; } CharStyle; // size 0, color 0: default
 typedef struct { ParaKind kind; int level, align; } ParaStyle; // align -1, 0, 1
@@ -30,6 +30,8 @@ float editor_late_bar(UI *ui, Id id, Id text, Editor *const *v, int n, Rect r, b
 void editor_late_foot(UI *ui, Id id, Editor *const *v, int n, Rect r); // that, at the lower edge of r, over what is there
 bool editor_part_coming(const Editor *e);
 bool editor_part_lost(Editor *e);
+bool editor_as_set(const Editor *e);       // so nobody has written in it either, and editor_html gives what was set, to the byte
+void editor_only_words(Editor *e);         // where its looks were given up ("Remove them and edit"), what one sees is the text from now on
 bool editor_late(const Editor *e);         // its looks have not been read (yet): a line above it says so, and has buttons
 bool editor_empty(Editor *e);
 u64 editor_version(Editor *e);             // changes with every edit
@@ -63,6 +65,7 @@ int editor_word_before(Editor *e, char *out, int max, Rect *caret);
 
 typedef struct {
     const char *placeholder; Type type; bool readonly, single_line, password;
+    bool secret;       // what stands here is a password, also while it is shown: it goes to no input method and into no selection by itself
     float line_height; // up to 4: times the size of the text; more: pixels; 0: as fits the type
     Color color;       // 0: the theme's text
     bool late_elsewhere; // the view shows editor_late_bar itself, for all the texts of one letter
@@ -80,6 +83,9 @@ void editor_selected_html(Editor *e, Buf *out);
 // Pixels for <img src="cid:…">; im is borrowed and must outlive the editor, NULL takes it away again.
 // editor_insert_image borrows too when it has a cid; without one it keeps its own copy.
 void editor_set_image(Editor *e, const char *cid, const Image *im);
+// Pictures that carry their own bytes (data:), as they are pasted: hardly another program shows those. take gets each once and may write the cid under which
+// it goes along with the letter; then the text names that
+void editor_pictures_out(Editor *e, void (*take)(const char *mime, const void *p, size_t n, char cid[64], void *user), void *user);
 void editor_set_open_link(Editor *e, void (*open)(const char *url, void *user), void *user); // ctrl+click on a link
 bool editor_in_table(Editor *e);
 int editor_table_menu(Editor *e, MenuItem *out, int max); // items for the table around the cursor; 0 outside of one

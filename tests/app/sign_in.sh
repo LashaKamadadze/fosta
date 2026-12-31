@@ -87,6 +87,8 @@ click "Open the inbox"
 wait 1500
 expect "Beka, Hello from the server"
 shot $shots/sign-in-inbox.png
+# A new account has no mailboxes of its own: there is a line that makes one, not a heading over nothing (884)
+expect "New mailbox" button
 cmd settings
 click "Accounts" tab
 click "ana@example.org" button

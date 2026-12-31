@@ -137,7 +137,15 @@ bool jmap_cred_unsaved(Cred *c) {
     pthread_mutex_unlock(&c->mu);
     return yes;
 }
-void jmap_cred_forget(Cred *c, const atomic_bool *stop) { jmap_secret_delete(c->name, kind(c), stop); }
+bool jmap_cred_forget(Cred *c, const atomic_bool *stop) { // of either kind: it may have been signed in in both ways
+    static const char *const KINDS[] = {"password", "oauth"};
+    bool gone = true;
+    for (int i = 0; i < COUNT(KINDS); i++) {
+        jmap_secret_delete(c->name, KINDS[i], stop); // may ask for the password of the keyring
+        gone = gone && !(stop && atomic_load(stop)) && secret_where(c->name, KINDS[i]) == SECRET_NOWHERE; // and this never does. Not after a stop: the deletion may still hold the keyring
+    }
+    return gone;
+}
 
 // ── The token endpoint ──────────────────────────────────────────
 static void form(Buf *b, const char *key, const char *value) {

@@ -43,9 +43,10 @@ static bool duration_parse(const char *s, i64 *out) { // -P1DT2H30M
 }
 
 // ── Zones that the file defines ─────────────────────────────────
-typedef struct { char *tzid, *name; } NamedZone;
+typedef struct { int from, to; CalEvent on; } Observance; // on: when it begins, year after year, as a series
+typedef struct { int key; const char *name; } Then;
+typedef struct { char *tzid; const char *name; Vec(Observance) parts; Vec(Then) then, fixed; } NamedZone; // name: known without its rules. then: what they say for events of a month, NULL: no zone does this; fixed: by offset
 typedef struct { NamedZone *v; int n, cap; } Zones;
-typedef struct { i64 start; int from, to; char rule[160]; bool dst, set; } Observance;
 
 static int offset_parse(const char *s) {
     int sign = *s == '-' ? -1 : 1, h = 0, m = 0, sec = 0;
@@ -53,94 +54,136 @@ static int offset_parse(const char *s) {
     sscanf(s, strchr(s, ':') ? "%2d:%2d:%2d" : "%2d%2d%2d", &h, &m, &sec);
     return CLAMP(sign * (h * 3600 + m * 60 + sec), -86400, 86400);
 }
-static void posix_offset(Buf *b, int off) { // the name and the offset, which POSIX counts westward
+static char *posix_offset(int off) { // the name and the offset, which POSIX counts westward
     int a = abs(off);
-    buf_fmt(b, "<%c%02d", off < 0 ? '-' : '+', a / 3600);
-    if (a / 60 % 60) buf_fmt(b, "%02d", a / 60 % 60);
-    buf_fmt(b, ">%s%d", off > 0 ? "-" : "", a / 3600);
-    if (a % 3600) buf_fmt(b, ":%02d", a / 60 % 60);
-    if (a % 60) buf_fmt(b, ":%02d", a % 60);
-}
-static void posix_turn(Buf *b, const Observance *o) {
-    static const char *const days[] = {"SU", "MO", "TU", "WE", "TH", "FR", "SA"};
-    int y, m, d, week = 0, wd = -1;
-    i64 day = floor_div(o->start, 86400);
-    civil_from(day, &y, &m, &d);
-    const char *bm = strstr(o->rule, "BYMONTH="), *bd = strstr(o->rule, "BYDAY="), *md = strstr(o->rule, "BYMONTHDAY=");
-    if (bm && atoi(bm + 8) >= 1 && atoi(bm + 8) <= 12) m = atoi(bm + 8);
-    if (bd) {
-        char *e;
-        week = (int)strtol(bd + 6, &e, 10);
-        for (int i = 0; i < 7; i++) if (!strncmp(e, days[i], 2)) wd = i;
-        if (md) { int first = atoi(md + 11); week = first < 0 ? 5 : (first + 6) / 7; }
-    }
-    if (wd < 0) { wd = civil_weekday(day); week = d > month_days(y, m) - 7 ? 5 : (d + 6) / 7; } // a single date: the same week each year
-    if (week < 0) week = week == -1 ? 5 : 5 + week;
-    int t = (int)(o->start - day * 86400);
-    buf_fmt(b, ",M%d.%d.%d/%d", m, CLAMP(week, 1, 5), wd, t / 3600);
-    if (t % 3600) buf_fmt(b, ":%02d", t / 60 % 60);
-}
-static char *zone_from_rules(const Observance *std, const Observance *dst) {
-    if (!std->set && !dst->set) return NULL;
     Buf b = {0};
-    if (std->set && dst->set && *std->rule && *dst->rule && std->to != dst->to) {
-        posix_offset(&b, std->to);
-        posix_offset(&b, dst->to);
-        posix_turn(&b, dst);
-        posix_turn(&b, std);
-    } else posix_offset(&b, !std->set || (dst->set && dst->start > std->start) ? dst->to : std->to); // the latest change stays
-    const Zone *z = zone_find(b.p);
-    if (!z) { buf_free(&b); return NULL; }
-    const char *like = strchr(b.p, ',') ? zone_like(z, (i64)time(NULL) - 400 * 86400) : NULL; // a city reads better than a formula
-    if (like) { buf_free(&b); return xstrdup(like); }
+    buf_fmt(&b, "<%c%02d%02d>%s%d:%02d:%02d", off < 0 ? '-' : '+', a / 3600, a / 60 % 60, off > 0 ? "-" : "", a / 3600, a / 60 % 60, a % 60);
     return b.p;
 }
-static void zones_add(Zones *zs, const char *tzid, const char *place, const Observance *std, const Observance *dst) {
-    if (!tzid || zs->n >= 1000) return;
-    const char *name = zone_name_of(tzid);
-    if (!name && place) name = zone_name_of(place);
-    char *own = name ? xstrdup(name) : zone_from_rules(std, dst);
-    if (own) vec_push(zs, ((NamedZone){xstrdup(tzid), own}));
+static void add_repeat(char **rrule, const char *s, size_t n) { // one more line
+    Buf b = {0};
+    if (*rrule) { buf_str(&b, *rrule); buf_ch(&b, '\n'); }
+    for (size_t i = 0; i < n; i++) if (strchr("=;,+-:", s[i]) || (s[i] >= '0' && s[i] <= '9') || ((s[i] | 32) >= 'a' && (s[i] | 32) <= 'z')) buf_ch(&b, s[i] >= 'a' ? (char)(s[i] - 32) : s[i]);
+    free(*rrule);
+    *rrule = b.p;
+}
+static void add_dates(char **rrule, const i64 *t, int n) { // "RDATE:…" as a line of the rule, in UTC
+    Buf b = {0};
+    buf_str(&b, "RDATE:");
+    for (int i = 0; i < n; i++) {
+        int o[6];
+        zone_from_utc("UTC", t[i], o);
+        buf_fmt(&b, "%s%04d%02d%02dT%02d%02d%02dZ", i ? "," : "", o[0], o[1], o[2], o[3], o[4], o[5]);
+    }
+    if (n) add_repeat(rrule, b.p, b.n);
+    buf_free(&b);
+}
+static void zone_drop(NamedZone *z) {
+    for (int k = 0; k < z->parts.n; k++) free(z->parts.v[k].on.rrule), free(z->parts.v[k].on.zone);
+    vec_free(&z->parts); vec_free(&z->then); vec_free(&z->fixed);
+    free(z->tzid);
 }
 static Zones zones_read(const char *text, size_t n) {
+    enum { MOST_ZONES = 1000, MOST_PARTS = 400 };
     Zones zs = {0};
     LineReader r = {text, text + n};
     CardLine l = {0};
-    Observance now = {0}, std = {0}, dst = {0};
-    char *tzid = NULL, *place = NULL;
+    NamedZone z = {0};
+    Observance now = {0};
+    Vec(i64) dates = {0};
+    char *place = NULL;
     bool in = false;
     while (ics_line_next(&r, &l)) {
-        if (str_eq(l.name, "BEGIN") && str_ieq(l.value, "VTIMEZONE")) { in = true; std = dst = now = (Observance){0}; continue; }
-        if (!in) continue;
-        if (str_eq(l.name, "BEGIN")) { now = (Observance){.dst = str_ieq(l.value, "DAYLIGHT")}; continue; }
-        if (str_eq(l.name, "END")) {
-            if (str_ieq(l.value, "VTIMEZONE")) {
-                zones_add(&zs, tzid, place, &std, &dst);
-                free(tzid); free(place);
-                tzid = place = NULL;
-                in = false;
-            } else {
-                Observance *best = now.dst ? &dst : &std;
-                if (!best->set || now.start >= best->start) { *best = now; best->set = true; }
+        bool begin = str_eq(l.name, "BEGIN"), end = str_eq(l.name, "END"), part = str_ieq(l.value, "DAYLIGHT") || str_ieq(l.value, "STANDARD");
+        if (begin && str_ieq(l.value, "VTIMEZONE")) in = true;
+        else if (!in) continue;
+        else if (begin || (end && part)) {
+            if (end && now.on.busy && z.parts.n < MOST_PARTS) {
+                now.on.zone = posix_offset(now.from); // its clocks before the change say when that is
+                now.on.start -= now.from;
+                for (int i = 0; i < dates.n; i++) dates.v[i] -= now.from;
+                add_dates(&now.on.rrule, dates.v, dates.n);
+                vec_push(&z.parts, now);
+                now = (Observance){0};
             }
-        } else if (str_eq(l.name, "TZID")) { free(tzid); tzid = ics_line_text(l.value); }
+            free(now.on.rrule);
+            now = (Observance){0};
+            dates.n = 0;
+        } else if (end) {
+            if (!str_ieq(l.value, "VTIMEZONE")) continue;
+            in = false;
+            z.name = z.tzid ? zone_name_sure(z.tzid) : NULL;
+            if (!z.name && place) z.name = zone_name_sure(place);
+            if (z.tzid && zs.n < MOST_ZONES) vec_push(&zs, z); else zone_drop(&z);
+            z = (NamedZone){0};
+            free(place);
+            place = NULL;
+        } else if (str_eq(l.name, "TZID")) { free(z.tzid); z.tzid = ics_line_text(l.value); }
         else if (str_eq(l.name, "X-LIC-LOCATION") || str_eq(l.name, "X-MICROSOFT-CDO-TZID-IANA")) { free(place); place = ics_line_text(l.value); }
         else if (str_eq(l.name, "TZOFFSETTO")) now.to = offset_parse(l.value);
         else if (str_eq(l.name, "TZOFFSETFROM")) now.from = offset_parse(l.value);
-        else if (str_eq(l.name, "DTSTART")) now.start = when_parse(l.value).wall;
-        else if (str_eq(l.name, "RRULE")) {
-            const char *until = strstr(l.value, "UNTIL=");
-            if (!until || atoi(until + 6) > 20200000 || strncmp(until + 6, "20", 2)) snprintf(now.rule, sizeof now.rule, "%s", l.value);
-        }
+        else if (str_eq(l.name, "DTSTART")) { When w = when_parse(l.value); now.on.start = w.wall; now.on.busy = w.ok; }
+        else if (str_eq(l.name, "RDATE")) {
+            for (const char *s = l.value; *s && dates.n < MAX_DATES; s += strcspn(s, ","), s += *s == ',') { When w = when_parse(s); if (w.ok) vec_push(&dates, w.wall); }
+        } else if (str_eq(l.name, "RRULE") && strlen(l.value) < 400) add_repeat(&now.on.rrule, l.value, strcspn(l.value, "\n"));
     }
-    free(tzid);
+    free(now.on.rrule);
+    vec_free(&dates);
+    zone_drop(&z); // cut off in the middle
     free(place);
     return zs;
 }
-static const char *zone_named(const Zones *zs, const char *tzid) { // NULL: unknown, taken as local time
+static int turn_cmp(const void *a, const void *b) { i64 x = *(const i64 *)a, y = *(const i64 *)b; return (x > y) - (x < y); }
+static ZoneStep *zone_steps(const NamedZone *z, i64 from, i64 to, int *n) { // what its clocks do between the two
+    typedef struct { ZoneStep s; int before; } Turn;
+    enum { MOST = 1000 };
+    Vec(Turn) v = {0};
+    i64 at[MOST];
+    for (int i = 0; i < z->parts.n; i++) {
+        const Observance *o = &z->parts.v[i];
+        int k = rrule_expand(&o->on, from - 400 * 86400, to, at, MOST), j = 0;
+        if (!k) k = rrule_expand(&o->on, MIN(o->on.start, from), from, at, MOST), j = MAX(k - 1, 0); // it was the last time long ago
+        for (; j < k; j++) vec_push(&v, ((Turn){{at[j], o->to}, o->from}));
+    }
+    for (int i = 0; !v.n && i < z->parts.n; i++) vec_push(&v, ((Turn){{to, z->parts.v[i].to}, z->parts.v[i].from})); // they all come later
+    qsort(v.v, (size_t)v.n, sizeof *v.v, turn_cmp);
+    ZoneStep *s = xmalloc((size_t)(v.n + 1) * sizeof *s);
+    s[0] = (ZoneStep){INT64_MIN, v.v[0].before};
+    for (int i = 0; i < v.n; i++) s[i + 1] = v.v[i].s;
+    *n = v.n + 1;
+    vec_free(&v);
+    return s;
+}
+static const char *zone_named(Zones *zs, const char *tzid, i64 wall, int *shift) { // an IANA name; NULL: unknown, taken as local time. shift: what its clocks are to be read ahead
+    NamedZone *z = NULL;
+    *shift = 0;
     if (!tzid || !*tzid) return NULL;
-    for (int i = 0; i < zs->n; i++) if (str_eq(zs->v[i].tzid, tzid)) return zs->v[i].name;
-    return zone_name_of(tzid);
+    for (int i = 0; i < zs->n && !z; i++) if (str_eq(zs->v[i].tzid, tzid)) z = &zs->v[i];
+    if (!z || z->name || !z->parts.n) return z && z->name ? z->name : zone_name_of(tzid);
+    // The rules that the file gives, and the zone that keeps them: in the year that begins with the event, for many files know
+    // nothing of the time before it, or in its own year, or else now: many write today's rules even for what is long past
+    int y, m, d, now, off = 0;
+    civil_from((i64)time(NULL) / 86400, &now, &m, &d);
+    civil_from(floor_div(wall, 86400), &y, &m, &d);
+    const Then *known = NULL;
+    for (int i = z->then.n; i-- > 0 && !known;) if (z->then.v[i].key == y * 12 + m) known = &z->then.v[i];
+    if (known && known->name) return known->name;
+    const char *name = NULL;
+    for (int k = 0; k < (known ? 1 : 3) && !name; k++) {
+        const i64 from = civil_days(k < 2 ? y : now, k ? 1 : m, 1) * 86400, to = from + 365 * 86400;
+        int n;
+        ZoneStep *s = zone_steps(z, from, to, &n);
+        if (!known) name = zone_like(tzid, s, n, from, to);
+        for (int i = 0; !k && i < n; i++) if (!i || s[i].at + s[i - 1].off <= wall) off = s[i].off;
+        free(s);
+    }
+    if (!known && z->then.n < 5000) vec_push(&z->then, ((Then){y * 12 + m, name}));
+    // No such zone in the world, and a server takes no other: this time at least is right
+    if (name) return name;
+    for (int i = 0; i < z->fixed.n && !name; i++) if (z->fixed.v[i].key == off) name = z->fixed.v[i].name;
+    if (!name) vec_push(&z->fixed, ((Then){off, name = zone_fixed(off)}));
+    *shift = zone_offset(zone_find(name), wall, NULL, NULL) - off;
+    return name;
 }
 
 // ── Reading events ──────────────────────────────────────────────
@@ -149,6 +192,7 @@ typedef Vec(Stamp) Stamps;
 typedef struct {
     CalEvent *e;
     Stamp start, end, recurrence;
+    int shift;
     Stamps ex, rd;
     i64 length;
     bool has_length, free_time, whole_day, tentative;
@@ -177,11 +221,16 @@ static void add_stamps(Stamps *to, const CardLine *l) {
         s += *s == ',';
     }
 }
-static i64 resolve(const Stamp *s, const Zones *zs, const char *fallback) {
-    if (s->w.utc) return s->w.wall;
-    const char *z = s->tzid ? zone_named(zs, s->tzid) : fallback;
+typedef struct { CalEvent *e; char *tzid; i64 clock; int shift; Zones *zones; } Place; // where and when an event begins: what the times beside it are read by
+static i64 resolve(const Stamp *s, const Place *at) {
+    i64 wall = s->w.wall;
+    if (at->e->all_day) return floor_div(wall, 86400) * 86400;
+    if (s->w.utc) return wall;
+    int shift = at->shift;
+    if (s->w.date) wall += at->clock; // only a day: at the hour of the others
+    const char *z = !s->tzid || s->w.date || str_eq(s->tzid, at->tzid) ? at->e->zone : zone_named(at->zones, s->tzid, wall, &shift);
     const Zone *zone = zone_find(z);
-    return zone_wall(zone ? zone : zone_find(NULL), s->w.wall);
+    return zone_wall(zone ? zone : zone_find(NULL), wall + shift);
 }
 static char *address_of(const char *v) {
     char *s = ics_line_text(v);
@@ -223,13 +272,6 @@ static void set_text(char **to, const CardLine *l) {
     if (*s) *to = s;
     else free(s);
 }
-static void add_repeat(CalEvent *e, const char *s, size_t n) {
-    Buf b = {0};
-    if (e->rrule) { buf_str(&b, e->rrule); buf_ch(&b, '\n'); }
-    for (size_t i = 0; i < n; i++) if (strchr("=;,+-:", s[i]) || (s[i] >= '0' && s[i] <= '9') || ((s[i] | 32) >= 'a' && (s[i] | 32) <= 'z')) buf_ch(&b, s[i] >= 'a' ? (char)(s[i] - 32) : s[i]);
-    free(e->rrule);
-    e->rrule = b.p;
-}
 static void event_line(Reading *d, const CardLine *l) {
     CalEvent *e = d->e;
     const char *n = l->name;
@@ -244,7 +286,7 @@ static void event_line(Reading *d, const CardLine *l) {
     else if (str_eq(n, "DTEND")) set_stamp(&d->end, l);
     else if (str_eq(n, "DURATION")) d->has_length = duration_parse(l->value, &d->length);
     else if (str_eq(n, "RECURRENCE-ID")) set_stamp(&d->recurrence, l);
-    else if (str_eq(n, "RRULE")) { if (*l->value && strlen(l->value) < 4000) add_repeat(e, l->value, strcspn(l->value, "\n")); }
+    else if (str_eq(n, "RRULE")) { if (*l->value && strlen(l->value) < 4000) add_repeat(&e->rrule, l->value, strcspn(l->value, "\n")); }
     else if (str_eq(n, "EXDATE")) add_stamps(&d->ex, l);
     else if (str_eq(n, "RDATE")) add_stamps(&d->rd, l);
     else if (str_eq(n, "STATUS")) { if (str_ieq(l->value, "CANCELLED")) e->cancelled = true; }
@@ -256,7 +298,7 @@ static void event_line(Reading *d, const CardLine *l) {
     else if (str_eq(n, "ORGANIZER")) add_guest(e, l, true);
     else if (str_eq(n, "ATTENDEE")) add_guest(e, l, false);
 }
-static void event_end(Reading *d, const Zones *zs) {
+static void event_end(Reading *d, Zones *zs) {
     CalEvent *e = d->e;
     const When *s = &d->start.w;
     if (s->ok) {
@@ -264,38 +306,26 @@ static void event_end(Reading *d, const Zones *zs) {
         if (d->whole_day && !s->utc && s->wall % 86400 == 0 && (!d->end.w.ok || d->end.w.wall % 86400 == 0)) d->start.w.date = true;
         e->all_day = s->date;
         if (!e->all_day) {
-            const char *z = s->utc ? "UTC" : zone_named(zs, d->start.tzid);
+            const char *z = s->utc ? "UTC" : zone_named(zs, d->start.tzid, s->wall, &d->shift);
             e->zone = z ? xstrdup(z) : NULL;
         }
-        e->start = e->all_day ? s->wall : resolve(&d->start, zs, e->zone);
+        const Place here = {e, d->start.tzid, s->wall - floor_div(s->wall, 86400) * 86400, d->shift, zs}, midnight = {e, d->start.tzid, 0, d->shift, zs};
+        e->start = resolve(&d->start, &here);
         i64 end = e->start;
-        if (d->end.w.ok) end = e->all_day ? floor_div(d->end.w.wall, 86400) * 86400 : resolve(&d->end, zs, e->zone);
+        if (d->end.w.ok) end = resolve(&d->end, &midnight);
         else if (d->has_length) end = e->start + d->length;
         if (e->all_day) { end = floor_div(end + 86399, 86400) * 86400; if (end <= e->start) end = e->start + 86400; }
         e->end = MAX(end, e->start);
-        for (int i = 0; i < d->ex.n; i++) {
-            Stamp *x = &d->ex.v[i];
-            i64 t;
-            if (e->all_day) t = floor_div(x->w.wall, 86400) * 86400;
-            else if (x->w.date) { x->w.wall += s->wall - floor_div(s->wall, 86400) * 86400; x->w.utc = s->utc; t = resolve(x, zs, e->zone); } // that day's occurrence
-            else t = resolve(x, zs, e->zone);
-            vec_push(&e->exdates, t);
-        }
-        if (d->rd.n) {
-            Buf b = {0};
-            buf_str(&b, "RDATE:");
-            for (int i = 0; i < d->rd.n; i++) {
-                i64 t = e->all_day ? floor_div(d->rd.v[i].w.wall, 86400) * 86400 : resolve(&d->rd.v[i], zs, e->zone);
-                int o[6];
-                zone_from_utc("UTC", t, o);
-                buf_fmt(&b, "%s%04d%02d%02dT%02d%02d%02dZ", i ? "," : "", o[0], o[1], o[2], o[3], o[4], o[5]);
-            }
-            add_repeat(e, b.p, b.n);
-            buf_free(&b);
-        }
-        if (d->recurrence.w.ok) {
+        for (int i = 0; i < d->ex.n; i++) vec_push(&e->exdates, resolve(&d->ex.v[i], &here));
+        i64 *extra = xmalloc((size_t)MAX(d->rd.n, 1) * sizeof *extra);
+        for (int i = 0; i < d->rd.n; i++) extra[i] = resolve(&d->rd.v[i], &here);
+        add_dates(&e->rrule, extra, d->rd.n);
+        free(extra);
+        if (d->recurrence.w.ok) { // of the same kind as its series, whatever this day has become. As long as nobody knows that, as it is written
             Stamp *x = &d->recurrence;
-            e->recurrence = x->w.date || e->all_day ? floor_div(x->w.wall, 86400) * 86400 : resolve(x, zs, e->zone);
+            if (d->whole_day && x->w.wall % 86400 == 0) x->w.date = true;
+            CalEvent of = {.zone = e->zone, .all_day = x->w.date};
+            e->recurrence = resolve(x, &(Place){&of, d->start.tzid, 0, d->shift, zs});
         }
         for (int i = 0; i < d->triggers.n && e->alarms.n < 20; i++) {
             char *t = d->triggers.v[i]; // "S" or "E" for what it counts from, then the value
@@ -337,11 +367,30 @@ void ics_event_free(CalEvent *e) {
     vec_free(&e->guests); vec_free(&e->exdates); vec_free(&e->alarms);
     free(e);
 }
+// The events of series, in the order of their uid: a file may have 100000
+typedef struct { const char *uid; int at; } Series;
+typedef struct { Series *v; int n, cap; } AllSeries;
+static int series_cmp(const void *a, const void *b) { return strcmp(((const Series *)a)->uid, ((const Series *)b)->uid); }
+static void series_sort(CalEvent *const *e, int n, AllSeries *out) {
+    for (int i = 0; i < n; i++) if (e[i]->uid && !e[i]->recurrence) vec_push(out, ((Series){e[i]->uid, i}));
+    if (out->n) qsort(out->v, (size_t)out->n, sizeof *out->v, series_cmp);
+}
+static int series_of(const AllSeries *all, const CalEvent *day) { // -1: it is not there
+    const Series key = {day->uid, 0}, *s = day->uid && day->recurrence && all->n ? bsearch(&key, all->v, (size_t)all->n, sizeof *all->v, series_cmp) : NULL;
+    return s ? s->at : -1;
+}
+typedef struct { char *tzid; i64 clock; int shift; Stamp day; } Origin; // of an event, until its series is known
+static Origin origin(Reading *d) {
+    Origin o = {d->start.tzid, d->start.w.wall - floor_div(d->start.w.wall, 86400) * 86400, d->shift, d->recurrence};
+    d->start.tzid = d->recurrence.tzid = NULL;
+    return o;
+}
 int ics_parse(const char *p, size_t n, CalEvent ***out, char method[16]) {
     char *text = ics_file_text(p, n);
     size_t len = strlen(text);
     Zones zs = zones_read(text, len);
     Vec(CalEvent *) events = {0};
+    Vec(Origin) origins = {0};
     LineReader r = {text, text + len};
     CardLine l = {0};
     Reading d = {0};
@@ -355,7 +404,7 @@ int ics_parse(const char *p, size_t n, CalEvent ***out, char method[16]) {
         } else if (str_eq(l.name, "END")) {
             if (d.e && str_ieq(l.value, "VEVENT")) {
                 event_end(&d, &zs);
-                if (d.start.w.ok) vec_push(&events, d.e);
+                if (d.start.w.ok) { vec_push(&events, d.e); vec_push(&origins, origin(&d)); }
                 else ics_event_free(d.e);
                 draft_clear(&d);
             } else if (inside) { inside--; alarm = false; }
@@ -373,11 +422,20 @@ int ics_parse(const char *p, size_t n, CalEvent ***out, char method[16]) {
     }
     if (d.e) { // cut off: what came through may still be an event
         event_end(&d, &zs);
-        if (d.start.w.ok) vec_push(&events, d.e);
+        if (d.start.w.ok) { vec_push(&events, d.e); vec_push(&origins, origin(&d)); }
         else ics_event_free(d.e);
         draft_clear(&d);
     }
-    for (int i = 0; i < zs.n; i++) { free(zs.v[i].tzid); free(zs.v[i].name); }
+    AllSeries all = {0};
+    series_sort(events.v, events.n, &all);
+    for (int i = 0; i < events.n; i++) { // a timed series may have a day that is a whole one, and the other way round
+        int k = series_of(&all, events.v[i]);
+        if (k >= 0) events.v[i]->recurrence = resolve(&origins.v[i].day, &(Place){events.v[k], origins.v[k].tzid, origins.v[k].clock, origins.v[k].shift, &zs});
+    }
+    vec_free(&all);
+    for (int i = 0; i < origins.n; i++) free(origins.v[i].tzid), free(origins.v[i].day.tzid);
+    vec_free(&origins);
+    for (int i = 0; i < zs.n; i++) zone_drop(&zs.v[i]);
     vec_free(&zs);
     free(text);
     *out = events.v;
@@ -460,7 +518,7 @@ static void put_guest(Buf *out, Buf *b, const Guest *g, bool organizer, bool req
     for (const char *s = g->email; *s; s++) if ((u8)*s > 32 && *s != 127) buf_ch(b, *s);
     put(out, b);
 }
-static void put_event(Buf *out, const CalEvent *e, const char *method) {
+static void put_event(Buf *out, const CalEvent *e, const CalEvent *series, const char *method) { // series: whose day e is, if that is in the file
     Buf b = {0};
     const char *zone = event_zone(e);
     bool reply = str_ieq(method, "REPLY");
@@ -479,9 +537,14 @@ static void put_event(Buf *out, const CalEvent *e, const char *method) {
     put(out, &b);
     if (e->sequence > 0) buf_fmt(out, "SEQUENCE:%d\r\n", e->sequence);
     put_time(out, &b, "DTSTART", e->start, e, zone);
-    if (e->all_day || e->end > e->start) put_time(out, &b, "DTEND", e->all_day ? MAX(e->end, e->start + 86400) : e->end, e, zone);
-    if (e->recurrence) put_time(out, &b, "RECURRENCE-ID", e->recurrence, e, zone);
-    else {
+    const Zone *z = zone_find(zone); // an end in the hour that comes twice, when summer is over: its clock time would mean the first one
+    if (!e->all_day && e->end > e->start && z && zone_wall(z, e->end + zone_offset(z, e->end, NULL, NULL)) != e->end) buf_fmt(out, "DURATION:PT%lldS\r\n", (long long)(e->end - e->start));
+    else if (e->all_day || e->end > e->start) put_time(out, &b, "DTEND", e->all_day ? MAX(e->end, e->start + 86400) : e->end, e, zone);
+    if (e->recurrence) {
+        CalEvent of = series ? *series : *e; // it is told as the series tells its days, not as this one is
+        if (!series && e->recurrence % 86400) of.all_day = false;
+        put_time(out, &b, "RECURRENCE-ID", e->recurrence, &of, series ? event_zone(series) : of.all_day == e->all_day ? zone : "UTC");
+    } else {
         put_rules(out, &b, e, zone);
         for (int i = 0; i < e->exdates.n; i++) put_time(out, &b, "EXDATE", e->exdates.v[i], e, zone);
     }
@@ -521,6 +584,9 @@ void ics_write(const CalEvent *const *e, int n, const char *method, Buf *out) {
         else if (!str_eq(z, "UTC") && zones < COUNT(seen)) { seen[zones].name = z; seen[zones++].from = e[i]->start; }
     }
     for (int i = 0; i < zones; i++) zone_vtimezone(zone_find(seen[i].name), seen[i].name, seen[i].from, out);
-    for (int i = 0; i < n; i++) put_event(out, e[i], method ? method : "");
+    AllSeries all = {0};
+    series_sort((CalEvent *const *)e, n, &all);
+    for (int i = 0; i < n; i++) { int k = series_of(&all, e[i]); put_event(out, e[i], k >= 0 ? e[k] : NULL, method ? method : ""); }
+    vec_free(&all);
     buf_str(out, "END:VCALENDAR\r\n");
 }

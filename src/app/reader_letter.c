@@ -41,6 +41,25 @@ const char *sender_name(const Email *e) {
     return who_name(a);
 }
 
+// Who gets an answer to e, when these are the lines of it: "Nino Beridze", "Ana and 1 more". He who wrote goes by his name, and
+// so does whom we know. Where Reply-To leads elsewhere, to a list say, the address stands there: what a letter calls it proves nothing (651)
+const char *answer_words(const Email *e, const Addrs *to, const Addrs *cc, const Addrs *bcc, char out[400]) {
+    const Addrs *all[] = {to, cc, bcc};
+    const Addr *first = NULL;
+    int n = 0;
+    for (int i = 0; i < COUNT(all); i++) { if (!first && all[i]->n) first = &all[i]->v[0]; n += all[i]->n; }
+    if (!first) { *out = 0; return out; }
+    bool elsewhere = false;
+    for (int i = 0; e && i < e->reply_to.n; i++) elsewhere |= str_ieq(e->reply_to.v[i].email, first->email);
+    const bool wrote = e && e->from.n && str_ieq(e->from.v[0].email, first->email);
+    const char *name = wrote ? sender_name(e) : person_name(first->email, elsewhere ? NULL : first->name);
+    char cut[300];
+    snprintf(cut, sizeof cut, "%s", name);
+    cut[strlen(name) < sizeof cut ? strlen(name) : (size_t)utf8_prev(cut, sizeof cut - 1)] = 0; // whole characters
+    if (n > 1) snprintf(out, 400, tr("%s and %d more"), cut, n - 1); else snprintf(out, 400, "%s", cut);
+    return out;
+}
+
 // The first name is enough between people who know each other
 static void first_name(const Addr *a, char *out, int n) {
     if (reader_is_me(a->email)) { snprintf(out, (size_t)n, "%s", tr("me")); return; }
@@ -162,7 +181,7 @@ float subject_block(UI *ui, const Letter *l, Rect r, bool draw) {
 // ── Addresses, written out ──────────────────────────────────────
 // The names of what folds out: as wide as the longest, but never most of a narrow sheet
 static float label_col(UI *ui, float w) {
-    const char *all[] = {tr("From"), tr("Answers to"), tr("To"), tr("Copy"), tr("Hidden copy"), tr("Sent on"), tr("Origin")};
+    const char *all[] = {tr("From"), tr("Answers to"), tr("To"), tr("Copy|cc"), tr("Hidden copy"), tr("Sent on"), tr("Origin")};
     float need = 0;
     for (int i = 0; i < COUNT(all); i++) need = MAX(need, text_width_l(ui->d, ui_type(ui, T_BODY), all[i], -1));
     return ceilf(CLAMP(need + 12, 88, MAX(88, w * .5f)));
@@ -223,6 +242,7 @@ static const char *checks_text(UI *ui, const Email *e) {
     if (e->dmarc == 2 || (e->spf == 2 && e->dkim == 2)) return tr("Failed: this may come from someone else");
     if (e->dmarc == 1 || e->dkim == 1) return arena_printf(&ui->frame, tr("Really sent by %s"), strrchr(e->from.v[0].email, '@') ? strrchr(e->from.v[0].email, '@') + 1 : "");
     if (e->spf == 1) return tr("Sent from a server of this address");
+    if (!e->judged) return tr("Not checked by your mail server"); // that is no fault of the sender
     return tr("The sender gave no proof");
 }
 
@@ -231,7 +251,7 @@ static float details_block(UI *ui, Letter *l, const Email *e, float x, float y, 
     y += address_row(ui, l, tr("From"), &e->from, x, y, w, draw);
     y += address_row(ui, l, tr("Answers to"), &e->reply_to, x, y, w, draw);
     y += address_row(ui, l, tr("To"), &e->to, x, y, w, draw);
-    y += address_row(ui, l, tr("Copy"), &e->cc, x, y, w, draw);
+    y += address_row(ui, l, tr("Copy|cc"), &e->cc, x, y, w, draw);
     y += address_row(ui, l, tr("Hidden copy"), &e->bcc, x, y, w, draw);
     char when[80], ago[60];
     time_exact(when, sizeof when, e->sent ? e->sent : e->date);
@@ -277,6 +297,7 @@ static int seal_notices(UI *ui, const Letter *l, Notice *out) {
     switch (seal_of(s)) {
     case SEAL_GOOD:
         *o = (Notice){enc ? IC_LOCK : IC_SHIELD_CHECK, t->ok, arena_printf(&ui->frame, enc ? tr("Encrypted, and signed by %s") : tr("Signed by %s"), who), .verdict = tr("The signature is good")};
+        if (seal_unsure(s)) o->text = arena_printf(&ui->frame, tr("%s. Whether the certificate was withdrawn could not be checked."), o->text), o->tone = t->text2, o->icon = enc ? IC_LOCK : IC_SHIELD;
         break;
     case SEAL_BROKEN:
         *o = (Notice){IC_BLOCK, t->danger, *s->error ? why : tr("The signature does not match this letter."), .wash = true,
@@ -308,6 +329,10 @@ static int seal_notices(UI *ui, const Letter *l, Notice *out) {
 }
 
 static int waiting_id(int email) { int id = outbox_for(email).id; return id ? id : outbox_copies(email).id; }
+static bool lies_scheduled(const Email *e) {
+    for (int i = 0; i < e->boxes.n; i++) { const Mailbox *b = box_get(e->boxes.v[i]); if (b && b->role == ROLE_SCHEDULED) return true; }
+    return false;
+}
 static int notices(UI *ui, const Letter *l, Notice *out) {
     const Theme *t = ui->t;
     const Email *e = email_get(l->email);
@@ -318,18 +343,22 @@ static int notices(UI *ui, const Letter *l, Notice *out) {
     OutItem o = outbox_for(l->email), copy = outbox_copies(l->email); // sent by us, and still here
     if (copy.doubt) o = copy; // To and Cc have it
     if (o.id && o.doubt) { // sent once more it could come twice: so that is the last choice
-        const char *title = copy.id ? tr("A Bcc copy may not have arrived") : tr("It may have arrived");
-        out[n++] = (Notice){IC_WARNING, t->warn, o.error ? o.error : "", {tr("Let it be"), o.begun ? tr("Send again") : tr("Take back"), o.begun ? NULL : tr("Send again")},
+        const char *title = letter_stuck(&o);
+        out[n++] = (Notice){IC_WARNING, t->warn, o.error ? o.error : "", {tr("Let it be"), !o.begun ? tr("Take back") : o.again ? tr("Send again") : NULL, !o.begun && o.again ? tr("Send again") : NULL},
                             {NA_LET_BE, o.begun ? NA_SEND_AGAIN : NA_TAKE_BACK, NA_SEND_AGAIN}, .wash = true, .title = title, .verdict = title};
     } else if (o.id && o.state == 2)
         out[n++] = (Notice){IC_WARNING, t->danger, o.error && *o.error ? o.error : tr("The reason is not known. Try again, or take the letter back and look at it."),
-                            {tr("Try again"), tr("Take back")}, {NA_SEND_AGAIN, NA_TAKE_BACK}, .wash = true, .title = tr("Could not be sent"), .verdict = tr("Could not be sent")};
+                            {o.again ? tr("Try again") : tr("Take back"), o.again ? tr("Take back") : NULL}, {o.again ? NA_SEND_AGAIN : NA_TAKE_BACK, NA_TAKE_BACK}, .wash = true, .title = tr("Could not be sent"), .verdict = tr("Could not be sent")};
     else if (o.id) {
         char when[80] = "";
         bool late = o.state == 1 && e->send_at && o.when < time(NULL) - 120; // Fosta was closed, or there was no connection
         if (o.state == 3 || late) time_words(when, sizeof when, o.when);
         out[n++] = (Notice){o.state == 3 ? IC_CLOCK : IC_SEND, t->text2, o.state == 3 ? arena_printf(&ui->frame, tr("Goes out %s"), when) : late ? arena_printf(&ui->frame, tr("It was to go out %s. It goes as soon as it can."), when) : o.offline ? tr("Waits for the connection")
                             : o.state == 1 ? tr("On its way") : tr("Leaves in a moment"), {o.state == 1 && !o.offline ? NULL : tr("Take back")}, {NA_TAKE_BACK}}; // no wheel that turns: it may take as long as the server likes
+    } else if (!(e->flags & F_DRAFT) && lies_scheduled(e) && (!e->send_at || e->send_at > time(NULL))) { // another computer has put it there, or has taken back its order
+        char when[80];
+        time_words(when, sizeof when, e->send_at);
+        out[n++] = (Notice){e->send_at ? IC_CLOCK : IC_INFO, t->text2, e->send_at ? arena_printf(&ui->frame, tr("Goes out %s"), when) : tr("No time is set for this letter. As far as Fosta can see it will not be sent.")};
     }
     if (e->flags & F_JUNK)
         out[n++] = (Notice){IC_SPAM, t->warn, tr("This letter was taken for spam, so pictures from the internet stay off."), {tr("Not spam")}, {NA_NOT_SPAM}, .wash = true};
@@ -355,6 +384,7 @@ static int notices(UI *ui, const Letter *l, Notice *out) {
     if (l->setup == 4) out[n++] = (Notice){IC_KEY, t->ok, tr("Your key is here now. Letters to it can be opened.")};
     if (l->lost == LOST_WORDS) out[n++] = (Notice){IC_INFO, t->text2, tr("Shown as plain text, without its look and pictures."), {tr("Try again")}, {NA_LOST_AGAIN}};
     const Email *in = letter_mail(l);
+    if (in && in->cut) out[n++] = (Notice){IC_WARNING, t->warn, tr("This letter is very long, and only its beginning could be loaded. Save it as a file to read all of it.")};
     bool dates = false;
     for (int i = 0; in && in != e && in->flags & F_INVITE && i < in->files.n && !dates; i++) dates = in->files.v[i].type && str_istarts(in->files.v[i].type, "text/calendar") && file_shown(in, i);
     if (dates) out[n++] = (Notice){IC_CALENDAR, t->text2, tr("There is an invitation or a date in this letter. Open its file below to see it.")};
@@ -366,12 +396,14 @@ static int notices(UI *ui, const Letter *l, Notice *out) {
     else if (blocked && cfg.images != 2 && !(e->flags & F_JUNK))
         out[n++] = (Notice){IC_IMAGE, t->text2, spy ? arena_printf(&ui->frame, tr("Pictures are off, so the sender cannot see that you read this. %s"), spy)
                                                     : tr("Pictures are off, so the sender cannot see that you read this."),
-                            {tr("Show pictures"), tr("Always for this sender")}, {NA_PICS_ONCE, NA_PICS_ALWAYS}};
+                            {tr("Show pictures"), e->from.n && sender_allowed(e->from.v[0].email) ? NULL : tr("Always for this sender")}, {NA_PICS_ONCE, NA_PICS_ALWAYS}}; // chosen already: only this letter is not sure to be his
     else if (spy) out[n++] = (Notice){IC_EYE_OFF, t->text2, spy};
-    if ((e->flags & F_MDN_ASKED) && cfg.receipts == 0 && !l->receipt && e->from.n && !reader_is_me(e->from.v[0].email))
-        out[n++] = (Notice){IC_READ, t->text2, arena_printf(&ui->frame, tr("%s asks to be told when you have read this."), who_name(&e->from.v[0])),
+    const char *other = e->flags & F_MDN_ASKED || l->receipt ? letter_receipt_to(l) : NULL; // somebody else than the sender: never told without being named first
+    if ((e->flags & F_MDN_ASKED) && (cfg.receipts == 0 || (cfg.receipts == 1 && other)) && !l->receipt && e->from.n && !reader_is_me(e->from.v[0].email))
+        out[n++] = (Notice){IC_READ, t->text2, other ? arena_printf(&ui->frame, tr("The sender wants %s to be told when you have read this."), other)
+                                                     : arena_printf(&ui->frame, tr("%s asks to be told when you have read this."), who_name(&e->from.v[0])),
                             {tr("Tell"), tr("Do not tell")}, {NA_RECEIPT_YES, NA_RECEIPT_NO}};
-    if (l->receipt == 1) out[n++] = (Notice){IC_CHECK, t->ok, arena_printf(&ui->frame, tr("%s was told that you have read this."), sender_name(e))};
+    if (l->receipt == 1) out[n++] = (Notice){IC_CHECK, t->ok, arena_printf(&ui->frame, tr("%s will be told that you have read this."), other ? other : sender_name(e))};
     if (l->unsub == 1) out[n++] = (Notice){IC_UNSUBSCRIBE, t->text2, tr("Unsubscribing"), .busy = true};
     if (l->unsub == 2) out[n++] = (Notice){IC_CHECK, t->ok, *l->unsub_text ? l->unsub_text : tr("Unsubscribed. A few more letters may still come in the next days.")};
     if (l->unsub == 3) out[n++] = (Notice){IC_WARNING, t->warn, *l->unsub_text ? l->unsub_text : tr("Unsubscribing did not work. You can block the sender instead."), {tr("Try again")}, {NA_UNSUB}};
@@ -400,6 +432,7 @@ static void notice_do(Letter *l, NoticeAct a) {
     case NA_DRAFT: {
         Draft d = {0};
         if (draft_from_email(l->email, &d)) compose_open(&d);
+        else if (email_get(l->email) && email_get(l->email)->cut) shell_error(tr("This draft is very long and could not be loaded whole. It stays as it is."));
         break;
     }
     case NA_NOT_SPAM: {
@@ -670,7 +703,7 @@ float letter_measure(UI *ui, Letter *l, float w, bool subject) {
     s.details = l->details ? 12 + details_block(ui, l, e, 0, 0, inner, false) : 0;
     s.notices = notices_block(ui, l, 0, 0, inner, false);
     if (s.notices) s.notices += 12; // 20 above the notices, 24 to the text
-    if (letter_card(l)) s.invite = event_card_height(l->invite, MIN(inner, 520)) + 24;
+    if (letter_card(l)) s.invite = event_card_height(l->invite, letter_said(l), MIN(inner, 520)) + 24;
     // Lines of text that end before the stamp begins need not wait for its lower edge
     bool beside = l->doc && !l->designed && !l->opt.keep_colors && !s.details && !s.notices && !s.invite && MIN(inner, measure72(ui, l)) <= tw;
     if (beside) s.head = s.subject + rows;
@@ -714,7 +747,7 @@ static void stamp(UI *ui, Letter *l, const Email *e, Rect r, Rect view) {
         l->was_seen = true, l->land_wanted = false;
         return;
     }
-    bool seen = e->flags & F_SEEN && !(e->flags & F_DRAFT) && !outbox_for(e->id).id; // the post has not had it yet
+    bool seen = e->flags & F_SEEN && !(e->flags & F_DRAFT) && !outbox_for(e->id).id && !lies_scheduled(e); // the post has not had it yet
     float cancel = seen ? 1 : 0, press = 0;
     if (seen && !l->was_seen) {
         l->was_seen = true;
@@ -764,9 +797,9 @@ static void letter_tools(UI *ui, Letter *l, const Email *e, Rect sheet, float ri
     if (star) ui_star(ui, x + 7, y + 7, 18);
 }
 
-// "Always tell": not to strangers who are after something, and not to lists
+// "Always tell": not to strangers who are after something, not to lists, and to nobody but the sender
 static bool seen_by_us(const Letter *l, const Email *e) {
-    return cfg.receipts == 1 && !l->receipt && !l->lost && e->flags & F_MDN_ASKED && e->flags & F_SEEN && l->checked && l->warning < WARN_LINKS && l->crypto != 1 && (!l->sec || seal_of(l->sec) < SEAL_DOUBTFUL) &&
+    return cfg.receipts == 1 && e->headers && !letter_receipt_to(l) && !l->receipt && !l->lost && e->flags & F_MDN_ASKED && e->flags & F_SEEN && l->checked && l->warning < WARN_LINKS && l->crypto != 1 && (!l->sec || seal_of(l->sec) < SEAL_DOUBTFUL) &&
            !(e->flags & (F_JUNK | F_BULK)) && e->from.n && !reader_is_me(e->from.v[0].email);
 }
 
@@ -813,7 +846,7 @@ static void head(UI *ui, Letter *l, const Email *e, Rect r, Rect view, bool subj
     if (h.clicked) { l->details = !l->details; ui_repaint(ui); }
     time_long(when, sizeof when, e->sent ? e->sent : e->date);
     if (text_width_l(ui->d, small, when, -1) > w) time_exact(when, sizeof when, e->sent ? e->sent : e->date); // the weekday goes, not the time (370)
-    if (outbox_for(e->id).id) when[0] = 0; // it has no date of sending yet
+    if (outbox_for(e->id).id || lies_scheduled(e)) when[0] = 0; // it has no date of sending yet
     if (e->flags & F_DRAFT) ui_text(ui, rect(x, ty, w, rows.line_h), T_SMALL, t->danger, -1, tr("Draft"));
     else {
         float dw = dl_label(ui->d, small, rect(x, ty, w, rows.line_h), -1, t->text2, when, -1);
@@ -998,7 +1031,7 @@ void letter_draw(UI *ui, Letter *l, Rect r, Rect view, bool subject) {
     head(ui, l, e, r, view, subject);
     if (l->size.notices > 0) notices_block(ui, l, x, y, w, true);
     y += l->size.notices;
-    if (letter_card(l)) view_event_card(l->invite, rect(x, y, MIN(w, 520), l->size.invite - 24));
+    if (letter_card(l)) view_event_card(l->invite, letter_said(l), rect(x, y, MIN(w, 520), l->size.invite - 24));
     body(ui, l, letter_body(l, r), view);
     if (l->bleeds && !t->dark) dl_border(ui->d, r, t->line, 10, 1);
     files_block(ui, l, b, x, r.y + l->size.body_y + l->size.body, w);
@@ -1018,7 +1051,7 @@ void letter_draw_folded(UI *ui, Letter *l, Rect r, bool first, bool last) {
     if (!last) dl_rect(ui->d, rect(r.x + pad, r.y + r.h - 1, r.w - 2 * pad, 1), t->line, 0);
     if (ui_focus_visible(ui, id)) ui_focus_ring(ui, inset(r, 2, 2), 8);
 
-    bool narrow = r.w < 480, unread = !(e->flags & F_SEEN), waits = outbox_for(e->id).id;
+    bool narrow = r.w < 480, unread = !(e->flags & F_SEEN), waits = outbox_for(e->id).id || lies_scheduled(e);
     char when[60], name[160];
     snprintf(name, sizeof name, "%s", reader_is_me(from->email) ? tr("Me") : sender_name(e));
     time_short(when, sizeof when, e->date);

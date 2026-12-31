@@ -17,7 +17,7 @@ typedef struct {
     bool goes, away;   // the person deletes it once the letter is on its way; and has
     bool kept, promised; // the program has called the letter kept with it; this start has to bring it back
 } File;
-typedef struct { bool pressed, back, doubt, again, file; i64 back_at; int undone, filed, then[2], words, allowed[2], arrived[2], before[2]; } Go; // one version of it as it was sent. allowed: so often may it arrive, at beka's and at dato's.
+typedef struct { bool pressed, back, doubt, again, file; i64 back_at; int undone, filed, then[2], words, allowed[2], arrived[2], before[2], loose; } Go; // one version of it as it was sent. loose: earlier tries that nobody knew the end of when it was sent again: they may still arrive, whatever becomes of the last one; allowed: so often may it arrive, at beka's and at dato's.
                                    // before: what had arrived when it was sent the last time. back: taken back, and seen open again. doubt: while nobody
                                    // knew whether it had gone: whoever sends it again wants it twice, if need be. again: Send again was pressed last, out of failure or doubt. then: what had arrived at that moment. filed: so often it was let be, and each time a copy goes to Sent. undone: 1, 2: while it waited for the connection
 typedef enum { D_LEAVE, D_AGAIN, D_BACK, D_BE, D_COUNT } Decision;
@@ -41,6 +41,7 @@ typedef struct {
     i64 out_at;        // it was seen in the outbox first, in this version
     bool copied;       // there was a copy of it on the disk for certain. Only when there is one letter: they have no names of their own there
     bool taken;        // it was seen in the outbox, and all of that was on the disk
+    int taken_life;    // in which life that was seen first
     bool copy;         // dato gets one in Bcc
     File file;
     Go go[GOS];
@@ -49,6 +50,8 @@ typedef struct {
     bool waited;       // it said "Waits for the connection" when it was taken back
     i64 wants_back;    // Undo or Take back was pressed
     i64 back_at;       // when it was seen open again
+    i64 noted_at;
+    bool asked, noted, no_time; // no_time: the end came so soon after Send that nothing may be written about it. since Send was pressed last the program has asked something about it, so it has not gone; or has said that it closed too soon (778)
     bool told_bcc;     // it was said that somebody in Bcc did not get it, since Send was pressed
     bool doubted;      // it was in doubt once
     bool taking;       // it is in doubt, and Take back is being pressed
@@ -56,7 +59,9 @@ typedef struct {
     int undos, decided; i64 asked_at; // so many decisions about a letter that failed or is in doubt; when it was first seen so
     bool be;           // "it has arrived", said the person
     int air[2], air_life[2]; // for beka and for dato: so many orders to send it whose answer the program has not got; and the life in which it had one
+    char thrown[25]; i64 thrown_at; bool stays; // the mark of an empty one under this subject that was thrown away, and when; the program ended before the time for its Undo was over: its draft stays
     bool hurt;         // the program ended soon after Send was pressed: the finished message may not have been on the disk yet
+    bool anew;         // it was written in place of one that never was kept, of which a draft with the same file may still wait
     i64 dark;          // since when it is not where it belongs, and nothing says so; 0: all is well
 } Letter;
 struct Person {
@@ -73,9 +78,13 @@ struct Person {
     int arm;           // 0 from the first word, 1 from Send on
     i64 calm_at;       // from here on no more faults
     int starts;
+    Moves *moves;      // kind 2: he takes letters from one account into another
 };
+void moves_new(void);
+void moves_play(void);
 void person_new(bool sweep);
 void person_setup(void);  // the life in which the disk is prepared
 void person_plays(void);
+void person_last_look(void); // the life ends: what stands on the screen at that moment has been seen, also when the program was busy and he with it
 void person_ends(void);   // after the last life, in the simulator itself
 extern bool setting_up;

@@ -38,12 +38,15 @@ struct Composer {
     Editor *ed, *sig, *quote; // three texts on one sheet: the letter, the signature, the quotation
     Editor *last;         // the one written in last: formatting goes there
     char *quote_raw;      // as it came; sent untouched unless edited
-    char *body_raw, *sig_raw; u64 body_ver; // as they came, when the editor has only their words
+    char *body_raw, *sig_raw; u64 body_ver; // as they came: what the person does not touch goes out so, whatever the editor makes of it
+    bool body_rough;      // and the editor has only their words
+    bool sig_own;         // the signature has come from the sender, and not with a draft
     char *quote_seal; u64 quote_seal_of; bool quote_rough; // quote_raw as it may stand in our letter, and for which; rough: packed, the box was lost
     char *quote_text; u64 quote_text_of; // its words as plain text, and for which quotation
     u64 quote_job; double quote_since; bool quote_busy; // a long one is cleaned and read by a thread (458): which, since when, and whether it still is
     u64 quote_ver, sig_ver;
     bool quote_open, quote_gone, link_new, link_fresh;
+    char *answers_to;     // Reply-To as the sender has brought it; NULL: he has not
     char *sig_of;         // the identity whose signature stands there
     char *rich_html, *rich_text; // before switching to plain text, to switch back without loss
     Buf subject;
@@ -71,9 +74,10 @@ struct Composer {
     bool told, asks;      // a message says so; asks: it was a question
     bool told_locked;     // the same behind the lock, by a notification that names nothing
     u32 pressed;          // window_presses() when the person sent it, or closed it: the same number, and he is still waiting for the answer
+    double ask_since;     // since when its question stands on the screen; 0: none
+    double sent_press;    // when Send was pressed last. The second half of a double click is no answer to what it asks (send_early)
     double woke, typed;   // when it came forward by itself, and the last key that went nowhere for that
     int leaving;          // LEAVE_…: as soon as there is a copy; asking: there will be none
-    bool files_back;      // it has come out of the outbox, where its files lie sealed as well: they go when a copy of this one has them
     int taken_back;       // Undo has opened it (mail_taken_back): the outbox keeps it too, until a copy of this one is on the disk
     char *links[LINKS];   // names on the server of emails that d will point at as soon as they are here,
     bool went_out;        // some version of it was given to the server, or was about to be, while it was not encrypted
@@ -87,6 +91,7 @@ struct Composer {
     enum { SHUT_NOT, SHUT_UNQUOTED, SHUT_PASSED } shut; // what was encrypted in the original letter: it is not quoted, or goes along as it is. Said until it is waved away
     bool said_before;     // Encrypt came after something had been saved in the open: said once, until it is waved away, and not at all to whoever read it beside the switch
     int keys_said;        // the popup of the switch is open: 2 with these words in it, 1 without
+    bool keys_mine;       // and somebody has a key, but not oneself
     bool nameless, maybe_open; // from a copy of an older build, without a mark: nobody can find its open version
     u64 going; double going_since; // how far the files are, and since when
     Vec(int) taking;      // open versions that are being taken off the server: the numbers draft_take_back gave
@@ -114,6 +119,10 @@ struct Composer {
     int pick_y, pick_m;   // the month the time picker shows
     i64 pick_day; int pick_min; Buf pick_time; bool pick_remind;
     char spell_word[64];
+    u64 goes_as, goes_to; // all of the letter, and to whom, in which form and with which files, as it was collected when it was to go
+    bool sends, quits; // sends: Send was pressed, and it has neither gone nor asked anything. Its copy says so: if the program ends now, the next start tells it. quits: the end of the program waits for that
+    enum { UNSENT_NOT, UNSENT_ASKS, UNSENT_LEFT, UNSENT_SAY, UNSENT_SAID } unsent; // the program ended before it could go (778). ASKS: it has a question that came by itself, and nobody has seen it yet; LEFT: ends just now; SAY: has come back from there; SAID: that has been read, so its copy does not say it any more
+    bool unsent_shown; // it stands on the screen
     bool seal_ask, seal_new, sealing; char seal_error[768]; Buf seal_pass; // passphrase of the key, wiped after use
 };
 
@@ -122,6 +131,7 @@ Composer *compose_by_num(int num);
 void compose_touch(Composer *c);          // something changed outside of the editors
 void compose_redraw(Composer *c);
 void compose_save(Composer *c);
+u64 compose_state(Composer *c);           // of everything that is on the sheet
 void compose_save_soon(Composer *c);
 // A reply typed in the field under a letter: kept, saved, sent and asked about like any other, but the reader shows it
 Composer *compose_under(Draft *d, int thread); // compose_open without a sheet
@@ -146,8 +156,11 @@ void sent_undo(void);
 void closed_check(void);                  // the same for "Kept in Drafts, Open again"
 void sent_check(void);                    // the letter that "Sent to ..., Undo" speaks of went with its account
 void sent_take_back(int outbox);          // opens a letter again that has not left, or says that it is too late
-void compose_sender(Composer *c, int account, const char *identity); // with the signature; into another account draft and files move along
+void letter_unquoted(Composer *c);        // the quotation is left out, and the pictures that only it shows
+void compose_sender(Composer *c, int account, const char *identity); // with the signature; into another account draft and files move along. identity NULL: he stays who he is
 void compose_leave(Composer *c, bool keep); // goes away; keep: the draft stays
+bool compose_send_rest(bool waits);       // at the end of the program: what was sent goes. False: some of it needs a moment more; without waiting it stays, and the next start says so
+bool compose_lies_here(const UI *ui);    // a letter being written lies under the pointer: what is let go there is its own, not that of what it covers (1098)
 bool compose_front(Composer *c);          // the one the keyboard means
 bool compose_empty(Composer *c);
 Id comp_id(Composer *c, const char *name);
@@ -156,7 +169,10 @@ Id comp_id(Composer *c, const char *name);
 void letter_split(const char *html, char **body, char **sig, char **quote); // malloc'd, never NULL
 void letter_split_text(const char *text, char **body, char **sig, char **quote);
 char *quote_sure(char *q);               // takes a quotation in plain text, and gives one that letter_split_text reads back whole
+bool quote_answered(const char *q);      // in plain text: words of the person's own stand between its lines
+char *quote_sure_own(char *q, const char *was); // the same for one that has been written into; was: before that. No word of the person's own becomes theirs
 void letter_join(const char *body, const char *sig, const char *quote, Buf *out); // letter_split gives back the same; quote NULL: there is none
+char *letter_kept(const char *html);     // malloc'd: cleaned and closed, with all its looks; NULL: nothing in it, or it cannot be had just now
 char *letter_seal_quote(const char *quote, bool *rough); // in our own mark, and closed; rough: packed or still so, because the box was lost: ask again
 bool letter_is_blank_html(const char *html);
 extern _Thread_local double letter_lost;               // letter_words is not asked before
@@ -171,10 +187,19 @@ void letter_load(Composer *c);            // the draft into the editors
 void letter_collect(Composer *c);         // and back
 void letter_signature(Composer *c);       // of the identity in use, unless it was edited
 void letter_plain(Composer *c, bool plain);
+bool letter_as_it_came(const Composer *c, Editor *e);
+bool letter_unread(const Composer *c);    // the box hung: what another program may have written has not been cleaned, and would go out as it came (857)
+char *letter_unread_part(const Composer *c, bool sig); // that, or NULL
+void letter_cleaned(Composer *c, bool sig, const char *was, char *html); // a thread has done it. Takes html
 bool letter_rough(const Composer *c);     // only its words are shown, and nobody has changed them yet
 extern bool (*letter_looks)(Editor *e, const char *html, int n); // how HTML gets into an editor; the same
 bool letter_has_format(Composer *c);
 Identity *letter_identity(Composer *c);
+bool letter_nobody(const Composer *c);    // the chosen sender is gone
+void letter_writes(Composer *c);
+void letter_answers_to(Composer *c);      // Reply-To of the sender, when he is another one or the letter is new
+void letter_answers_known(Composer *c);   // the same for one that was kept
+bool letter_answered(Composer *c);        // the person's own words stand in the quotation, too
 void letter_unfold(Composer *c);
 bool quote_edited(Composer *c);
 char *fill_variables(const char *html, const Addr *to, const Identity *me); // {first name} and friends; malloc'd
@@ -182,6 +207,12 @@ void complete_view(Composer *c, UI *ui);  // ":smile" and ";name" under the care
 void templates_view(Composer *c, UI *ui);
 void spell_start(void);                   // loads the dictionaries, away from the interface
 void spell_menu(Composer *c, UI *ui, Editor *e, Id id, Rect r);
+
+// ── compose_photos.c: where an attached photo was taken ─────────
+bool photo_waits(Composer *c, int i);     // file i is being looked at, or is from now on: it does not go up yet, and files_upload is called again
+bool photo_put_back(Composer *c, int i);  // false: the file is not there any more
+float photos_height(Composer *c, float width); // of the line that says so; 0: there is nothing to say
+void photos_view(Composer *c, UI *ui, Rect r);
 
 // ── compose_keep.c: letters survive a crash ─────────────────────
 void keep_write(Composer *c);             // counts it: c->d.rev
@@ -218,6 +249,7 @@ Image *contact_photo(const char *email);
 int recipients(const Composer *c);
 void keys_view(Composer *c, UI *ui);      // sign and encrypt, and who has a key
 bool has_key(const char *email);
+const char *key_withdrawn(const char *email); // why there is none for him, if his certificate was withdrawn; else NULL
 bool can_encrypt(const Composer *c, const Addr **missing);
 
 // ── compose_bar.c: formatting ───────────────────────────────────
@@ -227,7 +259,6 @@ void link_open(Composer *c);
 void link_view(Composer *c, UI *ui);
 void table_view(Composer *c, UI *ui);
 Editor *active_editor(Composer *c);
-int utf8_len(const char *s, int bytes);
 
 // ── compose_files.c: attachments and pictures ───────────────────
 float files_height(Composer *c, float w);
@@ -236,9 +267,13 @@ void files_pick(Composer *c, bool pictures);
 void file_add_path(Composer *c, const char *path, bool in_letter);
 void file_add_data(Composer *c, const void *p, size_t n, const char *type, const char *name, bool in_letter);
 void file_remove(Composer *c, int i);
+void files_from_text(Composer *c);        // pictures that were pasted with other words become files of the letter
+void files_from_raw(Composer *c);         // those in what goes out as it came
+void files_into(const Composer *c, Buf *html, void (*done)(Buf *html, bool whole, void *user), void *user); // its pictures into the HTML itself: for a template. Takes html; done comes at once, or when those have come that lie only on the server. whole: none is missing
 void files_drop(Composer *c, UI *ui, Rect r);
 void files_paste(Composer *c, UI *ui);    // takes ctrl+v when the clipboard holds a picture or files
 void files_home(Composer *c);             // none of them is on the server any more: they are here, or on their way here
+void files_for_seal(Composer *c);         // the same for a letter that is to be signed and goes now; its draft may keep them there
 void whole_home(Composer *c);             // the letter that goes along whole becomes a file
 void files_again(Composer *c);            // what has failed is tried once more
 bool file_failed(const Composer *c, int i);
@@ -257,13 +292,22 @@ const char *compose_type_of(const char *name);
 // ── compose_send.c: sending, now or later ───────────────────────
 void send_try(Composer *c, i64 at);       // asks first when something looks wrong
 void send_check(Composer *c);             // fills problems
+bool send_early(const Composer *c);       // Send was pressed just now
+void question_end(Composer *c, UI *ui, bool *open); // ui_modal_end for what sending has to ask
+void not_held(UI *ui);                    // Ctrl+Enter that only repeats itself is none
 void send_run(Composer *c, UI *ui);       // the questions, the postmark, waiting for uploads
 void later_open(Composer *c, UI *ui, Rect anchor, bool remind);
 void later_view(Composer *c, UI *ui);
 void sent_now(Composer *c);               // over to the engine, and the letter leaves
+void goes_note(Composer *c);              // the letter is about to go as it is now
+void send_stays(Composer *c, bool asks);  // it does not go: it asks something, or the person has thought better of it
+bool send_anew(Composer *c);              // it is another one by now, for somebody has gone on writing in it: it goes once more from the beginning (704)
 void seal_view(Composer *c, UI *ui);      // compose_seal.c: asks for the passphrase
+void pass_forget(Composer *c);            // the passphrase, once the letter has gone, or stays
+const char *not_yet_words(const Composer *c); // why it could not go: still connecting, or the server has a problem
 bool seal_letter(Composer *c);            // true: nothing to do, or done; else a thread is at it, or a question is showing
 void seal_done(Composer *c);              // compose_send.c: go on
+void send_goes_on(Composer *c);           // the same from before the seal: something had to be cleaned first
 void advice_ask(Composer *c);             // cheap to call for every frame
 void taking_add(Composer *c, int number, const char *mark, int account); // takes note of a draft_take_back
 void open_take_back(Composer *c);          // no version that others could read is to stay on the server
@@ -277,6 +321,7 @@ void secret_sends(Composer *c);           // before it goes
 void secret_look(Composer *c);            // the same later on, when recipients or the letter it answers have changed; cheap for every frame
 const char *compose_secret_note(const Composer *c); // what to say when something encrypted is answered in the clear, or cannot be answered encrypted; NULL: nothing. Until the next frame
 bool was_out(const Composer *c);          // the server may have had it unencrypted
+bool open_reached(const Composer *c);
 const char *open_left(Composer *c);       // compose_seal.c: while it is not certain that none is there, what to say; NULL: none is
 void encrypt_chosen(Composer *c);         // the person has decided on it, as it is now: the program never takes it off again
 void encrypt_off(Composer *c);            // the person wants it off: asks first when something encrypted is answered or passed on
@@ -285,12 +330,13 @@ void encrypt_set(Composer *c, bool on);   // the only place that switches it: op
 bool advice_take(Composer *c);            // the user wants it
 void waiting_open(UI *ui, Rect anchor);   // letters that have not left yet
 void waiting_view(UI *ui);
-typedef struct { char name[48]; i64 t; } When;
+typedef struct { char name[96]; i64 t; } When; // three bytes a letter in Georgian
 int times_later(i64 now, When *out, int max);
 int times_remind(i64 now, When *out, int max);
 void time_words(char *out, int n, i64 t); // "Tomorrow 08:00", "Mon 28 Dec, 08:00"
 bool mentions_attachment(const char *text);
 bool parse_clock(const char *s, int *minutes); // "8", "8:30", "17.45", "5pm"
 
+enum { LEAVE_CLOSE = 1, LEAVE_QUIT };
 static inline Composer *of_user(void *user) { return compose_by_num((int)(intptr_t)user); }
 static inline void *as_user(const Composer *c) { return (void *)(intptr_t)c->num; }

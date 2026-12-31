@@ -19,6 +19,7 @@ def ending(code):
         except ValueError: name = "?"
         return f"SIGNAL {n} {name}"
     return f"exit {code}" + (", as when it is asked to end: by quit, or by a SIGTERM" if not code else "")
+DOWN = ("scroll 650 400 0 2000", "scroll 750 900 0 2000", "wait 300")  # to the end of a page of the settings, in whatever window
 born = time.time()
 def stopped(*_):
     # As process 1 of a name space of its own (isolated.sh) this one would not even notice a SIGTERM, but the program ends with it, and

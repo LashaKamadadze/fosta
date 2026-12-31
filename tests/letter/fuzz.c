@@ -1,5 +1,5 @@
 // For libFuzzer, everything a letter or a program on the bus can bring:
-// bash tests/letter/fuzz.sh html|text|wire|talk|answers|mime|header|cal|card|image|svg|pdf|json|bus|link|words|parts|split [seconds]
+// bash tests/letter/fuzz.sh html|text|wire|talk|answers|mime|header|cal|card|crl|image|svg|pdf|json|bus|link|words|parts|split [seconds]
 #include "base/base.h"
 int LLVMFuzzerTestOneInput(const u8 *p, size_t n);
 // Before the first input of each run: what has been wrong once. keep.sh keeps only examples that reach a new place, and drops those that alone hold a rule
@@ -698,10 +698,12 @@ int LLVMFuzzerTestOneInput(const u8 *p, size_t n) {
     if (raw_packed(back) && !raw_packed(h)) DIE("still packed: %s", back);
     beside(OWN, ME, back);
     free(back), free(held);
-    if (html_closed(h, len, true)) { // simple HTML: not a word gets lost on the way into our quotation
-        Buf was = {0}, is = {0};
+    if (html_closed(h, len, true)) { // simple HTML: not a word gets lost on the way into our quotation, but those that nobody could see where another program wrote it (851)
+        Buf was = {0}, is = {0}, clean = {0};
         char *in = letter_seal_quote(h, NULL);
-        html_words(h, len, &was), html_words(in, strlen(in), &is);
+        html_parts(h, len, &sp, &qp);
+        if (qp.ours && !qp.at && qp.end == len) buf_str(&clean, h); else html_sanitize(h, len, &clean);
+        html_words(clean.p, clean.n, &was), html_words(in, strlen(in), &is), buf_free(&clean);
         squeeze(&was), squeeze(&is);
         if (strcmp(was.p, is.p)) DIE("words are lost: %s\n%s", h, in);
         free(in), buf_free(&was), buf_free(&is);
@@ -736,7 +738,8 @@ int LLVMFuzzerTestOneInput(const u8 *p, size_t n) {
     char *lf = xstrdup(h), *to = lf;
     for (const char *f = h; *f; *to++ = *f++) if (*f == '\n') while (to > lf && to[-1] == '\r') to--;
     *to = 0;
-    if (!str_ends(lf, q)) DIE("text: the quotation is not the end of it");
+    const char *there = *q ? strstr(lf, q) : NULL; // or only a signature stands behind it, where somebody has answered in it (761)
+    if (!str_ends(lf, q) && !(s && there && str_starts(there + strlen(q), "\n\n-- \n") && quote_answered(q))) DIE("text: the quotation is not the end of it");
     free(lf);
     k.n = 0;
     buf_str(&k, b);
@@ -1005,6 +1008,53 @@ int LLVMFuzzerTestOneInput(const u8 *p, size_t n) {
         read_all(&r, 0);
         msg_free(m);
     }
+    return 0;
+}
+#elif defined FUZZ_CRL // lists of withdrawn certificates, what is made of them, and the places that a certificate names
+#include "../../src/pim/smime_crl.c"
+static void unheard(Der s, i64 when, int reason, void *user) { (void)s, (void)when, (void)reason, (void)user; }
+static void beside(const Buf *b, const Head *h, Der serial) { // whatever is looked for, what comes out stands in the table
+    Entry e;
+    if (table_find(b, h, serial, &e) && (e.n != serial.n || memcmp(e.serial, serial.p, serial.n))) abort();
+}
+int LLVMFuzzerTestOneInput(const u8 *p, size_t n) {
+    static const u8 name[] = {0x30, 0x0D, 0x31, 0x0B, 0x30, 0x09, 6, 3, 0x55, 4, 3, 0x0C, 2, 'C', 'A'}, place[] = {0x86, 10, 'h', 't', 't', 'p', ':', '/', '/', 'a', '/', 'b'};
+    if (n < 2) return 0;
+    const int kind = *p++ % 5;
+    n--;
+    u8 *own = xmalloc(n); // so that a read beyond the end is seen
+    memcpy(own, p, n);
+    Buf in = {0}, out = {0};
+    Head h;
+    if (kind == 0) { // a list, signed or not: that is looked at before
+        buf_add(&in, (u32[]){sizeof name, sizeof place}, 8);
+        buf_add(&in, name, sizeof name), buf_add(&in, place, sizeof place), buf_add(&in, own, n);
+        box_do_crl((u8 *)in.p, in.n, &out);
+        if (out.n) { // then it is a table that the program takes, in order, with everything in it to be found
+            if (!table_sound(&out, &h)) { CrlHead c; if (!crl_read((Der){own, n}, (Der){name, sizeof name}, (Der){place, sizeof place}, &c, unheard, NULL) || c.from >= 0) abort(); } // begins before 1970
+            else for (u32 i = 0; i < h.n; i++) {
+                Entry e, x;
+                memcpy(&e, out.p + sizeof h + i * sizeof e, sizeof e);
+                if (e.reason == 8 || e.reason > 10 || !table_find(&out, &h, (Der){e.serial, e.n}, &x)) abort();
+            }
+        }
+    } else if (kind == 1) box_do_crl(own, n, &out); // all of what goes into the box
+    else if (kind == 2) { // what a box says that lies
+        buf_add(&out, own, n);
+        if (n > 40 && table_sound(&out, &h)) beside(&out, &h, (Der){own + 33, own[32] % 24});
+    } else if (kind == 3) { // the places
+        Der places = {own, n}, names;
+        while (next_place(&places, &names, &in)) {
+            if (!in.n || memchr(in.p, 0, in.n) || names.p < own || names.p + names.n > own + n) abort();
+            for (const char *s = in.p; *s; s += strcspn(s, "\n"), s += *s == '\n') if (!str_istarts(s, "http://") && !str_istarts(s, "https://")) abort();
+        }
+    } else { // the outside: nobody has signed that
+        Cert c = {.key_type = PK_ED25519, .key_usage = -1, .key_point = {(const u8 *)"\x3b\x6a\x27\xbc\xce\xb6\xa4\x2d\x62\xa3\xa8\xd0\x2a\x6f\x0d\x73\x65\x32\x15\x77\x1d\xe2\x43\xa6\x3a\xc0\x48\xa1\x8b\x59\xda\x29", 32}};
+        Der tbs;
+        if (crl_signed((Der){own, n}, &c, &tbs)) abort();
+    }
+    free(own);
+    buf_free(&in), buf_free(&out);
     return 0;
 }
 #elif defined FUZZ_LINK

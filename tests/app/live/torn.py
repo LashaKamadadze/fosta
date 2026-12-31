@@ -24,10 +24,13 @@ def die_at_growth(d, line, nth):
         except OSError: continue
         if now != was: seen += 1; was = now
     d.kill(); return first, sizes(d), seen
+def came(s, before):
+    """1: it has come since then. Or the doubtful first try had come already, and the server has passed over this one: a finished letter keeps its Message-ID (592)"""
+    n = at_beka(s) - before; return n or int(at_beka(s) == 1 and one_step.dropped(s) > 0)
 def judge(d, name, order, s, before, turn=""):
     until(lambda: entries(d, s) or in_sent(s), 30) # on a busy machine the first start is still reading
     e, went, there = entries(d, s), at_beka(s) - before, in_sent(s); doubt = len(e) == 1 and DOUBT in e[0]["error"]
-    ok = (doubt and not went and not there) or (not e and there == 1 and went == (order != "let-be"))
+    ok = (doubt and not went and not there) or (not e and there == 1 and (went if order == "let-be" else came(s, before)) == (order != "let-be"))
     check(ok, f"{name}{turn}: once, and what is said of it is true", (len(e), went, there, [x["error"][:60] for x in e]))
     return doubt, (len(e), went, there)
 
@@ -51,7 +54,7 @@ def dead_at_the_nth_write():
         if tear and not went: check(doubt, f"{name}: the torn step has not happened at all", what)
         d.quit(); d.start(); quiet(d); judge(d, name, order, s, before, ", one more start")
         if sealed: sealed_doubt.closed(w, f"{name}: nothing in the open")
-        if doubt: d.do(line); quiet(d); time.sleep(3); check(not entries(d, s) and in_sent(s) == 1 and at_beka(s) - before == (order != "let-be"), f"{name}: chosen again, it is done", (entries(d, s), in_sent(s), at_beka(s) - before))
+        if doubt: d.do(line); quiet(d); time.sleep(3); check(not entries(d, s) and in_sent(s) == 1 and (at_beka(s) - before if order == "let-be" else came(s, before)) == (order != "let-be"), f"{name}: chosen again, it is done", (entries(d, s), in_sent(s), at_beka(s) - before))
     reset()
 
 @mine
@@ -75,12 +78,11 @@ def strange_files_among_the_kept():
     check(lies(f"{out}/{base}.new{os.getpid()}-1") and lies(f"{out}/{'a' * 40}"), "that of a living process stays, and a finished one that nobody names")
     check(open(real, "rb").read() == raw, "and the finished message is as it was")
     note(f"unreadable copy: {'stays' if lies(x(9)) else 'gone'}, hard link: {'stays' if lies(x(5)) else 'gone'}")
-    # Killed just before it got its name: the only copy there is stays, and nothing goes in the open
+    # Killed just before it got its name: it is the only copy there is, and the next start gives it its name (588)
     d.quit(); os.rename(real, x(20)); d.start(); quiet(d)
-    check(lies(x(20)) and open(x(20), "rb").read() == raw, "whole, needed and without its name: it stays")
-    d.do(f"let-be {s}"); time.sleep(4); d.quiet(); time.sleep(1); o = one_step.entries(d, s)
-    sealed_doubt.closed(w, "and nothing goes in the open"); check(o and o[0]["state"] == 2, "it stays in the outbox", o); note(f"said: {o and o[0]['error']}")
-    d.quit(); os.rename(x(20), real); d.start(); quiet(d); d.do(f"let-be {s}"); time.sleep(5); d.quiet(); time.sleep(1)
+    check(not lies(x(20)) and lies(real) and open(real, "rb").read() == raw, "whole, needed and without its name: it has its name again")
+    o = one_step.entries(d, s); check(o and o[0]["state"] == 2, "the letter is still in the outbox", o); sealed_doubt.closed(w, "and nothing goes in the open")
+    d.do(f"let-be {s}"); time.sleep(5); d.quiet(); time.sleep(1)
     kind, text, _ = sealed_doubt.opened(ana, s); check(kind == "multipart/encrypted" and w in text, "with its name again it can be let be, encrypted", (kind, text[:100])); check(not lies(real), "and its file is gone then")
     reset()
 

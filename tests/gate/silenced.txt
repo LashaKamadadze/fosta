@@ -61,3 +61,11 @@ clang-analyzer-core\.NullDereference	src/html/doc_box\.c	without a letter the wi
 -Wanalyzer-null-dereference	src/html/doc_serve\.c.*‘l’	without a letter only an opening is taken, else the wire is bad and it ends (read)
 -Wanalyzer-use-after-free	src/mail/draft\.c.*‘x’	export_done takes it out of the list before it frees it (read)
 -Wanalyzer-fd-leak	src/sys/instance\.c.*Place	handed back in the Place (read)
+clang-analyzer-core\.NullDereference	src/app/reader_data\.c	an address is there only when there was a letter to read it from
+clang-analyzer-core\.NullDereference	src/mail/calmodel\.c	a changed day has its event: head_of gives back what it was given where there is none
+clang-analyzer-core\.NullDereference	src/mail/rules\.c	seen_as has found it, so the list is not empty
+clang-analyzer-core\.NullDereference	src/pim/pgp_(auto|ring)\.c	just added; or a count of 0
+-Wanalyzer-null-dereference	src/mail/jmap_map\.c	patched: without a new value the old one is passed over before
+nullPointerRedundantCheck	src/mail/calmodel\.c	"stays" is only true with an old one (read)
+ctunullpointer	src/mail/calmodel\.c	head_of gives back what it was given, and it is asked only where there is an event (every call read, 31 December)
+funcArgOrderDifferent	src/mail/jmap_map\.c.*event_patch_json	the same order, only other names

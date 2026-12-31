@@ -195,13 +195,20 @@ int items_between(Day first, Day last, Item **out) {
     Arena *a = &app.ui->frame;
     Occurrence *occ = arena_alloc(a, MAX_OCC * sizeof *occ);
     int n = cal_range(((i64)first - 1) * 86400, ((i64)last + 2) * 86400, occ, MAX_OCC), k = 0;
-    Item *v = arena_alloc(a, (size_t)(n + 1) * sizeof *v);
+    Item *v = arena_alloc(a, (size_t)(n + 2) * sizeof *v);
     for (int i = 0; i < n; i++) {
         CalEvent *e = event_get(occ[i].event);
         if (!e) continue;
         Span s = span_of(occ[i].start, occ[i].end, e->all_day, NULL);
         if (s.last < first || s.first > last) continue;
         v[k++] = (Item){e, occ[i].start, occ[i].end, s, cal_tint(calendar_color(e))};
+    }
+    const CalEvent *p = cal.asked_only ? cal.asked : NULL;
+    const Span ps = p ? span_of(p->start, p->end, p->all_day, NULL) : (Span){0};
+    if (p && ps.first <= last && ps.last >= first) {
+        int at = k++;
+        for (; at > 0 && v[at - 1].start > p->start; at--) v[at] = v[at - 1];
+        v[at] = (Item){(CalEvent *)p, p->start, p->end, ps, cal_tint(calendar_color(p))};
     }
     *out = v;
     return k;
@@ -256,6 +263,7 @@ void hold_end(Rect anchor) {
     if (cal_asking()) hold = h, hold.parked = true;
 }
 void item_hit(const Item *it, const Hit *h, Rect r) {
+    if (cal.asked_only && it->e == cal.asked) return; // its card stands in the letter
     if (h->clicked) cal_open_card(it, r);
     if (h->double_clicked && cal_can_edit(it->e)) {
         ui_popup_close(app.ui, fixed_id("event-card"));
@@ -369,20 +377,28 @@ static void export_to(const char *path, void *user) {
 }
 static void import_read(char **paths, int n, void *user) {
     char err[256] = "";
-    int good = 0, events = 0;
+    int good = 0, fresh = 0, newer = 0, known = 0;
     if (user && !cal_get((int)(intptr_t)user)) { shell_error(tr("The calendar that this file was for is no longer here.")); return; }
+    const char *before = act_last();
     act_group_begin();
-    for (int i = 0; i < n; i++) if (cal_import(paths[i], (int)(intptr_t)user ? (int)(intptr_t)user : cal_default(), err)) good++, events += cal_imported(&(const int *){0});
-    char said[128];
-    if (events == 1) snprintf(said, sizeof said, "%s", tr("Imported 1 event")); else snprintf(said, sizeof said, tr("Imported %d events"), events);
+    for (int i = 0; i < n; i++) if (cal_import(paths[i], (int)(intptr_t)user ? (int)(intptr_t)user : cal_default(), err)) good++, cal_brought(&fresh, &newer, &known);
+    char said[300];
+    events_said(fresh, newer, known, said, sizeof said);
     act_group_end(said);
     if (!app.ui) return;
-    if (good) calendar_imported(), toast_undo();
+    if (good) calendar_imported();
+    if (act_last() != before) toast_undo(); else if (good) ui_toast(app.ui, said, NULL, NULL, NULL); // all of them were here, and there is nothing to take back
     if (good < n) ui_toast(app.ui, err[0] ? err : tr("This is not a calendar file. Choose one that ends in .ics."), NULL, NULL, NULL);
 }
 
 static void import_from(char **paths, int n, void *user) { if (files_given(n)) files_read(paths, n, import_read, user); }
 
+static const char *cal_named(const Calendar *c) { // for the settings: by a name that is still its own after a restart, and beside the calendars of another account
+    static char name[700];
+    const Account *a = account_get(c->account);
+    snprintf(name, sizeof name, "%.300s %.300s", a ? a->email : "", c->jid ? c->jid : c->name);
+    return name;
+}
 enum { CM_RENAME = 1, CM_SHARE, CM_ONLY, CM_ALL, CM_DEFAULT, CM_IMPORT, CM_EXPORT, CM_DELETE, CM_INK = 100 };
 static void calendar_menu(UI *ui) {
     Calendar *c = cal_get(side.menu_cal);
@@ -393,10 +409,10 @@ static void calendar_menu(UI *ui) {
     items[n++] = (MenuItem){.label = tr("Rename"), .icon = IC_COMPOSE, .id = CM_RENAME, .disabled = ro};
     int ink_at = n;
     items[n++] = (MenuItem){.label = tr("Colour"), .icon = IC_PALETTE};
-    if (cal_may_share(c->id)) items[n++] = (MenuItem){.label = tr("Share"), .icon = IC_PEOPLE, .id = CM_SHARE};
+    if (may_share(SHARE_CALENDAR, c->id)) items[n++] = (MenuItem){.label = tr("Share"), .icon = IC_PEOPLE, .id = CM_SHARE};
     items[n++] = (MenuItem){.label = tr("Show only this one"), .icon = IC_EYE, .id = CM_ONLY};
     items[n++] = (MenuItem){.label = tr("Show all"), .id = CM_ALL};
-    if (!c->is_default && !ro) items[n++] = (MenuItem){.label = tr("New events go here"), .icon = IC_CHECK, .id = CM_DEFAULT};
+    if (c->id != cal_default() && !ro) items[n++] = (MenuItem){.label = tr("New events go here"), .icon = IC_CHECK, .id = CM_DEFAULT};
     items[n++] = (MenuItem){0};
     items[n++] = (MenuItem){.label = tr("Import a file"), .icon = IC_DOWNLOAD, .id = CM_IMPORT, .disabled = ro};
     items[n++] = (MenuItem){.label = tr("Export as a file"), .icon = IC_UPLOAD, .id = CM_EXPORT};
@@ -412,30 +428,36 @@ static void calendar_menu(UI *ui) {
     if (got >= CM_INK) calendar_store(id, NULL, cal_inks[got - CM_INK], -1);
     switch (got) {
     case CM_RENAME: side.naming = id; side.naming_started = false; cal_set_text(&side.name, c->name); break;
-    case CM_SHARE: cal_share_open(id); break;
+    case CM_SHARE: share_open(SHARE_CALENDAR, id); break;
     case CM_ONLY: case CM_ALL: {
         int ids[256], k = 0;
         for (int i = 0; i < cal_count() && k < COUNT(ids); i++) ids[k++] = cal_at(i)->id;
         for (int i = 0; i < k; i++) calendar_store(ids[i], NULL, 0, got == CM_ALL || ids[i] == id);
         break;
     }
-    case CM_DEFAULT: setting_set("calendar.default", arena_printf(&ui->frame, "%s", c->jid ? c->jid : c->name)); break;
+    case CM_DEFAULT: setting_set("calendar.default", cal_named(c)); break;
     case CM_IMPORT: portal_open_files(true, import_from, (void *)(intptr_t)id); break;
     case CM_EXPORT: portal_save_file(arena_printf(&ui->frame, "%s.ics", c->name), export_to, (void *)(intptr_t)id); break;
     case CM_DELETE: side.doomed = id; side.ask_delete = true; break;
     }
 }
+// The calendars have come in whatever order the accounts were loaded in, so they are gone through by account: else the second account would write the next event, and invite, after one start and not after another
 int cal_default(void) {
     const char *want = setting_get("calendar.default");
-    int first = 0, own = 0;
-    for (int i = 0; i < cal_count(); i++) {
-        Calendar *c = cal_at(i);
-        if (c->readonly) continue;
-        if (want && (str_eq(c->jid, want) || str_eq(c->name, want))) return c->id;
-        if (c->is_default && !own) own = c->id;
-        if (!first) first = c->id;
-    }
-    return own ? own : first;
+    int first = 0, own = 0, named = 0;
+    for (int pass = 0; pass < 2; pass++) // what others share comes after one's own: its guests hear of nothing
+        for (int k = 0; k < account_count(); k++) {
+            const Account *a = account_at(k);
+            for (int i = 0; !a->parent == !pass && i < cal_count(); i++) {
+                const Calendar *c = cal_at(i);
+                if (c->account != a->id || c->readonly) continue;
+                if (want && str_eq(want, cal_named(c))) return c->id;
+                if (want && !named && (str_eq(c->jid, want) || str_eq(c->name, want))) named = c->id; // written by an earlier version; two accounts often have calendars of the same id
+                if (c->is_default && !own && !pass) own = c->id;
+                if (!first) first = c->id;
+            }
+        }
+    return named ? named : own ? own : first;
 }
 
 static void name_kept(void) { if (side.name.n) calendar_store(side.naming, side.name.p, side.naming < 0 ? cal_inks[cal_count() % COUNT(cal_inks)] : 0, -1); }
@@ -464,10 +486,11 @@ static void calendar_row(UI *ui, Calendar *c, Rect r) {
         dl_rect(ui->d, box, ink, 4);
         dl_icon(ui->d, IC_CHECK, box.x + 1, box.y + 1, 12, t->desk);
     } else dl_border(ui->d, box, ink, 4, 1.5f);
-    float room = r.w - 40 - (h.hover ? 34 : 24);
+    float room = r.w - 40 - (h.hover ? 34 : 24) - (c->shared ? 20 : 0);
     ui_text(ui, rect(r.x + 40, r.y, room, r.h), T_BODY, c->visible ? t->text : t->text2, -1, c->name);
     if (text_width_l(ui->d, ui_type(ui, T_BODY), c->name, (int)strlen(c->name)) > room) ui_tooltip(ui, id, r, c->name);
     ui_access(ui, id, r, "checkbox", c->name, c->visible ? "on" : "off");
+    if (c->shared) shared_sign(r.x + r.w - 21 - (h.hover ? 18 : 0), r.y + r.h / 2 - 7), ui_access_hint(ui, id, tr("Shared with others"));
     bool open = side.menu_cal == c->id && ui_menu_is_open(ui, fixed_id("calendar-menu"));
     if (h.hover || open) {
         Rect more = rect(r.x + r.w - 30, r.y + 2, 28, r.h - 4);
@@ -644,10 +667,9 @@ static bool find_chosen(Item *out) {
 // Up and down through the events of the page
 static bool step_event(int dir) {
     if (cal.mode == CAL_AGENDA) return agenda_step(dir);
-    Day a, b;
     Item *it;
-    cal_period(cal.day, cal.mode, &a, &b);
-    int n = items_between(cal.day, cal.day, &it), at = -1;
+    int all = items_between(cal.day, cal.day, &it), n = 0, at = -1;
+    for (int i = 0; i < all; i++) if (!cal.asked_only || it[i].e != cal.asked) it[n++] = it[i];
     for (int i = 0; i < n; i++) if (cal_is_chosen(&it[i])) at = i;
     if (!n) return false;
     at = at < 0 ? dir > 0 ? 0 : n - 1 : CLAMP(at + dir, 0, n - 1);
@@ -655,19 +677,20 @@ static bool step_event(int dir) {
     if (!cal_in_strip(&it[at])) grid_scroll_to(it[at].span.first < cal.day ? 0 : it[at].span.from);
     return true;
 }
-static void keys_run(UI *ui) {
+void cal_keys(UI *ui) {
     if (ui_typing(ui) || letter_in_front() || app.settings_open || app.palette_open || hold.kind) return;
+    const bool alone = !cal.beside; // C, J, K and the rest belong to the letters where there are any
     static const char *const modes[] = {"d", "w", "m", "a"};
-    for (int i = 0; i < 4; i++) if (ui_shortcut(ui, modes[i])) cal_go(cal.day, (CalMode)i);
+    for (int i = 0; i < 4 && alone; i++) if (ui_shortcut(ui, modes[i])) cal_go(cal.day, (CalMode)i);
     if (ui_shortcut(ui, "t")) cal_go(today(), cal.mode), grid_scroll_to(-1);
-    if (ui_shortcut(ui, "c")) cal_quick_open((Rect){0}, NULL);
+    if (alone && ui_shortcut(ui, "c")) cal_quick_open((Rect){0}, NULL);
     int step = 0;
     if (ui_key(ui, KEY_LEFT, 0)) step = -1;
     if (ui_key(ui, KEY_RIGHT, 0)) step = 1;
     if (step) cal_go(cal.day + step, cal.mode), cal_choose(NULL);
     step = 0;
-    if (ui_key(ui, KEY_PGUP, 0) || ui_key(ui, KEY_LEFT, MOD_SHIFT) || ui_shortcut(ui, "k")) step = -1;
-    if (ui_key(ui, KEY_PGDN, 0) || ui_key(ui, KEY_RIGHT, MOD_SHIFT) || ui_shortcut(ui, "j")) step = 1;
+    if (ui_key(ui, KEY_PGUP, 0) || ui_key(ui, KEY_LEFT, MOD_SHIFT) || (alone && ui_shortcut(ui, "k"))) step = -1;
+    if (ui_key(ui, KEY_PGDN, 0) || ui_key(ui, KEY_RIGHT, MOD_SHIFT) || (alone && ui_shortcut(ui, "j"))) step = 1;
     if (step) cal_go(cal_next_period(cal.day, cal.mode, step), cal.mode);
     step = 0;
     if (ui_key(ui, KEY_UP, 0)) step = -1;
@@ -675,9 +698,13 @@ static void keys_run(UI *ui) {
     if (step && cal.mode == CAL_MONTH) cal_go(cal.day + 7 * step, CAL_MONTH);
     else if (step) step_event(step);
     // Esc lets go of the chosen event and stops there; the way to the letters is ctrl+1
-    if (!shell_drawer() && ui_key(ui, KEY_ESC, 0)) cal_choose(NULL);
+    if (!shell_drawer() && (alone || cal.event) && ui_key(ui, KEY_ESC, 0)) cal_choose(NULL);
     Item it;
     if (!find_chosen(&it)) {
+        if (!alone) { // these mean an event, be it gone by now, and never the letter beside it
+            ui_key(ui, KEY_DELETE, 0), ui_key(ui, KEY_BACKSPACE, 0), ui_shortcut(ui, "e");
+            if (ui_key(ui, KEY_ENTER, 0)) cal_quick_open((Rect){0}, NULL);
+        }
         if (cal.mode == CAL_MONTH && ui_key(ui, KEY_ENTER, 0)) cal_go(cal.day, CAL_DAY);
         return;
     }
@@ -715,6 +742,15 @@ void calendar_show_event(int id, i64 start, bool all_day) {
         cal.reveal = now_s() + 1.5;
     } else cal_choose(NULL);
     if (app.ui) ui_repaint(app.ui);
+}
+void events_said(int fresh, int newer, int known, char *out, int n) {
+    Buf b = {0};
+    if (fresh) buf_fmt(&b, fresh == 1 ? tr("Imported 1 event") : tr("Imported %d events"), fresh);
+    if (newer) buf_fmt(&b, fresh ? tr(", updated %d") : newer == 1 ? tr("Updated 1 event") : tr("Updated %d events"), newer);
+    if (!b.n) buf_str(&b, tr("There were no new events in this file."));
+    else if (known) buf_str(&b, ", "), buf_fmt(&b, known == 1 ? tr("1 was there already") : tr("%d were there already"), known);
+    snprintf(out, (size_t)n, "%s", b.p);
+    buf_free(&b);
 }
 // The first event of the file that is still to come, or else its last one
 void calendar_imported(void) {
@@ -754,12 +790,56 @@ static void reveal(UI *ui) {
     was = (Rect){0};
 }
 
+// ── A calendar goes ─────────────────────────────────────────────
+static void delete_view(UI *ui) {
+    if (!side.ask_delete) return;
+    const Calendar *c = cal_get(side.doomed);
+    if (!c) { side.ask_delete = false; return; }
+    int guests, organisers;
+    cal_delete_hears(c->id, &guests, &organisers);
+    const char *title = tr("Delete this calendar?"), *text = arena_printf(&ui->frame, tr("“%s” and all events in it will be deleted, on the server too. Export it first if you may need them."), c->name);
+    if (!guests && !organisers) {
+        if (ui_confirm(ui, ID("cal-delete"), &side.ask_delete, title, text, tr("Delete calendar"), true) == 1) cal_delete(c->id, false);
+        return;
+    }
+    // Somebody waits for us, or for word from us: how many it is about, and whether they are told
+    if (guests) text = arena_printf(&ui->frame, "%s\n\n%s %s", text, arena_printf(&ui->frame, tr("Coming meetings with guests: %d."), guests), tr("If you tell them, the guests get a letter that it is cancelled."));
+    if (organisers) text = arena_printf(&ui->frame, "%s\n\n%s %s", text, arena_printf(&ui->frame, tr("Coming meetings you said yes or maybe to: %d."), organisers), tr("If you tell them, the organisers get a letter that you are not coming."));
+    const Choice v[] = {{ID("cal-delete-no"), tr("Cancel"), 0}, {ID("cal-delete-quiet"), tr("Delete without telling them"), BTN_DANGER}, {ID("cal-delete-tell"), tr("Delete and tell them"), BTN_PRIMARY | BTN_DANGER}};
+    const float w = MIN(MAX(440, 48 + ui_answers_width(ui, v, 3)), ui->w - 32), in = w - 48, lh = ui_line(ui, 19), bh = ui_line(ui, 36);
+    const float hh = dl_paragraph(NULL, ui_type(ui, T_HEAD), rect(0, 0, in, 0), ui_line(ui, 22), 0, 0, title, -1), th = dl_paragraph(NULL, ui_type(ui, T_BODY), rect(0, 0, in, 0), lh, 0, 0, text, -1), ah = ui_answers_height(ui, v, 3, in, bh);
+    int said = -1;
+    Rect b;
+    if (ui_modal_begin(ui, ID("cal-delete-ask"), &side.ask_delete, w, 24 + hh + 8 + th + 16 + ah + 24, &b)) {
+        Rect r = inset(b, 24, 24), head = cut_top(&r, hh);
+        dl_paragraph(ui->d, ui_type(ui, T_HEAD), head, ui_line(ui, 22), 0, ui->t->text, title, -1);
+        ui_access(ui, ID("cal-delete-title"), head, "heading", title, NULL);
+        cut_top(&r, 8);
+        Rect words = cut_top(&r, th);
+        dl_paragraph(ui->d, ui_type(ui, T_BODY), words, lh, 0, ui->t->text2, text, -1);
+        ui_access(ui, ID("cal-delete-text"), words, "label", text, NULL);
+        said = ui_answers(ui, v, 3, cut_bottom(&r, ah), bh);
+        ui_modal_end(ui);
+    }
+    if (said < 0) return;
+    side.ask_delete = false;
+    if (said) cal_delete(c->id, said == 2);
+}
+
 // ── The view ────────────────────────────────────────────────────
-static void page_view(UI *ui, Rect r, CalMode mode) {
-    (void)ui;
-    if (mode == CAL_MONTH) month_view(r);
-    else if (mode == CAL_AGENDA) agenda_view(r);
+void cal_planner(UI *ui, Rect r, float radius) {
+    hold_new_press(ui);
+    if (cal.day >= today() - 1 && cal.day <= today() + 40) ui_repaint_in(ui, 60 - fmod((double)time(NULL), 60) + .05); // the line of now moves on
+    if (hold.parked && !cal_asking()) hold = (Hold){0};
+    turn_view(ui, r);
+    ui_push_clip(ui, r, radius);
+    const bool fades = cal.turned > 0 && cal.turn == 0;
+    if (fades) dl_push_alpha(ui->d, ui_ease((float)CLAMP((ui->now - cal.turned) / TURN_TIME, 0, 1)));
+    if (cal.mode == CAL_MONTH) month_view(r);
+    else if (cal.mode == CAL_AGENDA) agenda_view(r);
     else grid_view(r);
+    if (fades) dl_pop_alpha(ui->d);
+    ui_pop_clip(ui);
 }
 void view_calendar(Rect r) {
     UI *ui = app.ui;
@@ -767,8 +847,7 @@ void view_calendar(Rect r) {
     cal_setup();
     dl_rect(ui->d, r, t->desk, 0);
     cal.week_days = r.w < 560 ? 3 : 7;
-    hold_new_press(ui);
-    keys_run(ui);
+    cal_keys(ui);
     Rect whole = r, bar = cut_top(&r, BAR_H);
     bar_view(ui, bar);
     // The planner lies on the desk like an open letter does
@@ -778,22 +857,14 @@ void view_calendar(Rect r) {
     float radius = edge > 0 ? 10 : 0;
     dl_rect(ui->d, r, t->sheet, radius);
     dl_border(ui->d, r, t->line, radius, 1);
-    if (cal.day >= today() - 1 && cal.day <= today() + 40) ui_repaint_in(ui, 60 - fmod((double)time(NULL), 60) + .05); // the line of now moves on
-    if (hold.parked && !cal_asking()) hold = (Hold){0};
-    turn_view(ui, r);
-    ui_push_clip(ui, r, radius);
-    if (cal.turned > 0 && cal.turn == 0) {
-        dl_push_alpha(ui->d, ui_ease((float)CLAMP((ui->now - cal.turned) / TURN_TIME, 0, 1)));
-        page_view(ui, r, cal.mode);
-        dl_pop_alpha(ui->d);
-    } else page_view(ui, r, cal.mode);
-    ui_pop_clip(ui);
+    cal_planner(ui, r, radius);
     reveal(ui);
 
     // A calendar file dropped onto the planner
     size_t dn;
-    if (ui_drag_over(ui, whole, "text/uri-list")) ui_frame(ui, inset(r, 1, 1), radius, 2);
-    const char *uris = ui_drop(ui, whole, "text/uri-list", &dn);
+    const bool open = !compose_lies_here(ui);
+    if (open && ui_drag_over(ui, whole, "text/uri-list")) ui_frame(ui, inset(r, 1, 1), radius, 2);
+    const char *uris = open ? ui_drop(ui, whole, "text/uri-list", &dn) : NULL;
     if (uris) {
         char **paths;
         int k = uri_list_paths(uris, dn, &paths);
@@ -801,13 +872,8 @@ void view_calendar(Rect r) {
         for (int i = 0; i < k; i++) free(paths[i]);
         free(paths);
     }
-    Calendar *doomed = cal_get(side.doomed);
-    int yes = ui_confirm(ui, ID("cal-delete"), &side.ask_delete, tr("Delete this calendar?"),
-                         arena_printf(&ui->frame, tr("“%s” and all events in it will be deleted, on the server too. Export it first if you may need them."), doomed ? doomed->name : ""),
-                         tr("Delete calendar"), true);
-    if (yes == 1 && doomed) cal_delete(doomed->id);
+    delete_view(ui);
     cal_card_view();
     cal_quick_view();
-    cal_share_view();
     cal_change_dialogs();
 }

@@ -14,7 +14,7 @@ posix_spawnattr_destroy posix_spawnattr_init posix_spawnattr_setflags posix_spaw
 posix_spawn_file_actions_addopen posix_spawn_file_actions_destroy posix_spawn_file_actions_init
 munmap madvise
 # ── Words for the terminal: the guard lets write(1) and write(2) pass ──
-stdin stdout stderr fflush fileno flockfile funlockfile fputc fwrite puts __fprintf_chk __printf_chk __vfprintf_chk
+stdin stdout stderr fflush fileno flockfile funlockfile fputc fputs fwrite puts __fprintf_chk __printf_chk __vfprintf_chk
 # ── Not simulated, and not reached in what is played here. The guard stops the run if one is called ──
 accept4 bind listen getsockname recvmsg sendmsg shutdown socketpair chdir clock_getcpuclockid _exit fclose ferror fgets fread iconv iconv_close iconv_open link memfd_create mkdtemp mount umount2 unshare nftw pipe2
 posix_spawn posix_spawnp prctl prlimit getrlimit setrlimit readlink remove rmdir syscall waitid waitpid

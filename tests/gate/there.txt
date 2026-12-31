@@ -456,6 +456,8 @@ desk:shared_sealed
 desk:shared_sealed 1.x
 desk:shared_ways
 desk:shared_ways 1.x
+desk:sharing
+desk:sharing 1.x
 desk:sign_in
 desk:sign_in 1.x
 desk:slow_words
@@ -475,6 +477,8 @@ desk:whose
 desk:whose 1.x
 desk:withdraw
 desk:withdraw 1.x
+desk:year
+desk:year 1.x
 fuzz:answers
 fuzz:bus
 fuzz:cal
@@ -645,3 +649,7 @@ unit:unicode
 unit:vcard
 unit:wayland
 unit:x509
+desk:meetings
+desk:meetings 1.x
+desk:as_it_stands
+desk:as_it_stands 1.x

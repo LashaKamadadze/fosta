@@ -1,0 +1,23 @@
+# A file dropped on the letter that one writes belongs to it, also where that covers the list, the calendar or the contacts (1098)
+size 420 760 1
+cmd compose
+wait 500
+drop 210 400 tests/app/files/five.ics
+wait 400
+expect "five.ics"
+never "This file cannot be read here."
+size 1280 800 1
+cmd go-contacts
+wait 400
+drop "Send" button tests/data/photo/nowhere.jpg
+wait 400
+expect "nowhere.jpg"
+cmd go-calendar
+wait 400
+drop "Send" button tests/app/files/workday.ics
+wait 400
+expect "workday.ics"
+# beside it all is as before
+drop 500 500 tests/app/files/workday.ics
+wait 400
+check undo Imported 1 event

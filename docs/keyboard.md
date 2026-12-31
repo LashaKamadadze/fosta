@@ -35,7 +35,8 @@ all at once to those of Gmail or Vim. The full list is the table in `src/app/com
 | R, A, F, C | reply, reply to all, forward, new letter |
 | E, Shift+E | archive; move to the inbox |
 | Delete, # | delete, into the trash; Shift+Delete: for good |
-| V, Shift+V | move to a mailbox; copy to a mailbox, the letter then lies in both |
+| V, Shift+V | move to a mailbox, also of another account; copy to a mailbox, the letter then lies in both |
+| Ctrl+Shift+\ | the day beside the mail: arrows left and right the days, up and down the events, Enter opens or begins one, E edits, Delete deletes, T today, Esc back to the letter |
 | B | snooze: choose a time, or type one ("tue 8am") |
 | S, P, L, M | star, pin to the top, label, mute |
 | U, Shift+I, Shift+U | read or unread, read, unread |

@@ -40,9 +40,8 @@ def one_and_twice():
     check(still(lambda: ana.where(MINE) == ["trash"]), "it lies in the trash", ana.where(MINE))
     check([x for x in lie() if x[0] != MINE] == before, "and nothing else has moved", (before, lie()))
     a.do("key ctrl+shift+z"); check(still(lambda: ana.where(MINE) == ["inbox"]), "done again it is back", ana.where(MINE))
-    drop(ONE); check(until(lambda: len(ana.emails(MINE)) == 2, 20), "dropped twice there are two"); a.quiet(); time.sleep(1); newest = lie()
-    a.do('click "Undo" button'); check(still(lambda: sorted(x[2] for x in lie() if x[0] == MINE) == [("inbox",), ("trash",)]), "Undo takes one of them", lie())
-    a.do("key ctrl+z"); check(still(lambda: [x[2] for x in lie() if x[0] == MINE] == [("trash",)] * 2), "and then the other", lie())
+    drop(ONE); a.do("wait 700"); check(says("There were no new letters. 1 was there already."), "dropped twice it is known"); a.quiet(); time.sleep(1); check(len(ana.emails(MINE)) == 1, "and there is one", lie())
+    a.do("key ctrl+z"); check(still(lambda: [x[2] for x in lie() if x[0] == MINE] == [("trash",)]), "and Ctrl+Z takes that one back", lie())
     check(ana.where("Kept") == ["archive"], "what was archived before is still archived", ana.where("Kept")); wipe()
 
 @test("425")

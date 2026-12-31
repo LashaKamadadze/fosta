@@ -4,6 +4,7 @@
 // With clang: add -DLIBFUZZER -fsanitize=fuzzer,address,undefined and run with a directory of inputs
 #include "pim/pgp_int.h"
 #include "pim/smime_int.h"
+#include "sys/sys.h"
 #include <unistd.h>
 
 static const u8 gia[] = {
@@ -42,6 +43,7 @@ char *secret_get(const char *a, const char *k) {
     for (int i = 0; i < 8; i++) if (secrets[i][0][0] && str_eq(secrets[i][0], a) && str_eq(secrets[i][1], k)) return xstrdup(secrets[i][2]);
     return NULL;
 }
+char *secret_read(const char *a, const char *k, SecretStatus *is) { char *s = secret_get(a, k); if (is) *is = s ? SECRET_READ : SECRET_ABSENT; return s; }
 bool secret_set(const char *a, const char *k, const char *v) {
     static int n;
     char *s[3] = {secrets[n % 8][0], secrets[n % 8][1], secrets[n % 8][2]};

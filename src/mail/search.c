@@ -528,6 +528,40 @@ bool search_one(const SNode *s, int id) {
     default: return says(s, id);
     }
 }
+bool text_here(const Email *e) { return m.demo || email_local(e) || e->body == BODY_READY || e->text || e->html; }
+bool text_whole(const Email *e) { return text_here(e) && !e->cut; } // the server did not give all of a very long one: what we do not see there it may have seen
+SearchIs search_is(const SNode *s, int id, bool blind) {
+    const Email *e = m.em[id];
+    switch (s->type) {
+    case S_AND: case S_OR: {
+        const SearchIs ends = s->type == S_AND ? IS_NOT : IS_SO;
+        SearchIs all = s->type == S_AND ? IS_SO : IS_NOT;
+        for (int i = 0; i < s->n_kid; i++) {
+            const SearchIs k = search_is(s->kid[i], id, blind);
+            if (k == ends) return k;
+            if (k >= IS_ASK) all = MAX(all, k);
+        }
+        return all;
+    }
+    case S_NOT: { const SearchIs k = search_is(s->kid[0], id, blind); return k == IS_SO ? IS_NOT : k == IS_NOT ? IS_SO : k; }
+    case S_WORDS:
+        if (email_text(e, s->fields, look_text, &(Look){s})) return IS_SO;
+        if (!(s->fields & (IN_BODY | IN_FILE))) return IS_NOT;
+        if (s->fields == IN_FILE) return text_here(e) || !(e->flags & F_ATTACH) ? IS_NOT : IS_LOOK;
+        if (s->n_word > 1) return text_whole(e) ? IS_NOT : text_here(e) ? IS_ASK : IS_LOOK;
+        return text_whole(e) && !blind && !(e->flags & F_ATTACH) ? IS_NOT : IS_ASK; // servers read the files as well. blind: one that was shown does not go away by being opened
+    case S_FILE_TYPE: return says(s, id) ? IS_SO : text_here(e) || !(e->flags & F_ATTACH) ? IS_NOT : IS_LOOK;
+    case S_FLAG: return says(s, id) ? IS_SO : s->flag & (F_BULK | F_NOTICE) && !text_here(e) ? IS_ASK : IS_NOT; // the headers may say it
+    default: return says(s, id) ? IS_SO : IS_NOT;
+    }
+}
+int search_kinds(const SNode *s) {
+    if (!s) return 0;
+    int k = s->type == S_NOT ? SEARCH_NEGATES : s->type == S_FILE_TYPE || (s->type == S_WORDS && (s->fields == IN_FILE || (s->fields == IN_ALL && s->n_word > 1))) ? SEARCH_WIDE : 0;
+    if (s->type == S_FILE_TYPE || (s->type == S_WORDS && s->fields & (IN_BODY | IN_FILE))) k |= SEARCH_TEXT;
+    for (int i = 0; i < s->n_kid; i++) k |= search_kinds(s->kid[i]);
+    return k;
+}
 
 // ── All emails against the query ────────────────────────────────
 typedef struct { u64 *b; u32 fields; } Fill;
@@ -599,10 +633,10 @@ static void *ks_get(int id) { return saved_get(id); }
 static void *ks_copy(const void *p) { const Saved *s = p; Saved *c = xmalloc(sizeof *c); *c = (Saved){s->id, xstrdup(s->name), xstrdup(s->query)}; return c; }
 static void ks_free(void *p) { Saved *s = p; free(s->name); free(s->query); free(s); }
 static void ks_put(int id, const void *from, const void *to) {
-    (void)from;
     int at = 0;
     while (at < saved.n && saved.v[at]->id < id) at++;
     bool have = at < saved.n && saved.v[at]->id == id;
+    if (!have && from && to) return; // it was only to be changed, and is gone
     if (have) after_frame(ks_free, saved.v[at]);
     if (!to) { if (have) vec_del(&saved, at); }
     else {
@@ -632,6 +666,15 @@ void search_unsave(int smart) {
     change(K_SAVED, s->id, NULL);
     act_end(tr("Removed the search %s"), name);
     free(name);
+}
+void search_rename(int smart, const char *name) {
+    const Saved *s = saved_get(SMART_SAVED - smart);
+    if (!s || !name || !*name || str_eq(s->name, name)) return;
+    Saved t = {s->id, xstrdup(name), s->query};
+    act_begin();
+    change(K_SAVED, t.id, &t);
+    act_end(tr("Renamed the search to %s"), t.name);
+    free(t.name);
 }
 int saved_count(void) { return saved.n; }
 const char *saved_at(int i, const char **query, int *smart) {

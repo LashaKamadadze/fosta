@@ -14,6 +14,18 @@
 // on the disk is touched; a Db lives in memory until jmap_db_unlock.
 //
 // Every function takes NULL for the Db: then nothing is kept. Thread-safe.
+//
+// Locks. Whoever holds one takes only those that stand below it here, and calls nothing that takes one above. On the same line: never two of them
+//   keeping_mu (jmap_ops.c)
+//   Acc.mu of one account                                    never those of two accounts at once
+//   Cred.mu, HttpClient.mu, web.mu before HttpClient.mu
+//   `one` in jmap_db_unlock, then ask_lock (the question for the key), then that of the question itself
+//   the pen of a Db: held while the disk is waited for       so never by the interface
+//   the lock of a Db: of `local`, or of an account's store   both only in jmap_db_unlock; jmap_db_together keeps it until its end
+//   early_lock (the box of what came before the key)
+//   key_lock, blob_lock, key_one, and that of the loop (loop_post): nothing is taken under these
+// By themselves, with nothing else held: reap_mu, end_mu, disk_lock (draft.c), k.lock (compose_keep.c), those of pgp_*.c and secret.c.
+// The outbox has none: it belongs to the interface. tests/lock_order.h sees every pair that a test takes, and ends it at the first two that contradict each other (676)
 #pragma once
 #include "base/base.h"
 #include "sys/sys.h"
@@ -25,7 +37,8 @@ Db *jmap_db_open(const char *name);
 void jmap_db_close(Db *s);
 bool jmap_db_in_memory(Db *s);
 // Tries for the key again, which may ask the person: on a worker thread. True when s has just moved to its file: what
-// lies there is back (jmap_db_each, then jmap_db_loaded), what was put meanwhile under the prefix `ours` is added, and of the rest what was not there
+// lies there is back (jmap_db_each, then jmap_db_loaded), what was put meanwhile under the prefix `ours` is added, and of the rest what was not there.
+// False with the key known: the disk does not give the file, or could not take for certain what was written while the keyring was closed. Nothing has changed then: try again
 bool jmap_db_unlock(Db *s, const char *ours, const atomic_bool *stop);
 void jmap_db_early(Db *s, const char *prefix); // while in memory, what has this prefix is written down all the same, sealed so that only the key opens it
 Db *jmap_db_memory(const char *name); // begins in memory without asking for anything
@@ -51,6 +64,7 @@ void jmap_db_loaded(Db *s);        // jmap_db_each is over: frees the text
 void jmap_db_put(Db *s, const char *key, const void *p, size_t n);
 void jmap_db_del(Db *s, const char *key);
 bool jmap_db_commit(Db *s, bool durable);
+void jmap_db_tidy(Db *s);           // now and then: when most of the file is history it is written anew. Waits for the disk, so never on the interface thread, and nobody else waits meanwhile
 // What this thread puts and deletes between (s, true) and (s, false) is one frame: after a crash all of it is there, or nothing.
 // Commits in between wait for the end; other threads wait as well, so not for long. Records of 48 MB in all
 void jmap_db_together(Db *s, bool on);
@@ -69,7 +83,7 @@ void jmap_cache_limit(u64 bytes);          // default 1 GB
 u64 jmap_cache_size(void);
 void jmap_cache_trim(void);                // reads the directory: not on the interface thread
 bool jmap_kept_put(const char *key, const void *p, size_t n);  // until jmap_kept_del; false: it is not on the disk
-bool jmap_kept_has(const char *key);
+bool jmap_kept_has(const char *key); // here and in jmap_kept_get also one that was kept before the key was there and that a full disk has not taken since
 bool jmap_kept_get(const char *key, Buf *out);
 void jmap_kept_del(const char *key);
 // Deletes what runs that were killed have left half-written among the kept files, and never a finished one. keys: those that

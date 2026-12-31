@@ -43,7 +43,7 @@ static int seats = 1;
 static bool old; // a compositor with version 1 of the basics only
 static Buf in;
 static int fds_got[64], nfds;
-static struct { int commits, attaches, damages, acks, dest_w, dest_h; int cursors, hot_x, drags; u32 move_seat, dragged; char last_token[64]; } seen;
+static struct { u32 hint, purpose; char around[40]; int commits, attaches, damages, acks, dest_w, dest_h; int cursors, hot_x, drags; u32 move_seat, dragged; char last_token[64]; } seen;
 static u32 last_frame, last_buffer, attached;
 // What each configure asked for, by serial, and what the buffers hold: checked at every commit
 enum { SIZES = 256 };
@@ -155,6 +155,8 @@ static void request(u32 id, int op, const u32 *a, size_t words) {
     else if (IS("wl_data_device_manager", 1)) made(a[0], "device");
     else if (IS("zwp_primary_selection_device_manager_v1", 1)) made(a[0], "primary");
     else if (IS("zwp_text_input_manager_v3", 1)) made(a[0], "text");
+    else if (IS("text", 3)) snprintf(seen.around, sizeof seen.around, "%.*s", (int)a[0], (const char *)(a + 1));
+    else if (IS("text", 5)) seen.hint = a[0], seen.purpose = a[1];
     else if (IS("xdg_activation_v1", 1)) made(a[0], "token");
     else if (IS("xdg_activation_v1", 2)) snprintf(seen.last_token, sizeof seen.last_token, "%.*s", (int)MIN(a[0], 60u), (const char *)(a + 1));
 }
@@ -492,6 +494,16 @@ static void keyboard(Window *w) {
     event(t, 3, "s", "漢");
     event(t, 5, "u", 2u);
     expect("preedit かん preedit  text 漢 ");
+    // A password: it is told what it is, and nothing of it (672)
+    win_text_input(w, true, rect(1, 2, 3, 4), "dear", 4, 4);
+    expect("");
+    assert(!strcmp(seen.around, "dear") && !seen.hint && !seen.purpose);
+    win_text_input(w, true, rect(1, 2, 3, 4), NULL, 0, 0);
+    expect("");
+    assert(!*seen.around && seen.hint == 0xC0 && seen.purpose == 8);
+    win_text_input(w, true, rect(1, 2, 3, 4), "", 0, 0);
+    expect("");
+    assert(!seen.hint && !seen.purpose);
 }
 static void pointer(void) {
     u32 p = find("pointer"), s = find("surface");

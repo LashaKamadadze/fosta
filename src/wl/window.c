@@ -169,7 +169,8 @@ void win_text_input(Window *w, bool enabled, Rect caret, const char *around, int
     cursor -= from;
     anchor = CLAMP(anchor, from, to) - from;
     size_t len = (size_t)(to - from);
-    bool same_text = w->ti_text && strlen(w->ti_text) == len && !memcmp(w->ti_text, s + from, len);
+    const bool secret = enabled && !around;
+    bool same_text = w->ti_secret == secret && w->ti_text && strlen(w->ti_text) == len && !memcmp(w->ti_text, s + from, len);
     if (w->ti_enabled == enabled && same_text && w->ti_cursor == cursor && w->ti_anchor == anchor &&
         !memcmp(&w->ti_caret, &caret, sizeof caret)) return;
     if (!same_text) {
@@ -177,6 +178,7 @@ void win_text_input(Window *w, bool enabled, Rect caret, const char *around, int
         w->ti_text = xstrndup(s + from, len);
     }
     w->ti_enabled = enabled;
+    w->ti_secret = secret;
     w->ti_caret = caret;
     w->ti_cursor = cursor;
     w->ti_anchor = anchor;

@@ -180,6 +180,11 @@ void send_check(Composer *c) {
 
     if (!account_count()) problem(c, (Problem){.fix = FIX_NONE, .stops = true}, tr("There is no account yet"), tr("Add one in the settings, then send the letter."));
 
+    if (letter_nobody(c)) {
+        c->show_from = true;
+        if (d->from) snprintf(t, sizeof t, tr("You can no longer send as %.200s"), d->from); else snprintf(t, sizeof t, "%s", tr("The sender you chose is no longer there"));
+        problem(c, (Problem){.fix = FIX_NONE, .stops = true}, t, tr("Choose another one in the line From."));
+    }
     const Addrs *lists[] = {&d->to, &d->cc, &d->bcc, &d->reply_to};
     for (int f = 0; f < 4; f++) for (int i = 0; i < lists[f]->n; i++) {
         const Addr *a = &lists[f]->v[i];
@@ -210,9 +215,11 @@ void send_check(Composer *c) {
     else if (blank(d->subject)) problem(c, (Problem){.fix = FIX_SUBJECT}, tr("There is no subject"), tr("A few words help to find the letter again."));
     if (!files && !d->as_attachment && mentions_attachment(own.p))
         problem(c, (Problem){.fix = FIX_ATTACH}, tr("You mention an attachment"), tr("But nothing is attached."));
-    const char *open = strchr(own.p, '{'), *close = open ? strchr(open, '}') : NULL;
-    if (close && close - open < 24 && (str_istarts(open, "{first name}") || str_istarts(open, "{last name}") || str_istarts(open, "{name}") || str_istarts(open, "{email}"))) {
-        snprintf(t, sizeof t, tr("“%.*s” is still in the text"), (int)(close + 1 - open), open);
+    static const char *const left[] = {"{first name}", "{last name}", "{name}", "{email}", "{my name}", "{my first name}"};
+    const char *open = NULL; // it need not be the first bracket (926)
+    for (const char *p = own.p; !open && (p = strchr(p, '{')); p++) for (int i = 0; i < COUNT(left); i++) if (str_istarts(p, left[i])) open = p;
+    if (open) {
+        snprintf(t, sizeof t, tr("“%.*s” is still in the text"), (int)strcspn(open, "}") + 1, open);
         problem(c, (Problem){.fix = FIX_NONE}, t, tr("The template did not know what to put there."));
     }
     buf_free(&own);
@@ -245,10 +252,11 @@ void send_check(Composer *c) {
     if (secret) problem(c, (Problem){.fix = FIX_NONE}, tr("Send it unencrypted?"), secret);
     const Addr *missing = NULL;
     if (d->encrypt && recipients(c) && !can_encrypt(c, &missing)) {
-        if (missing) snprintf(t, sizeof t, tr("%s has no key"), person_name(missing->email, missing->name));
+        const char *gone = missing ? key_withdrawn(missing->email) : NULL;
+        if (missing) snprintf(t, sizeof t, gone ? tr("%s: the certificate was withdrawn") : tr("%s has no key"), person_name(missing->email, missing->name));
         else snprintf(t, sizeof t, "%s", tr("Some use OpenPGP, others S/MIME"));
         if (missing && c->advice >= AC_DOUBTFUL) problem(c, (Problem){.fix = FIX_KEYS, .stops = true}, tr("Their keys came by mail and were not checked"), tr("Use them for this letter, or turn encryption off."));
-        else problem(c, (Problem){.fix = FIX_NONE, .stops = true}, t, tr("The letter cannot be encrypted for everyone. Turn encryption off, or ask them for their key."));
+        else problem(c, (Problem){.fix = FIX_NONE, .stops = true}, t, gone ? gone : tr("The letter cannot be encrypted for everyone. Turn encryption off, or ask them for their key."));
     }
     bool stops;
     char much[768];
@@ -265,6 +273,13 @@ static struct { int outbox; Place place; const char *before; double at, until; }
 static void undo_it(void *user);
 static void take_back(void *user) {
     Draft d = {0};
+    const int box = (int)(intptr_t)user;
+    if (outbox_message(box)) { // an answer to an invitation, or a receipt: its words alone would tell no calendar anything, so it is not opened as a letter (707)
+        const int was = event_answer_back(box);
+        if (was) toast_gone(take_back, user), toast_gone(undo_it, user);
+        ui_toast(app.ui, !was ? mail_unsend_why() : was == 1 ? tr("The answer was not sent. The invitation asks you again.") : tr("It was not sent."), NULL, NULL, NULL);
+        return;
+    }
     if (!mail_unsend((int)(intptr_t)user, &d)) {
         ui_toast(app.ui, mail_unsend_why(), NULL, NULL, NULL);
         return;
@@ -273,7 +288,7 @@ static void take_back(void *user) {
     toast_gone(take_back, user), toast_gone(undo_it, user); // another letter's stay (540)
     const int time_ = mail_taken_back();
     Composer *c = compose_open(&d);
-    if (c) c->taken_back = time_, c->files_back = true;
+    if (c) c->taken_back = time_;
     if (c) c->touched = c->dirty = true, c->focus_next = 3, compose_save(c);
     if (c && last_sent.outbox == (int)(intptr_t)user && last_sent.place == PLACE_LARGE) c->place = PLACE_LARGE;
 }
@@ -309,30 +324,68 @@ static void prune_pictures(Draft *d) {
         vec_del(&d->files, i);
     }
 }
+void send_stays(Composer *c, bool asks) { // its copy says that it was to go until the question has been seen (send_run)
+    if (!c->sends) return;
+    c->sends = false;
+    if (asks) c->unsent = UNSENT_ASKS; else keep_write(c);
+}
 static void stay(Composer *c, const char *why) { // it goes nowhere: the letter stays, and says so
     c->sent_at = 0;
+    send_stays(c, true);
+    pass_forget(c);
     snprintf(c->seal_error, sizeof c->seal_error, "%s", why);
     c->seal_ask = c->seal_new = true;
     compose_speaks(c);
     compose_redraw(c);
 }
+// Between Send and the moment when it is gone the sheet can still be written on: while it is signed or encrypted, which may take seconds, and while the postmark lands.
+// What goes is what stands there at the end. Else the finished message would have the words of before, and the outbox those of after (704)
+static u64 goes_to(Composer *c) {
+    const Draft *d = &c->d;
+    u64 h = hash_bytes((int[]){d->account, d->sign, d->encrypt, d->as_attachment, d->files.n}, 5 * sizeof(int), hash_str(d->identity ? d->identity : ""));
+    for (int f = 0; f < FL_N; f++) {
+        const Addrs *a = field_addrs(c, f);
+        for (int i = 0; i < a->n; i++) h = hash_bytes(a->v[i].email, strlen(a->v[i].email), h + (u64)f + 1);
+        h = hash_bytes(c->f[f].in.p ? c->f[f].in.p : "", c->f[f].in.n, h);
+    }
+    for (int i = 0; i < d->files.n; i++) {
+        const OutFile *f = &d->files.v[i];
+        const u64 size = f->path ? f->size : 0; // one that is fetched has its true size only when it is here, and nobody has chosen another one for that (791)
+        h = hash_bytes(&size, sizeof size, h * 31 + hash_str(f->name) + (f->path ? hash_str(f->path) : 0));
+    }
+    return h;
+}
+void goes_note(Composer *c) { c->goes_as = compose_state(c), c->goes_to = goes_to(c); }
+static void look_again(Composer *c, double seconds);
+bool send_anew(Composer *c) {
+    if (goes_to(c) == c->goes_to && compose_state(c) == c->goes_as) return false;
+    c->sent_at = 0;
+    c->wait_files = true; // as while it waits for files: when nobody types any more (send_look)
+    look_again(c, .1);
+    compose_redraw(c);
+    return true;
+}
+static void quit_now_again(void *user) { (void)user; app_quit(); }
 void sent_now(Composer *c) {
     i64 now = time(NULL);
+    if (c->d.sign || c->d.encrypt || files_waiting(c) || goes_to(c) != c->goes_to || letter_unread(c)) { if (send_anew(c)) return; }
+    else if (compose_state(c) != c->goes_as) letter_collect(c), prune_pictures(&c->d), keep_write(c), goes_note(c);
     // Without a server and a disk it would wait in memory only, and be gone with the program. It is not called sent
     // before the disk has answered
     enum { DISK = 4 };
     bool waits = !app.demo && !mail_online();
     bool busy = waits && keep_state(c->num) == KEEP_BUSY;
     if (busy && now_s() - c->sent_since < DISK) return;
+    bool nowhere = waits && keep_no_disk(c->num), soon = false; // soon: the program has just started, and the line may well be there (566), or it is there, and the server has a problem (624)
+    for (int i = 0; i < account_count(); i++) soon |= account_at(i)->state == ACC_CONNECTING || account_at(i)->state == ACC_ERROR;
     if (busy && !keep_asks()) {
-        stay(c, tr("There is no connection, and the disk does not answer. The letter stays open: send it later."));
+        stay(c, soon ? not_yet_words(c)
+            : tr("There is no connection, and the disk does not answer. The letter stays open: send it later."));
         return;
     }
-    bool nowhere = waits && keep_no_disk(c->num), soon = false; // soon: the program has just started, and the line may well be there (566)
-    for (int i = 0; i < account_count(); i++) soon |= account_at(i)->state == ACC_CONNECTING;
     if (nowhere && soon && !mail_locked() && now_s() - c->sent_since < DISK) return;
     if (nowhere || (waits && mail_locked())) {
-        stay(c, soon && !mail_locked() ? tr("Your account is not ready yet, so the letter could not be finished. Try again in a moment.")
+        stay(c, soon && !mail_locked() ? not_yet_words(c)
             : tr("There is no connection, and the letter cannot be kept on this computer until there is one. It stays open: send it later."));
         return;
     }
@@ -368,31 +421,41 @@ void sent_now(Composer *c) {
         else ui_toast_for(app.ui, text, tr("Undo"), undo, undo_it, user);
         ui_repaint(app.ui);
     }
+    if (c->leaving == LEAVE_QUIT) loop_post(quit_now_again, NULL); // the end waited for a copy of this letter, and it has gone instead
     compose_leave(c, false);
 }
-static void look_again(Composer *c, double seconds);
 static void go(Composer *c) {
-    c->checking = false;
+    c->checking = c->quits = false, c->ask_since = 0, c->sends = true, c->unsent = UNSENT_NOT;
     problems_free(c);
+    files_from_text(c), files_from_raw(c);
+    files_for_seal(c);
     for (int i = 0; i < c->d.files.n && !c->d.encrypt; i++) if (!c->d.files.v[i].blob && c->d.files.v[i].progress >= 1) { files_upload(c); break; }
     if (files_waiting(c)) {
         letter_collect(c);
         keep_write(c); // it was sent, for the person: whatever happens while it waits, it is somewhere (448)
+        goes_note(c);
         c->wait_files = true;
         look_again(c, .1);
         compose_redraw(c);
         return;
     }
     c->wait_files = false;
-    if (parts_lost(c)) { compose_speaks(c); compose_redraw(c); return; } // the next Send sends it so
+    if (parts_lost(c)) { send_stays(c, false); compose_speaks(c); compose_redraw(c); return; } // the next Send sends it so
     links_find(c, true);
+    editor_only_words(c->ed), editor_only_words(c->sig);
     letter_collect(c);
+    letter_writes(c); // as the line From shows it, also when the account had not told its senders before
     prune_pictures(&c->d);
     keep_write(c); // tells sent_now whether the disk takes anything
-    if (!seal_letter(c)) { compose_redraw(c); return; }
+    if (!seal_letter(c)) { if (c->seal_ask) send_stays(c, true); compose_redraw(c); return; }
     seal_done(c);
 }
+void send_goes_on(Composer *c) {
+    go(c);
+    if (c->seal_ask) compose_speaks(c);
+}
 void seal_done(Composer *c) {
+    c->sends = true;
     c->sent_at = c->ui ? c->ui->now : now_s();
     c->sent_since = now_s();
     look_again(c, cfg.reduce_motion || !c->ui ? 0 : .42); // .2 s for the postmark to land, a moment to see it, then the letter is gone
@@ -403,6 +466,7 @@ static void check_and_go(Composer *c, i64 at) {
     c->check_at = at;
     c->d.send_at = at;
     if (secret_waits(c)) { // else it would ask for keys that an ordinary answer does not need
+        c->sends = true;
         if (!c->wait_look) letter_collect(c), keep_write(c);
         c->wait_files = c->wait_look = true;
         look_again(c, .1);
@@ -410,14 +474,32 @@ static void check_and_go(Composer *c, i64 at) {
         return;
     }
     send_check(c);
-    if (c->problems.n) c->checking = true;
+    if (c->problems.n) c->checking = true, send_stays(c, true);
     else go(c);
     compose_redraw(c);
+}
+bool send_early(const Composer *c) { return now_s() - c->sent_press < .5; } // a double click, or Ctrl+Enter twice in a hurry: what has come up since nobody has read (923)
+void question_end(Composer *c, UI *ui, bool *open) { // ui_modal_end; such a click beside it does not close it, nor one that was meant for something else, in the moment in which the question came up (1072)
+    if (!c->ask_since) c->ask_since = now_s();
+    int n;
+    const Event *e = ui_events(ui, &n);
+    bool click = false;
+    for (int i = 0; i < n; i++) click |= e[i].type == EV_BUTTON;
+    ui_modal_end(ui);
+    if (!*open && click && (send_early(c) || now_s() - c->ask_since < .5)) *open = true, ui_repaint(ui);
+}
+void not_held(UI *ui) { // Ctrl+Enter held a little too long is still one press: it neither says "Send anyway" to a question that nobody has read, nor takes the letter back (923)
+    int n;
+    Event *e = ui_events(ui, &n);
+    for (int i = 0; i < n; i++) if (e[i].type == EV_KEY && e[i].repeat && e[i].key == KEY_ENTER && e[i].mods & MOD_CTRL) e[i].key = KEY_NONE;
 }
 void send_try(Composer *c, i64 at) {
     if (c->sent_at > 0 || c->sealing) return;
     c->pressed = window_presses(), c->hushed = 0;
-    if (c->wait_files) { c->wait_files = c->wait_look = false; return; } // pressed again: not yet after all
+    const bool twice = send_early(c);
+    c->sent_press = now_s();
+    if (c->wait_files && twice) return;
+    if (c->wait_files) { c->wait_files = c->wait_look = false; pass_forget(c); send_stays(c, false); return; } // pressed again: not yet after all
     files_again(c);
     check_and_go(c, at);
 }
@@ -466,7 +548,7 @@ static void ask(Composer *c, UI *ui) {
     Problem *chosen = NULL;
     bool send = false, stay = false;
     if (ui_modal_begin(ui, comp_id(c, "ask"), &open, w, h, &b)) {
-        compose_early(c, ui);
+        compose_early(c, ui), not_held(ui);
         Rect r = inset(b, 24, 24);
         if (n > 1) { ui_text(ui, cut_top(&r, title), T_HEAD, t->text, -1, tr("Before you send it")); cut_top(&r, 18); }
         for (int i = 0; i < n; i++) {
@@ -485,22 +567,24 @@ static void ask(Composer *c, UI *ui) {
             }
         }
         int said = ui_answers(ui, v, nv, cut_bottom(&r, ah), 36);
-        if (!said || ui_key(ui, KEY_ENTER, 0)) {
+        if (!said) {
             if (n == 1) chosen = &c->problems.v[0];
             else stay = true;
         }
-        if (!stops && (said == 1 || ui_key(ui, KEY_ENTER, MOD_CTRL))) send = true;
-        ui_modal_end(ui);
+        if (!stops && (said == 1 || (!send_early(c) && ui_key(ui, KEY_ENTER, MOD_CTRL)))) send = true;
+        question_end(c, ui, &open);
     }
     if (chosen) { fix(c, ui, chosen); stay = true; }
     if (send) go(c);
     else if (stay || !open) {
-        c->checking = false;
+        c->checking = false, c->ask_since = 0;
+        pass_forget(c);
         if (!c->focus_next && !chosen) c->focus_next = recipients(c) ? 3 : 1;
         ui_repaint(ui);
     }
 }
 void send_run(Composer *c, UI *ui) {
+    if (c->unsent == UNSENT_ASKS && !c->hushed && !c->quits) c->unsent = UNSENT_NOT, keep_write(c); // it stands there now
     if (c->checking && !c->hushed) ask(c, ui);
     seal_view(c, ui);
     off_view(c, ui);
@@ -525,7 +609,11 @@ static void send_look(void *user) {
             c->wait_files = false;
             check_and_go(c, c->check_at); // and it says so
             if (c->checking) compose_speaks(c);
-        } else if (!files_waiting(c)) { go(c); if (c->seal_ask) compose_speaks(c); }
+        } else if (!files_waiting(c)) { // somebody else in one of the lines, or another file: looked at as at Send (704)
+            c->wait_files = false; // now or never: a question stops it, and then it waits for nothing any more (790)
+            if (goes_to(c) != c->goes_to || letter_nobody(c)) check_and_go(c, c->check_at); else go(c);
+            if (c->checking || c->seal_ask) compose_speaks(c);
+        }
         else look_again(c, .1);
     } else if (c->sent_at > 0) {
         sent_now(c);
@@ -687,15 +775,15 @@ void waiting_view(UI *ui) {
         time_words(when, sizeof when, o.when);
         const char *state = o.state == 2 ? o.error ? o.error : tr("Could not be sent") : o.state == 1 ? o.offline ? tr("Waits for the connection") : tr("On its way") : o.state == 3 ? when : tr("Leaves in a moment");
         snprintf(line, sizeof line, "%s, %s", o.to ? o.to : "", state);
-        const char *action = o.doubt ? tr("Send again") : o.state == 2 ? tr("Try again") : tr("Take back");
-        float bw = (o.state == 1 && !o.offline) || (o.begun && o.state != 2) ? 0 : ui_button_width(ui, IC_NONE, action, BTN_SMALL);
+        const char *action = !o.again ? tr("Take back") : o.doubt ? tr("Send again") : tr("Try again");
+        float bw = (o.state == 1 && !o.offline) || (o.begun && !o.again) ? 0 : ui_button_width(ui, IC_NONE, action, BTN_SMALL);
         float bew = o.doubt ? ui_button_width(ui, IC_NONE, tr("Let it be"), BTN_SMALL) + 6 : 0; // sent once more it could come twice: so that comes first
         if (bew > 0 && ui_button(ui, ui_id(ui, "waiting-be-%d", o.id), rect(r.x + r.w - bw - bew - 6, r.y + 12, bew - 6, 28), IC_NONE, tr("Let it be"), BTN_SMALL)) { outbox_let_be(o.id); break; }
         if (bew > 0) r.w -= bew;
         ui_text(ui, rect(r.x + 10, r.y + 8, r.w - bw - 28, 18), T_BODY_MED, t->text, -1, o.subject && *o.subject ? o.subject : tr("No subject"));
         ui_text(ui, rect(r.x + 10, r.y + 26, r.w - bw - 28, 18), T_SMALL, o.state == 2 ? t->danger : t->text2, -1, line);
         if (bw > 0 && ui_button(ui, ui_id(ui, "waiting-%d", o.id), rect(r.x + r.w + bew - bw - 6, r.y + 12, bw, 28), IC_NONE, action, BTN_SMALL)) {
-            if (o.state == 2) outbox_retry(o.id);
+            if (o.again) outbox_retry(o.id);
             else back = o.id;
         }
     }

@@ -49,3 +49,6 @@ A named thing may take up to a second to appear.
 | `quit` | |
 
 Animations are real: `wait 250` before a `shot` that should show the end state.
+
+Without `--headless`, `--demo` makes folders of its own in `$XDG_RUNTIME_DIR/fosta-open` and takes a copy of the settings; the person's own stay
+untouched. With `--headless` it uses the home of the run.

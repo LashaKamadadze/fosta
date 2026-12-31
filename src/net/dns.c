@@ -235,6 +235,9 @@ static void draw_lots(SrvList *l) { // RFC 2782: by priority, then at random by 
 int dns_srv(const char *name, Srv *out, int max) {
     Buf b = {0};
     SrvList l = {0};
+    const char *of = name;
+    while (*of == '_' && strchr(of, '.')) of = strchr(of, '.') + 1; // "_jmap._tcp.x.ge" is about x.ge
+    if (http_by_proxy(of)) return 0;
     if (ask(name, T_SRV, &b)) each_record((Packet){(const u8 *)b.p, b.n}, name, T_SRV, on_srv, &l);
     buf_free(&b);
     draw_lots(&l);

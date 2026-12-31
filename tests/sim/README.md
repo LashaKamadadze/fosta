@@ -17,7 +17,11 @@ it to the byte. After the example of TigerBeetle. C, libc only; nothing in src/ 
     SIM_STRICT=1                        what stands in known.txt counts as wrong too.   SIM_FIRST=1: stop at the first
     SIM_FS=ext4|btrfs|POSIX             power cuts of this file system only (see "The power cut")
     SIM_FILES=1                         every run is about files
+    SIM_PHOTOS=1                        as SIM_FILES, and each file is a photo with its place in it: that never goes to the server, and all else in it arrives
     SIM_ENCRYPT=1                       every run switches Encrypt on after some words, and the server often refuses to delete
+    SIM_FULL=1                          after Send the server has no time, then the disk becomes full, an answer is lost, and the program is killed
+    SIM_SLOW=1                          in every run the disk is slow for 16 to 39 s, and in three of four the program is killed or the power goes just then
+    SIM_MOVES=1                         every run is about letters that go from one account into another
     SIM_ROT=1                           in every run the file with the letters (mail-N.log) cannot be read after each end of the program
 
 ## The design
@@ -42,8 +46,8 @@ opened once the world runs, and nothing of its environment comes in. So a seed t
 move a seed, by a single step more: a number belongs to the sources of its day.
 
 **Disk** (disk.c). Of each file two contents are kept, what a process reads and what fsync has confirmed; of the names as well. Killed:
-what was written stays, the write in progress may be cut anywhere. Full: a write takes what fits, then ENOSPC, until there is room again.
-Slow: a write or fsync takes up to 4 s. In one seed of six a byte in the middle of the letters kept here changes between two lives, as by a
+what was written stays, the write in progress may be cut anywhere. Full: a write takes what fits, then ENOSPC, until there is room again. What is deleted, or replaced by a rename, gives its room back once nobody has it open.
+Slow: a write or fsync takes up to 4 s. An fsync makes certain what stood in the file when it was asked for; what others write meanwhile is not promised. In one seed of six a byte in the middle of the letters kept here changes between two lives, as by a
 bad block. The power cut has a section of its own below.
 
 **Network** (wire.c). Sockets are ours below net.c. A connection can break before a request, at any byte in it, after it (the server has it
@@ -70,10 +74,16 @@ five seconds to make it so; and likewise if a copy of the open letter was ever c
 When a letter could not go while the person writes another one, a message says so and the letter does not come forward by itself (530); the person sees it within 8 s and presses "Open" there, and
 it has to come. No word and no file may land in another letter on the way.
 
+**The window never waits until the disk has something for certain** (still_disk() in order.c, 890). Half a second of the simulated clock is the most that the thread of the interface may lose between two
+looks at what there is to do (poll), by an fsync of its own or by waiting for a lock whose holder is in one, over any number of others in between. Not before the keyring has answered and not once the
+program ends. What it writes itself, without asking for certainty, is not counted: that goes into the kernel's memory, and it is why everything that the person has seen done survives a kill.
+
 **What is told has to be true** (untrue() in person.c). Every text on the screen that says that something failed, was refused or is gone is held against what the
-simulator knows: "the attachment is no longer there" against the disk and the server; "has already been sent" against what left; "cannot tell whether it arrived"
+simulator knows: "the attachment is no longer there" against the disk and the server; "this file cannot be read" against the disk and our copies; "has already been sent" against what left; "cannot tell whether it arrived"
 against whether the program had the whole answer; "was to be encrypted, and that did not happen" against the time it had to keep what it had made; no connection, or
-a busy server, against when something was last wrong there, and for how long that is still said. **A text that stands in no line of untrue() breaks the rule as well:**
+a busy server, against when something was last wrong there, and for how long that is still said (a request that nobody answers counts from when the program gives
+it up); "the server refused this" against whether it did, since the first word of that letter; "gone from the keyring" against a power cut that brought the old
+secrets back. **A text that stands in no line of untrue() breaks the rule as well:**
 whoever writes a new one says there when it is true.
 
 **A letter that is not where it belongs is told of within three minutes** (in_the_dark(), TOLD_IN in person.c). Not where it belongs: it has not reached everybody, or there is no copy
@@ -159,13 +169,27 @@ When one is mended its lines go.
 seeds.txt has a few seeds that stand for an old fault each; `sim list` runs them all. They belong to the sources of that day: when the program or the person learns a move, a seed may play another
 story, and then it proves nothing about its fault any more. Fresh seeds, some ten thousand of them, do that, with the line out of known.txt.
 
+**Letters between two accounts** (`SIM_MOVES=1`, moves_play in person.c; no other run has them). Up to eight letters lie in two accounts: of two servers with a login each, or of one session, as what somebody
+shares (half of the seeds each; there with Email/copy as 1.3 does it, or with "notFound" as 0.15.5 says, and uploads into the shared account refused, or not found again). Both servers give the same few characters
+as ids to different letters. Some letters have no Message-ID, and some have the same one, also with the same size. The person moves one or several there and back, copies, undoes and redoes, stars, puts into the
+trash, ends the program; and one of the accounts is full for a while. He acts through act_*, not by the names on the screen. The rules: whenever a server deletes a letter, one that is the same to the byte lies
+in one of the two accounts; at rest each letter lies where he wants it, once, whole, and shown where it lies, unless he was told that something did not go (also: the server said six times that it is busy, and the order is given up); after a kill the program shows what he did. Let pass:
+what he did in the minute before a power cut; that a star is on or off at rest when a request was lost (an order without an answer may be done after the next one, wherever stars are set); that after a kill a
+copy that was ordered is not shown before it is there; that a star is on or off after a start; and in the lives after a power cut that a letter which is not shown right at the start (in both, nowhere, without its star) is so until that life ends: what the
+program heard of the servers last is gone, and it hears it again once there is a line. At rest nothing of this is let pass.
+
 ## What the rules overlook
 A green run means: none of the rules broke, with these exceptions. Read from person.c, not from memory. An open
 version of an encrypted letter is never excused, whatever was refused and whatever was said (`SIM_ENCRYPT=1`).
 
 | What is let pass | Why | What it could hide |
 |---|---|---|
-| What is told is asked for truth in words, with three allowances: a line that was bad within 5 minutes excuses "no connection", a server that was busy within 20 "busy"; which letter "has already been sent" means is not read; "You took this letter back" needs only that some letter was taken back | what is shown may be a minute old, and those words name no letter | an untrue sentence of these kinds in a run with other trouble just then |
+| What is told is asked for truth in words, with three allowances: a line that was bad within 5 minutes excuses "no connection", a server that was busy within 20 "busy"; which letter "has already been sent" means is not read; "You took this letter back" needs only that some letter was taken back; why the server refused something is not read | what is shown may be a minute old, and those words name no letter | an untrue sentence of these kinds in a run with other trouble just then |
+| So many letters "may not have arrived" or "could not be sent": wrong only when the number has been wrong for a second | the message is of the frame before, and one of them may have come out well this moment (587) | a wrong number that is seen for less than a second |
+| "Fosta is still connecting" is let pass for 2 s after it is | it was said just before (587) | |
+| "No longer there", of a file whose letter was written anew in another one's place: only the disk and the letters on the server are asked, not what else went up | a draft of the first one may still wait, and it does not know what went up for the second | that it could have known |
+| The end that came too soon after Send for the finished message to be kept is the first one since the person looked | some lives are over in milliseconds (587) | |
+| "Gone from the keyring" is let pass for the rest of the run once a power cut has brought the old secrets back (587, POSIX only) | the key of the last start is gone for good | that a key made later is called gone, too |
 | Texts that say nothing bad are not read (of_trouble() has the words by which a message is taken for bad news); nor is what stands only in the list or above a letter | there are hundreds | "Sent", and it was not: that is found by its end, not by its words |
 | After "Let it be" the copy in Sent is asked for at the end only, not within three minutes | the person knows about this letter, and the order may meet pauses of 5 minutes | that it takes long |
 | Bcc did not get his copy, if the program has said something with "Bcc" in it since Send was pressed for this letter | it does say it when a copy is lost | a second copy that is lost unsaid, or the wrong letter meant: which one it means is not read |
@@ -176,6 +200,7 @@ version of an encrypted letter is never excused, whatever was refused and whatev
 | The file of a letter that was taken back is gone, if the program ended within 1 s of that (30 s if the disk was slow at some time in the run), or the disk was full when it ended | no time, or no room, to copy it out; while it is slow one write takes up to 4 s | a program that takes 0.9 s; a copy that failed for another reason in such a run |
 | The person deletes his file only while the letter is on its way, not when it has failed | he has been told | a file that is lost because it was deleted later |
 | Words lost: asked for older than 9 s only without a full or slow disk, a power cut or a slow machine; else only what was called kept | then the copy may not have been written | words lost in such a run that nobody called kept |
+| The draft of an empty letter that the person threw away stays, if the program was killed within the 12 s in which that can be undone (13 s; after a power cut 17 s, 42 s with a slow disk). Only that one, by its mark | the deletion waits for its Undo in memory; whoever dies meanwhile has not deleted anything, and that is the safe side (579) | a deletion that was ordered in time and lost |
 | As many drafts too many as were made after whoever had asked for them was gone | jmap_send.c says so itself: at worst a draft is there twice | a draft of ours beside one of these |
 | Drafts, and copies for Bcc, are not compared with the list on the screen | the program hides them while a letter is on its way | a draft that is not shown |
 | After four decisions about one letter the person leaves it | else a run would not end | what comes after the fourth |
@@ -240,10 +265,16 @@ nothing is compared again (the letters are counted as well).
 | nobody is told that a letter is in doubt | it has not reached everybody, and nobody is told | 11 |
 | the copy in Sent is deleted when the letter has gone | no copy of it in Sent, and nobody is told | 6 |
 | Bcc has not got it, and that is not said | it has not reached everybody, and nobody is told | 1227, SIM_ENCRYPT=1; not in 4000 ordinary ones |
+| an answer to sending that never came is told as a refusal | "the server refused this", and it had refused nothing | 8 |
+| the message about letters that did not go counts one too many | there are fewer of them | 3 |
+| after a trouble with the line the key is said to be gone | it had been there for certain | 3 |
+| the account is called not ready when it is | it was | 920 |
+| a file that the server has forgotten is not looked for here, only in other versions of the draft | "no longer there", and it is | 18, SIM_FILES=1 |
+| a file that lies where it was cannot be read, says the letter | it can | 188, SIM_FILES=1 |
 | **not found:** that the server wants a pause is not said | the first pauses are 60 and 120 s, and two in a row are rare here: the three minutes are too long for it | 4000 ordinary ones and 4000 with SIM_ENCRYPT=1 |
 | **not found by its rule:** a letter that was refused for certain is said to be in doubt | only a sentence beside it ("the finished letter is no longer on this computer"), after 170 seeds: once the program has ended the simulator does not know what it may still know | |
 
-So of 39: 34 found by a rule of their own, 2 harmless alone, 3 not found. The numbers of seeds change with the sources.
+So of 45: 40 found by a rule of their own, 2 harmless alone, 3 not found. The numbers of seeds change with the sources.
 
 **Old faults put back**, 1500 seeds each:
 
@@ -266,7 +297,7 @@ Beside the real tests: it replaces none of them. posting.py and sealed_doubt.py 
   recipient (deliveryStatus). jmap.c has HOLDFOR and `refused` for the last two, nobody uses them yet.
 - An open letter when the program is ended in peace: it becomes a draft; the person here closes his letters first.
 - More than one file in a letter, pictures in the text, files of many MB.
-- The store never grows so far that it is compacted.
+- The store never grows so far that it is written anew. Built with `X="-O2 -DSTORE_SPARE=3000"` it is, some times in every run (890).
 - An account that moves to another server while something waits (542), and Take back in the very turn in which the news of the sending comes (544).
 - A build with the sanitizers (X=-fsanitize=...) was not tried.
 - No power cut was compared with a real one, see above.

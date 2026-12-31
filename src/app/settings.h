@@ -11,6 +11,7 @@ typedef struct {
     int reading_font;      // 0 sans, 1 serif, 2 mono
     bool threads, newest_first, split_inbox, reduce_motion, group_by_date, show_stamps;
     int images;            // 0 ask, 1 always, 2 never
+    bool withdrawn;        // look whether certificates were withdrawn: their issuers' lists may be loaded
     bool clean_links;
     int receipts;          // 0 ask, 1 always, 2 never
     double undo_send;      // seconds
@@ -19,7 +20,7 @@ typedef struct {
     bool notify, notify_sound;
     int notify_shows;      // 0 only that there is new mail, 1 sender and subject, 2 the first words of the letter too
     int quiet_from, quiet_to; // minutes of the day, -1 off
-    bool tray, start_hidden, spell, markdown, dark_letters;
+    bool tray, start_hidden, spell, markdown, dark_letters, photo_place; // photo_place: taken out of attached photos
     int clock, week_start; // 0 as is usual for the language and the country, 1 24 hours, Monday, 2 AM and PM, Sunday
     bool clock24, week_monday; // what comes of them; not in the file
     char spell_langs[128]; // "en_US,ka_GE"
@@ -40,6 +41,7 @@ void time_relative(char *out, int n, i64 t);// "in 3 hours", "2 days ago"
 void size_text(char *out, int n, u64 bytes);
 
 // ── More, for whoever needs it ──────────────────────────────────
+void settings_on_unsaved(bool (*fn)(const char *why)); // the file could not be written: said once in a run, and only when fn could show it (true)
 void settings_flush(void);         // write now what is waiting; also runs at exit
 void settings_on_change(void (*fn)(void *user), void *user); // the file was edited outside, or a page of the settings changed something
 // Anything that has no field above ("key.archive", "notify.box.12"): kept in the same file. NULL when absent, NULL removes
@@ -66,6 +68,7 @@ int cache_limit_mb(void);          // of letters and attachments on this disk
 void cache_limit_set(int mb);
 void cache_limit_apply(void);      // tells the engine; after mail_init
 void settings_forget(void);        // nothing is written any more (everything is being deleted)
+void settings_anew(void);          // from the beginning, out of the folder that is ours now: see dirs_apart. What waits to be written is given up
 const char *app_version(void);
 void settings_changed(void);       // after changing cfg from anywhere: saves and tells the listeners
 bool lock_enabled(void);           // a passphrase is set (lock.c); app.locked = lock_enabled() at the start

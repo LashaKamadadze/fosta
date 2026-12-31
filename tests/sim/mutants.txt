@@ -3,7 +3,7 @@ the fix of defect 486 is out: quitting does not wait for a password that is bein
 a letter is sent again when the server knows of no submission | mail/jmap_send.c | if (!r->submission) return cannot_tell(a, r); | if (!r->submission) { r->tried = false; jmap_rec_save(a, r); return NET_OK; }
 the connection breaks after sending, and it counts as not tried | mail/jmap_send.c | r->tried = !q.not_done; | r->tried = false;
 that it was tried is noted, but not on the disk before it is on the wire | mail/jmap_send.c | bool marked = !jmap_db_commit(jmap_ops_db(), true); | bool marked = false;
-nothing is brought to the disk for certain, only written | mail/store.c | ok = !(s->dirty = fdatasync(s->fd) != 0); | ok = true;
+nothing is brought to the disk for certain, only written | mail/store.c | if (sync && fdatasync(s->fd)) { | if (0) {
 HTTP: a POST is repeated by itself when the connection breaks | net/http.c | return is_get(m) \|\| str_eq(m, "PUT") | return is_get(m) \|\| str_eq(m, "POST") \|\| str_eq(m, "PUT")
 the guard lets letters through that are to be encrypted and are not | mail/jmap_send.c | return d && (d->encrypt \|\| (d->sign | return d && ((d->sign
 Encrypt is switched on, and the open version is not taken back | app/compose_seal.c | open_take_back(c); // before the letter is kept anew | ; // before the letter is kept anew
@@ -32,10 +32,17 @@ half a frame at the end of the store is taken for good, and the next one is writ
 # For the rule that what is told is true
 no answer to where the files are now counts as "not there" (556 as it was) | mail/jmap_send.c | *known = files_of_versions(a, r, &there);\n        if (*known != NET_OK && *known != NET_REFUSED) return false; | files_of_versions(a, r, &there);
 a letter that the server took is called doubtful all the same | mail/jmap_send.c | else if (sid) r->submission = xstrdup(sid), a->onward = true; | else if (sid) { free(drafts); free(target); arena_free(&arena); jmap_req_free(&q); return cannot_tell(a, r); }
-a letter that was refused for certain is said to be in doubt | mail/jmap_send.c | jmap_post_sent(a, r->op->temp, SENT_NO, why); // whether | jmap_post_sent(a, r->op->temp, SENT_DOUBT, tr("The connection broke while this letter was being sent, and Fosta cannot tell whether it arrived. Ask the recipient before you send it again.")); // whether
+a letter that was refused for certain is said to be in doubt | mail/jmap_send.c | jmap_post_unsent(a, r, SENT_NO, why); // whether | jmap_post_unsent(a, r, SENT_DOUBT, tr("The connection broke while this letter was being sent, and Fosta cannot tell whether it arrived. Ask the recipient before you send it again.")); // whether
 the message says of a letter in doubt that it could not be sent | app/shell.c | : o.doubt ? tr("Your letter “%.120s” may not have arrived | : !o.doubt ? tr("Your letter “%.120s” may not have arrived
 of a letter in several parts the wrong person is named as the one who has it | mail/jmap_send.c | whose(r, partly ? 'd' : 's', who, sizeof who); | whose(r, partly ? 's' : 'd', who, sizeof who);
 that there is a connection again is not said | mail/jmap_sync.c | if (!said_ok \|\| shut != said_shut) { | if ((!said_ok && !a->failures) \|\| shut != said_shut) {
+# (587)
+an answer to sending that never came is told as a refusal | mail/jmap_send.c | jmap_post_sent(a, r->op->temp, SENT_DOUBT, why); | jmap_post_sent(a, r->op->temp, SENT_NO, tr("The server refused this."));
+the message about letters that did not go counts one too many | app/shared.c | if (s && !s->seen) *newest = o, ++*n; | if (s && !s->seen) *newest = o, *n += *n ? 1 : 2;
+the account is called not ready when it is | app/compose_send.c | stay(c, soon ? tr( ++ stay(c, soon && !mail_locked() ? tr( | stay(c, true ? tr( ++ stay(c, !mail_locked() ? tr(
+after a trouble with the line the key is said to be gone | mail/jmap_sync.c | jmap_post_state(a, ACC_OK, !shut ? NULL : jmap_key_lost() | jmap_post_state(a, ACC_OK, !shut && !a->failures ? NULL : !shut \|\| jmap_key_lost()
+a file that the server has forgotten is not looked for here, only in other versions of the draft | mail/jmap_send.c | if (!f->data.n && !jmap_cache_has(cached) && !jmap_kept_has(kept) && !lies_there(f)) return false; ++ bool here = files_here(a, r), there = false; ++ if (files_there(r, bad, !pass && (here \|\| there)) \|\| here \|\| there) return true; | return false; ++ bool here = false, there = false; ++ if (there) return true;
+a file that lies where it was cannot be read, says the letter | app/compose_files.c | if (f->path && !f->data.n && access(f->path, R_OK)) { ++ else if (!f->error) { char why[256]; file_unread(f->path, why); f->error = xstrdup(why); } | if (f->path && !f->data.n && (!f->blob \|\| access(f->path, R_OK))) { ++ else if (!f->error) f->error = xstrdup(tr("This file cannot be read"));
 # For the rule that a letter which is not where it belongs is told of within three minutes
 nobody is told that a letter is in doubt | mail/jmap_send.c | jmap_post_sent(a, r->op->temp, SENT_DOUBT, why);\n    if (noted) | if (noted)
 the copy in Sent is deleted when the letter has gone | mail/jmap_send.c | } else if (hold <= 0) jmap_post_sent(a, r->op->temp, true, r->bad); | } else if (hold <= 0) destroy_letter(a, r->email_jid), jmap_post_sent(a, r->op->temp, true, r->bad);
@@ -53,4 +60,17 @@ a letter that could not go comes forward while another one is written (530) | ap
 the second taking back has the number of the first (548) | mail/draft.c | .number = ++undone_last, | .number = undone_last = 1,
 what was in doubt is deleted from Sent (523) | mail/jmap_send.c | doubt_over(a, r); // the person may | if (r->email_jid) destroy_letter(a, r->email_jid); jmap_rec_done(a, r); // the person may
 a letter is deleted by its id without the state in which it was looked at, so that an order done late deletes one that has gone meanwhile | mail/jmap_send.c | jw_kstr(&q.w, "ifInState", state);\n                jw_key(&q.w, "destroy"); | jw_key(&q.w, "destroy");
-taken back while the server makes the letter: the order to send it goes before anything says how to find that one again (576) | mail/jmap_ops.c | if (old->message_id && !o->n_add) op_word(o, &o->add, &o->n_add, old->message_id), jmap_rec_save(a, r); | ;
+taken back while the server makes the letter: that one is not put on the list of what has to go, and nobody finds it again (576, 586) | mail/jmap_ops.c | jmap_litter_add(a, old->email_jid);\n            jmap_db_del(jmap_ops_db(), send); | jmap_db_del(jmap_ops_db(), send);
+# The store while the disk is slow, and while it is written anew (890, 1060). With SIM_SLOW=1, and with X="-DSTORE_SPARE=1" for sim.mk and here
+while the disk is busy others go on, and what they write counts as certain with it | mail/store.c | if (sync) s->dirty = false; // what others write while the disk is busy makes it true again: that is not certain with this ++ if (sync && fdatasync(s->fd)) { | ; ++ if (sync && (fdatasync(s->fd) || (s->dirty = false))) {
+whoever wants to be certain does not wait for the one who is at it already | mail/store.c | if (durable) { // the pen ++ if (durable) pthread_mutex_unlock(&s->pen);\n    return ok; | if (0) { // the pen ++ return ok;
+a store is written anew, and what came meanwhile is not in it | mail/store.c | same = s->next == of && !s->pending.n;\n            for ++ ok = ok && s->next == of && !s->pending.n && fresh.live == s->live && !rename(tmp.p, s->path); | same = true;\n            for ++ ok = ok && !rename(tmp.p, s->path);
+a store that was written anew takes the old one's place before it is on the disk | mail/store.c | ok = ok && same && !fsync(fd); | ok = ok && same;
+the window waits for the lock while the disk is busy | mail/store.c | true again: that is not certain with this\n    pthread_mutex_unlock(&s->lock);\n    if (sync && fdatasync(s->fd)) {\n        ok = false;\n        pthread_mutex_lock(&s->lock);\n        s->dirty = true;\n        pthread_mutex_unlock(&s->lock);\n    } | \n    if (sync && fdatasync(s->fd)) ok = false, s->dirty = true;\n    pthread_mutex_unlock(&s->lock);
+a kept file that is deleted while it is written comes back when it gets there | mail/store.c | if (w.gone) file_del(d, key), atomic_fetch_sub(&called_off, 1); | if (w.gone) atomic_fetch_sub(&called_off, 1);
+
+# Letters into another account: only with SIM_MOVES=1
+two letters with one Message-ID and one size count as the same, without a look at their bytes | mail/jmap_bring.c | else if (file.n == data->n && (!file.n \|\| !memcmp(file.p, data->p, file.n))) | else if (file.n == data->n)
+an order for a letter does not wait until another one for the same, which was called off, has looked for its own | mail/jmap_bring.c | return !r->op->back;\n    return false; | return false;\n    return false;
+that a letter was asked for is not noted: after a lost answer it is made again | mail/jmap_bring.c | static void begins(Acc *a, Rec *r) { r->tried = true; | static void begins(Acc *a, Rec *r) { r->tried = false;
+Undo comes while the old letter is just being given up, and nobody looks | mail/jmap_bring.c | back \|= x->type == OP_DESTROY && x->back && x->temp == o->temp; | (void)x; back \|= false;

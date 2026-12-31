@@ -31,6 +31,10 @@ if D == "accounts": # after the start that follows: only then the rule for passw
     make("Account", *[{"@type": "User", "name": u, "domainId": domain, "description": f"{u.capitalize()} Test", "quotas": {"maxDiskQuota": 2000000000}, "credentials": {"0": {"@type": "Password", "secret": f"{u}-secret"}}} for u in sys.argv[3:]])
     print("accounts made")
     sys.exit(0)
+if D == "uploads": # one.py uploads URL COUNT BYTES: what one account may upload in an hour
+    set_one("Jmap", maxUploadCount=int(sys.argv[3]), uploadQuota=int(sys.argv[4]))
+    call(("Action/set", {"create": {"r": {"@type": "ReloadSettings"}}}))
+    sys.exit(0)
 if D == "limit": # one.py limit URL COUNT SECONDS: so many letters from one domain to one address; COUNT 0: as many as one likes
     count, seconds = int(sys.argv[3]), int(sys.argv[4])
     for x in call(("MtaInboundThrottle/get", {"ids": None}))[0]["list"]:

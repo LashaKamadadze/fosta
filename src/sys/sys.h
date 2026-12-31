@@ -19,6 +19,7 @@ const Image *brand_image(Brand what, int px); // 64 for the tray, 128 for a noti
 typedef struct { const char *title, *body; const Image *icon; const char *const *actions; const char *sound; bool resident, urgent; int replaces; } Note;
 int notify(const Note *n, void (*fn)(const char *action, const char *token, const char *reply, void *user), void *user);
 void notify_close(int id);
+bool notify_there(int id); // nobody has closed it yet, as far as we were told
 
 // title and body are plain text, never markup: they may come from a stranger. A "reply" action asks for its text in the
 // notification where that is offered (reply is the text); elsewhere it is a button, and reply is NULL. An action "default"

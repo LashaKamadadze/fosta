@@ -18,6 +18,10 @@ static bool has(const char *s) { char *t = text(); bool r = strstr(t, s) != NULL
 static void put(const char *s) { assert(write_file(path, s, strlen(s), 0600)); }
 static void run(double s) { live(s); }
 static int changes;
+static int unsaved;
+static bool shown; // there is a window that can say it
+static char why_[700];
+static bool on_unsaved(const char *why) { unsaved++; snprintf(why_, sizeof why_, "%s", why); return shown; }
 static void on_change(void *u) { (void)u; changes++; }
 
 static void *ask_ka(void *out) { *(int *)out = lang_is_ka(); return NULL; }
@@ -167,6 +171,76 @@ int main(void) {
     assert(sender_allowed("ana@example.org") && sender_allowed("x@news.example") && !sender_allowed("x@example.org") && sender_allowed_count() == 2);
     sender_allow("ana@example.org", false);
     assert(!sender_allowed("ana@example.org") && sender_allowed_count() == 1);
+
+    // The list of these senders is a link, too (646)
+    char list[1300], real_list[1300];
+    snprintf(list, sizeof list, "%s/fosta/allowed-senders", dir);
+    snprintf(real_list, sizeof real_list, "%s/dotsenders", dir);
+    assert(!rename(list, real_list) && !symlink(real_list, list));
+    sender_allow("nino@example.org", true);
+    Buf senders = {0};
+    assert(!lstat(list, &st) && S_ISLNK(st.st_mode) && read_file(real_list, &senders) && strstr(senders.p, "nino@example.org") && strstr(senders.p, "@news.example"));
+    buf_free(&senders);
+
+    // The file cannot be read at the start: what stands in it is not overwritten with what we would have taken without one
+    settings_flush();
+    char *was_ = text();
+    settings_forget();
+    assert(!chmod(real, 0));
+    settings_load();
+    settings_on_unsaved(on_unsaved);
+    settings_flush();
+    assert(!unsaved); // nobody has changed anything
+    cfg.markdown = true;
+    settings_flush();
+    assert(!geteuid() || (unsaved == 1 && strstr(why_, "holds only until Fosta closes. Check the file ") && strstr(why_, "/fosta/settings")));
+    assert(!chmod(real, 0600));
+    char *after = text();
+    assert(*was_ && !strcmp(was_, after));
+    free(was_);
+    free(after);
+
+    // The link leads nowhere just now: it stays a link, and what is changed is written when its target is there again
+    char away[1400];
+    snprintf(away, sizeof away, "%s.away", real);
+    assert(!rename(real, away));
+    settings_forget();
+    settings_load();
+    cfg.markdown = !cfg.markdown;
+    unsaved = 0;
+    shown = true; // before, nobody could be told: so it is said now, and once (647)
+    settings_flush();
+    settings_flush();
+    assert(!lstat(path, &st) && S_ISLNK(st.st_mode) && access(real, F_OK) && unsaved == 1);
+    assert(!rename(away, real));
+    settings_flush();
+    assert(!lstat(path, &st) && S_ISLNK(st.st_mode) && has(cfg.markdown ? "markdown = yes" : "markdown = no") && has("# my own words"));
+
+    // The demo's settings: another file, and afterwards everything is as the person has it, what was not in the file too
+    char other[1100];
+    snprintf(other, sizeof other, "%s/demo", dir);
+    settings_flush();
+    const Settings mine = cfg;
+    was_ = text();
+    dirs_apart(other);
+    settings_anew();
+    assert(!sender_allowed("nino@example.org") && !setting_get("future_thing") && cfg.markdown);
+    cfg.markdown = !mine.markdown, cfg.threads = !mine.threads, cfg.text_scale = 1.4f;
+    setting_set("only.here", "yes");
+    sender_allow("demo@example.org", true);
+    settings_changed();
+    settings_flush();
+    cfg.density = 2; // not written yet when it ends
+    settings_save();
+    dirs_apart(NULL);
+    settings_anew();
+    settings_flush();
+    after = text();
+    assert(!strcmp(was_, after));
+    assert(cfg.markdown == mine.markdown && cfg.threads == mine.threads && cfg.density == mine.density && cfg.text_scale == mine.text_scale && cfg.theme == mine.theme && !strcmp(cfg.keys, mine.keys));
+    assert(sender_allowed("nino@example.org") && !sender_allowed("demo@example.org") && !setting_get("only.here"));
+    free(was_);
+    free(after);
 
     char cmd[1300];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);

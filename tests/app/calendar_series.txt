@@ -1,0 +1,86 @@
+# What the form does to a series: moved by its date all of them go to the new day,
+# "All day" on a later one keeps the first ones, and a title is for one day too.
+size 1280 900 1
+wait 300
+cmd go-calendar
+wait 300
+key d
+key c
+wait 200
+type Choir tuesday 4 march 2031 14:00 for 60 min every week
+key enter
+wait 600
+click "Choir" event
+wait 300
+click "Edit"
+wait 300
+click "Starts" text
+key ctrl+a
+type wed 5 march 2031 14:00
+key tab
+wait 200
+click "Save" button
+wait 300
+expect "Only this one"
+click "All of them" button
+wait 700
+click "Wednesday 5 March" button
+wait 600
+expect "Choir" event
+key right
+wait 600
+never "Choir" event
+key right right right right right right
+wait 600
+expect "Choir" event
+
+# From the second one on it lasts all day: the first stays, and lasts all day too
+click "Choir" event
+wait 300
+click "Edit"
+wait 300
+click "All day" checkbox
+wait 200
+click "Save" button
+wait 300
+click "All of them" button
+wait 700
+expect "Choir" event
+key left left left left left left left
+wait 600
+expect "Choir" event
+check undo Changed Choir
+key esc
+wait 200
+
+# On the last workday of each month: moved to another day the others cannot go along, so only this one is offered, and it says why (858)
+drop 900 500 tests/app/files/workday.ics
+wait 1500
+click "Edit" button
+wait 400
+click "Starts" text
+key ctrl+a
+type 28 march 2031
+key tab
+wait 200
+click "Save" button
+wait 300
+expect "“Accounts” on Monday 31 March 2031 belongs to a series. The others keep their days"
+expect "Only this one"
+never "All of them"
+never "This and later ones"
+click "Cancel"
+wait 300
+click "Starts" text
+key ctrl+a
+type 31 march 2031
+key tab
+click "Title" text
+type  and books
+wait 200
+click "Save" button
+wait 300
+expect "All of them"
+click "All of them" button
+wait 500
+check undo Changed Accounts

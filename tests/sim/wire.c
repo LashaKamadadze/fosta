@@ -128,6 +128,7 @@ void sock_closed(Fd *f) {
     Wire *w = wire_of(f->wire);
     if (!w) return;
     say("wire %d: closed by the program", w->id);
+    if (w->fault == F_REQ_SILENT || w->mute) W->bad_wire = W->now; // only now has it given up waiting for an answer
     w->program_gone = true;
     due_add(later(&w->up_at, way()), EV_BREAKS, w->id, 1, NULL);
 }

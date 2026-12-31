@@ -41,3 +41,19 @@ click "Print shop" treeitem
 wait 200
 expect "Ketevan Japaridze" listitem
 absent "Nino Beridze" listitem
+# Her address is taken away: "Write to this group" says that she does not get the letter (966)
+click "Ketevan Japaridze" listitem
+wait 200
+key e
+wait 300
+click "Remove" button
+wait 100
+click "Remove" button
+wait 100
+key ctrl+enter
+wait 300
+rclick "Print shop" treeitem
+wait 200
+click "Write to this group" menuitem
+wait 400
+expect "Ketevan Japaridze has no address, and does not get this letter."

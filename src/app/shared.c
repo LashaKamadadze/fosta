@@ -49,6 +49,13 @@ static void note_gone(int email) {
         shown_notes[i].email = shown_notes[i].note = 0;
     }
 }
+static void note_shown(int note, const Email *e) { // e NULL: it is about several
+    typeof(&shown_notes[0]) n = &shown_notes[next_note];
+    n->email = e ? e->id : 0, n->note = note, n->sealed = e && email_sealed(e);
+    snprintf(n->who, sizeof n->who, "%s", e && e->from.n && e->from.v[0].email ? e->from.v[0].email : "");
+    snprintf(n->subject, sizeof n->subject, "%s", e && e->subject ? e->subject : "");
+    next_note = (next_note + 1) % COUNT(shown_notes);
+}
 static int read_timer, read_thread_id;
 static void read_now(void *user) {
     (void)user;
@@ -441,28 +448,30 @@ Account *account_first(void) {
 void account_dot(float cx, float cy, u32 color) { dl_circle(app.ui->d, cx, cy, 4, color | 0xFF000000); }
 
 // ── Questions before something is gone ──────────────────────────
-static struct { bool open; int kind, id, from; const UI *ui; Vec(int) emails; MayNot stay; bool some; } ask; // kind: 1 empty a mailbox, 2 delete letters, 3 delete a mailbox, 4 delete a label, 5 new files, 6 quit
+static struct { bool open; int kind, id, from; const UI *ui; Vec(int) emails; Vec(u64) places; MayNot stay; bool some; } ask; // kind: 1 empty a mailbox, 2 delete letters, 3 delete a mailbox, 4 delete a label, 5 new files, 6 quit
 static void ask_open(int kind, int id) {
     ask.open = true, ask.kind = kind, ask.id = id, ask.ui = app.ui;
     if (app.ui) ui_repaint(app.ui); // it may come from outside: Quit in the tray
 }
 void ask_empty(int box) {
     if (box_doomed(box)) ask_open(1, box);
+    else if (box_unfetched(box) && app.ui) ui_toast(app.ui, tr("The letters in it are still being fetched. Try again in a moment."), NULL, NULL, NULL);
     else box_empty(box), toast_undo(); // all of it lies somewhere else too: nothing is lost, nothing to ask
 }
 void ask_delete_box(int box) { ask_open(3, box); }
 void ask_delete_label(int label) { ask_open(4, label); }
 void ask_new_key(void) { ask_open(5, 0); }
-bool forms_unsaved(void) { return event_editor_unsaved() || contact_editor_unsaved() || prefs_unfinished() || exports_busy() || files_reading(); }
+bool forms_unsaved(void) { return event_editor_unsaved() || contact_editor_unsaved() || prefs_unfinished() || exports_busy() || imports_busy() || files_reading(); }
 void ask_quit(void) { ask_open(6, 0); }
 static void quit_sure(void *user) { (void)user; app_quit_sure(false); }
 void ask_delete(const int *emails, int n, MayNot stay, bool some) {
     ask_open(2, 0);
     ask.stay = stay, ask.some = some;
     ask.from = mailbox_meant();
-    ask.emails.n = 0;
-    for (int i = 0; i < n; i++) vec_push(&ask.emails, emails[i]);
+    ask.emails.n = ask.places.n = 0;
+    for (int i = 0; i < n; i++) vec_push(&ask.emails, emails[i]), vec_push(&ask.places, email_place(emails[i]));
 }
+static const char *doomed_text(int n) { return n == 1 ? tr("1 letter will be deleted for good. This cannot be undone.") : arena_printf(&app.ui->frame, tr("%d letters will be deleted for good. This cannot be undone."), n); }
 static void view_question(void) {
     UI *ui = app.ui;
     if (!ask.open || ask.ui != ui) return;
@@ -472,8 +481,8 @@ static void view_question(void) {
         Mailbox *b = box_get(ask.id);
         if (!b) { ask.open = false; return; }
         title = b->role == ROLE_JUNK ? tr("Empty the spam mailbox?") : tr("Empty the trash?");
-        int n = box_doomed(ask.id);
-        text = n == 1 ? tr("1 letter will be deleted for good. This cannot be undone.") : arena_printf(&ui->frame, tr("%d letters will be deleted for good. This cannot be undone."), n);
+        text = doomed_text(box_doomed(ask.id));
+        if (box_unfetched(ask.id)) text = arena_printf(&ui->frame, "%s %s", text, tr("The others are still being fetched and stay."));
         yes = tr("Empty");
         break;
     }
@@ -492,7 +501,8 @@ static void view_question(void) {
         Mailbox *b = box_get(ask.id);
         if (!b) { ask.open = false; return; }
         title = arena_printf(&ui->frame, tr("Delete the mailbox “%s”?"), b->name);
-        text = b->total == 1 ? tr("The letter in it will move to the trash.") : b->total ? arena_printf(&ui->frame, tr("The %d letters in it will move to the trash."), b->total) : tr("It is empty.");
+        const int lost = box_lost(ask.id);
+        text = lost > 0 ? doomed_text(lost) : !lost && b->total ? tr("The letters in it also lie in other mailboxes and stay there.") : b->total == 1 ? tr("The letter in it will move to the trash.") : b->total ? arena_printf(&ui->frame, tr("The %d letters in it will move to the trash."), b->total) : tr("It is empty.");
         yes = tr("Delete");
         break;
     }
@@ -502,9 +512,9 @@ static void view_question(void) {
         yes = tr("Use new files");
         break;
     case 6: {
-        const bool event = event_editor_unsaved(), contact = contact_editor_unsaved(), only = !app.locked && event + contact + prefs_unfinished() + (exports_busy() > 0) + files_reading() == 1;
+        const bool event = event_editor_unsaved(), contact = contact_editor_unsaved(), only = !app.locked && event + contact + prefs_unfinished() + (exports_busy() > 0) + (imports_busy() > 0) + files_reading() == 1;
         title = tr("Leave without saving?");
-        text = only && event ? tr("What you changed in this event will be lost.") : only && contact ? tr("What you changed in this contact will be lost.") : only && exports_busy() ? tr("The export is not finished. What was written so far will be thrown away.") : only && files_reading() ? tr("A file is still being read. Nothing of it has been imported yet.") : tr("What you have not saved will be lost.");
+        text = only && event ? tr("What you changed in this event will be lost.") : only && contact ? tr("What you changed in this contact will be lost.") : only && exports_busy() ? tr("The export is not finished. What was written so far will be thrown away.") : only && imports_busy() ? tr("The import is not finished. Letters that have not reached the server yet will be missing there.") : only && files_reading() ? tr("A file is still being read. Nothing of it has been imported yet.") : tr("What you have not saved will be lost.");
         yes = tr("Leave");
         break;
     }
@@ -525,14 +535,17 @@ static void view_question(void) {
     case 2:
         if (!ask.emails.n) break;
         act_left_alone();
-        act_destroy(ask.emails.v, ask.emails.n, ask.from);
+        const int all = ask.emails.n, moved = all - (ask.emails.n = act_still(ask.emails.v, ask.places.v, all)); // the question may have stood for a while: what somebody has moved is not meant
+        if (ask.emails.n) act_destroy(ask.emails.v, ask.emails.n, ask.from);
         clear_selection();
         app.cursor = 0;
         app.thread = 0;
         MayNot no = act_left_alone(); // the owner has changed his mind meanwhile
         const bool none = no.n >= ask.emails.n;
         if (!no.n) no = ask.stay; else no.n += ask.stay.n;
-        ui_toast(ui, none ? may_not_text(&no) : no.n ? arena_printf(&ui->frame, "%s. %s", tr("Deleted for good"), stay_text(&no)) : tr("Deleted for good"), NULL, NULL, NULL);
+        const char *left = moved > 1 ? arena_printf(&ui->frame, tr("%d letters were moved in the meantime and stay."), moved) : moved ? tr("One letter was moved in the meantime and stays.") : NULL;
+        const char *done = !ask.emails.n ? NULL : none ? may_not_text(&no) : no.n ? arena_printf(&ui->frame, "%s. %s", tr("Deleted for good"), stay_text(&no)) : tr("Deleted for good");
+        ui_toast(ui, !left ? done : !done ? left : arena_printf(&ui->frame, none || no.n ? "%s %s" : "%s. %s", done, left), NULL, NULL, NULL);
         break;
     case 5: mail_start_afresh(); break;
     case 6: loop_post(quit_sure, NULL); break; // not in the middle of a frame
@@ -553,6 +566,7 @@ static struct {
     Rect anchor;
     const char *title;
     void (*box_fn)(int box, void *user);
+    int account, not_this;           // of mailboxes: whose, and the one that is looked at
     void (*time_fn)(i64 t, void *user);
     void *user;
     Vec(int) emails;                 // for labels
@@ -566,6 +580,7 @@ static struct {
     bool calendar, day_fresh;        // the calendar has just come up: the keyboard goes there
     bool typing;                     // and back to the field, for words
     bool copies;                     // of mailboxes: only those where a copy makes sense
+    bool everywhere;                 // and of the other accounts
 } pick;
 
 static void pick_open(PickKind kind, Rect anchor, void *user) {
@@ -582,11 +597,13 @@ static void pick_open(PickKind kind, Rect anchor, void *user) {
     pick.mx = app.ui->mx, pick.my = app.ui->my;
     ui_repaint(app.ui);
 }
-void pick_box(Rect anchor, void (*fn)(int box, void *user), void *user) {
+void pick_box(Rect anchor, int account, int not_this, void (*fn)(int box, void *user), void *user) {
     pick_open(PICK_BOX, anchor, user);
+    pick.account = account, pick.not_this = not_this;
     pick.box_fn = fn;
-    pick.title = tr("Move to"), pick.copies = false;
+    pick.title = tr("Move to"), pick.copies = pick.everywhere = false;
 }
+void pick_everywhere(void) { pick.everywhere = true; }
 void pick_copies(void) { pick.title = tr("Copy to"), pick.copies = true; }
 void pick_label(Rect anchor) {
     int *v, n = cmd_targets(CMD_LABEL, &v);
@@ -606,7 +623,7 @@ void pick_time(Rect anchor, const char *title, void (*fn)(i64 t, void *user), vo
     pick.minutes = 9 * 60;
 }
 
-typedef struct { int id; const char *label, *hint; Icon icon; Color dot; int check; float indent; } PickRow; // check: 0 none, 1 off, 2 on, 3 some
+typedef struct { int id; const char *label, *hint; Icon icon; Color dot; int check; float indent; bool head; } PickRow; // head: a name over those that follow, and no choice; check: 0 none, 1 off, 2 on, 3 some
 #define ROW_H 32.0f
 
 static void pick_keys(void) {
@@ -622,7 +639,11 @@ static int pick_rows(Rect r, const PickRow *rows, int n) {
     bool moved = ui->mx != pick.mx || ui->my != pick.my;
     pick.mx = ui->mx, pick.my = ui->my;
     pick_keys();
-    if (pick.step && n) pick.at = (pick.at + pick.step + n) % n, ui_scroll_to(ui, ID("pick rows"), (float)pick.at * ROW_H, ROW_H);
+    if (pick.step && n) {
+        for (int i = 0; i < n; i++) if (pick.at = (pick.at + pick.step + n) % n, !rows[pick.at].head) break;
+        ui_scroll_to(ui, ID("pick rows"), (float)pick.at * ROW_H, ROW_H);
+    }
+    if (n && pick.at < n - 1 && rows[CLAMP(pick.at, 0, n - 1)].head) pick.at++;
     if (pick.rows != n) pick.rows = n, ui_repaint(ui);
     int chosen = pick.enter && n ? CLAMP(pick.at, 0, n - 1) : -1;
     Id field = ID("pick field");
@@ -632,6 +653,13 @@ static int pick_rows(Rect r, const PickRow *rows, int n) {
         Rect line = rect(r.x, r.y + (float)i * ROW_H - *s.offset, r.w, ROW_H);
         if (line.y > r.y + r.h || line.y + ROW_H < r.y) continue;
         Id id = ID("pick %d %d", pick.kind, row->id);
+        if (row->head) {
+            ui_access(ui, id, line, "heading", row->label, NULL);
+            if (i) dl_rect(ui->d, rect(line.x, line.y + 3, line.w, 1), t->line, 0);
+            dl_circle(ui->d, line.x + 17, line.y + ROW_H / 2 + 2, 4.5f, row->dot);
+            ui_text(ui, rect(line.x + 34, line.y + 4, line.w - 44, ROW_H - 4), T_SMALL, t->text2, -1, row->label);
+            continue;
+        }
         Hit h = ui_hit(ui, id, line);
         ui_access(ui, id, line, "menuitem", row->label, row->hint);
         if (row->check) ui_access_hint(ui, id, row->check == 1 ? tr("Off") : tr("On"));
@@ -687,38 +715,59 @@ typedef Vec(PickRow) PickRows;
 typedef struct { int id, score; } Found;
 static int by_score(const void *a, const void *b) { return ((const Found *)b)->score - ((const Found *)a)->score; }
 
-// Mailboxes of the account the letters are in, as a tree; as a ranked list while typing
+// May letters go into this one? In another account only where they come to stay: archive, trash and spam each account has for itself, but an archive that is chosen under its account's name is meant
+static bool pick_takes(const Mailbox *b, bool foreign) {
+    const Account *whose = account_get(b->account);
+    const bool own = !pick.account || b->account == pick.account;
+    if (!own && !pick.everywhere) return false;
+    if (b->role == ROLE_SNOOZED || b->role == ROLE_SCHEDULED || (whose && whose->parent && !b->may_add) || (whose && whose->readonly)) return false;
+    if ((pick.copies || !own) && (b->role == ROLE_JUNK || b->role == ROLE_TRASH)) return false;
+    return !((foreign || !own) && (b->role == ROLE_DRAFTS || (foreign && b->role == ROLE_SENT)));
+}
+static const char *account_title(const Account *a) { return a->parent ? arena_printf(&app.ui->frame, tr("Shared by %s"), sharer_name(a)) : a->name && *a->name ? a->name : a->email; }
+// Mailboxes of the account the letters are in, as a tree, and then those of the others; as a ranked list while typing
 static void view_pick_box(Rect r) {
     UI *ui = app.ui;
     const char *q = pick_field(cut_top(&r, 36), pick.title);
     cut_top(&r, 8);
-    int *v, n = targets(&v), account = n && email_get(v[0]) ? email_get(v[0])->account : 0;
+    const int account = pick.account;
     const Account *whose = account_get(account);
     const bool theirs = whose && whose->parent;
     PickRows rows = {0};
+    // What others wrote belongs neither to Drafts nor to Sent, and the first row is a mere Enter away. Whoever types the name gets them
+    int *v, n = targets(&v);
+    bool foreign = !*q;
+    for (int i = 0; i < n && foreign; i++) { const Email *e = email_get(v[i]); foreign = !e || (!(e->flags & F_DRAFT) && !(e->from.n && reader_is_me(e->from.v[0].email))); }
     if (!*q) {
-        for (int i = 0; i < box_count(); i++) {
-            Mailbox *b = box_at(i);
-            if ((account && b->account != account) || b->role == ROLE_SNOOZED || b->role == ROLE_SCHEDULED || (pick.copies && (b->role == ROLE_JUNK || b->role == ROLE_TRASH)) || b->id == app.query.box || (theirs && !b->may_add)) continue;
-            int depth = 0;
-            for (Mailbox *up = b; up && up->parent && depth < 6; depth++) up = box_get(up->parent);
-            vec_push(&rows, ((PickRow){b->id, box_title(b->id), NULL, box_icon(b->id), 0, 0, (float)depth * 16}));
+        for (int a = -1; a < (pick.everywhere && account ? account_count() : 0); a++) { // its own first, without a name: that is where they lie
+            const Account *of = a < 0 ? NULL : account_at(a);
+            if (of && of->id == account) continue;
+            const int before = rows.n;
+            for (int i = 0; i < box_count(); i++) {
+                Mailbox *b = box_at(i);
+                if ((account && b->account != (of ? of->id : account)) || b->id == pick.not_this || !pick_takes(b, foreign)) continue;
+                if (of && rows.n == before) vec_push(&rows, ((PickRow){.id = -2 - a, .label = account_title(of), .dot = ink_shown(of->color), .head = true}));
+                int depth = 0;
+                for (Mailbox *up = b; up && up->parent && depth < 6; depth++) up = box_get(up->parent);
+                vec_push(&rows, ((PickRow){b->id, box_title(b->id), NULL, box_icon(b->id), 0, 0, (float)depth * 16, false}));
+            }
         }
     } else {
         Vec(Found) found = {0};
         for (int i = 0; i < box_count(); i++) {
             Mailbox *b = box_at(i);
-            if ((account && b->account != account) || b->role == ROLE_SNOOZED || b->role == ROLE_SCHEDULED || (pick.copies && (b->role == ROLE_JUNK || b->role == ROLE_TRASH)) || (theirs && !b->may_add)) continue;
+            if (!pick_takes(b, false)) continue;
             int s = fuzzy(q, box_title(b->id));
-            if (s) vec_push(&found, ((Found){b->id, s}));
+            if (s) vec_push(&found, ((Found){b->id, s * 2 + (b->account == account)}));
         }
         if (found.n) qsort(found.v, (size_t)found.n, sizeof *found.v, by_score);
         for (int i = 0; i < found.n; i++) {
             Mailbox *b = box_get(found.v[i].id), *up = box_get(b->parent);
-            vec_push(&rows, ((PickRow){b->id, box_title(b->id), up ? up->name : NULL, box_icon(b->id), 0, 0, 0}));
+            const Account *of = account && b->account != account ? account_get(b->account) : NULL;
+            vec_push(&rows, ((PickRow){b->id, box_title(b->id), of ? account_title(of) : up ? up->name : NULL, box_icon(b->id), 0, 0, 0, false}));
         }
         vec_free(&found);
-        if (!theirs) vec_push(&rows, ((PickRow){-1, arena_printf(&ui->frame, tr("Create “%s”"), q), NULL, IC_PLUS, 0, 0, 0})); // only its owner would see it
+        if (!theirs) vec_push(&rows, ((PickRow){-1, arena_printf(&ui->frame, tr("Create “%s”"), q), NULL, IC_PLUS, 0, 0, 0, false})); // only its owner would see it
     }
     if (!rows.n) ui_text(ui, rect(r.x + 8, r.y, r.w - 16, ROW_H), T_BODY, ui->t->text2, -1, tr("Nothing found"));
     int c = pick_rows(r, rows.v, rows.n);
@@ -976,7 +1025,7 @@ void view_pickers(void) {
     if (gone || !account_count()) { pick_close(); return; }
     Id id = ID("picker");
     if (pick.fresh) ui_popup_open(ui, id, pick.anchor), a11y_say(pick.kind == PICK_LABEL ? tr("Label") : pick.title, false);
-    float h = 8 + 36 + 8 + (float)CLAMP(pick.rows, 1, 9) * ROW_H + 8;
+    float h = 8 + 36 + 8 + (float)CLAMP(pick.rows, 1, pick.kind == PICK_BOX && pick.everywhere ? 12 : 9) * ROW_H + 8;
     if (pick.kind == PICK_TIME) {
         PickRow rows[8];
         i64 when[8];
@@ -1032,10 +1081,14 @@ static void reads_done(void *user) {
     if (app.locked) { loop_timer(.5, reads_done, r); return; } // nothing changes, and nothing is said, behind the lock
     if (reads_told) loop_cancel(reads_told), reads_told = 0;
     if (app.ui) ui_toast_progress(app.ui, READS_KEY, NULL, 2);
+    if (r->demo == app.demo && contacts_set_ask(r->paths, r->read, r->n, reads_done, r)) return;
+    int kept = 0;
+    for (int i = 0; i < r->n; i++) if (*r->paths[i]) r->paths[kept] = r->paths[i], r->read[kept++] = r->read[i]; else free(r->paths[i]); // left out
+    r->n = kept;
     for (int i = 0; i < r->n; i++) if (r->read[i]) { if (is_dates(r->paths[i])) cal_at_hand(r->paths[i], r->read[i]); else contacts_bring_at_hand(r->paths[i], r->read[i]); }
     vec_del(&reads, 0);
     if (r->own && !account_first()) shell_error(tr("This account is no longer here."));
-    else if (r->demo == app.demo) r->then(r->paths, r->n, r->user); // else it was meant for the demo, which is over
+    else if (r->demo == app.demo && r->n) r->then(r->paths, r->n, r->user); // else it was meant for the demo, which is over
     cal_at_hand(NULL, NULL), contacts_bring_at_hand(NULL, NULL);
     for (int i = 0; i < r->n; i++) free(r->paths[i]);
     free(r->paths); free(r->read); free(r);
@@ -1060,7 +1113,7 @@ static void files_taken(char **paths, int count, void *user) { // one stays wher
         box = inbox ? inbox->id : 0;
     }
     char bad[256] = "";
-    int letters = 0, others = 0, events = 0;
+    int letters = 0, others = 0, fresh = 0, newer = 0, known = 0;
     bool people = false, mails = false;
     contacts_brought(NULL, 0);
     const char *before = act_last();
@@ -1069,17 +1122,17 @@ static void files_taken(char **paths, int count, void *user) { // one stays wher
         const char *p = paths[i];
         char err[256] = "";
         bool mail = is_letters(p);
-        if (mail && box && mail_import(p, box, err)) mails = true, letters = letters < 0 || mail_imported() < 0 ? -1 : letters + mail_imported();
-        else if (!mail && str_ends(p, ".ics") && cal_import(p, 0, err)) others++, events += cal_imported(&(const int *){0});
+        if (mail && box && mail_import(p, box, err)) letters = letters < 0 || mail_imported() < 0 ? -1 : letters + mail_imported(), mails = letters; // 0: nothing new, see mail_imports_over
+        else if (!mail && str_ends(p, ".ics") && cal_import(p, 0, err)) others++, cal_brought(&fresh, &newer, &known);
         else if (!mail && !str_ends(p, ".ics") && contacts_file(p) && contacts_bring(p, err)) others++, people = true;
         else snprintf(bad, sizeof bad, "%s", err[0] ? err : tr("This file cannot be read here."));
     }
     char said[900] = ""; // how many there were, and what was left out
     if (people) contacts_brought(said, 400);
-    if (events) {
+    if (fresh + newer + known) {
         size_t at = strlen(said);
         if (at) at += (size_t)snprintf(said + at, sizeof said - at, "%s", said[at - 1] == '.' ? " " : ". ");
-        if (events == 1) snprintf(said + at, sizeof said - at, "%s", tr("Imported 1 event")); else snprintf(said + at, sizeof said - at, tr("Imported %d events"), events);
+        events_said(fresh, newer, known, said + at, (int)(sizeof said - at));
     }
     // Letters come first, and go up only now
     char now[1400], done[1400];
@@ -1103,6 +1156,7 @@ void files_dropped(const char *uris, size_t n, int box) {
 static Vec(int) fresh;
 static int note_timer;
 
+static bool answers_sender(const Email *e);
 static void note_open(const char *action, const char *token, const char *reply, void *user) { (void)action, (void)reply, (void)user; app_raise(token); }
 // Written in the notification itself. Whatever happens to it, the words are sent or stand in an open letter. They are sent
 // only when it is certain that nothing encrypted is answered: the letter is here whole, and so is what it brought along
@@ -1128,8 +1182,10 @@ static void note_write(int email, const char *words, const char *who, const char
     free(d.text);
     d.html = html.p;
     d.text = plain.p;
+    const Identity *me = there ? draft_sender(&d) : NULL;
+    if (me && me->reply_to.n) addrs_copy(&d.reply_to, &me->reply_to); // as the composer does it
     d.encrypt = sealed || !there; // what answers an encrypted letter neither goes out nor lies among the drafts in the clear
-    if (there && !sealed && about_secret(email_get(email)) == ABOUT_NOTHING && d.to.n && mail_send(&d, cfg.undo_send)) { draft_free(&d); return; }
+    if (there && !sealed && about_secret(email_get(email)) == ABOUT_NOTHING && answers_sender(email_get(email)) && mail_send(&d, cfg.undo_send)) { draft_free(&d); return; }
     const Email *e = email_get(email);
     Composer *c;
     if (ending) c = compose_under(&d, e && e->thread ? e->thread : -1); // no window any more: it is kept, and is there at the next start
@@ -1228,9 +1284,12 @@ static struct { int account, looks; } pressed;
 static void pressed_look(void *user) {
     Account *a = account_get(pressed.account);
     if (!a || app_in_front() || --pressed.looks < 0) { pressed.looks = 0; return; } // in the window the bar says it
-    if (!a->news || !a->error || !*a->error) { loop_timer(1, pressed_look, user); return; }
-    a->news = false, pressed.looks = 0;
-    notify(&(Note){.title = a->error, .body = "", .icon = brand_image(BRAND_APP, 128)}, several_clicked, NULL);
+    bool letter;
+    char *said = account_heard(a, &letter);
+    if (!said) { loop_timer(1, pressed_look, user); return; }
+    pressed.looks = 0;
+    notify(&(Note){.title = said, .body = "", .icon = brand_image(BRAND_APP, 128)}, several_clicked, NULL);
+    free(said);
 }
 static void note_clicked(const char *action, const char *token, const char *reply, void *user) {
     int id = (int)(intptr_t)user;
@@ -1259,7 +1318,7 @@ static void note_clicked(const char *action, const char *token, const char *repl
     }
     app_raise(token);
     letter_show(e);
-    if (str_eq(action, "reply")) cmd_run(CMD_REPLY);
+    if (str_eq(action, "reply") || str_eq(action, "answer")) cmd_run(CMD_REPLY);
 }
 static void several_clicked(const char *action, const char *token, const char *reply, void *user) {
     (void)reply, (void)user;
@@ -1276,6 +1335,15 @@ static const char *note_name(const Email *e, char out[160]) {
     while (from < n && ((u8)name[from] & 0xC0) == 0x80) from++;
     snprintf(out, 160, "%.*s…%s", to, name, name + from);
     return out;
+}
+// The notification names who wrote, and shows nobody else. Words typed there go out only when he and he alone gets them: an answer to a
+// mailing list may go to all of it (651). Else the button opens a letter, where one can see whom it goes to
+static bool answers_sender(const Email *e) {
+    Addrs to = {0}, cc = {0};
+    if (e) draft_answers(e->id, false, &to, &cc);
+    const bool one = to.n == 1 && !cc.n && e->from.n && str_ieq(to.v[0].email, e->from.v[0].email);
+    addrs_free(&to), addrs_free(&cc);
+    return one;
 }
 static int note_waits;
 // Reply is offered when nothing speaks against it, and what files a letter has comes with its words: they are asked for, and waited for a little
@@ -1311,8 +1379,9 @@ static void notes_show(void *user) {
         }
         const bool night = night_offered();
         const char *actions[] = {"default", tr("Open"), night ? "night" : NULL, tr("Not at night"), NULL};
-        notify(&(Note){.title = title, .body = shows && names.p ? names.p : "", .icon = brand_image(BRAND_APP, 128), .actions = actions,
+        const int note = notify(&(Note){.title = title, .body = shows && names.p ? names.p : "", .icon = brand_image(BRAND_APP, 128), .actions = actions,
                        .sound = cfg.notify_sound ? "message-new-email" : NULL}, several_clicked, NULL);
+        note_shown(note, NULL);
         buf_free(&names);
     } else for (int i = 0; i < fresh.n; i++) {
         Email *e = email_get(fresh.v[i]);
@@ -1323,7 +1392,7 @@ static void notes_show(void *user) {
         if (act_allowed(DEED_ARCHIVE, &one, 1, 0, 0, NULL)) actions[k++] = "archive", actions[k++] = tr("Archive");
         if (night_offered()) actions[k++] = "night", actions[k++] = tr("Not at night"); // in the place of the next: more than these is too much
         else if (act_allowed(DEED_SEEN, &one, 1, 0, 0, NULL)) actions[k++] = "read", actions[k++] = tr("Mark as read");
-        if (about_open_so_far(e)) actions[k++] = "reply", actions[k++] = tr("Reply"); // else answered where it can be encrypted, after a click
+        if (about_open_so_far(e)) actions[k++] = answers_sender(e) ? "reply" : "answer", actions[k++] = tr("Reply"); // else answered where it can be encrypted, after a click
         snprintf(title, sizeof title, "%.150s", shows && from ? note_name(e, name) : tr("New mail"));
         body[0] = 0;
         if (shows) {
@@ -1332,10 +1401,7 @@ static void notes_show(void *user) {
         }
         int note = notify(&(Note){.title = title, .body = body, .icon = shows && from && !letter_forged(e) ? stamp_image(from, 64) : brand_image(BRAND_APP, 128), .actions = actions,
                        .sound = cfg.notify_sound && !i ? "message-new-email" : NULL}, note_clicked, (void *)(intptr_t)e->id);
-        shown_notes[next_note].email = e->id, shown_notes[next_note].note = note, shown_notes[next_note].sealed = email_sealed(e);
-        snprintf(shown_notes[next_note].who, sizeof shown_notes[next_note].who, "%s", from && from->email ? from->email : "");
-        snprintf(shown_notes[next_note].subject, sizeof shown_notes[next_note].subject, "%s", e->subject ? e->subject : "");
-        next_note = (next_note + 1) % COUNT(shown_notes);
+        note_shown(note, e);
     }
     fresh.n = 0;
 }
@@ -1361,13 +1427,19 @@ static void stuck_clicked(const char *action, const char *token, const char *rep
     app_raise(token);
     if (e) letter_show(e);
 }
+const char *letter_stuck(const OutItem *o) {
+    const Email *e = email_get(o->email);
+    return !o->doubt ? tr("Could not be sent") : !o->partly && e && e->send_at > time(NULL) ? tr("It may still be sent") // the server has it, for later, and does not let go of it
+        : !o->partly ? tr("It may have arrived") // the connection broke in the middle: nobody can tell
+        : o->again ? tr("A Bcc copy may not have arrived") : tr("It did not reach everybody");
+}
 static int stuck_tell(const OutItem *o) {
     const Email *e = email_get(o->email);
-    if (!e || !notify_wanted(e->account, 0)) return 0;
+    if (!e || quiet_now()) return 0; // not notify_wanted: that is about new mail, and this one is his own (1042)
     char body[600] = "";
     if (cfg.notify_shows > 0 && !app.locked) snprintf(body, sizeof body, "%.160s\n%.300s", o->subject, o->error ? o->error : "");
     const char *actions[] = {"default", tr("Show"), NULL};
-    return notify(&(Note){.title = cfg.notify_shows > 0 && !app.locked && outbox_copies(o->email).id == o->id ? tr("A Bcc copy may not have arrived") : o->doubt ? tr("A letter may not have arrived") : tr("A letter could not be sent"), .body = body, .icon = brand_image(BRAND_APP, 128),
+    return notify(&(Note){.title = cfg.notify_shows > 0 && !app.locked && o->partly ? letter_stuck(o) : o->doubt ? tr("A letter may not have arrived") : tr("A letter could not be sent"), .body = body, .icon = brand_image(BRAND_APP, 128),
                           .actions = actions, .urgent = true}, stuck_clicked, (void *)(intptr_t)e->id);
 }
 void stuck_check(void) { // the outbox has changed
@@ -1383,6 +1455,14 @@ void stuck_check(void) { // the outbox has changed
         OutItem o = outbox_at(k);
         if (o.state != 2 || stuck_find(o.id)) continue;
         vec_push(&stuck, ((Stuck){.id = o.id, .note = app_in_front() || begins ? 0 : stuck_tell(&o)}));
+    }
+}
+void notes_away(void) {
+    for (int i = 0; i < COUNT(shown_notes); i++) if (shown_notes[i].note) notify_close(shown_notes[i].note), shown_notes[i].note = 0; // whose it was stays: an answer may be on its way
+    for (int i = 0; i < stuck.n; i++) { // that a letter has not gone is said once more, without a name
+        if (!stuck.v[i].note || !notify_there(stuck.v[i].note)) continue;
+        notify_close(stuck.v[i].note), stuck.v[i].note = 0;
+        for (int k = 0; k < outbox_count(); k++) { const OutItem o = outbox_at(k); if (o.id == stuck.v[i].id) stuck.v[i].note = stuck_tell(&o); }
     }
 }
 bool stuck_letter(OutItem *newest, int *n) { // for the bar; n: how many there are that he has not seen

@@ -467,7 +467,7 @@ def pictures_and_sent_at_once(how):
 def locked_and_unlocked(how):
     """The lock falls while a draft and a letter are late, and is opened again"""
     if not hasattr(locked_and_unlocked, "set"):
-        app[0].do("cmd settings", "wait 300", 'click "Privacy" tab', "wait 300", 'click "Set a passphrase"', "type correct horse", "key tab", "type correct horse", "key enter"); app[0].do('expect "Lock now"'); locked_and_unlocked.set = True
+        app[0].do("cmd settings", "wait 300", 'click "Privacy" tab', "wait 300", *DOWN, 'click "Set a passphrase"', "type correct horse", "key tab", "type correct horse", "key enter"); app[0].do('expect "Lock now"'); locked_and_unlocked.set = True
         for _ in range(4):
             if app[0].tell("check settings closed")[0]: break
             app[0].tell("key esc"); app[0].tell("wait 300")

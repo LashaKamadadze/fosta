@@ -75,9 +75,8 @@ def answers():
     becomes(lambda: any(g["email"] == "beka@example.org" and g["status"] == 1 for e in a.json("calendar")["events"] if e["title"] == t for g in e["guests"]), "and in her program", 20)
     a.tell("key esc"); planner(); a.do(f'click "{t}" event', "wait 500", 'expect "2 guests, 2 coming" label'); a.shot("invite-answered"); a.tell("key esc"); check(letters(ana, t) == ["Accepted"], "one letter tells of it", letters(ana, t))
 
-@test("491")
-def several_addresses():
-    """A second address of the account, and a second account: the organiser is the address of the account that the calendar belongs to"""
+def alias():
+    """ana has a second address, and the program knows it"""
     def admin(path, body, method):
         r = urllib.request.Request(URL + path, data=json.dumps(body).encode(), method=method, headers={"Authorization": "Basic " + base64.b64encode(b"admin:admin-secret").decode(), "Content-Type": "application/json"}); return json.loads(urllib.request.urlopen(r).read())
     if ONE:
@@ -86,10 +85,15 @@ def several_addresses():
     else: admin("/api/principal/ana", [{"action": "addItem", "field": "emails", "value": "a.first@example.org"}], "PATCH")
     if not any(i["email"].startswith("a.first") for i in ana.ask("Identity/get", ids=None)["list"]): ana.ask("Identity/set", create={"x": {"name": "Ana First", "email": "a.first@example.org"}})
     a = app[0]; a.do("cmd refresh"); becomes(lambda: any(i["email"].startswith("a.first") for x in a.model("none")["accounts"] for i in x["identities"]), "the second address is known here", 60)
+
+@test("491")
+def several_addresses():
+    """A second address of the account, and a second account: the organiser is the address of the account that the calendar belongs to"""
+    alias(); a = app[0]
     large("Aliased tomorrow 10:00"); guest("beka"); button("Send invitations"); hears(beka, "Aliased", ["Invitation"], "two addresses"); check(organiser(beka, "Aliased") == ["ana@example.org"], "from the address of the account", organiser(beka, "Aliased"))
     dato_too()
     until(lambda: len({c["account"] for c in a.json("calendar")["calendars"]}) > 1, 20); his = [c["name"] for c in a.json("calendar")["calendars"] if c["account"] == a.model("none")["accounts"][-1]["id"]][0]
-    large("Datos turn tomorrow 11:00"); guest("beka"); a.do('click "Mariam"' if False else f'click "{[c["name"] for c in a.json("calendar")["calendars"] if c["name"] != his][0]}" combobox', "wait 300") if a.tell(f'expect "{[c["name"] for c in a.json("calendar")["calendars"] if c["name"] != his][0]}" combobox')[0] else a.tell("print"); a.tell(f'click "{his}"'); a.do("wait 300"); a.shot("invite-calendar"); button("Send invitations")
+    large("Datos turn tomorrow 11:00"); guest("beka"); a.do("scroll 650 600 0 3000", "wait 400"); a.do('click "Mariam"' if False else f'click "{[c["name"] for c in a.json("calendar")["calendars"] if c["name"] != his][0]}" combobox', "wait 300") if a.tell(f'expect "{[c["name"] for c in a.json("calendar")["calendars"] if c["name"] != his][0]}" combobox')[0] else a.tell("print"); a.tell(f'click "{his}"'); a.do("wait 300"); a.shot("invite-calendar"); button("Send invitations")
     hears(beka, "Datos turn", ["Invitation"], "the calendar of the second account"); check(organiser(beka, "Datos turn") == ["dato@example.org"] and len(events(dato, "Datos turn")) == 1 and not events(ana, "Datos turn"), "dato is the organiser, in his own calendar", (organiser(beka, "Datos turn"), events(ana, "Datos turn")))
 
 @test("491")
@@ -107,7 +111,7 @@ def not_the_organiser():
     r = dato.ask("Calendar/set", update={cal(dato): {f"shareWith/{ana.id}": {"mayReadItems": True, "mayWriteAll": True, "mayUpdatePrivate": True, "mayWriteOwn": True, "mayRSVP": True}}}); check(r.get("updated"), "dato shares his calendar", r); a.do("cmd refresh")
     own = {x["id"] for x in a.model("none")["accounts"] if x["identities"]}; his = until(lambda: [c["name"] for c in a.json("calendar")["calendars"] if c["account"] not in own], 90)
     if check(his, "it is here"):
-        large("In his tomorrow 13:00"); guest("beka"); mine = next(c["name"] for c in a.json("calendar")["calendars"] if c["default"] and c["account"] in own); a.tell(f'click "{mine}" combobox') if a.tell(f'expect "{mine}" combobox')[0] else a.tell(f'click "{mine}"'); a.do("wait 300"); a.tell(f'click "{his[0]}"'); a.do("wait 400"); a.shot("invite-shared")
+        large("In his tomorrow 13:00"); guest("beka"); a.do("scroll 650 600 0 3000", "wait 400"); mine = next(c["name"] for c in a.json("calendar")["calendars"] if c["default"] and c["account"] in own); a.tell(f'click "{mine}" combobox') if a.tell(f'expect "{mine}" combobox')[0] else a.tell(f'click "{mine}"'); a.do("wait 300"); a.tell(f'click "{his[0]}"'); a.do("wait 400"); a.shot("invite-shared")
         check(seen("Guests are not told of events in a calendar that somebody shares with you.") and seen("Create", "button") and not seen("Send invitations"), "a calendar that dato shares: it says that nobody is told"); button("Create"); hears(beka, "In his", [], "a shared calendar"); check(not any(organiser(dato, "In his")) or ONE, "and ana is not the organiser", organiser(dato, "In his"))
     large(f"Bygone {time.strftime('%d %B %Y', time.gmtime(time.time() - 3 * 86400))} 10:00"); guest("beka"); a.shot("invite-over"); check(seen("It is over, so the guests are not told.") and seen("Create", "button"), "one that is over: it says so"); button("Create"); same(lambda: len(events(ana, "Bygone")), 1, "it is saved"); hears(beka, "Bygone", [], "one that is over")
 
@@ -120,6 +124,22 @@ def from_before():
     check(seen("These guests have not been invited yet.") and seen("Save", "button") and not seen("Save and tell"), "it is said")
     a.do('click "Notes" text', "type hello"); button("Save"); same(lambda: "hello" in json.dumps(events(ana, t)), True, "saved"); hears(beka, t, [], "saved"); check(not any(organiser(ana, t)), "and still nobody organises it", organiser(ana, t))
     edit(t); a.do('click "Send invitations" button', "wait 700"); hears(beka, t, ["Invitation"], "invited on purpose"); check(organiser(ana, t) == ["ana@example.org"], "by ana", organiser(ana, t))
+
+@test("beside")
+def from_a_letter():
+    """A letter dropped on a time beside the mail becomes an event with its people, and none of them hears of it until ana says so; the same by the command"""
+    a, t = app[0], "Boathouse"; deliver("ana", f"Re: {t}", frm="Beka <beka@example.org>", mail_from="beka@example.org", headers={"To": "ana@example.org, big@example.org"})
+    a.tell("key esc"); a.do("cmd go-mail", "wait 300", "size 1500 1000 1"); becomes(lambda: seen(f"Beka, {t}") or seen(f"Beka, Re: {t}"), "the letter is here", 30); row = f"Beka, {t}" if seen(f"Beka, {t}") else f"Beka, Re: {t}"
+    a.do("cmd calendar-beside", "wait 500", 'click "Next day" button', "wait 500", f'dragover "{row}" 1400 700', "wait 300"); a.shot("beside-held"); a.do("release", "wait 600"); a.shot("beside-dropped")
+    check(seen("These guests have not been invited yet.") and seen("Create", "button"), "it does not ask anybody by itself"); button("Create"); same(lambda: len(events(ana, t)), 1, "it is in the calendar")
+    e = events(ana, t); there = {(p.get("calendarAddress") or "").replace("mailto:", "") for p in (e[0].get("participants") or {}).values()}; check({"beka@example.org", "big@example.org"} <= there, "with both of them", there); check((e[0]["start"][11:16] >= "10:00"), "at the time it was dropped on", e[0]["start"]); note(f"the server has as organiser: {organiser(ana, t)}")
+    for who in (beka, big): hears(who, t, [], "dropped"); check(not events(who, t), f"{who.user} has nothing in the calendar", events(who, t))
+    a.do(f'click "{t}" event', "wait 400", 'click "Edit" button', "wait 500"); a.shot("beside-edit"); button("Send invitations" if seen("Send invitations", "button") else "Save and tell the guests") if not any(organiser(ana, t)) else a.tell("key esc")
+    if not any(organiser(ana, t)) or ONE is False:
+        for who in (beka, big): hears(who, t, ["Invitation"], "invited on purpose")
+    a.do(f'click "{row}"', "wait 500", "cmd letter-event", "wait 500"); check(seen("These guests have not been invited yet."), "the command: the same form"); button("Create"); same(lambda: len(events(ana, t)), 2, "a second one")
+    for who in (beka, big): hears(who, t, [], "by the command")
+    a.do("cmd calendar-beside", "size 1300 1200 1", "wait 300"); ana.ask("CalendarEvent/set", destroy=[x["id"] for x in events(ana, t)]) # that day is full in the month, and the next tests look for theirs there
 
 @test("491")
 def one_day():
@@ -166,6 +186,16 @@ def asked_once_for_a_series():
     a.do(f'click "{t}" event', "wait 400", "key delete", "wait 400"); asks("the changed day deleted", "Delete a repeating event", "asked-day"); a.do('click "Only this one" button', "wait 700"); same(lambda: len(events(ana, t)), 1, "the series is still there"); hears(beka, t, ["Cancelled" if ONE else "Updated invitation"], "that day deleted")
     v = [v for e in events(ana, t) for v in (e.get("recurrenceOverrides") or {}).values()]; check(len(v) == 1 and v[0].get("excluded"), "one day less", v)
 
+@test("955")
+def asked_elsewhere_meanwhile():
+    """Which days are meant is asked, and nobody hears of it. While that stands open another computer asks beka to it: from then on the question says that a letter goes out"""
+    a, t = app[0], "Sculls"; a.tell("key esc"); large(f"{t} every day tomorrow 13:00"); button("Create"); a.quiet(); a.tell("key esc"); a.do("cmd go-calendar", "wait 300", "key t", "key d", "wait 300", "key right", "wait 500")
+    told = lambda: any(a.tell(f'expect "“{t}” on {time.strftime(form, time.gmtime(SOON - 4 * 86400))} belongs to a series. The guests get a letter about it."')[0] for form in ("%A %-d %B", "%A %-d %B %Y") )
+    x, y, w, h = [int(v) for v in a.tell(f"where {t} event")[1].split()]; a.do(f"drag {x + 60} {y + h // 2} {x + 60} {y + h // 2 + 120}", "wait 400"); asks("dragged", "Change a repeating event"); check(not told(), "nobody is asked to it, and it says nothing of a letter")
+    set_quietly(ana, t, organizerCalendarAddress="mailto:ana@example.org", participants={"a": person("ana", roles={"owner": True, "attendee": True}, participationStatus="accepted"), "b": person("beka")}); becomes(told, "beka is asked elsewhere, and the same question says so", 40); a.shot("asked-meanwhile"); hears(beka, t, [], "before the answer")
+    a.do('click "All of them" button', "wait 500"); hears(beka, t, ["Invitation"], "all of them")
+    ana.ask("CalendarEvent/set", destroy=[events(ana, t)[0]["id"]], sendSchedulingMessages=False); becomes(lambda: not any(e["title"] == t for e in a.json("calendar")["events"]), "it makes room for what comes after", 40)
+
 @test("505")
 def not_asked():
     """Where nobody is told nothing is asked"""
@@ -176,7 +206,8 @@ def not_asked():
         raw("Unasked", start=stamp(11, -4), participants={"k": person("beka")}); becomes(lambda: any(e["title"] == "Unasked" for e in a.json("calendar")["events"]), "one whose guests were never invited", 20)
         a.do("key a", "wait 400", 'click "Unasked" event', "wait 400", "key delete", "wait 500"); check(not seen("Delete “Unasked”?"), "no question"); same(lambda: len(events(ana, "Unasked")), 0, "deleted"); hears(beka, "Unasked", [], "guests who were never invited")
     raw("Gone by", start=stamp(9, -9), organizerCalendarAddress="mailto:ana@example.org", participants={"o": person("ana", roles={"owner": True, "attendee": True}, participationStatus="accepted"), "k": person("beka")}); becomes(lambda: any(e["title"] == "Gone by" for e in a.json("calendar")["events"]), "one that is over", 20)
-    a.do("cmd go-calendar", "key w", "wait 200", "key pgup", "wait 500", 'click "Gone by" event', "wait 400", "key delete", "wait 500"); check(not seen("Delete “Gone by”?"), "no question"); same(lambda: len(events(ana, "Gone by")), 0, "deleted"); hears(beka, "Gone by", [], "one that is over")
+    a.do("cmd go-calendar", "key w", "wait 500"); seen("Gone by", "event") or a.do("key pgup", "wait 500") # on a Thursday four days ago is still this week
+    a.do('click "Gone by" event', "wait 400", "key delete", "wait 500"); check(not seen("Delete “Gone by”?"), "no question"); same(lambda: len(events(ana, "Gone by")), 0, "deleted"); hears(beka, "Gone by", [], "one that is over")
 
 @test("505")
 def not_coming():
@@ -216,6 +247,171 @@ def to_the_other_account():
     says = "The guests were invited from ana@example.org. They are not told what changes here."
     check(seen(says) and seen("Save", "button"), "it says beforehand that they hear of nothing any more"); a.do("key ctrl+enter", "wait 700"); same(lambda: (len(events(dato, t)), len(events(ana, t))), (1, 0), "it lies in the other calendar", 15); hears(beka, t, [], "put into the other calendar")
     edit(t); check(seen(says), "and says it there, too"); a.shot("moved-edit"); a.do("scroll 650 600 0 -3000", "wait 300", 'click "Starts" text', "key ctrl+a", "type tomorrow 20:00", "wait 300", "key ctrl+enter", "wait 700"); same(lambda: [e["start"][11:16] for e in events(dato, t)], ["20:00"], "changed there"); hears(beka, t, [], "as it said")
+
+@test("830", "831", "837")
+def what_came_since():
+    """Undo takes back what was done here and nothing else; and a series is cut at a single date beside its rule: as the server has it"""
+    a, t = app[0], "Rowing"; first = int(SOON // 86400 * 86400) + 5 * 3600  # nine o'clock in Tbilisi
+    a.do(f'do event-new "{t}" {first} 60 FREQ=WEEKLY;COUNT=4 beka@example.org'); same(lambda: len(events(ana, t)), 1, "it is there", 15); a.quiet(); time.sleep(1)
+    a.do(f'do event-edit "{t}" 0 {first} {first} {t} again'); same(lambda: len(events(ana, f"{t} again")), 1, "with a new title", 15); a.quiet()
+    e = events(ana, f"{t} again")[0]; who = next(k for k, p in e["participants"].items() if "beka" in (p.get("calendarAddress") or "")); second = stamp(9, 7)
+    r = ana.ask("CalendarEvent/set", update={e["id"]: {f"participants/{who}/participationStatus": "declined", f"recurrenceOverrides": {second: {"excluded": True}}, "locations": {"1": {"@type": "Location", "name": "Boathouse"}}}}, sendSchedulingMessages=False); check(e["id"] in (r.get("updated") or {}), "another computer changes it", r)
+    here = lambda: next((x for x in a.json("calendar")["events"] if x["title"].startswith(t)), {}); becomes(lambda: any(g["email"] == "beka@example.org" and g["status"] == 2 for g in here().get("guests", [])), "his no is here", 40)
+    a.tell("key esc"); planner(); a.do("key ctrl+z", "wait 500"); a.shot("since-undo"); check(not seen("Undo and tell the guests"), "it asks nothing: who has said no gets no letter (983)"); same(lambda: len(events(ana, t)), 1, "the old title is back", 15); a.quiet(); time.sleep(1)
+    e = events(ana, t)[0]; check(people(ana, t).get("beka@example.org") == "declined", "his no stays", people(ana, t)); check([p.get("name") for p in (e.get("locations") or {}).values()] == ["Boathouse"], "the place stays", e.get("locations")); check((e.get("recurrenceOverrides") or {}).get(second, {}).get("excluded"), "the deleted day stays deleted", e.get("recurrenceOverrides"))
+    t = "Choir evening"; raw(t, recurrenceRule={"@type": "RecurrenceRule", "frequency": "weekly", "count": 4}, recurrenceOverrides={stamp(9, 9): {}}); extra = first + 9 * 86400; days = lambda: sorted(json.loads(a.tell(f'do occurrences "Choir" {first - 86400} {first + 60 * 86400}')[1] or "[]"))
+    want = sorted([first + 7 * 86400 * k for k in range(4)] + [extra]); same(days, want, "four and a single one", 30); a.do(f'do event-edit "{t}" 2 {extra} {extra} Choir from now'); check(days() == want, "cut there, every day stays where it is", (days(), want)); a.quiet(); time.sleep(3); same(days, want, "also as the server gives it back", 20)
+    e = events(ana, "Choir from now"); check(len(e) == 1 and e[0]["start"] == stamp(9, 14) and e[0]["recurrenceRule"].get("count") == 2, "the new series keeps its weekday and its number", e)
+
+def set_quietly(s, title, **change): r = s.ask("CalendarEvent/set", update={events(s, title)[0]["id"]: change}, sendSchedulingMessages=False); assert r.get("updated"), r
+def key_of(s, title, who): return next(k for k, p in events(s, title)[0]["participants"].items() if who in (p.get("calendarAddress") or ""))
+def number(s, title): e = [x for x in s.emails(full=True) if title in x["subject"]][-1]; return max(int(n) for p in e["attachments"] if "calendar" in p["type"] or "ics" in p["type"] for n in re.findall(rb"SEQUENCE:(\d+)", s.blob(p["blobId"])))
+def on_the_day(n, title): app[0].tell("key esc"); app[0].do("cmd go-calendar", "wait 300", "key t", "key d", "wait 300", *["key right"] * n, "wait 400", f'click "{title}" event', "wait 400") # n days from today
+def by_day(s, title):
+    """Whom each day that is different asks, and what he has said"""
+    e = events(s, title)[0]; out = {}
+    for day, o in (e.get("recurrenceOverrides") or {}).items():
+        p = json.loads(json.dumps(o.get("participants") or e["participants"]))
+        for k, v in o.items():
+            k = k.split("/")
+            if k[0] == "participants" and len(k) == 2: p.pop(k[1], None) if v is None else p.update({k[1]: v})
+            if k[0] == "participants" and len(k) == 3: p[k[1]][k[2]] = v
+        out[day] = {(x.get("calendarAddress") or "").replace("mailto:", "").split("@")[0]: x.get("participationStatus") for x in p.values() if ONE or "ana@" not in (x.get("calendarAddress") or "")}  # 0.15 leaves her out of a day that was written by its parts
+    return out
+def knows(title, who, status): return becomes(lambda: any(g["email"].startswith(who) and g["status"] == status for e in app[0].json("calendar")["events"] if e["title"] == title for g in e["guests"]), f"it is known here that {who} said {('nothing', 'yes', 'no', 'maybe')[status]}", 20)
+
+@test("980", "981")
+def the_only_guest():
+    """The only guest is taken out and asked again, by hand, by Undo and by Redo: beka hears of each"""
+    a, t = app[0], "Duet"; large(f"{t} tomorrow 11:00"); guest("beka"); button("Send invitations"); hears(beka, t, ["Invitation"], "new")
+    edit(t); a.do('click "Remove this guest" button', "wait 300"); button("Save and tell the guests"); hears(beka, t, ["Cancelled"], "the only guest is taken out")
+    edit(t); guest("beka"); button("Send invitations"); hears(beka, t, ["Updated invitation"], "asked again"); check([e.get("status") for e in events(beka, t)] != ["cancelled"], "and he has it", events(beka, t))
+    for want in ("Cancelled", "Updated invitation"): a.do("key esc", "wait 200", "key ctrl+z", "wait 500"); button("Undo and tell the guests"); hears(beka, t, [want], "Undo")
+    for want in ("Cancelled", "Updated invitation"): a.do("key esc", "wait 200", "cmd redo", "wait 500"); button("Redo and tell the guests"); hears(beka, t, [want], "Redo")
+    planner(); a.do(f'click "{t}" event', "wait 400", "key delete", "wait 400"); button("Delete and tell the guests"); hears(beka, t, ["Cancelled"], "deleted"); off = number(beka, t)
+    a.do("key esc", "wait 200", "key ctrl+z", "wait 500"); button("Undo and tell the guests"); hears(beka, t, ["Invitation"], "Undo of that"); check(number(beka, t) > off, "under a higher number than the letter that called it off", (off, number(beka, t)))
+
+@test("983", "984")
+def who_has_said_no():
+    """The server writes nothing to who has said no, until the hour changes: so no letter is promised. And somebody else's meeting, doubled, is one's own"""
+    a, t = app[0], "Solo part"; large(f"{t} tomorrow 12:00"); guest("beka"); button("Send invitations"); hears(beka, t, ["Invitation"], "new"); set_quietly(ana, t, **{f"participants/{key_of(ana, t, 'beka')}/participationStatus": "declined"}); knows(t, "beka", 2)
+    edit(t); a.do('click "Place" text', "type Hall"); check(seen("Save", "button") and not seen("Save and tell"), "a place: it promises nothing"); button("Save"); same(lambda: "Hall" in json.dumps(events(ana, t)), True, "saved"); hears(beka, t, [], "a place")
+    edit(t); a.do('click "Starts" text', "key ctrl+a", "type tomorrow 15:00", "wait 300"); check(seen("Save and tell the guests", "button"), "another hour: he is asked anew"); button("Save and tell the guests"); hears(beka, t, ["Updated invitation"], "another hour"); same(lambda: people(ana, t).get("beka@example.org"), "needs-action", "he has not answered to that")
+    t = "Of big four"; raw(t, organizerCalendarAddress="mailto:big@example.org", participants={"b": person("big", roles={"owner": True, "attendee": True}, participationStatus="accepted"), "a": person("ana", participationStatus="accepted")})
+    becomes(lambda: any(e["title"] == t for e in a.json("calendar")["events"]), "somebody else's is here", 20); planner(); a.do(f'click "{t}" event', "wait 400", 'click "More" button', "wait 300", 'click "Duplicate" menuitem', "wait 500"); button("Create"); same(lambda: len(events(ana, t)), 2, "it is there twice")
+    check(sorted(bool(e.get("participants")) for e in events(ana, t)) == [False, True], "the second one has no guests: big knows nothing of it", [e.get("participants") for e in events(ana, t)])
+
+@test("985", "986", "987")
+def the_list_of_all():
+    """beka has said no to one day, and another one was moved. Then big is asked to all of them, all of them move, and beka goes: each time from the last day"""
+    a, t = app[0], "Quartet"; large(f"{t} every day tomorrow 9:00"); guest("beka"); button("Send invitations"); hears(beka, t, ["Invitation"], "a series"); first = int(SOON // 86400 * 86400) - 4 * 86400 + 5 * 3600
+    day = lambda n, h=9: time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(first + n * 86400 + (h - 5) * 3600)); who = key_of(ana, t, "beka"); me = {"ana": "accepted"} if ONE else {}
+    set_quietly(ana, t, **{f"participants/{who}/participationStatus": "accepted", "recurrenceOverrides": {day(1): {f"participants/{who}/participationStatus": "declined"}}}); knows(t, "beka", 2)
+    a.do(f'do event-edit "{t}" 1 {first + 2 * 86400} {first + 2 * 86400 + 7200} {t}'); hears(beka, t, ["Updated invitation"], "one day moved")
+    def all_of(what, *do):
+        on_the_day(4, t); a.do('click "Edit" button', "wait 500", *do); button("Save and tell the guests"); button("All of them"); a.quiet(); check(not seen("The server refused this"), f"{what}: the server takes it")
+    all_of("big as well", 'click "Guests" text', "type big@example.org,", "wait 300"); hears(big, t, ["Updated invitation"], "asked to all of them"); hears(beka, t, ["Updated invitation"], "big as well"); same(lambda: people(ana, t), {"ana@example.org": "accepted", "beka@example.org": "accepted", "big@example.org": "needs-action"}, "beka's yes stays")
+    same(lambda: by_day(ana, t), {day(1): {**me, "beka": "declined", "big": "needs-action"}, day(2): {**me, "beka": "needs-action", "big": "needs-action"}}, "and his no to that day, and big is asked for each")
+    stand = [g["email"] for e in a.json("calendar")["events"] if e["title"] == t and e["rrule"] for g in e["guests"] if not g["organizer"]]; out = ('click "Remove this guest" button', "wait 300")  # the last of them
+    all_of("beka goes", *(out if stand[-1].startswith("beka") else (*out, *out, 'click "Guests" text', "type big@example.org,", "wait 300"))); hears(beka, t, ["Cancelled"], "taken out")
+    same(lambda: ("beka@example.org" in people(ana, t), {w for d in by_day(ana, t).values() for w in d}), (False, {*me, "big"}), "of no day is he a guest any more")
+    all_of("dato, and an hour later", 'click "Guests" text', "type dato@example.org,", "wait 300", 'click "Starts" text', "key ctrl+a", f"type {time.strftime('%d %B %Y', time.gmtime(first + 3 * 86400))} 10:00", "wait 300"); same(lambda: sorted(by_day(ana, t)), [day(1, 10), day(2, 10)], "the days go along"); check(all("dato" in d for d in by_day(ana, t).values()), "dato is asked for each of them", by_day(ana, t))
+
+@test("982")
+def one_day_of_theirs():
+    """big moves one day of a series, and ana stands in that day under a name of its own, as when the server has put it there: her answer is found there, by both of her computers"""
+    a, t = app[0], "Of big five"; day = stamp(9, 1); raw(t, recurrenceRule={"@type": "RecurrenceRule", "frequency": "daily", "count": 3}, organizerCalendarAddress="mailto:big@example.org", participants={"b": person("big", roles={"owner": True, "attendee": True}, participationStatus="accepted"), "a": person("ana", participationStatus="accepted")},
+        recurrenceOverrides={day: {"start": stamp(12, 1), "participants/a": None, "participants/b": None, "participants/x": person("ana"), "participants/y": person("big", roles={"owner": True, "attendee": True}, participationStatus="accepted")}}); same(lambda: sum(e["title"] == t for e in a.json("calendar")["events"]), 2, "a series and its day", 20)
+    for word, said in (("No", "declined"), ("Yes", "accepted")):
+        on_the_day(6, t); button(word); hears(big, t, ["Declined" if word == "No" else "Accepted"], f"{word} to that day"); same(lambda: [e["my_status"] for e in a.json("calendar")["events"] if e["title"] == t and e["recurrence"]], [2 if word == "No" else 1], "it is in the calendar"); check(not ONE or by_day(ana, t).get(day, {}).get("ana") == said, "and on the server", by_day(ana, t))
+        check(people(ana, t).get("ana@example.org") == "accepted", "and the others are as they were", people(ana, t))
+
+def replies(who, title, status, start=None, rid=None, seq=None, uid=None, name="", minutes=60, by=None):
+    """The answer of a guest whose own server writes it, as Google does; example.net says who may send its letters, but nothing about what to do with others: no DMARC"""
+    e = events(ana, title)[0]; z = ";TZID=Asia/Tbilisi:"; flat = lambda t: t.replace("-", "").replace(":", ""); start = start or rid or e["start"]
+    end = time.strftime("%Y%m%dT%H%M%S", time.gmtime(time.mktime(time.strptime(start, "%Y-%m-%dT%H:%M:%S")) - time.timezone + minutes * 60)); now = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    cal = ["BEGIN:VCALENDAR", "PRODID:-//Google Inc//Google Calendar 70.9054//EN", "VERSION:2.0", "CALSCALE:GREGORIAN", "METHOD:REPLY", "BEGIN:VEVENT", f"DTSTART{z}{flat(start)}", f"DTEND{z}{end}", f"DTSTAMP:{now}", "ORGANIZER;CN=Ana Test:mailto:ana@example.org", f"UID:{uid or e['uid']}",
+           f"ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT={status};CN={name or who}:mailto:{who}", *([f"RECURRENCE-ID{z}{flat(rid)}"] if rid else []), f"SEQUENCE:{e.get('sequence', 0) if seq is None else seq}", "STATUS:CONFIRMED", f"SUMMARY:{title}", "END:VEVENT", "END:VCALENDAR", ""]
+    subject = f"{status.capitalize()}: {title} {next(count)}"
+    if by:  # an account of this server: of his letters it is sure
+        text = f"From: Gast <{who}>\nTo: ana@example.org\nSubject: {subject}\nMessage-ID: <{subject.split()[-1]}.{time.time()}@example.org>\nDate: {time.strftime('%a, %d %b %Y %H:%M:%S +0000', time.gmtime())}\nMIME-Version: 1.0\nContent-Type: text/calendar; charset=utf-8; method=REPLY\n\n" + "\n".join(cal)
+        blob = json.loads(by.http(by.session["uploadUrl"].replace("{accountId}", by.id), text.replace("\n", "\r\n").encode(), "message/rfc822"))["blobId"]; i = by.ask("Email/import", emails={"i": {"blobId": blob, "mailboxIds": {by.box(role="sent")["id"]: True}}})["created"]["i"]["id"]
+        r = by.ask("EmailSubmission/set", create={"s": {"identityId": by.ask("Identity/get", ids=None)["list"][0]["id"], "emailId": i, "envelope": {"mailFrom": {"email": who}, "rcptTo": [{"email": "ana@example.org"}]}}}); assert r.get("created"), r
+    else: deliver("ana", subject, "\n".join(cal), frm=f"{name or 'Gast'} <{who}>", headers={"Content-Type": "text/calendar; charset=utf-8; method=REPLY"})
+    return subject
+count = __import__("itertools").count(1)
+def open_letter(subject):
+    a = app[0]; a.do("cmd go-inbox", "wait 300"); becomes(lambda: seen(f"Gast, {subject}"), f"the letter is here: {subject}", 20); a.do(f'click "Gast, {subject}"', "wait 900")
+def outsider(title, also=None, **more): raw(title, organizerCalendarAddress="mailto:ana@example.org", participants={"a": person("ana", roles={"owner": True, "attendee": True}, participationStatus="accepted"), "g": {**person("x"), "calendarAddress": "mailto:gast@example.net", "name": "Gast"}, **({"b": person(also)} if also else {})}, **more)
+def gast(title): return people(ana, title).get("gast@example.net")
+
+@test("989")
+def an_answer_nobody_vouches_for():
+    """The server leaves an answer in the letter when it is not sure of the sender. Fosta says so and offers to enter it; nothing goes out, and Undo takes it back"""
+    a, t = app[0], "Lantern"; outsider(t); becomes(lambda: any(e["title"] == t for e in a.json("calendar")["events"]), "it is here", 20)
+    s = replies("gast@example.net", t, "ACCEPTED"); open_letter(s); time.sleep(2); check(gast(t) == "needs-action", "the server has not entered it", gast(t)); a.shot("answer-new")
+    check(seen("Your calendar does not have this answer yet."), "it says that it is in the letter only"); check(seen("It is not certain that it comes from gast@example.net."), "and that nobody vouches for it")
+    button("Enter the answer"); same(lambda: gast(t), "accepted", "one press enters it"); check(seen("Your calendar has this answer."), "it says so"); check(not seen("Enter the answer", "button"), "and offers nothing more"); a.shot("answer-in")
+    a.do("key ctrl+z", "wait 500"); same(lambda: gast(t), "needs-action", "Undo takes it back"); check(seen("Enter the answer", "button"), "and it can be entered again"); button("Enter the answer"); same(lambda: gast(t), "accepted", "again")
+    s = replies("gast@example.net", t, "DECLINED"); open_letter(s); check(seen("Your calendar has another answer: Yes."), "he has thought again"); button("Enter the answer"); same(lambda: gast(t), "declined", "his no")
+    s = replies("other@example.net", t, "ACCEPTED", name="Gast"); open_letter(s); check(seen("other@example.net is not on the list of guests."), "somebody who was not asked"); check(not seen("Enter the answer", "button"), "cannot be entered")
+    s = replies("gast@example.net", t, "ACCEPTED", uid="nobody-knows-it"); open_letter(s); check(seen("This event is not in your calendar.") and not seen("Enter the answer", "button"), "an event that is not here")
+    check(not [e for e in ana.emails() if t in e["subject"] and e["from"][0]["email"] == "ana@example.org"], "no letter has gone out for it")
+
+@test("989")
+def an_answer_for_one_day():
+    a, t = app[0], "Lanterns"; outsider(t, recurrenceRule={"@type": "RecurrenceRule", "frequency": "daily", "count": 4}); becomes(lambda: any(e["title"] == t for e in a.json("calendar")["events"]), "it is here", 20); day = stamp(9, 2)
+    s = replies("gast@example.net", t, "DECLINED", rid=day); open_letter(s); check(seen("Enter the answer", "button"), "one day of a series"); a.shot("answer-day"); button("Enter the answer")
+    same(lambda: by_day(ana, t).get(day, {}).get("gast"), "declined", "his no stands on that day"); check(gast(t) == "needs-action" and list(by_day(ana, t)) == [day], "and on no other", (gast(t), by_day(ana, t))); a.quiet(); time.sleep(2); check(seen("Your calendar has this answer."), "and here as well")
+    a.do("key ctrl+z", "wait 500"); same(lambda: by_day(ana, t).get(day, {}).get("gast", "needs-action"), "needs-action", "Undo takes it back")
+    s = replies("gast@example.net", t, "ACCEPTED"); open_letter(s); button("Enter the answer"); same(lambda: gast(t), "accepted", "all of them")
+
+@test("990")
+def an_answer_to_an_earlier_time():
+    """big's yes to nine o'clock is on its way when the meeting is moved to eleven, and the server counts it for eleven. The letter says what it was for, and it can be taken out"""
+    a, t = app[0], "Compass"; outsider(t, "big"); becomes(lambda: any(e["title"] == t for e in a.json("calendar")["events"]), "it is here", 20); was = events(ana, t)[0]; said = lambda: people(ana, t).get("big@example.org")
+    first = int(SOON // 86400 * 86400) + 5 * 3600; a.do(f'do event-edit "{t}" 0 {first} {first + 7200} {t}'); same(lambda: begins_at(ana, t), [stamp(11)[:16]], "moved to eleven", 20); a.quiet(); e = events(ana, t)[0]; note(f"sequence {was.get('sequence')} -> {e.get('sequence')}")
+    s = replies("gast@example.net", t, "ACCEPTED", start=was["start"], seq=was.get("sequence", 0)); open_letter(s); other = lambda: seen("The answer was given for another time")
+    check(other() and seen("Your calendar does not have this answer yet."), "nobody vouches for this one: it is in the letter only, and was for another time"); check(gast(t) == "needs-action", "nothing is entered by itself", gast(t)); a.shot("answer-late")
+    s = replies("big@example.org", t, "ACCEPTED", start=was["start"], seq=was.get("sequence", 0), by=big); same(said, "accepted", "the server counts big's for the new time", 20); open_letter(s); becomes(other, "but it was given for another one", 20); check(seen("Your calendar counts it all the same."), "both are said"); a.shot("answer-late-in")
+    button("Take the answer out"); same(said, "needs-action", "it can be taken out"); becomes(lambda: seen("Enter the answer", "button"), "or entered all the same")
+    s = replies("big@example.org", t, "ACCEPTED", by=big); same(said, "accepted", "an answer to the time that it has now"); open_letter(s); check(not other() and seen("Your calendar has this answer."), "is an ordinary one"); check(not seen("Take the answer out", "button"), "and stays")
+
+@test("from which address")
+def the_address_that_was_chosen():
+    """The form offers every address of both accounts. The calendar goes with it, the guests hear from that address, and their answers find the event"""
+    a = app[0]; alias(); dato_too(); until(lambda: len({c["account"] for c in a.json("calendar")["calendars"]}) > 1, 20); server_of = {"a.first": ana, "dato": dato}
+    for who, title in (("a.first", "By her other name"), ("dato", "By dato")):
+        s = server_of[who]; large(f"{title} tomorrow 10:00"); check(not seen("Invitations from"), "nobody is asked yet: nothing to choose"); guest("beka"); a.do('click "Invitations from" combobox', "wait 300"); a.shot(f"from-{who}"); a.do(f'click "{who}@example.org" menuitem', "wait 300")
+        if who == "a.first": # the program ends in the middle of it: the form comes back with the address
+            time.sleep(2); a.kill(); app[0] = a = App("one", size="1300x1200"); becomes(lambda: seen("Invitations from"), "the form is back", 20); time.sleep(2)  # what comes back by itself does not take a press at once
+        button("Send invitations"); hears(beka, title, ["Invitation"], f"from {who}"); check(beka.emails()[-1]["from"][0]["email"] == f"{who}@example.org", "his letter comes from there", beka.emails()[-1]["from"]); check(organiser(beka, title) == organiser(s, title) == [f"{who}@example.org"], "it asks here and there", (organiser(beka, title), organiser(s, title)))
+        check([len(events(x, title)) for x in (ana, dato)] == [x is s for x in (ana, dato)], "in the calendar of that account and no other"); check(people(s, title) == {f"{who}@example.org": "accepted", "beka@example.org": "needs-action"}, "nobody stands there twice", people(s, title))
+        e = events(beka, title)[0]; k = key_of(beka, title, "beka"); beka.ask("CalendarEvent/set", update={e["id"]: {f"participants/{k}/participationStatus": "accepted"}}, sendSchedulingMessages=True); same(lambda: people(s, title).get("beka@example.org"), "accepted", "his answer finds the event", 20); knows(title, "beka", 1)
+        letter = until(lambda: next((x for x in s.emails() if title in x["subject"] and x["from"][0]["email"] == "beka@example.org"), None), 20); a.do("cmd go-inbox", "wait 300"); name = letter["from"][0].get("name") or "beka@example.org"
+        if becomes(lambda: seen(f'{name}, {letter["subject"][:20]}'), "his letter is here", 20): a.do(f'click "{name}, {letter["subject"][:20]}"', "wait 900"); becomes(lambda: seen("Your calendar has this answer."), "and says that it is in the calendar", 10)
+        edit(title); check(seen(f"You, {who}@example.org") and not seen("Invitations from"), "from then on it is told and not chosen"); a.do('click "Starts" text', "key ctrl+a", "type tomorrow 12:00", "wait 300"); button("Save and tell the guests"); hears(beka, title, ["Updated invitation"], "moved"); check(organiser(beka, title) == [f"{who}@example.org"], "from the same address", organiser(beka, title))
+        planner(); a.do(f'click "{title}" event', "wait 400", "key delete", "wait 400"); button("Delete and tell the guests"); hears(beka, title, ["Cancelled"], "deleted")
+
+@test("from which address")
+def asked_after_it_has_moved():
+    """An event without guests goes to the other account and gets a guest in the same form: a move writes to nobody, so nothing is promised; then he is asked from there"""
+    a, t = app[0], "Soliloquy"; dato.ask("Calendar/set", update={cal(dato): {"shareWith": None}}); dato_too(); becomes(lambda: len(a.json("calendar")["calendars"]) == 2, "hers and his, and none that is shared", 60); large(f"{t} tomorrow 9:00"); button("Create"); same(lambda: len(events(ana, t)), 1, "it is hers"); first = a.model("none")["accounts"][0]["id"]; cals = a.json("calendar")["calendars"]; hers, his = [next(c["name"] for c in cals if (c["account"] == first) == mine) for mine in (True, False)]
+    edit(t); guest("beka"); a.do("scroll 650 600 0 3000", "wait 500", f'click "{hers}" combobox', "wait 400", f'click "{his}" menuitem', "wait 500"); check(seen("The event goes to another account first.") and seen("Save", "button") and not seen("Send invitations", "button"), "it says that he is not asked yet"); a.shot("from-later"); button("Save")
+    same(lambda: (len(events(dato, t)), len(events(ana, t))), (1, 0), "it is there", 20); hears(beka, t, [], "the move")
+    if any(organiser(dato, t)): return note("1.3.2 names dato by itself")
+    edit(t); check(seen("These guests have not been invited yet."), "it is said"); a.do('click "Send invitations" button', "wait 700"); hears(beka, t, ["Invitation"], "asked then"); check(organiser(beka, t) == ["dato@example.org"], "by dato", organiser(beka, t))
+
+@test("beside")
+def its_form_comes_back():
+    """Killed over the form of an event about a letter: it lies open again, and still asks nobody by itself. The last one, for it starts the program anew"""
+    a, t = app[0], "Slipway"; deliver("ana", t, frm="Beka <beka@example.org>", mail_from="beka@example.org", headers={"To": "ana@example.org, big@example.org"})
+    a.tell("key esc"); a.do("cmd go-mail", "wait 300", "size 1500 1000 1", "cmd calendar-beside", "wait 400"); becomes(lambda: seen(f"Beka, {t}"), "the letter is here", 30)
+    a.do(f'click "Beka, {t}"', "wait 500", "cmd letter-event", "wait 500", 'click "Notes" text', "type bring the oars", "wait 1500"); a.kill(); app[0] = a = App("one", size="1500x1000")
+    becomes(lambda: seen("The event you were writing is back. It is not saved yet."), "the form is back", 30); check(seen("These guests have not been invited yet.") and seen("Create", "button"), "nobody is asked by it")
+    a.do("wait 1200", 'click "Title" text', "wait 300"); a.shot("beside-back"); button("Create"); same(lambda: len(events(ana, t)), 1, "saved"); check(seen("Previous day", "button"), "the column stands where it stood")
+    for who in (beka, big): hears(who, t, [], "after the kill")
+    large("Afterwards tomorrow 18:00"); guest("beka"); check(seen("Send invitations", "button") and not seen("Guests are not told of events in a calendar"), "1103: what is new goes into a calendar of our own, not into the one that dato shares"); a.shot("own-calendar"); button("Cancel")
 
 names = sys.argv[1:]
 code = kit.run(["begins"] + names if names else [])

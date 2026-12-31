@@ -4,21 +4,28 @@
 #include "pim/mime_code.h"
 #include <time.h>
 
-enum { MAX_CARDS = 200000, MAX_FIELDS = 200, PHOTO_SIDE = 640 };
+enum { MAX_CARDS = 200000, MAX_FIELDS = 200, PHOTO_SIDE = 640, MAX_EXTRAS = 200, MAX_WORDS = 4000, MAX_GROUPS = 500 };
 
 // ── Reading ─────────────────────────────────────────────────────
 typedef struct { char *group; int list, at; } InGroup;       // list: 0 emails, 1 phones, 2 addresses, 3 links
 typedef struct { char *group, *label; } GroupLabel;
-typedef struct { char *uid; Vec(char *) members; } Uids;     // of each card read, to join groups at the end
+typedef struct { char *uid; Vec(char *) members, categories; } Uids; // of each card read, to join groups at the end
+typedef struct { char *group, *title, *value; } Extra;       // what has no field here
 typedef struct {
     Contact *c;
     char *family_first, *formatted, *role, *uid;
-    bool pref_email;
+    int pref_email;           // of the one that stands first: 1 to 100, the smallest is the one he likes best; 0: none
+    bool logo;                // the photo is only that
     int omit_year;
     Vec(InGroup) grouped;
     Vec(GroupLabel) labels;
-    Vec(char *) members;
+    Vec(char *) members, categories;
+    Vec(Extra) extras;
+    char *label;              // of 2.1: the address as it is printed
 } Card;
+static _Thread_local const char *file_charset; // of the file being read, for lines that do not name one
+static _Thread_local VcardSet taken;
+VcardSet *vcard_set(void) { return &taken; }
 
 static void take(char **to, char *s) { // keeps the first that says something
     size_t n = strlen(s), a = 0;
@@ -28,14 +35,18 @@ static void take(char **to, char *s) { // keeps the first that says something
     if (*to || !*s) free(s);
     else *to = s;
 }
+static bool quoted(const CardLine *l) { const char *enc = ics_line_param(l, "ENCODING"); return enc && (str_ieq(enc, "QUOTED-PRINTABLE") || str_ieq(enc, "Q")); }
+static void raw_value(const CardLine *l, Buf *raw) {
+    if (quoted(l)) mime_qp_loose(l->value, strlen(l->value), raw);
+    else buf_str(raw, l->value);
+    if (!raw->p) buf_add(raw, "", 0);
+}
 // The value as UTF-8, without its transfer encoding, still with its backslashes
 static char *value_of(const CardLine *l) {
-    const char *enc = ics_line_param(l, "ENCODING"), *cs = ics_line_param(l, "CHARSET");
+    const char *cs = ics_line_param(l, "CHARSET");
     Buf raw = {0}, b = {0};
-    if (enc && (str_ieq(enc, "QUOTED-PRINTABLE") || str_ieq(enc, "Q"))) mime_qp_loose(l->value, strlen(l->value), &raw);
-    else buf_str(&raw, l->value);
-    if (!raw.p) buf_add(&raw, "", 0);
-    charset_to_utf8(cs ? cs : "us-ascii", raw.p, raw.n, &b);
+    raw_value(l, &raw);
+    charset_to_utf8(cs ? cs : str_eq(charset_likely(raw.p, raw.n), "utf-8") ? "utf-8" : file_charset ? file_charset : "us-ascii", raw.p, raw.n, &b);
     size_t k = 0;
     for (size_t i = 0; i < b.n; i++) if (b.p[i] && b.p[i] != '\r') b.p[k++] = b.p[i];
     b.p[k] = 0;
@@ -45,9 +56,13 @@ static char *value_of(const CardLine *l) {
 static char *text_of(const CardLine *l) { char *v = value_of(l), *t = ics_line_text(v); free(v); return t; }
 
 static const struct { const char *type, *label; } kinds[] = { // the more telling ones first
-    {"CELL", "mobile"}, {"MOBILE", "mobile"}, {"IPHONE", "mobile"}, {"FAX", "fax"}, {"HOMEFAX", "fax"}, {"WORKFAX", "fax"}, {"PAGER", "pager"},
+    {"CELL", "mobile"}, {"MOBILE", "mobile"}, {"IPHONE", "mobile"}, {"FAX", "fax"}, {"HOMEFAX", "homefax"}, {"WORKFAX", "workfax"}, {"PAGER", "pager"},
     {"HOME", "home"}, {"DOM", "home"}, {"WORK", "work"}, {"SCHOOL", "school"}, {"MAIN", "main"}, {"OTHER", "other"}};
 static char *label_of(const CardLine *l) {
+    if (ics_line_has_type(l, "FAX") && !ics_line_has_type(l, "CELL")) { // of the fax it matters whose it is
+        if (ics_line_has_type(l, "WORK")) return xstrdup("workfax");
+        if (ics_line_has_type(l, "HOME")) return xstrdup("homefax");
+    }
     for (int i = 0; i < COUNT(kinds); i++) if (ics_line_has_type(l, kinds[i].type)) return xstrdup(kinds[i].label);
     // A type of somebody's own: TYPE=boat
     static const char *const technical[] = {"PREF", "INTERNET", "VOICE", "X400", "INTL", "POSTAL", "PARCEL", "MSG", "TEXT", "TEXTPHONE", "VIDEO", "BBS", "MODEM", "CAR", "ISDN", "PCS", "UNKNOWN"};
@@ -68,7 +83,7 @@ static char *label_of(const CardLine *l) {
 static char *plain_label(char *s) { // _$!<Mobile>!$_ is how Apple writes its own words
     size_t n = strlen(s);
     if (str_starts(s, "_$!<") && str_ends(s, ">!$_") && n >= 8) { memmove(s, s + 4, n - 8); s[n - 8] = 0; }
-    static const char *const ours[] = {"home", "work", "mobile", "other", "main", "fax", "school", "pager"};
+    static const char *const ours[] = {"home", "work", "mobile", "other", "main", "fax", "school", "pager", "workfax", "homefax"};
     for (int i = 0; i < COUNT(ours); i++) if (str_ieq(s, ours[i])) snprintf(s, strlen(s) + 1, "%s", ours[i]);
     if (str_ieq(s, "HomePage")) snprintf(s, strlen(s) + 1, "home");
     return s;
@@ -80,9 +95,11 @@ static void add_field(Card *c, const CardLine *l, int list, char *label, char *v
     size_t n = strlen(value);
     while (n && (u8)value[n - 1] <= 32) value[--n] = 0;
     bool twice = !n || to->n >= MAX_FIELDS;
-    for (int i = 0; i < to->n; i++) twice |= str_eq(to->v[i].value, value);
+    for (int i = 0; i < to->n; i++) twice |= str_eq(to->v[i].value, value) && !l->group && str_eq(to->v[i].label, label); // a number may be at work and a fax
     if (twice) { free(label); free(value); return; }
-    bool first = list == 0 && !c->pref_email && (ics_line_has_type(l, "PREF") || ics_line_param(l, "PREF"));
+    const char *said = ics_line_param(l, "PREF");
+    const int pref = ics_line_has_type(l, "PREF") ? 1 : said ? CLAMP(atoi(said), 1, 100) : 0; // the second one of 4.0 says PREF=2 (965)
+    bool first = list == 0 && pref && (!c->pref_email || pref < c->pref_email);
     vec_push(to, ((Field){label, value}));
     int at = to->n - 1;
     if (first && at) { // the preferred address comes first
@@ -92,7 +109,7 @@ static void add_field(Card *c, const CardLine *l, int list, char *label, char *v
         for (int i = 0; i < c->grouped.n; i++) if (c->grouped.v[i].list == list) c->grouped.v[i].at++;
         at = 0;
     }
-    if (first) c->pref_email = true;
+    if (first) c->pref_email = pref;
     if (l->group) vec_push(&c->grouped, ((InGroup){xstrdup(l->group), list, at}));
 }
 static char *address_text(const char *v) { // box; more; street; town; region; code; country
@@ -152,6 +169,55 @@ static Image *photo_small(Image *im) {
     image_free(im);
     return small;
 }
+static void extra(Card *d, const CardLine *l, const char *title, char *value) { // takes value
+    size_t n = strlen(value);
+    while (n && (u8)value[n - 1] <= 32) value[--n] = 0;
+    if (!n || n > MAX_WORDS || d->extras.n >= MAX_EXTRAS) { free(value); return; }
+    for (int i = 0; i < d->extras.n; i++) if (str_eq(d->extras.v[i].value, value) && str_eq(d->extras.v[i].title, title)) { free(value); return; }
+    vec_push(&d->extras, ((Extra){l->group ? xstrdup(l->group) : NULL, xstrdup(title), value}));
+}
+static char *title_of(const char *name) { // X-PHONETIC-FIRST-NAME: "Phonetic first name"
+    char *t = xstrdup(str_starts(name, "X-") ? name + 2 : name);
+    for (char *c = t; *c; c++) *c = *c == '-' || *c == '_' ? ' ' : c > t && *c >= 'A' && *c <= 'Z' ? (char)(*c + 32) : *c;
+    return t;
+}
+static char *pieces_text(const CardLine *l) { // "41.7;44.8", "F;": what is said, with commas
+    char *v = value_of(l), *part;
+    const char *s = v;
+    Buf b = {0};
+    buf_add(&b, "", 0);
+    while ((part = ics_line_piece(&s, ';'))) { if (*part) { if (b.n) buf_str(&b, ", "); buf_str(&b, part); } free(part); }
+    free(v);
+    return b.p;
+}
+static bool in_list(const char *n, const char *const *list, int k) { for (int i = 0; i < k; i++) if (list[i][strlen(list[i]) - 1] == '*' ? !strncmp(n, list[i], strlen(list[i]) - 1) : str_eq(n, list[i])) return true; return false; }
+// What nobody here has a field for: it goes to the notes under its name. What only programs write to each other does not
+static void other_line(Card *d, const CardLine *l) {
+    static const char *const technical[] = {"VERSION", "PRODID", "REV", "BEGIN", "END", "PROFILE", "SOURCE", "NAME", "MAILER", "CLASS", "CLIENTPIDMAP", "XML", "SORT-STRING", "AGENT", "CREATED", "LANGUAGE", "X-AB*", "X-APPLE*", "X-ADDRESSBOOKSERVER*", "X-IMAGE*",
+        "X-SHARED*", "X-MS-OL*", "X-MS-CARDPICTURE", "X-MS-TEXT", "X-EVOLUTION*", "X-MOZILLA*", "X-KADDRESSBOOK*", "X-WAB*", "X-ACCOUNT*", "X-FAVORITE", "X-STARRED", "X-CLASS", "X-REDUCTION", "X-NO", "X-GROUP*", "X-FILE-AS", "X-PHOTO*", "X-UID", "X-LUID", "JSPROP"};
+    if (!*l->name || (in_list(l->name, technical, COUNT(technical)) && !str_eq(l->name, "X-ABDATE") && !str_eq(l->name, "X-ABRELATEDNAMES"))) return;
+    const char *enc = ics_line_param(l, "ENCODING");
+    if ((enc && (str_ieq(enc, "b") || str_ieq(enc, "BASE64"))) || str_istarts(l->value, "data:")) { // a key, a sound: no words. That there was one is said
+        char *title = title_of(l->name);
+        extra(d, l, title, xstrdup("left out"));
+        free(title);
+        return;
+    }
+    if (str_eq(l->name, "X-ANDROID-CUSTOM")) { // vnd.android.cursor.item/contact_event;2015-06-07;1;;;
+        const char *kind = strchr(l->value, '/'), *semi = strchr(l->value, ';');
+        char *v = value_of(l), *t = NULL;
+        const char *s = semi ? strchr(v, ';') : NULL;
+        if (kind && semi && kind < semi && s) { s++; t = ics_line_piece(&s, ';'); }
+        char *title = kind && semi && kind < semi ? xstrndup(kind + 1, (size_t)(semi - kind - 1)) : NULL;
+        if (title && t) { char *nice = title_of(title); if (*nice >= 'a' && *nice <= 'z') *nice = (char)(*nice - 32); extra(d, l, nice, t); free(nice); } else free(t);
+        free(title); free(v);
+        return;
+    }
+    char *title = str_eq(l->name, "X-ABDATE") ? xstrdup("Date") : str_eq(l->name, "X-ABRELATEDNAMES") ? xstrdup("Related") : title_of(l->name), *type = str_eq(l->name, "RELATED") ? label_of(l) : NULL;
+    if (type && *type) { if (*type >= 'a' && *type <= 'z') *type = (char)(*type - 32); free(title); title = xstrdup(type); }
+    extra(d, l, title, pieces_text(l));
+    free(title); free(type);
+}
 static void read_photo(Contact *c, const CardLine *l, PhotoTime *t) {
     if (c->photo) return;
     const char *v = l->value, *enc = ics_line_param(l, "ENCODING"), *kind = ics_line_param(l, "VALUE");
@@ -170,6 +236,9 @@ static void read_photo(Contact *c, const CardLine *l, PhotoTime *t) {
     }
     buf_free(&b);
 }
+static void one_more(Card *d, const CardLine *l, char **to, const char *title, char *s) { // there is room for one; takes s
+    if (*to && strcmp(*to, s)) extra(d, l, title, s); else take(to, s);
+}
 static void card_line(Card *d, const CardLine *l, PhotoTime *photos) {
     Contact *c = d->c;
     const char *n = l->name;
@@ -181,12 +250,19 @@ static void card_line(Card *d, const CardLine *l, PhotoTime *photos) {
         Buf b = {0};
         buf_add(&b, "", 0);
         while ((part = ics_line_piece(&s, ';'))) { if (*part) { if (b.n) buf_str(&b, ", "); buf_str(&b, part); } free(part); }
-        take(&c->company, b.p);
+        one_more(d, l, &c->company, "Company", b.p);
         free(v);
-    } else if (str_eq(n, "TITLE")) take(&c->title, text_of(l));
-    else if (str_eq(n, "ROLE")) take(&d->role, text_of(l));
-    else if (str_eq(n, "NICKNAME") || str_eq(n, "X-NICKNAME")) take(&c->nickname, text_of(l));
-    else if (str_eq(n, "NOTE")) take(&c->notes, text_of(l));
+    } else if (str_eq(n, "TITLE")) one_more(d, l, &c->title, "Job", text_of(l));
+    else if (str_eq(n, "ROLE")) one_more(d, l, &d->role, "Role", text_of(l));
+    else if (str_eq(n, "NICKNAME") || str_eq(n, "X-NICKNAME")) one_more(d, l, &c->nickname, "Nickname", text_of(l));
+    else if (str_eq(n, "NOTE")) {
+        char *t = text_of(l);
+        if (!c->notes) take(&c->notes, t);
+        else { // one under the other
+            if (!strstr(c->notes, t)) { Buf b = {0}; buf_fmt(&b, "%s\n%s", c->notes, t); free(c->notes); c->notes = b.p; }
+            free(t);
+        }
+    }
     else if (str_eq(n, "EMAIL")) {
         char *v = text_of(l);
         if (str_istarts(v, "mailto:")) memmove(v, v + 7, strlen(v) - 6);
@@ -202,21 +278,42 @@ static void card_line(Card *d, const CardLine *l, PhotoTime *photos) {
         if (!service) service = ics_line_param(l, "SERVICE-TYPE");
         if (!service && str_eq(n, "X-SOCIALPROFILE")) service = ics_line_param(l, "TYPE");
         add_field(d, l, 3, service ? xstrdup(service) : label_of(l), text_of(l));
-    } else if (str_eq(n, "X-JABBER") || str_eq(n, "X-SKYPE") || str_eq(n, "X-SKYPE-USERNAME") || str_eq(n, "X-ICQ") || str_eq(n, "X-AIM") || str_eq(n, "X-MSN") || str_eq(n, "X-TWITTER")) {
+    } else if (str_eq(n, "X-JABBER") || str_eq(n, "X-SKYPE") || str_eq(n, "X-SKYPE-USERNAME") || str_eq(n, "X-ICQ") || str_eq(n, "X-AIM") || str_eq(n, "X-MSN") || str_eq(n, "X-TWITTER") ||
+               str_eq(n, "X-GTALK") || str_eq(n, "X-GOOGLE-TALK") || str_eq(n, "X-YAHOO") || str_eq(n, "X-QQ") || str_eq(n, "X-SIP") || str_eq(n, "X-MATRIX") || str_eq(n, "X-MASTODON") || str_eq(n, "X-TELEGRAM") || str_eq(n, "X-SIGNAL") ||
+               str_eq(n, "X-WHATSAPP") || str_eq(n, "X-FACEBOOK") || str_eq(n, "X-INSTAGRAM") || str_eq(n, "X-LINKEDIN")) {
         char *label = xstrdup(n + 2);
         for (char *s = label + 1; *s; s++) { if (*s == '-') { *s = 0; break; } *s = (char)(*s + 32); }
         add_field(d, l, 3, label, text_of(l));
     } else if (str_eq(n, "BDAY")) {
         const char *omit = ics_line_param(l, "X-APPLE-OMIT-YEAR");
         int b = birthday_of(l->value, omit ? atoi(omit) : -1);
-        if (b) c->birthday = b;
-    } else if (str_eq(n, "PHOTO")) read_photo(c, l, photos);
+        if (b) c->birthday = b; else extra(d, l, "Birthday", text_of(l)); // "circa 1800", or only a month
+    } else if (str_eq(n, "PHOTO") || str_eq(n, "LOGO")) {
+        const bool logo = *n == 'L';
+        if (!logo && d->logo) image_free(c->photo), c->photo = NULL, d->logo = false;
+        const bool had = c->photo;
+        read_photo(c, l, photos);
+        if (logo && !had && c->photo) d->logo = true;
+        if (!c->photo && str_istarts(l->value, "http")) extra(d, l, logo ? "Logo" : "Photo", text_of(l)); // nothing is fetched
+    } else if (str_eq(n, "LABEL")) { if (!d->label) d->label = text_of(l); }
     else if (str_eq(n, "UID")) take(&d->uid, text_of(l));
     else if (str_eq(n, "KIND") || str_eq(n, "X-ADDRESSBOOKSERVER-KIND")) c->is_group = str_ieq(l->value, "group");
     else if ((str_eq(n, "MEMBER") || str_eq(n, "X-ADDRESSBOOKSERVER-MEMBER")) && d->members.n < 100000) vec_push(&d->members, text_of(l));
-    else if (str_eq(n, "CATEGORIES")) c->favorite |= str_ifind(l->value, "starred") != NULL;
+    else if (str_eq(n, "CATEGORIES")) { // groups; "starred" and "myContacts" are Google's own
+        char *v = value_of(l), *one;
+        const char *s = v;
+        while ((one = ics_line_piece(&s, ','))) {
+            char *t = NULL;
+            take(&t, one);
+            if (str_ieq(t, "starred")) c->favorite = true;
+            else if (t && !str_ieq(t, "myContacts") && !str_ieq(t, "my contacts") && strlen(t) < 200 && d->categories.n < 50) { vec_push(&d->categories, t); t = NULL; }
+            free(t);
+        }
+        free(v);
+    }
     else if (str_eq(n, "X-FAVORITE") || str_eq(n, "X-STARRED")) c->favorite = str_ieq(l->value, "true") || str_eq(l->value, "1");
-    else if (str_eq(n, "X-ABLABEL") && l->group) vec_push(&d->labels, ((GroupLabel){xstrdup(l->group), plain_label(text_of(l))}));
+    else if (str_eq(n, "X-ABLABEL")) { if (l->group) vec_push(&d->labels, ((GroupLabel){xstrdup(l->group), plain_label(text_of(l))})); }
+    else other_line(d, l);
 }
 static bool card_end(Card *d) { // false if there is nothing in it
     Contact *c = d->c;
@@ -229,10 +326,32 @@ static bool card_end(Card *d) { // false if there is nothing in it
             f->label = xstrdup(d->labels.v[k].label);
             break;
         }
-    if (d->formatted && *d->formatted) c->name = d->formatted, d->formatted = NULL;
-    else if (d->family_first) c->name = d->family_first, d->family_first = NULL;
+    // Two lines are the same only when they are called the same too
+    for (int k = 0; k < 4; k++) {
+        typeof(c->emails) *f = (void *[]){&c->emails, &c->phones, &c->addresses, &c->links}[k];
+        for (int i = f->n; i-- > 1;) for (int j = 0; j < i; j++) if (str_eq(f->v[i].value, f->v[j].value) && (str_eq(f->v[i].label, f->v[j].label) || !*f->v[i].label)) { free(f->v[i].label); free(f->v[i].value); vec_del(f, i); break; }
+    }
+    if (d->label && *d->label && !c->addresses.n) vec_push(&c->addresses, ((Field){xstrdup(""), d->label})), d->label = NULL;
+    if (d->formatted && *d->formatted) { // is there a word in the parts of the name that it leaves out?
+        const char *s = d->family_first;
+        bool more = false;
+        while (s && *s) { const size_t k = strcspn(s, " ,\n"); char *w = xstrndup(s, k); more |= *w && !str_ifind(d->formatted, w); free(w); s += k + (s[k] != 0); }
+        if (more) extra(d, &(CardLine){0}, "Name", d->family_first), d->family_first = NULL;
+        c->name = d->formatted, d->formatted = NULL;
+    } else if (d->family_first) c->name = d->family_first, d->family_first = NULL;
     if (!c->title && d->role) c->title = d->role, d->role = NULL;
-    if (!c->name) c->name = xstrdup(c->company ? c->company : c->nickname ? c->nickname : c->emails.n ? c->emails.v[0].value : c->phones.n ? c->phones.v[0].value : "");
+    else if (d->role && !str_eq(d->role, c->title)) extra(d, &(CardLine){0}, "Role", d->role), d->role = NULL;
+    Buf notes = {0};
+    if (d->extras.n && c->notes) buf_str(&notes, c->notes);
+    for (int i = 0; i < d->extras.n; i++) {
+        const Extra *e = &d->extras.v[i];
+        const char *title = e->title;
+        for (int k = 0; k < d->labels.n && e->group; k++) if (str_ieq(d->labels.v[k].group, e->group) && *d->labels.v[k].label) title = d->labels.v[k].label;
+        buf_fmt(&notes, "%s%s: %s", notes.n ? "\n" : "", title, e->value);
+    }
+    if (d->extras.n) free(c->notes), c->notes = notes.p;
+    if (!c->name) c->name = xstrdup(c->company ? c->company : c->nickname ? c->nickname : c->emails.n ? c->emails.v[0].value : c->phones.n ? c->phones.v[0].value : c->links.n ? c->links.v[0].value : "");
+    if (!*c->name && c->addresses.n) free(c->name), c->name = xstrndup(c->addresses.v[0].value, strcspn(c->addresses.v[0].value, "\n"));
     return *c->name || c->notes || c->photo;
 }
 void vcard_contact_free(Contact *c) {
@@ -249,7 +368,10 @@ static void card_clear(Card *d) {
     for (int i = 0; i < d->grouped.n; i++) free(d->grouped.v[i].group);
     for (int i = 0; i < d->labels.n; i++) { free(d->labels.v[i].group); free(d->labels.v[i].label); }
     for (int i = 0; i < d->members.n; i++) free(d->members.v[i]);
-    vec_free(&d->grouped); vec_free(&d->labels); vec_free(&d->members);
+    for (int i = 0; i < d->categories.n; i++) free(d->categories.v[i]);
+    for (int i = 0; i < d->extras.n; i++) { free(d->extras.v[i].group); free(d->extras.v[i].title); free(d->extras.v[i].value); }
+    free(d->label);
+    vec_free(&d->grouped); vec_free(&d->labels); vec_free(&d->members); vec_free(&d->categories); vec_free(&d->extras);
     *d = (Card){0};
 }
 static const char *bare_uid(const char *s) { return str_istarts(s, "urn:uuid:") ? s + 9 : str_istarts(s, "mailto:") ? s + 7 : s; }
@@ -269,12 +391,73 @@ static void join_groups(Contact **c, Uids *u, int n) { // members by uid or addr
         }
     vec_free(&known);
 }
+static void add_categories(void *cards_, void *uids_) { // each is a group, that of the file if it has one of this name
+    Vec(Contact *) *cards = cards_;
+    Vec(Uids) *uids = uids_;
+    const int n = cards->n;
+    Vec(int) groups = {0};
+    for (int i = 0; i < n; i++) if (cards->v[i]->is_group && groups.n < MAX_GROUPS) vec_push(&groups, i);
+    for (int i = 0; i < n; i++) for (int k = 0; k < uids->v[i].categories.n; k++) {
+        const char *name = uids->v[i].categories.v[k];
+        int g = 0;
+        while (g < groups.n && !str_ieq(cards->v[groups.v[g]]->name, name)) g++;
+        if (g == groups.n) {
+            if (g >= MAX_GROUPS) continue;
+            Contact *c = xcalloc(1, sizeof *c);
+            c->is_group = true, c->name = xstrdup(name);
+            vec_push(cards, c);
+            vec_push(uids, (Uids){0});
+            vec_push(&groups, cards->n - 1);
+        }
+        Contact *c = cards->v[groups.v[g]];
+        bool in = c == cards->v[i];
+        for (int j = c->members.n; j-- > 0 && !in;) in = c->members.v[j] == -1 - i;
+        if (!in) vec_push(&c->members, -1 - i);
+    }
+    vec_free(&groups);
+}
+// In what the lines are written that are no UTF-8 and do not say it. All of them together tell more than each alone. Whoever asks
+// for one himself writes it before the first card (VCARD_AS), and is not asked
+static void find_set(const char *text, size_t len) {
+    enum { ENOUGH = 1 << 15 };
+    taken = (VcardSet){.set = "utf-8", .sure = true};
+    file_charset = "utf-8";
+    const bool plain = str_eq(charset_likely(text, len), "utf-8");
+    if (plain && !strcasestr(text, "quoted-printable")) return;
+    LineReader r = {text, text + len};
+    CardLine l = {0};
+    Buf all = {0}, one = {0};
+    Vec(u64) words = {0}; // a name stands in N and in FN, a street in twenty cards: that says it no better than once
+    bool others = false, begun = false;
+    while (all.n < ENOUGH && ics_line_next(&r, &l)) {
+        begun |= str_eq(l.name, "BEGIN");
+        if (!begun && str_eq(l.name, VCARD_AS)) { snprintf(taken.set, sizeof taken.set, "%.15s", l.value); break; }
+        if (ics_line_param(&l, "CHARSET") || (plain && !quoted(&l))) continue;
+        one.n = 0;
+        raw_value(&l, &one);
+        const bool good = str_eq(charset_likely(one.p, one.n), "utf-8");
+        if (!good) for (size_t at = 0, k; at < one.n; at += k + 1) { // what parts them is no second byte of any set
+            for (k = 0; at + k < one.n && !strchr(" ,;\r\n", one.p[at + k]); k++) {}
+            const u64 h = hash_bytes(one.p + at, k, 1);
+            bool known = !k || str_eq(charset_likely(one.p + at, k), "utf-8");
+            for (int i = 0; i < words.n && !known; i++) known = words.v[i] == h;
+            if (!known) vec_push(&words, h), buf_add(&all, one.p + at, k), buf_ch(&all, '\n');
+        }
+        else for (size_t i = 0; i < one.n && !others; i++) others = (u8)one.p[i] >= 0x80;
+    }
+    if (all.n) snprintf(taken.set, sizeof taken.set, "%s", charset_guess(all.p, all.n, others, &taken.sure));
+    file_charset = taken.set;
+    ics_line_free(&l);
+    buf_free(&all), buf_free(&one);
+    vec_free(&words);
+}
 int vcard_parse(const char *p, size_t n, Contact ***out) {
     // Every line may have its own character set, so the bytes stay as they are
     bool wide = n >= 2 && (((u8)p[0] == 0xFF && (u8)p[1] == 0xFE) || ((u8)p[0] == 0xFE && (u8)p[1] == 0xFF) || memchr(p, 0, MIN(n, 100)));
     char *text = wide ? ics_file_text(p, n) : xstrndup(p, n);
     size_t len = wide ? strlen(text) : 0;
     if (!wide) { for (size_t i = 0; i < n; i++) if (text[i]) text[len++] = text[i]; text[len] = 0; }
+    find_set(text, len);
     LineReader r = {text, text + len};
     if (len >= 3 && !memcmp(text, "\xEF\xBB\xBF", 3)) r.p += 3;
     CardLine l = {0};
@@ -296,6 +479,8 @@ int vcard_parse(const char *p, size_t n, Contact ***out) {
                 d.uid = NULL;
                 for (int i = 0; i < d.members.n; i++) vec_push(&u.members, d.members.v[i]);
                 d.members.n = 0;
+                for (int i = 0; i < d.categories.n; i++) vec_push(&u.categories, d.categories.v[i]);
+                d.categories.n = 0;
                 vec_push(&uids, u);
             } else vcard_contact_free(d.c);
             card_clear(&d);
@@ -303,12 +488,15 @@ int vcard_parse(const char *p, size_t n, Contact ***out) {
     }
     ics_line_free(&l);
     join_groups(cards.v, uids.v, cards.n);
+    add_categories(&cards, &uids);
     for (int i = 0; i < uids.n; i++) {
         free(uids.v[i].uid);
         for (int k = 0; k < uids.v[i].members.n; k++) free(uids.v[i].members.v[k]);
-        vec_free(&uids.v[i].members);
+        for (int k = 0; k < uids.v[i].categories.n; k++) free(uids.v[i].categories.v[k]);
+        vec_free(&uids.v[i].members); vec_free(&uids.v[i].categories);
     }
     vec_free(&uids);
+    file_charset = NULL;
     free(text);
     *out = cards.v;
     return cards.n;
@@ -356,7 +544,7 @@ static void put_text(Writer *w, const char *name, const char *before, const char
     buf_free(&b);
 }
 static void put_fields(Writer *w, const Field *f, int n, const char *name, const char *before, const char *after) {
-    static const struct { const char *label, *type; } types[] = {{"home", "HOME"}, {"work", "WORK"}, {"mobile", "CELL"}, {"cell", "CELL"}, {"fax", "FAX"}, {"pager", "PAGER"}, {"school", "SCHOOL"}, {"main", "MAIN"}, {"other", "OTHER"}};
+    static const struct { const char *label, *type; } types[] = {{"home", "HOME"}, {"work", "WORK"}, {"mobile", "CELL"}, {"cell", "CELL"}, {"fax", "FAX"}, {"workfax", "WORK,FAX"}, {"homefax", "HOME,FAX"}, {"pager", "PAGER"}, {"school", "SCHOOL"}, {"main", "MAIN"}, {"other", "OTHER"}};
     for (int i = 0; i < n; i++) {
         const char *type = NULL, *label = f[i].label ? f[i].label : "";
         for (int k = 0; k < COUNT(types); k++) if (str_ieq(label, types[k].label)) type = types[k].type;
@@ -365,7 +553,7 @@ static void put_fields(Writer *w, const Field *f, int n, const char *name, const
         if (own) buf_fmt(&b, "item%d.", ++w->groups);
         buf_str(&b, name);
         if (str_eq(name, "EMAIL") && w->version < 40) buf_str(&b, w->version == 21 ? ";INTERNET" : ";TYPE=INTERNET");
-        if (type) buf_fmt(&b, w->version == 21 ? ";%s" : ";TYPE=%s", type);
+        if (type) { buf_fmt(&b, w->version == 21 ? ";%s" : ";TYPE=%s", type); for (char *c = b.p; w->version == 21 && *c; c++) if (*c == ',') *c = ';'; }
         put_text(w, b.p, before, f[i].value, after);
         if (own) {
             char t[32];
@@ -375,35 +563,40 @@ static void put_fields(Writer *w, const Field *f, int n, const char *name, const
         buf_free(&b);
     }
 }
+bool (*vcard_photo)(const void *im, Buf *file);
 static void put_photo(Writer *w, const Image *im) {
     if (!im || im->w <= 0 || im->h <= 0) return;
+    Buf file = {0}, b = {0};
+    const bool own = vcard_photo && vcard_photo(im, &file) && file.n > 8 && file.n <= 1 << 20, jpeg = own && !memcmp(file.p, "\xFF\xD8\xFF", 3);
+    const bool given = jpeg || (own && !memcmp(file.p, "\x89PNG", 4));
+    const char *type = jpeg ? "JPEG" : "PNG";
     Image *small = NULL;
-    if (im->w > PHOTO_SIDE || im->h > PHOTO_SIDE) {
+    if (!given) buf_free(&file);
+    if (!given && (im->w > PHOTO_SIDE || im->h > PHOTO_SIDE)) {
         double k = (double)PHOTO_SIDE / MAX(im->w, im->h);
         small = image_scale(im, MAX(1, (int)(im->w * k)), MAX(1, (int)(im->h * k)));
         if (small) im = small;
     }
-    Buf png = {0}, b = {0};
-    png_encode(im->px, im->w, im->h, im->w, &png);
+    if (!given) png_encode(im->px, im->w, im->h, im->w, &file);
     if (w->version == 21) { // lines of its own, closed by an empty one
-        buf_str(w->out, "PHOTO;ENCODING=BASE64;PNG:\r\n");
-        mime_b64_lines(png.p, png.n, "\r\n", &b);
+        buf_fmt(w->out, "PHOTO;ENCODING=BASE64;%s:\r\n", type);
+        mime_b64_lines(file.p, file.n, "\r\n", &b);
         for (const char *s = b.p; s && *s;) { size_t n = strcspn(s, "\n") + 1; buf_ch(w->out, ' '); buf_add(w->out, s, n); s += n; }
         buf_str(w->out, "\r\n");
     } else {
-        mime_b64_lines(png.p, png.n, "", &b);
-        if (png.n) put(w, w->version == 40 ? "PHOTO" : "PHOTO;ENCODING=b;TYPE=PNG", "");
-        if (png.n) { // the value after the name, folded in one go
+        mime_b64_lines(file.p, file.n, "", &b);
+        if (file.n) put(w, w->version == 40 ? "PHOTO" : jpeg ? "PHOTO;ENCODING=b;TYPE=JPEG" : "PHOTO;ENCODING=b;TYPE=PNG", "");
+        if (file.n) { // the value after the name, folded in one go
             w->out->n -= 2; // over the line end just written
             Buf v = {0};
-            if (w->version == 40) buf_str(&v, "data:image/png;base64,");
+            if (w->version == 40) buf_str(&v, jpeg ? "data:image/jpeg;base64," : "data:image/png;base64,");
             buf_add(&v, b.p, b.n);
             for (size_t i = 0; i < v.n; i += 74) { buf_str(w->out, "\r\n "); buf_add(w->out, v.p + i, MIN(v.n - i, 74)); }
             buf_str(w->out, "\r\n");
             buf_free(&v);
         }
     }
-    buf_free(&png);
+    buf_free(&file);
     buf_free(&b);
     image_free(small);
 }

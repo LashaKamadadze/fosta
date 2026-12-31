@@ -493,7 +493,7 @@ static void make_doc(UI *ui) {
     if (v.kind == KIND_PAGE) v.doc = doc_html(v.data.p ? v.data.p : "", v.data.n, &o);
     else if (v.kind == KIND_LETTER && v.mail->html) v.doc = doc_html(v.mail->html, strlen(v.mail->html), &o);
     else if (v.kind == KIND_LETTER) v.doc = doc_text(v.mail->text ? v.mail->text : "", v.mail->text ? strlen(v.mail->text) : 0, v.mail->flowed, &o);
-    else v.doc = doc_text(v.data.p ? v.data.p : "", v.data.n, false, &o);
+    else v.doc = v.book ? doc_text(v.data.p ? v.data.p : "", v.data.n, false, &o) : doc_lines(v.data.p ? v.data.p : "", v.data.n, &o); // the words of a PDF are put together again
 }
 
 // The box died on it: a sentence instead, and what can still be done
@@ -632,17 +632,12 @@ static void sheet_view(UI *ui, Rect r) {
 }
 
 // ── Events and contacts ─────────────────────────────────────────
-static int own_calendar(void) {
-    for (int i = 0; i < cal_count(); i++) if (cal_at(i)->is_default) return cal_at(i)->id;
-    return cal_count() ? cal_at(0)->id : 0;
-}
-
 static void cards_view(UI *ui, Rect r) {
     const Theme *t = ui->t;
     float w = MIN(r.w - 32, 520), gap = 16, total = 16;
     bool events = v.kind == KIND_EVENTS;
     int n = MIN(v.n, 200);
-    for (int i = 0; i < n; i++) total += (events ? event_card_height(v.events[i], w - 40) + 40 : 40 + 72 + 22 * (float)(MIN(v.people[i]->emails.n, 6) + MIN(v.people[i]->phones.n, 6))) + gap;
+    for (int i = 0; i < n; i++) total += (events ? event_card_height(v.events[i], false, w - 40) + 40 : 40 + 72 + 22 * (float)(MIN(v.people[i]->emails.n, 6) + MIN(v.people[i]->phones.n, 6))) + gap;
     // Said before there is anything to press: the calendar and the contacts lie on the server, and an answer goes out as an ordinary letter (436)
     const char *leaves = !letter_opened(v.email) ? NULL : events ? tr("This came encrypted. If you answer it or add it to the calendar, it leaves the encryption: the mail servers can read it.")
                                                                 : tr("This came encrypted. If you add it to the contacts, it leaves the encryption: the mail server can read it.");
@@ -660,11 +655,11 @@ static void cards_view(UI *ui, Rect r) {
     for (int i = 0; i < n; i++) {
         ui_push_id(ui, ID("card %d", i));
         const Contact *c = events ? NULL : v.people[i];
-        float h = events ? event_card_height(v.events[i], w - 40) + 40 : 40 + 72 + 22 * (float)(MIN(c->emails.n, 6) + MIN(c->phones.n, 6));
+        float h = events ? event_card_height(v.events[i], false, w - 40) + 40 : 40 + 72 + 22 * (float)(MIN(c->emails.n, 6) + MIN(c->phones.n, 6));
         Rect at = rect(x, y, w, h), in = inset(at, 20, 20);
         dl_rect(ui->d, at, t->sheet, 10);
         if (!t->dark) dl_border(ui->d, at, t->line, 10, 1);
-        if (events) view_event_card(v.events[i], in);
+        if (events) view_event_card(v.events[i], false, in);
         else {
             char letters[12];
             const char *mail = c->emails.n ? c->emails.v[0].value : c->name ? c->name : "";
@@ -682,14 +677,21 @@ static void cards_view(UI *ui, Rect r) {
     const char *add = events ? tr("Add to the calendar") : v.n > 1 ? tr("Add all to the contacts") : tr("Add to the contacts");
     float bw = ui_button_width(ui, IC_PLUS, add, BTN_PRIMARY);
     if (ui_button(ui, ID("add"), rect(x, y, bw, 36), IC_PLUS, add, BTN_PRIMARY)) {
-        for (int i = 0; i < v.n; i++) {
-            if (events) {
-                if (v.events[i]->uid && event_find_uid(v.events[i]->uid)) continue;
-                v.events[i]->calendar = own_calendar();
-                event_take_in(v.events[i]);
-            } else contact_save(v.people[i]);
+        const char *before = act_last();
+        if (events && !cal_take(v.events, v.n, cal_default())) ui_toast(ui, tr("Add a calendar first. The ones you have are read-only."), NULL, NULL, NULL);
+        else if (events) { // as when the file is dropped on the calendar
+            int fresh = 0, newer = 0, known = 0;
+            char came[300];
+            cal_brought(&fresh, &newer, &known);
+            events_said(fresh, newer, known, came, sizeof came);
+            if (act_last() != before) toast_undo_as(came); else ui_toast(ui, came, NULL, NULL, NULL);
+        } else {
+            char err[256]; // as from a file: somebody who is known is not there twice, and groups find their people
+            ContactFile f = {.v = v.people, .n = v.n};
+            v.people = NULL;
+            contacts_import_read(&f, err);
+            ui_toast(ui, tr("Added to the contacts"), NULL, NULL, NULL);
         }
-        ui_toast(ui, events ? tr("Added to the calendar") : tr("Added to the contacts"), NULL, NULL, NULL);
         v.open = false;
     }
     ui_scroll_end(ui, &s);

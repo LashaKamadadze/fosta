@@ -81,8 +81,9 @@ static bool take_time(Der *d, i64 *out) {
     int y = cent * 100 + yy;
     bool leap = y % 4 == 0 && (y % 100 || y % 400 == 0);
     if (mo < 1 || mo > 12 || da < 1 || da > days[mo - 1] + (mo == 2 && leap) || h > 23 || mi > 59 || s > 59) return false;
-    struct tm t = {.tm_year = y - 1900, .tm_mon = mo - 1, .tm_mday = da, .tm_hour = h, .tm_min = mi, .tm_sec = s};
-    *out = timegm(&t);
+    // By hand: timegm looks for the time zone first, and in a box there is no file to look into. Years begin in March, so that the odd day comes last
+    const i64 from_march = y - (mo < 3), day = from_march * 365 + from_march / 4 - from_march / 100 + from_march / 400 + ((mo + 9) % 12 * 153 + 2) / 5 + da - 1;
+    *out = (day - 719468) * 86400 + h * 3600 + mi * 60 + s;
     return true;
 }
 
@@ -314,6 +315,9 @@ static bool parse_ext(Der id, Der v, bool critical, Cert *c) {
         if (!take(&v, 0x30, &it) || v.n || !it.body.n) return false;
         c->constraints = it.body;
         return true;
+    case 31: // read when it is needed (pim/smime_crl.c). One that must be understood is left to those who always look
+        if (take(&v, 0x30, &it) && !v.n) c->places = it.body;
+        break;
     case 32: // Policies: every policy is acceptable here, so there is nothing to enforce
         return true;
     case 35:
@@ -639,8 +643,8 @@ static bool trees_allow(Der trees, bool excluded, int tag, Der name, int *budget
 static bool constraints_allow(Der nc, const Cert *c, int *budget) {
     DerItem permitted = {0}, excluded = {0}, it;
     if (!nc.n) return true;
-    take(&nc, 0xA0, &permitted);
-    take(&nc, 0xA1, &excluded);
+    if (take(&nc, 0xA0, &permitted) && !permitted.body.n) return false;
+    if (take(&nc, 0xA1, &excluded) && !excluded.body.n) return false;
     if (nc.n || (!permitted.body.n && !excluded.body.n)) return false;
 #define ALLOWED(tag, name) (trees_allow(excluded.body, true, tag, name, budget) && trees_allow(permitted.body, false, tag, name, budget))
     bool has_mail = false;
@@ -729,7 +733,9 @@ typedef struct {
     int sigs, compares, why;
     char err[768];
     const Cert *issuer; // of the certificate in question, once the path stands. NULL: it is trusted by itself
+    const Cert *path[MAX_DEPTH + 1]; int steps; // the path, with its root
 } Check;
+static_assert(CERT_PATH == MAX_DEPTH + 1);
 // The language of the interface (app/tr.c); by themselves these files speak English
 __attribute__((weak)) const char *tr(const char *english) { return english; }
 static _Thread_local char last_error[768];
@@ -743,7 +749,7 @@ PRINTF(3, 4) static bool no(Check *k, int why, const char *fmt, ...) { // the fi
     k->why = why;
     return false;
 }
-static void day(char out[60], i64 t) {
+void cert_show_day(char out[60], i64 t) {
     const char *M[] = {tr("January"), tr("February"), tr("March"), tr("April"), tr("May"), tr("June"), tr("July"), tr("August"),
                        tr("September"), tr("October"), tr("November"), tr("December")};
     struct tm tm;
@@ -754,11 +760,11 @@ static void day(char out[60], i64 t) {
 static bool in_date(Check *k, const Cert *c, const char *what) {
     char d[60];
     if (k->now > c->not_after) {
-        day(d, c->not_after);
+        cert_show_day(d, c->not_after);
         return no(k, WHY_EXPIRED, tr("%s expired on %s. Its owner has to renew it. If the date on this computer is wrong, correct that."), what, d);
     }
     if (k->now < c->not_before) {
-        day(d, c->not_before);
+        cert_show_day(d, c->not_before);
         return no(k, WHY_EXPIRED, tr("%s is only valid from %s. Check the date on this computer."), what, d);
     }
     return true;
@@ -799,7 +805,7 @@ static bool extend(Check *k, const Cert **path, int n) {
     u64 key = name_key(cur->issuer);
     for (int i = first_root(key); i < roots.n && roots.v[i].key == key; i++) {
         const Cert *r = &roots.v[i].c;
-        if (same_name(r->subject, cur->issuer) && signed_by(k, cur, r) && may_issue(k, r, path, n, true)) { if (n == 1) k->issuer = r; return true; }
+        if (same_name(r->subject, cur->issuer) && signed_by(k, cur, r) && may_issue(k, r, path, n, true)) { if (n == 1) k->issuer = r; path[n] = r, k->steps = n + 1; return true; }
     }
     if (n >= MAX_DEPTH) return false;
     // First those whose key identifier fits, then the others: it is only a hint
@@ -835,14 +841,15 @@ static bool check_leaf(Check *k, const Cert *c) {
     return true;
 }
 static bool check_all(Check *k) {
-    const Cert *c = &k->pool[0], *path[MAX_DEPTH + 1] = {c};
+    const Cert *c = k->path[0] = &k->pool[0];
+    k->steps = 1;
     if (!check_leaf(k, c)) return false;
     // Trusted by name on this very computer: nobody has to vouch for it
     u64 key = name_key(c->subject);
     for (int i = first_root(key); i < roots.n && roots.v[i].key == key; i++)
         if (same(roots.v[i].c.whole, c->whole)) return true;
     if (!roots.n) return no(k, WHY_UNKNOWN_CA, "%s", tr("This computer has no list of trusted certificate authorities. Install the ca-certificates package, or set SSL_CERT_FILE."));
-    if (extend(k, path, 1)) return true;
+    if (extend(k, k->path, 1)) return true;
     if (c->sig_alg == PK_NONE) return no(k, WHY_UNSUPPORTED, "%s", tr("The certificate is signed in an outdated or unknown way. Its owner has to replace it."));
     if (self_issued(c) && cert_verify_sig(c, c))
         return no(k, WHY_UNKNOWN_CA, "%s", tr("The server made its own certificate, so nobody confirms that it is genuine. If it is your server, add the certificate to this computer's trusted ones."));
@@ -939,7 +946,7 @@ static bool check_staple(Check *k, Der staple, i64 *good_until) {
     if (s == STAPLE_NONE && staple.n) log_msg("tls: the stapled answer about the certificate of %s cannot be used", k->host);
     return true;
 }
-static const char *check_whole(const Der *chain, int n, const Der *staple, const char *host, i64 now, int *why, i64 *good_until) {
+static const char *check_whole(const Der *chain, int n, const Der *staple, const char *host, i64 now, int *why, i64 *good_until, Der *path, int *steps) {
     Check k = {.host = host, .now = now, .sigs = MAX_SIGS, .compares = MAX_COMPARE};
     cert_roots();
     k.pool = xcalloc((size_t)CLAMP(n, 1, MAX_POOL), sizeof *k.pool);
@@ -948,15 +955,102 @@ static const char *check_whole(const Der *chain, int n, const Der *staple, const
     for (int i = 1; i < MIN(n, MAX_POOL); i++) if (cert_parse(chain[i].p, chain[i].n, &k.pool[k.n])) k.n++;
     if (!ok) no(&k, WHY_BAD, "%s", tr("The certificate is damaged and cannot be read."));
     else ok = check_all(&k) && (!staple || check_staple(&k, *staple, good_until));
+    for (int i = 0; ok && steps && i < k.steps; i++) path[(*steps)++] = k.path[i]->whole;
     free(k.pool);
     if (ok) return NULL;
     if (why) *why = k.why;
     memcpy(last_error, k.err, sizeof last_error);
     return last_error;
 }
-const char *cert_check_why(const Der *chain, int n, const char *host, i64 now, int *why) { return check_whole(chain, n, NULL, host, now, why, NULL); }
+const char *cert_check_why(const Der *chain, int n, const char *host, i64 now, int *why) { return check_whole(chain, n, NULL, host, now, why, NULL, NULL, NULL); }
+const char *cert_check_path(const Der *chain, int n, i64 now, int *why, Der path[CERT_PATH], int *steps) { *steps = 0; return check_whole(chain, n, NULL, NULL, now, why, NULL, path, steps); }
 const char *cert_check(const Der *chain, int n, const char *host, i64 now) { return cert_check_why(chain, n, host, now, NULL); }
 const char *cert_check_stapled(const Der *chain, int n, Der staple, const char *host, i64 now, int *why, i64 *good_until) {
     *good_until = 0;
-    return check_whole(chain, n, &staple, host, now, why, good_until);
+    return check_whole(chain, n, &staple, host, now, why, good_until, NULL, NULL);
+}
+
+// ── Revocation lists (RFC 5280, 5) ──────────────────────────────
+bool crl_signed(Der list, const Cert *issuer, Der *tbs) {
+    DerItem seq, body, alg, inside, it;
+    Der sig, d;
+    Cert how = {0};
+    if (!take(&list, 0x30, &seq) || list.n || !take(&seq.body, 0x30, &body) || !take(&seq.body, 0x30, &alg) || !take_bits(&seq.body, &sig) || seq.body.n) return false;
+    d = body.body;
+    take(&d, 0x02, &it);
+    if (!take(&d, 0x30, &inside) || !same(alg.whole, inside.whole) || !parse_sig_alg(alg.body, &how)) return false;
+    if (issuer->key_usage >= 0 && !(issuer->key_usage & KU_CRL)) return false;
+    *tbs = body.whole;
+    return strong_key(issuer) && check_sig(issuer, how.sig_alg, how.sig_hash, how.pss_salt, body.whole, sig);
+}
+static bool take_flag(Der *d, int tag, bool *v) {
+    DerItem it;
+    if (!take(d, tag, &it)) return true;
+    *v = it.body.n == 1 && it.body.p[0] == 0xFF;
+    return *v; // DER leaves out what is false
+}
+// Which certificates the list is about. If it is only for one place, that has to be one where this certificate says to look: on the way
+// somebody could give us another list of the same issuer, on which it cannot stand
+static bool take_scope(Der v, Der places, CrlHead *h) {
+    DerItem seq, point, full, name, it;
+    bool indirect = false, attributes = false, fits = false;
+    if (!take(&v, 0x30, &seq) || v.n) return false;
+    if (take(&seq.body, 0xA0, &point)) {
+        if (!take(&point.body, 0xA0, &full) || point.body.n) return false; // named as a part of the issuer's name: nobody does that
+        while (full.body.n) {
+            if (!der_next(&full.body, &name)) return false;
+            for (Der d = places; !fits && d.n && der_next(&d, &it);) fits = same(it.whole, name.whole);
+        }
+        if (!fits) return false;
+    }
+    if (!take_flag(&seq.body, 0x81, &h->people) || !take_flag(&seq.body, 0x82, &h->authorities)) return false;
+    if (take(&seq.body, 0x83, &it)) h->partly = true;
+    if (!take_flag(&seq.body, 0x84, &indirect) || !take_flag(&seq.body, 0x85, &attributes)) return false;
+    return !seq.body.n && !indirect && !attributes && !(h->people && h->authorities);
+}
+// The extensions of the list, or of one entry (reason not NULL). False also for one that is critical and not known
+static bool crl_extensions(Der d, int *reason, Der places, CrlHead *h) {
+    DerItem ext, id, crit, val, it;
+    Der seen[MAX_EXT];
+    for (int n = 0; d.n; n++) {
+        if (n == MAX_EXT || !take(&d, 0x30, &ext) || !take(&ext.body, 0x06, &id)) return false;
+        bool critical = false;
+        if (take(&ext.body, 0x01, &crit)) {
+            if (crit.body.n != 1 || (crit.body.p[0] && crit.body.p[0] != 0xFF)) return false;
+            critical = crit.body.p[0];
+        }
+        if (!take(&ext.body, 0x04, &val) || ext.body.n) return false;
+        for (int i = 0; i < n; i++) if (same(seen[i], id.body)) return false;
+        seen[n] = id.body;
+        const int which = id.body.n == 3 && id.body.p[0] == 0x55 && id.body.p[1] == 0x1D ? id.body.p[2] : 0;
+        if (reason && which == 21) {
+            if (!take(&val.body, 0x0A, &it) || val.body.n || it.body.n != 1 || it.body.p[0] > 10 || it.body.p[0] == 7) return false;
+            *reason = it.body.p[0];
+        } else if (reason && which == 29) return false; // an entry of another issuer
+        else if (!reason && which == 27) return false;  // a delta: only what has changed since another list
+        else if (!reason && which == 28) { if (!take_scope(val.body, places, h)) return false; }
+        else if (critical && !(reason ? which == 24 : which == 20 || which == 35)) return false; // the day the key was lost; its number, the key of the issuer
+    }
+    return true;
+}
+bool crl_read(Der tbs, Der issuer, Der places, CrlHead *h, void (*fn)(Der serial, i64 when, int reason, void *user), void *user) {
+    DerItem seq, it, list, one, serial;
+    int version;
+    *h = (CrlHead){0};
+    if (!take(&tbs, 0x30, &seq) || tbs.n) return false;
+    Der d = seq.body;
+    const bool v2 = d.n && d.p[0] == 0x02; // else version 1: openssl writes that when nothing is asked of it. It cannot say more than who is on it
+    if ((v2 && (!take_small(&d, &version) || version != 1)) || !take(&d, 0x30, &it)) return false;
+    if (!take(&d, 0x30, &it) || !valid_name(it.whole) || !same_name(it.whole, issuer)) return false;
+    if (!take_time(&d, &h->from) || !d.n || (d.p[0] != 0x17 && d.p[0] != 0x18) || !take_time(&d, &h->to) || h->to < h->from) return false; // without an end it could be shown to us for ever
+    if (take(&d, 0x30, &list)) while (list.body.n) {
+        i64 when;
+        int reason = 0;
+        if (!take(&list.body, 0x30, &one) || !take(&one.body, 0x02, &serial) || !good_int(serial.body) || serial.body.n > 21 || !take_time(&one.body, &when)) return false;
+        if (v2 && take(&one.body, 0x30, &it) && !crl_extensions(it.body, &reason, places, h)) return false;
+        if (one.body.n) return false;
+        if (reason != 8) fn(serial.body, when, reason, user);
+    }
+    if (v2 && take(&d, 0xA0, &it) && (!take(&it.body, 0x30, &seq) || it.body.n || !crl_extensions(seq.body, NULL, places, h))) return false;
+    return !d.n;
 }

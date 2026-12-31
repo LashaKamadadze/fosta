@@ -10,8 +10,8 @@
 int lock_rounds = 600000; // about a third of a second; tests take fewer
 
 static const char *lock_path(void) {
-    static char p[1100];
-    if (!*p) snprintf(p, sizeof p, "%s/lock", dir_data());
+    static _Thread_local char p[1100];
+    snprintf(p, sizeof p, "%s/lock", dir_data());
     return p;
 }
 typedef struct { int rounds; u8 salt[16], hash[32]; } Lock;
@@ -32,7 +32,9 @@ static bool lock_read(Lock *l) {
     return ok;
 }
 static int enabled = -1;
+static const void *enabled_in; // the demo has a lock of its own
 bool lock_enabled(void) {
+    if (enabled_in != dirs_here()) enabled = -1, enabled_in = dirs_here();
     if (enabled < 0) enabled = access(lock_path(), F_OK) == 0; // a damaged one still locks
     return enabled;
 }
@@ -71,7 +73,7 @@ static struct {
     int tries;
     double tail;          // it opened in the middle of a word: the passphrase was being typed once more
     double wait_until, shook;
-} lk;
+} lk = {.pass.secret = true};
 typedef struct { char *pass; bool ok; } Try;
 static void try_start(char *pass);
 static void forget(char *pass) { if (pass) wipe(pass, strlen(pass)), free(pass); }
@@ -85,7 +87,7 @@ static void try_done(void *user) {
         lk.tries = 0;
         lk.wrong = lk.focused = false;
         lk.tail = lk.pass.n || next ? now_s() : 0;
-        if (lk.pass.n) wipe(lk.pass.p, lk.pass.n), lk.pass.n = 0, lk.pass.p[0] = 0;
+        pref_wipe(&lk.pass);
     } else {
         lk.wrong = true;
         lk.shook = now_s();
@@ -125,8 +127,7 @@ static void try_start(char *pass) { // takes it over
 static void lock_try(void) {
     if (!lk.pass.n || now_s() < lk.wait_until) return;
     char *pass = xstrdup(lk.pass.p);
-    wipe(lk.pass.p, lk.pass.n);
-    lk.pass.n = 0;
+    pref_wipe(&lk.pass);
     if (!lk.busy) { try_start(pass); return; }
     forget(lk.next);
     lk.next = pass;

@@ -76,6 +76,9 @@ static bool test_aead(bool gcm, Bytes key, Bytes nonce, Bytes aad, Bytes pt, Byt
     return ok;
 }
 
+#ifdef MORE_FIELDS
+static bool MORE_FIELDS(const char *op, Fields *f); // what this file does not know
+#endif
 static bool run_fields(const char *op, Fields *f) {
 #define IS(s) !strcmp(op, s)
     Bytes *b = f->b;
@@ -207,7 +210,11 @@ static bool run_fields(const char *op, Fields *f) {
         buf_free(&t);
         return ok;
     }
+#ifdef MORE_FIELDS
+    return MORE_FIELDS(op, f);
+#else
     return false;
+#endif
 }
 
 // Returns the number of lines that went wrong and adds to *count

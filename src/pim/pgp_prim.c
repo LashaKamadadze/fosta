@@ -284,7 +284,7 @@ static void ctr(const Aes *a, const u8 start[16], const u8 *in, size_t n, u8 *ou
     for (size_t at = 0; at < n; at += 16) {
         aes_block(a, c, ks);
         for (size_t i = 0; i < 16 && at + i < n; i++) out[at + i] = in[at + i] ^ ks[i];
-        for (int i = 15; i >= 0 && !++c[i]; i--) {}
+        for (u32 i = 16, carry = 1; i--; carry >>= 8) { carry += c[i]; c[i] = (u8)carry; }
     }
     wipe(ks, sizeof ks);
 }
@@ -470,6 +470,9 @@ bool pgp_argon2id(const void *pass, size_t pn, const u8 *salt, size_t sn, const 
     for (int k = 0; k < 128; k++) put_le(raw + 8 * k, last.v[k], 8);
     blake_long(raw, 1024, out, n);
     wipe(raw, sizeof raw);
+    wipe(h, sizeof h);
+    wipe(&last, sizeof last);
+    wipe_stack();
     wipe(m, (size_t)len * lanes * sizeof *m);
     free(m);
     return true;

@@ -33,6 +33,27 @@ static const char *passed_on(const char *text) { // the line "Forwarded message"
     for (const char *p = text; (p = strstr(p, head)); p++) if ((p == text || p[-1] == '\n') && str_starts(p + sizeof head - 1 + strspn(p + sizeof head - 1, "\n"), "From: ")) return p;
     return NULL;
 }
+static const char *says_who(const char *text, const char *before) { // the last line "On ... wrote:" above it, after an empty one: as we write it, and most others in English. Somebody may have answered right under it
+    const char *found = NULL;
+    for (const char *l = text, *e; l < before; l = e + 1) {
+        e = strchrnul(l, '\n');
+        if (!*e) break;
+        if (e - l > 12 && str_starts(l, "On ") && !memcmp(e - 7, " wrote:", 7) && strcspn(l, "0123456789") < (size_t)(e - l) && (l == text || (l - text > 1 && l[-2] == '\n'))) found = l;
+    }
+    return found;
+}
+// Has somebody answered between the lines of this quotation? Then his signature stands behind it: what comes after "-- " counts as signature with everybody (761)
+bool quote_answered(const char *q) {
+    if (strstr(q, "Forwarded message")) return false; // there nothing has a sign
+    const char *l = *q == '>' ? q : strstr(q, "\n>");
+    for (const char *e; l && *l; l = *e ? e + 1 : e) {
+        if (*l == '\n') l++;
+        e = strchrnul(l, '\n');
+        if (*l != '>' && strspn(l, " \t") < (size_t)(e - l)) return true;
+    }
+    const char *who = says_who(q, strchrnul(q, 0)), *behind = who ? strchrnul(who, '\n') : NULL; // or right under the line that says whose it is
+    return behind && *behind && behind[1] != '>' && behind[1 + strspn(behind + 1, "\n")] != '>' && behind[1 + strspn(behind + 1, "\n")];
+}
 void letter_split_text(const char *t, char **body, char **sig, char **quote) {
     char *text = xstrdup(t ? t : ""), *to = text;
     for (const char *f = text; *f; *to++ = *f++) if (*f == '\n') while (to > text && to[-1] == '\r') to--; // CR LF, as another program may give it back
@@ -46,6 +67,7 @@ void letter_split_text(const char *t, char **body, char **sig, char **quote) {
             while (l > text && l[-1] != '\n') l--;
             q = l;
         }
+        if (!str_starts(q, "On ")) { const char *who = says_who(text, q); if (who) q = who; }
     }
     const char *p = passed_on(text); // everything from this line on is somebody else's, whatever stands in it
     if (p && (!q || p < q)) q = p;
@@ -57,12 +79,20 @@ void letter_split_text(const char *t, char **body, char **sig, char **quote) {
     while (b_end > text && b_end[-1] == '\n') b_end--;
     *body = xstrndup(text, (size_t)(b_end - text));
     *quote = xstrdup(q ? q : "");
+    if (!sg && q) { // behind the quotation: only where the words before it are the person's own as well
+        char *last = NULL;
+        for (char *k = *quote; (k = strstr(k, "\n\n-- \n")); k++) last = k;
+        if (last && !strstr(last + 6, "\n>")) {
+            *last = 0;
+            if (quote_answered(*quote)) *sig = xstrdup(last + 6);
+            else *last = '\n';
+        }
+    }
     if (*sig) for (size_t n = strlen(*sig); n && (*sig)[n - 1] == '\n'; n--) (*sig)[n - 1] = 0;
     free(text);
 }
 // A quotation that is to stand in plain text: if it would not be read back whole, each of its lines gets the sign. Takes q
-char *quote_sure(char *q) {
-    if (!*q) return q;
+static bool reads_back(const char *q) {
     bool sure = true;
     for (int with = 0; with < 2 && sure; with++) {
         char *b, *s, *back;
@@ -72,7 +102,47 @@ char *quote_sure(char *q) {
         sure = !strcmp(b, "a") && (with ? s && !strcmp(s, "b") : !s) && !strcmp(back, q);
         buf_free(&t); free(b); free(s); free(back);
     }
-    if (sure) return q;
+    return sure;
+}
+static size_t signs_of(const char *l) { size_t n = 0; while (l[n] == '>' || (n && l[n] == ' ' && l[n + 1] == '>')) n++; return n + (n && l[n] == ' '); }
+// Their lines, without the signs: those that had one, or all of them in a letter that is passed on. Each is there as often as they wrote it
+typedef struct { u64 is; int left; } Theirs;
+static int by_line(const void *a, const void *b) { const u64 x = ((const Theirs *)a)->is, y = ((const Theirs *)b)->is; return (x > y) - (x < y); }
+static bool take_line(Theirs *v, int n, const char *l, size_t k) { // false: they have not written it, or it has been found as often as they did
+    const u64 is = hash_bytes(l, k, 7);
+    int lo = 0, hi = n;
+    while (lo < hi) { const int mid = (lo + hi) / 2; if (v[mid].is < is) lo = mid + 1; else hi = mid; }
+    return lo < n && v[lo].is == is && v[lo].left && v[lo].left--;
+}
+// The same for a quotation that has been written into. was: how it was before. A line that has lost its sign is theirs and gets it again; what never had one there is
+// the person's own, also when it says the same as a line of theirs that still has its sign (852)
+char *quote_sure_own(char *q, const char *was) {
+    if (!*q || reads_back(q)) return q;
+    Vec(Theirs) v = {0};
+    const bool passed = passed_on(was) != NULL;
+    for (const char *w = was, *e; *w; w = *e ? e + 1 : e) {
+        e = strchrnul(w, '\n');
+        const size_t k = signs_of(w);
+        if ((k || passed) && w + k < e) vec_push(&v, ((Theirs){.is = hash_bytes(w + k, (size_t)(e - w) - k, 7), 1}));
+    }
+    if (v.n) qsort(v.v, (size_t)v.n, sizeof *v.v, by_line);
+    int kinds = 0;
+    for (int i = 0; i < v.n; i++) if (kinds && v.v[kinds - 1].is == v.v[i].is) v.v[kinds - 1].left++; else v.v[kinds++] = v.v[i];
+    v.n = kinds;
+    Buf out = {0};
+    for (int add = 0; add < 2; add++) for (const char *l = q, *e; *l; l = *e ? e + 1 : e) { // first those that have their sign
+        e = strchrnul(l, '\n');
+        const size_t n = (size_t)(e - l), k = signs_of(l);
+        if (!add) { if (k && k < n) take_line(v.v, v.n, l + k, n - k); continue; }
+        const bool blank = *l == ' '; // only the sign was deleted
+        if (n > blank && !k && take_line(v.v, v.n, l + blank, n - blank)) buf_str(&out, blank ? ">" : "> ");
+        buf_add(&out, l, n + (*e != 0));
+    }
+    vec_free(&v), free(q);
+    return out.p;
+}
+char *quote_sure(char *q) {
+    if (!*q || reads_back(q)) return q;
     Buf out = {0};
     for (const char *l = q; *l;) {
         const char *e = strchrnul(l, '\n');
@@ -131,47 +201,50 @@ char *quote_to_text(const char *html) {
     free(head), free(mid), free(a), free(b), free(c);
     return out.p ? out.p : xstrdup("");
 }
+static void div_open(Buf *out, const char *s, size_t n) { buf_str(out, text_base_dir(s, (int)n) > 0 ? "<div dir=\"rtl\">" : "<div>"); } // it is not auto elsewhere
 void lines_to_html(const char *text, Buf *out) {
     buf_str(out, "");
     for (const char *l = text; *l;) {
         const char *e = strchrnul(l, '\n');
-        buf_str(out, "<div>");
+        div_open(out, l, (size_t)(e - l));
         if (e == l) buf_str(out, "<br>");
         else html_escape(out, l, (int)(e - l));
         buf_str(out, "</div>");
         l = *e ? e + 1 : e;
     }
 }
+// As many quotations in each other as a line has signs. A line without any is nobody's quotation: the answer of whoever writes, or what says whose
+// letter it is; so it never stands in one (752)
 char *quote_to_html(const char *text) {
+    enum { DEEP = 20 };
     Buf b = {0};
-    const char *p = text;
+    int depth = 0;
     buf_str(&b, "<div class=\"fosta-quote\">");
-    while (*p && *p != '>') {
-        const char *e = strchrnul(p, '\n');
-        if (e > p) { buf_str(&b, "<div>"); html_escape(&b, p, (int)(e - p)); buf_str(&b, "</div>"); }
-        p = *e ? e + 1 : e;
-    }
-    buf_str(&b, "<blockquote type=\"cite\">");
-    while (*p) {
-        const char *e = strchrnul(p, '\n'), *s = p;
-        if (*s == '>') s++;
-        if (*s == ' ') s++;
-        buf_str(&b, "<div>");
+    for (const char *p = text, *e; *p; p = *e ? e + 1 : e) {
+        e = strchrnul(p, '\n');
+        const char *s = p + signs_of(p);
+        int signs = 0;
+        for (const char *k = p; k < s; k++) signs += *k == '>';
+        signs = MIN(signs, DEEP);
+        for (; depth > signs; depth--) buf_str(&b, "</blockquote>");
+        for (; depth < signs; depth++) buf_str(&b, "<blockquote type=\"cite\">");
+        div_open(&b, s, s < e ? (size_t)(e - s) : 0);
         if (s >= e) buf_str(&b, "<br>");
         else html_escape(&b, s, (int)(e - s));
         buf_str(&b, "</div>");
-        p = *e ? e + 1 : e;
     }
-    buf_str(&b, "</blockquote></div>");
+    for (; depth > 0; depth--) buf_str(&b, "</blockquote>");
+    buf_str(&b, "</div>");
     return b.p;
 }
 
 // ── Together again ──────────────────────────────────────────────
 // Some HTML as it may stand beside other HTML: the same bytes when it is closed, else cleaned in the box. When that is lost, a quotation is
 // packed whole, to be cleaned before it goes to anybody (400), and what is ours gives its words. rough: the box was lost, so it has to be tried again
-static char *seal(const char *html, bool marks, bool *rough) {
+// foreign: another program wrote it. Closed or not, there may be in it what nobody has seen (851)
+static char *seal(const char *html, bool marks, bool foreign, bool *rough) {
     size_t n = strlen(html);
-    if (html_closed(html, n, marks)) return xstrdup(html);
+    if (!foreign && html_closed(html, n, marks)) return xstrdup(html);
     Buf b = {0};
     bool asked = now_s() >= letter_lost, clean = asked && html_sanitize(html, n, &b);
     if (asked && !clean) letter_lost = now_s() + 10;
@@ -189,6 +262,17 @@ static char *seal(const char *html, bool marks, bool *rough) {
     lines_to_html(b.p ? b.p : "", &out);
     buf_free(&b);
     return out.p;
+}
+// What is the person's own, to be given back with all its looks for as long as nobody changes it. Cleaned, though it is closed: a draft of another program quotes
+// strangers where we see no mark, and what they hide in a letter, or count its readers with, would go on to others and nobody would know (851). What has been
+// cleaned once comes back to the byte. NULL: nothing is in it, or its box is not there just now
+char *letter_kept(const char *html) {
+    const size_t n = strlen(html);
+    if (letter_is_blank_html(html)) return NULL;
+    Buf b = {0};
+    if (now_s() >= letter_lost && html_sanitize(html, n, &b) && b.p && html_closed(b.p, b.n, false) && html_has_words(b.p, b.n) == html_has_words(html, n)) return b.p;
+    buf_free(&b);
+    return NULL;
 }
 static char *quote_seal(const char *quote, bool *rough);
 char *letter_seal_quote(const char *quote, bool *rough) {
@@ -208,14 +292,14 @@ static char *quote_seal(const char *quote, bool *rough) {
     bool ours = q.ours && !q.at;
     if (ours && q.end == n && html_closed(quote, n, true)) return xstrdup(quote);
     size_t end = q.end == n ? q.in_end : n; // what stands behind its end goes inside: nothing of it may be lost
-    char *in = ours ? xstrndup(quote + q.in, end - q.in) : xstrdup(quote), *s = seal(in, true, rough);
+    char *in = ours ? xstrndup(quote + q.in, end - q.in) : xstrdup(quote), *s = seal(in, true, !ours, rough);
     Buf b = {0};
     buf_fmt(&b, "<div class=\"fosta-quote\">%s</div>", s);
     free(in), free(s);
     return b.p;
 }
 void letter_join(const char *body, const char *sig, const char *quote, Buf *out) {
-    char *b = seal(body, false, NULL), *s = seal(sig, false, NULL), *q = quote ? letter_seal_quote(quote, NULL) : NULL;
+    char *b = seal(body, false, false, NULL), *s = seal(sig, false, false, NULL), *q = quote ? letter_seal_quote(quote, NULL) : NULL;
     buf_str(out, b);
     buf_fmt(out, "<div class=\"fosta-signature\">%s</div>", s); // it stays even when empty: it says that the signature is settled
     if (q) buf_str(out, q);
