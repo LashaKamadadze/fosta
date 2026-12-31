@@ -196,7 +196,26 @@ static void hostile(void) {
     CHECK(im && im->w == 100 && im->h == 50 && im->px[25 * 100 + 50] == 0xFFFF0000u && im->opaque, "an SVG at a given width");
     image_free(im);
 }
+// Names in an SVG are found by a table: each in its place among thousands, of two alike the first, one that is not there not at all, and "a" is not "ab"
+static void svg_names(void) {
+    Buf b = {0};
+    buf_str(&b, "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='40' height='10'><defs>");
+    for (int i = 0; i < 3000; i++) buf_fmt(&b, "<rect id='n%d' width='10' height='10' fill='#%02x%02x40'/>", i, i & 255, i >> 8);
+    buf_str(&b, "<rect id='n7' width='10' height='10' fill='#ffffff'/><rect id='' width='10' height='10' fill='#ffffff'/></defs>");
+    buf_str(&b, "<use xlink:href='#n7'/><use x='10' xlink:href='#n2999'/><use x='20' xlink:href='#n'/><use x='30' xlink:href='#n29990'/></svg>");
+    Image *im = image_decode(b.p, b.n);
+    CHECK(im && im->w == 40 && im->h == 10, "an SVG with 3000 names");
+    for (int i = 0; im && i < 4; i++) {
+        static const u32 want[] = {0x070040, 0xb70b40, 0, 0};
+        const u8 *p = (const u8 *)&im->px[5 * im->w + 5 + 10 * i];
+        CHECK(i < 2 ? p[3] == 255 && (((u32)p[0] << 16 | (u32)p[1] << 8 | p[2]) == want[i] || ((u32)p[2] << 16 | (u32)p[1] << 8 | p[0]) == want[i]) : p[3] == 0, "name %d: %d %d %d %d", i, p[0], p[1], p[2], p[3]);
+    }
+    image_free(im);
+    buf_free(&b);
+}
+
 int main(void) {
+    svg_names();
     files();
     inflating();
     writing();

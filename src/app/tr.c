@@ -50,26 +50,32 @@ static const char *find(const char *en) {
     return NULL;
 }
 const char *tr(const char *en) {
-    if (!en || !*en || !lang_is_ka()) return en;
-    const char *ka = find(en), *bar;
-    if (ka) return ka;
-    // "Archive|e": a tooltip and its shortcut. Put together once and kept
-    if ((bar = strchr(en, '|')) && bar > en && bar[1]) {
+    if (!en || !*en) return en;
+    const bool ka_now = lang_is_ka();
+    const char *bar = strchr(en, '|');
+    if (!ka_now && !bar) return en;
+    const char *ka = find(en);
+    if (ka_now && ka) return ka;
+    if (!ka_now && !ka) return en;
+    ka = NULL;
+    // "Archive|e": a tooltip and its shortcut. "Archive|verb", in the table as a whole: one English word that is two in
+    // Georgian, and in English only what is before the bar. Put together once and kept
+    if (bar && bar > en && bar[1]) {
         static struct { char *en, *ka; } made[256];
         static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
         char head[256];
         snprintf(head, sizeof head, "%.*s", (int)(bar - en), en);
-        const char *h = find(head);
+        const char *h = ka_now ? find(head) : head, *tail = ka_now ? bar : "";
         if (h) {
             u32 at = (u32)hash_str(en);
             pthread_mutex_lock(&lock);
             for (int i = 0; i < COUNT(made) && !ka; i++) {
                 u32 k = (at + (u32)i) % COUNT(made);
                 if (!made[k].en) {
-                    size_t n = strlen(h) + strlen(bar) + 1;
+                    size_t n = strlen(h) + strlen(tail) + 1;
                     made[k].en = xstrdup(en);
                     made[k].ka = xmalloc(n);
-                    snprintf(made[k].ka, n, "%s%s", h, bar);
+                    snprintf(made[k].ka, n, "%s%s", h, tail);
                 }
                 if (!strcmp(made[k].en, en)) ka = made[k].ka;
             }

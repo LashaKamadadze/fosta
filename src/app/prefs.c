@@ -508,7 +508,7 @@ static bool words_row(const char *label, const char *hint, const char *words, bo
     return (side ? pref_choice_as : pref_select_as)(OURS, label, hint, words, t, n, v);
 }
 static const Cmd row_cmds[] = {CMD_NONE, CMD_ARCHIVE, CMD_TRASH, CMD_SNOOZE, CMD_TOGGLE_READ, CMD_STAR, CMD_PIN, CMD_MOVE, CMD_LABEL, CMD_SPAM, CMD_MUTE};
-static const char *const row_names[COUNT(row_cmds)] = {"Nothing", "Archive", "Delete", "Snooze", "Read or unread", "Star", "Pin", "Move", "Label", "Spam", "Mute"};
+static const char *const row_names[COUNT(row_cmds)] = {"Nothing", "Archive|verb", "Delete", "Snooze", "Read or unread", "Star", "Pin", "Move", "Label", "Spam", "Mute"};
 static bool swipe_row(const char *label, int *v) {
     int at = 0;
     for (int i = 0; i < COUNT(row_cmds); i++) if ((int)row_cmds[i] == *v) at = i;

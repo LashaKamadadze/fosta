@@ -13,10 +13,14 @@ fonts, HTML, pictures, PDF, OpenPGP and S/MIME are its own code. *Fosta* (ფო
 
 ## State
 
-Young. It is tested against Stalwart 0.15 and 1.3; other JMAP servers have not been tried. **There has been no independent security
-audit.** Keep another mail client beside it, and do not trust it with secrets that would harm somebody.
+Young. It is made for and tested against Stalwart 0.15 and 1.3. **Do not use it with Cyrus or Apache James yet**: they have been tried, and
+there are serious faults (with James letters leave without their words, with Cyrus a letter can leave without its sender's address).
+**There has been no independent security audit**;
+[SECURITY.md](SECURITY.md) says how to report a weakness. Keep another mail client beside it, and do not trust it with secrets that would
+harm somebody.
 
-It needs Linux and a Wayland compositor. x86-64 is what it is developed on; aarch64 is built and tested by the workflows here.
+It needs Linux and a Wayland compositor. x86-64 is what it is developed on. On aarch64 it is built by the workflows here and most tests
+pass, but after a private key was exported or a password typed, traces of it can stay in the program's memory there; that is being repaired.
 
 ## Build
 

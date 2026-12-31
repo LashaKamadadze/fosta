@@ -565,7 +565,7 @@ float search_part(Rect r, SearchPart part) {
     UI *ui = app.ui;
     const char *say = part == PART_HERE ? tr("Only letters on this computer were searched.")
                     : part == PART_FAILED ? tr("The server could not search, so only letters on this computer were searched.")
-                    : part == PART_SOME ? tr("Not every account could be searched. Of the others, only letters on this computer were.")
+                    : part == PART_SOME ? tr("Some accounts could not be searched. Of these, only the letters on this computer were.")
                     : part == PART_MOST ? tr("More than 1000 found, the newest are shown.")
                     : part == PART_LOOKED ? tr("More than 1000 letters could fit. The newest of them were looked through.")
                     : part == PART_UNSEEN ? tr("Some letters could not be loaded to look through them. They are not shown.") : NULL;

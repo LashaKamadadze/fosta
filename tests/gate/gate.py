@@ -448,7 +448,7 @@ def step_unit(kind="gcc", step="unit", only=None):
                 return row(step, t, BAD, s, "does not build: " + reason(log + "2"), log + "2")
             open(warned, "w")
             row(step, f"{t}.c", BAD, s, "warnings: " + why, log)
-        check(step, t, [exe], 1500)  # jmap takes ten minutes, nearly all of it real pauses
+        check(step, t, [exe], 3000)  # jmap takes 25 minutes, nearly all of it real pauses, and more beside others
 
     pool([(one, t) for t in names if not only or t in only], min(PAR, 2) if san.startswith("SAN") else PAR)
 

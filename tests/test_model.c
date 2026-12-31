@@ -1329,7 +1329,11 @@ static void calendar(void) {
     e = event_get(event_by("Dinner at Nino's"));
     // The week of the demo goes with the days, and on some something else is at that hour. At a time where nothing is, exactly
     CHECK(event_conflicts(e->start, e->end, 0) == event_conflicts(e->start, e->end, e->id) + 1);
-    const i64 free_at = from + 500 * day + 10 * 3600;
+    // At three in the night of a day far off, as the clock on the wall says it: counted in hours from now it fell on the Monday plan at some times of some days
+    struct tm night;
+    localtime_r(&(time_t){from + 500 * day}, &night);
+    night.tm_hour = 3, night.tm_min = night.tm_sec = 0, night.tm_isdst = -1;
+    const i64 free_at = mktime(&night);
     CHECK(event_conflicts(free_at, free_at + 3600, 0) == 0);
     int alone = event_save(&(CalEvent){.title = "Alone", .start = free_at, .end = free_at + 3600, .calendar = e->calendar, .busy = true, .zone = "Asia/Tbilisi"}, 0, 0);
     CHECK(alone && event_conflicts(free_at, free_at + 3600, 0) == 1 && event_conflicts(free_at, free_at + 3600, alone) == 0 && event_conflicts(free_at + 3600, free_at + 4200, 0) == 0);

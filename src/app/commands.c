@@ -20,7 +20,7 @@ static const Entry table[CMD_COUNT] = {
     C(CMD_FORWARD, "forward", "Forward", IC_FORWARD, "f", NULL, NULL, NEEDS_MAIL | ONE, "send on"),
     C(CMD_FORWARD_FILE, "forward-file", "Forward as attachment", IC_ATTACH, "", NULL, NULL, NEEDS_MAIL | ONE, "eml file"),
     C(CMD_REDIRECT, "redirect", "Redirect", IC_ARROW_RIGHT, "", NULL, NULL, NEEDS_MAIL | ONE, "resend bounce"),
-    C(CMD_ARCHIVE, "archive", "Archive", IC_ARCHIVE, "e", NULL, NULL, NEEDS_MAIL | LEAVES, "done file away"),
+    C(CMD_ARCHIVE, "archive", "Archive|verb", IC_ARCHIVE, "e", NULL, NULL, NEEDS_MAIL | LEAVES, "done file away"),
     C(CMD_TRASH, "delete", "Delete", IC_TRASH, "delete", "#", "d d", NEEDS_MAIL | LEAVES, "trash remove bin"),
     C(CMD_DELETE_FOREVER, "delete-forever", "Delete for good", IC_TRASH, "shift+delete", NULL, NULL, NEEDS_MAIL | LEAVES, "erase destroy permanently"),
     C(CMD_SPAM, "spam", "Report spam", IC_SPAM, "!", NULL, NULL, NEEDS_MAIL | LEAVES, "junk"),
@@ -678,7 +678,7 @@ static const char *label_now(Cmd c) {
     case CMD_TOGGLE_READ: return n = cmd_targets(c, &v), all_have(v, n, F_SEEN) ? tr("Mark as unread") : tr("Mark as read");
     case CMD_SPAM: return here_is(ROLE_JUNK) ? tr("Not spam") : tr("Report spam");
     case CMD_TRASH: return n = cmd_targets(c, &v), n = stand_for(&v, n), letters_doomed(v, n) ? tr("Delete for good") : tr("Delete");
-    case CMD_ARCHIVE: return tr("Archive");
+    case CMD_ARCHIVE: return tr("Archive|verb");
     case CMD_REPLY: return reply_to_words() ? tr("Reply to the selection") : tr("Reply");
     case CMD_BLOCK: {
         Email *e = target_email();

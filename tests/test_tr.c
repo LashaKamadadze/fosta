@@ -83,10 +83,11 @@ static bool has_words(const char *s) {
     }
     return false;
 }
+static bool translated(const char *s) { for (int k = 0; k < tr_ka_count; k++) if (!strcmp(tr_ka[k].en, s)) return true; return false; }
 static void add(const char *s, const char *file, int line) {
     char head[1024];
     const char *bar = strchr(s, '|');
-    if (bar && bar > s && bar[1]) { // "Archive|e": the part before the shortcut
+    if (bar && bar > s && bar[1] && !translated(s)) { // "Archive|e": the part before the shortcut; "Archive|verb" is in the table as it is
         snprintf(head, sizeof head, "%.*s", (int)(bar - s), s);
         s = head;
     }
@@ -154,7 +155,6 @@ static void add_variables(const Toks *t, int from, int to, const char *file) {
 }
 // In the settings the words to choose from stand in tables and reach tr() by many ways: where one of them is translated, all
 // have to be (490: "contains" and "is" had been taken out as not used)
-static bool translated(const char *s) { for (int k = 0; k < tr_ka_count; k++) if (!strcmp(tr_ka[k].en, s)) return true; return false; }
 static void whole_tables(const Toks *t, const char *file) {
     for (int i = 0; i + 4 < t->n; i++) {
         if (t->v[i].kind != T_NAME || !sign(&t->v[i + 1], '[')) continue;
@@ -313,6 +313,12 @@ int main(int argc, char **argv) {
         bool used = false;
         for (int i = 0; i < found.n && !used; i++) used = !strcmp(found.v[i].s, en);
         if (!used) { stale++; if (argc > 1) printf("not used: %s\n", en); }
+    }
+    strcpy(cfg.language, "en"); // "Archive|verb": nobody sees what is behind the bar
+    for (int k = 0; k < tr_ka_count; k++) {
+        const char *en = tr_ka[k].en, *bar = strchr(en, '|'), *said = tr(en);
+        size_t n = bar ? (size_t)(bar - en) : strlen(en);
+        if (strlen(said) != n || memcmp(said, en, n)) { fprintf(stderr, "\"%s\": in English it says \"%s\"\n", en, said); bad++; }
     }
     printf("%d strings, %d translated, %d of those not found in the sources\n", found.n, tr_ka_count, stale);
     return bad != 0;

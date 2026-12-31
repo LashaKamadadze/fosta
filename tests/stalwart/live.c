@@ -607,7 +607,9 @@ static void sharing(void) {
     account_remove(c); // the person does not want to see it
     engine_sync();
     loop_step(1);
-    CHECK(!child_of(beka) && by_subject(ana, "Seen by two"));
+    CHECK(!child_of(beka));
+    WAIT(by_subject(ana, "Seen by two"), 15); // she reads her own store after the start, and on a slow machine that takes a while
+    CHECK(!child_of(beka));
     WAIT(ready(ana) && ready(beka), 15);
     snprintf(args, sizeof args, "\"update\":{\"%s\":{\"shareWith/%s\":null},\"%s\":{\"shareWith/%s\":null}}", inbox = box_role(ana, ROLE_INBOX)->jid, b, team, b);
     ask("ana", "Mailbox/set", args);

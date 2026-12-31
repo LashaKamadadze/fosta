@@ -145,6 +145,17 @@ static void test_repeat(void) {
     repeat_case("FREQ=MONTHLY;BYSETPOS=-1;BYDAY=MO,TU", thu, "Every month on day 24, with exceptions", true);
     repeat_case("FREQ=DAILY\nRDATE:20270101T100000Z", thu, "Every day, with exceptions", true);
     repeat_case("FREQ=HOURLY", thu, "Repeats by its own rule", true);
+    strcpy(cfg.language, "ka"); // whole sentences, with one day and with several
+    repeat_case("FREQ=DAILY;INTERVAL=2", thu, "2 დღეში ერთხელ", false);
+    repeat_case("FREQ=WEEKLY;BYDAY=TH", thu, "ყოველ ხუთშაბათს", false);
+    repeat_case("FREQ=WEEKLY;INTERVAL=2;BYDAY=TH", thu, "კვირაგამოშვებით ხუთშაბათს", false);
+    repeat_case("FREQ=WEEKLY;INTERVAL=3;BYDAY=TU,FR", thu, "ყოველ 3 კვირაში სამშაბათსა და პარასკევს", false);
+    repeat_case("FREQ=WEEKLY;BYDAY=MO,WE,FR", thu, "ყოველ ორშაბათს, ოთხშაბათსა და პარასკევს", false);
+    repeat_case("FREQ=WEEKLY;BYDAY=MO,TU,WE,SA", thu, "ყოველ ორშ, სამ, ოთხ და შაბ", false);
+    repeat_case("FREQ=WEEKLY;INTERVAL=2;BYDAY=SU", thu, "კვირაგამოშვებით კვირას", false);
+    repeat_case("FREQ=MONTHLY;INTERVAL=3", thu, "3 თვეში ერთხელ 24 რიცხვში", false);
+    repeat_case("FREQ=YEARLY;INTERVAL=2", thu, "2 წელიწადში ერთხელ (24 დეკემბერი)", false);
+    strcpy(cfg.language, "en");
     // The end is the end of that day where the event lives
     Repeat r;
     char out[128];

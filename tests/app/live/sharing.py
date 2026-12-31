@@ -157,7 +157,7 @@ def not_looked_up():
         admin("POST", "settings", [{"type": "insert", "prefix": None, "values": [["sharing.allow-directory-query", yes]], "assert_empty": False}]); admin("GET", "reload")
     allow("false"); a = App("three", size="1400x960")
     a.do('expect "Welcome to Fosta"'); sign_in(a, "ana"); agree(a); becomes(lambda: has(a, "Open the inbox"), "ana is in", 20); a.do("wait 300", 'click "Open the inbox"', "wait 500")
-    a.do("cmd share", "wait 1000"); a.shot("sharing-unknown"); before = rights(role="inbox"); check(before == {"beka": READ} and has(a, "Someone unknown, The server does not tell their address"), "who it is is not told", before)
+    a.do("cmd share", "wait 1000"); a.shot("sharing-unknown"); before = rights(role="inbox"); check(before == {"beka": READ} and has(a, "Someone unknown, No address shown"), "who it is is not told", before)
     a.do("type dato@example.org", "wait 100", 'click "Share" button'); becomes(lambda: has(a, "Your mail server does not let people look each other up"), "it is said why", 5); a.shot("sharing-forbidden"); check(rights(role="inbox") == before, "nothing is changed")
     a.do('click "Stop sharing" button', "wait 300", 'click "Stop sharing" button'); same(lambda: rights(role="inbox"), {}, "taking back works all the same"); a.quit(); allow("true")
 

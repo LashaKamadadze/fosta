@@ -1199,12 +1199,12 @@ static void test_toast(void) {
     while (most > 0 && !ui_toast_fits(ui, long_, "Undo")) long_[--most] = 0;
     CHECK(most > 60 && ui_toast_fits(ui, long_, "A much wider button than that one"), "%d letters; a wide button stands below them", most);
     // Large text in a narrow window: a message of three sentences is read to its end (425)
-    static const char brought[] = "დამატებულია 10 კონტაქტი, 3 უკვე იყო. 2 სტრიქონში არ იყო სახელი, მისამართი ან ნომერი.";
+    static const char brought[] = "გადმოტანილია 10 კონტაქტი, 3 უკვე იყო. 2 სტრიქონში არ იყო სახელი, მისამართი ან ნომერი.";
     ui->text_scale = 1.5f;
     ui_toast_area(ui, rect(0, 0, 420, ui->h));
-    CHECK(ui_toast_fits(ui, brought, "უკან დაბრუნება"), "in 420 px");
+    CHECK(ui_toast_fits(ui, brought, "მოქმედების გაუქმება"), "in 420 px");
     ui_toast_area(ui, rect(0, 0, ui->w, ui->h));
-    CHECK(ui_toast_fits(ui, brought, "უკან დაბრუნება"), "in the whole window");
+    CHECK(ui_toast_fits(ui, brought, "მოქმედების გაუქმება"), "in the whole window");
     ui->text_scale = 1;
     // What a toast speaks of has been undone in another way
     undone = 0;

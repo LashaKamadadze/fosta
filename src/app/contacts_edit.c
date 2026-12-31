@@ -470,13 +470,21 @@ static float fields_view(UI *ui, float x, float y, float w) {
     ui_access(ui, nid, rect(nx, y, nw, 42), "text", tr("Name"), ed.name.p);
     ui_field(ui, ID("ce-company"), rect(nx, y + 52, nw, ROW), &ed.company, (FieldOpt){.placeholder = tr("Company")});
     ui_access(ui, ID("ce-company"), rect(nx, y + 52, nw, ROW), "text", tr("Company"), ed.company.p);
-    if (ed.c->photo && ui_button(ui, ID("ce-nophoto"), rect(x - 6, y + 112, 104, 28), IC_NONE, tr("Remove photo"), BTN_QUIET | BTN_SMALL)) ed.c->photo = NULL, ed.photo_changed = true;
+    if (ed.c->photo) {
+        const Rect off = rect(x - 6, y + 112, 104, 28);
+        if (ui_button(ui, ID("ce-nophoto"), off, IC_NONE, tr("Remove|photo"), BTN_QUIET | BTN_SMALL)) ed.c->photo = NULL, ed.photo_changed = true;
+        ui_access(ui, ID("ce-nophoto"), off, "button", tr("Remove photo"), NULL); // whose word is too long to be shown there
+    }
     y += 98;
     if (ed.more) {
-        ui_field(ui, ID("ce-title"), rect(nx, y, (nw - 10) / 2, ROW), &ed.title, (FieldOpt){.placeholder = tr("Job")});
-        ui_field(ui, ID("ce-nick"), rect(nx + (nw + 10) / 2, y, (nw - 10) / 2, ROW), &ed.nickname, (FieldOpt){.placeholder = tr("Nickname")});
-        ui_access(ui, ID("ce-title"), rect(nx, y, (nw - 10) / 2, ROW), "text", tr("Job"), ed.title.p);
-        ui_access(ui, ID("ce-nick"), rect(nx + (nw + 10) / 2, y, (nw - 10) / 2, ROW), "text", tr("Nickname"), ed.nickname.p);
+        const float half = (nw - 10) / 2, hint = MAX(text_width_l(ui->d, ui_type(ui, T_BODY), tr("Job"), -1), text_width_l(ui->d, ui_type(ui, T_BODY), tr("Nickname"), -1)) + 28;
+        const bool apart = half < hint; // under each other where the hints would be cut
+        Rect job = rect(nx, y, apart ? nw : half, ROW), nick = apart ? rect(nx, y + ROW + GAP, nw, ROW) : rect(nx + half + 10, y, half, ROW);
+        ui_field(ui, ID("ce-title"), job, &ed.title, (FieldOpt){.placeholder = tr("Job")});
+        ui_field(ui, ID("ce-nick"), nick, &ed.nickname, (FieldOpt){.placeholder = tr("Nickname")});
+        ui_access(ui, ID("ce-title"), job, "text", tr("Job"), ed.title.p);
+        ui_access(ui, ID("ce-nick"), nick, "text", tr("Nickname"), ed.nickname.p);
+        if (apart) y += ROW + GAP;
         y += ROW + GAP;
     }
     const float more_w = ui_button_width(ui, IC_PLUS, tr("Job and nickname"), BTN_QUIET | BTN_SMALL);
@@ -490,21 +498,25 @@ static float fields_view(UI *ui, float x, float y, float w) {
 
     // Everything there can be several of
     int gone = -1;
+    float lw = 104; // the label is whole, and where that leaves too little for the value, that goes below it: a narrow window, large text
+    for (int i = 0; i < ed.lines.n; i++) lw = MAX(lw, ceilf(text_width_l(ui->d, ui_type(ui, T_BODY_MED), contact_label(ed.lines.v[i].label, "Label"), -1)) + 36);
+    lw = MIN(lw, fw - 36);
+    const bool under = fw - lw - 6 - 36 < ui_line(ui, 150);
     for (int i = 0; i < ed.lines.n; i++) {
         Line *l = &ed.lines.v[i];
         if (i == 0 || ed.lines.v[i - 1].kind != l->kind) kind_icon(ui, l->kind, x, y + 10, t->text3);
         const char *label = contact_label(l->label, "Label");
-        Rect lb = rect(fx, y, 104, ROW);
+        Rect lb = rect(fx, y, lw, ROW);
         if (ui_button(ui, ID("ce-label%d", l->serial), lb, IC_NONE, label, BTN_QUIET | BTN_LEFT_ALIGN)) ed.label_of = l->serial, ui_menu_open_rect(ui, ID("ce-labels"), lb);
         dl_icon(ui->d, IC_CHEVRON_DOWN, lb.x + lb.w - 20, y + 12, 12, t->text3);
         Id id = ID("ce-value%d", l->serial);
-        Rect fr = rect(fx + 110, y, fw - 110 - 36, ROW);
+        Rect fr = under ? rect(fx, y + ROW, fw, ROW) : rect(fx + lw + 6, y, fw - lw - 6 - 36, ROW);
         if (ed.focus == l->serial) ui_focus(ui, id), ed.focus = 0;
         ui_field(ui, id, fr, &l->value, (FieldOpt){.placeholder = tr(kinds[l->kind].hint)});
         ui_access(ui, id, fr, "text", tr(kinds[l->kind].add), l->value.p);
         if (l->kind == K_EMAIL && l->value.n && !addr_valid(l->value.p) && !ui_has_focus(ui, id)) dl_icon(ui->d, IC_WARNING, fr.x + fr.w - 26, y + 10, 16, t->warn), ui_tooltip(ui, ID("ce-warn%d", l->serial), fr, tr("This is not a complete address"));
         if (ui_icon_button(ui, ID("ce-out%d", l->serial), rect(fx + fw - 30, y + 3, 30, 30), IC_CLOSE, tr("Remove"), BTN_SMALL)) gone = i;
-        y += ROW + (i + 1 < ed.lines.n && ed.lines.v[i + 1].kind == l->kind ? 6 : GAP + 2);
+        y += (under ? 2 * ROW : ROW) + (i + 1 < ed.lines.n && ed.lines.v[i + 1].kind == l->kind ? 6 : GAP + 2);
     }
     if (gone >= 0) free(ed.lines.v[gone].label), buf_free(&ed.lines.v[gone].value), vec_del(&ed.lines, gone);
     if (ui_menu_is_open(ui, ID("ce-labels"))) {

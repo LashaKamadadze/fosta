@@ -693,6 +693,12 @@ static bool day_toggle(UI *ui, Id id, Rect r, const char *label, bool on) {
     ui_access(ui, id, r, "checkbox", label, on ? "on" : "off");
     return h.clicked;
 }
+// A row of choices, or a menu where their words would be cut: a narrow window, large text
+static bool one_of(UI *ui, Id id, Rect r, const char *const *items, int n, int *sel) {
+    float w = 0;
+    for (int i = 0; i < n; i++) w = MAX(w, words_width(ui, items[i]));
+    return (w + 12) * (float)n + 4 <= r.w ? ui_segmented(ui, id, r, items, n, sel) : ui_select(ui, id, r, items, n, sel);
+}
 static void repeat_rows(Form *f) {
     UI *ui = f->ui;
     const Theme *t = ui->t;
@@ -726,7 +732,7 @@ static void repeat_rows(Form *f) {
     // Every [2] [weeks]
     r = line(f, IC_NONE, ROW);
     TextStyle st = ui_type(ui, T_BODY);
-    const char *every = tr("Every");
+    const char *every = tr("Every|number");
     float w = text_width_l(ui->d, st, every, (int)strlen(every)) + 10;
     ui_text(ui, rect(r.x, r.y, w, r.h), T_BODY, t->text2, -1, every);
     small_number(ui, ID("ed-every"), rect(r.x + w, r.y, 52, ROW), &ed.every, &ed.rep.every, 999);
@@ -734,17 +740,20 @@ static void repeat_rows(Form *f) {
     const char *u[4];
     for (int i = 0; i < 4; i++) u[i] = tr(ed.rep.every == 1 ? one[i] : many[i]);
     int unit = CLAMP(ed.rep.freq, 1, 4) - 1;
-    if (ui_segmented(ui, ID("ed-unit"), rect(r.x + w + 62, r.y + 2, MIN(r.w - w - 62, 288), 32), u, 4, &unit)) {
+    if (one_of(ui, ID("ed-unit"), rect(r.x + w + 62, r.y + 2, MIN(r.w - w - 62, 288), 32), u, 4, &unit)) {
         ed.rep.freq = unit + 1;
         if (unit == 1 && !ed.rep.days) ed.rep.days = 1u << day_weekday(d);
     }
     if (ed.rep.freq == 2) {
-        r = line(f, IC_NONE, 32);
-        float bw = MIN(44, (r.w - 24) / 7);
+        float need = 0;
+        for (int i = 0; i < 7; i++) need = MAX(need, ceilf(text_width_l(ui->d, ui_type(ui, T_SMALL), weekday_short(i), -1)) + 10);
+        const int in_row = need * 7 + 24 <= f->w - ICON_COL ? 7 : 4; // two rows where the names would be cut: a narrow window, large text
+        r = line(f, IC_NONE, in_row < 7 ? 68 : 32);
+        float bw = MIN(MAX(44, need), (r.w - 4 * (float)(in_row - 1)) / (float)in_row);
         for (int i = 0; i < 7; i++) {
             int wd = cfg.week_monday ? i : (i + 6) % 7;
             bool on = ed.rep.days & 1u << wd;
-            Rect b = rect(r.x + (float)i * (bw + 4), r.y, bw, 32);
+            Rect b = rect(r.x + (float)(i % in_row) * (bw + 4), r.y + (float)(i / in_row) * 36, bw, 32);
             if (day_toggle(ui, ID("ed-wd%d", wd), b, weekday_short(wd), on)) {
                 u32 days = ed.rep.days ^ 1u << wd;
                 if (days) ed.rep.days = days; // at least one stays
@@ -768,7 +777,7 @@ static void repeat_rows(Form *f) {
     r = line(f, IC_NONE, ROW);
     const char *ends[3] = {tr("No end"), tr("Until"), tr("Times")};
     float ew = MIN(216, r.w * .55f);
-    ui_segmented(ui, ID("ed-ends"), rect(r.x, r.y + 2, ew, 32), ends, 3, &ed.rep.end);
+    one_of(ui, ID("ed-ends"), rect(r.x, r.y + 2, ew, 32), ends, 3, &ed.rep.end);
     Rect er = rect(r.x + ew + 10, r.y, MIN(140, r.w - ew - 10), ROW);
     if (ed.rep.end == 1) {
         Id id = ID("ed-until");

@@ -1389,7 +1389,7 @@ static void notes_show(void *user) {
         const Addr *from = e->from.n ? &e->from.v[0] : NULL;
         const char *actions[10] = {"default", tr("Open")};
         int k = 2, one = e->id; // only what can be done with it: somebody else's mailbox may allow less
-        if (act_allowed(DEED_ARCHIVE, &one, 1, 0, 0, NULL)) actions[k++] = "archive", actions[k++] = tr("Archive");
+        if (act_allowed(DEED_ARCHIVE, &one, 1, 0, 0, NULL)) actions[k++] = "archive", actions[k++] = tr("Archive|verb");
         if (night_offered()) actions[k++] = "night", actions[k++] = tr("Not at night"); // in the place of the next: more than these is too much
         else if (act_allowed(DEED_SEEN, &one, 1, 0, 0, NULL)) actions[k++] = "read", actions[k++] = tr("Mark as read");
         if (about_open_so_far(e)) actions[k++] = answers_sender(e) ? "reply" : "answer", actions[k++] = tr("Reply"); // else answered where it can be encrypted, after a click

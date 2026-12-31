@@ -129,7 +129,8 @@ const char *book_title(int book) {
 void shared_sign(float x, float y) { dl_icon(app.ui->d, IC_PEOPLE, x, y, 14, app.ui->t->text2); }
 
 // ── The dialog ──────────────────────────────────────────────────
-enum { ROW = 36, LINE = 48, FOOT = 64 };
+enum { ROW = 36, FOOT = 64 };
+static float line_h(UI *ui) { return MAX(48, 10 + ui_line(ui, 20) + ui_line(ui, 18)); } // a name, and the address below it
 static float rights_width(UI *ui) {
     float w = 0;
     for (int may = least(); may <= SHARE_OTHER; may++) w = MAX(w, text_width_l(ui->d, ui_type(ui, T_BODY), right_name(may), -1));
@@ -177,17 +178,18 @@ static void person_row(UI *ui, Rect r, const Person *p, int i, float rw, bool st
     const char *email = p->email ? p->email : "", *name = *email ? person_name(email, p->name) : said(ui, NULL, p->name);
     Addr a = {(char *)name, (char *)(*email ? email : name)};
     stamp_view(rect(r.x, r.y + 7, 28, 34), &a, 0, 0);
-    const char *under = *email ? str_ieq(name, email) ? "" : email : tr("The server does not tell their address");
+    const char *under = *email ? str_ieq(name, email) ? "" : email : tr("No address shown");
     const bool two = *under;
-    Rect text = rect(r.x + 40, r.y, r.w - 40 - (stacked ? 0 : rw + 8) - 36, LINE);
-    ui_text(ui, two ? rect(text.x, r.y + 5, text.w, 20) : text, T_BODY, t->text, -1, name);
-    if (two) ui_text(ui, rect(text.x, r.y + 24, text.w, 18), T_SMALL, t->text2, -1, under);
+    const float tall = line_h(ui), l1 = ui_line(ui, 20), l2 = ui_line(ui, 18), at = r.y + roundf((tall - l1 - l2) / 2);
+    Rect text = rect(r.x + 40, r.y, r.w - 40 - (stacked ? 0 : rw + 8) - 36, tall);
+    ui_text(ui, two ? rect(text.x, at, text.w, l1) : text, T_BODY, t->text, -1, name);
+    if (two) ui_text(ui, rect(text.x, at + l1, text.w, l2), T_SMALL, t->text2, -1, under);
     if (text_width_l(ui->d, ui_type(ui, T_SMALL), under, -1) > text.w) ui_tooltip(ui, ID("share-name%d", i), text, under);
     ui_access(ui, ID("share-name%d", i), text, "label", two ? arena_printf(&ui->frame, "%s, %s", name, under) : name, right_name(p->may));
     const char *names[NAMES_MAX];
     const int n = right_names(names, p->may), now = p->may == SHARE_OTHER ? n - 1 : p->may - least();
     int may = now;
-    Rect sr = stacked ? rect(text.x, r.y + LINE, r.w - 40, ROW) : rect(r.x + r.w - rw - 36, r.y + 6, rw, ROW);
+    Rect sr = stacked ? rect(text.x, r.y + tall, r.w - 40, ROW) : rect(r.x + r.w - rw - 36, r.y + 6, rw, ROW);
     Id sid = ID("share-may%d", i);
     if (ui_select(ui, sid, sr, names, n, &may) && may != now && !sh.waiting) ask_about(ui, p, may + least());
     ui_access(ui, sid, sr, "combobox", arena_printf(&ui->frame, tr("What %s may do"), name), names[now]);
@@ -203,11 +205,17 @@ void share_view(void) {
     if (!called || !may_share(sh.kind, sh.id)) { sh.open = false; sh.serial++; return; } // deleted, or its account went away
     TextStyle body_type = ui_type(ui, T_BODY);
     float w = MIN(560, ui->w - 32), in_w = w - 48, rw = MIN(rights_width(ui), in_w * .6f), list_w = in_w;
-    bool stacked = in_w < rw + 220, ready = sh.who.n && addr_valid(sh.who.p);
+    bool stacked = in_w < rw + ui_line(ui, 220), ready = sh.who.n && addr_valid(sh.who.p);
     const char *trouble = sh.trouble ? arena_printf(&ui->frame, "%s", sh.trouble) : NULL; // typing or trying again frees it in the middle of the frame
     const char *text = trouble && sh.known ? trouble : ready ? what_happens(ui, said(ui, sh.who.p, NULL), sh.may) : tr("You can share it with people whose mail is on the same server.");
     float th = MAX(40, dl_paragraph(NULL, body_type, rect(0, 0, in_w, 0), 20, 0, 0, text, (int)strlen(text)));
-    float top = 20 + 28 + 14 + ROW + (stacked ? ROW + 8 : 0) + 10 + th + 14, each = stacked ? LINE + ROW + 12 : LINE, below = 1 + 14 + 28 + (sh.with.n ? (float)sh.with.n * each : LINE) + 10;
+    float top = 20 + 28 + 14 + ROW + (stacked ? ROW + 8 : 0) + 10 + th + 14, LINE = line_h(ui), each = stacked ? LINE + ROW + 12 : LINE;
+    // Why the list is not there: in as many lines as it takes, and the button below them where there is no room beside
+    const char *again = tr("Try again"), *failed = !sh.known ? trouble : NULL;
+    const float bw = failed ? ui_button_width(ui, IC_NONE, again, BTN_PLAIN) : 0;
+    const bool under = failed && in_w - bw - 12 < 260 * ui->text_scale;
+    const float fw = under ? in_w : in_w - bw - 12, fh = failed ? dl_paragraph(NULL, body_type, rect(0, 0, fw, 0), 20, 0, 0, failed, -1) : 0;
+    const float none = failed ? MAX(LINE, fh + 16) + (under ? ROW + 8 : 0) : LINE, below = 1 + 14 + 28 + (sh.with.n ? (float)sh.with.n * each : none) + 10;
     Rect b;
     int press = 0; // 1 share, 2 done
     char *title = arena_printf(&ui->frame, tr("Share “%s”"), called);
@@ -242,12 +250,12 @@ void share_view(void) {
         if (sh.waiting) ui_spinner(ui, in.x + list_w - 10, y + 12, 7, t->text2);
         y += 28;
         if (!sh.known) {
-            if (trouble) {
-                const char *again = tr("Try again");
-                float bw = ui_button_width(ui, IC_NONE, again, BTN_PLAIN);
-                ui_text(ui, rect(in.x, y, list_w - bw - 12, LINE), T_BODY, t->danger, -1, trouble);
-                ui_access(ui, ID("share-trouble"), rect(in.x, y, list_w - bw - 12, LINE), "status", trouble, NULL);
-                if (ui_button(ui, ID("share-again"), rect(in.x + list_w - bw, y + 6, bw, ROW), IC_NONE, again, BTN_PLAIN)) share_list(sh.kind, sh.id, told, ask_next(false));
+            if (failed) {
+                const float room = MAX(LINE, fh + 16);
+                Rect why = rect(in.x, y + roundf((room - fh) / 2), fw, fh);
+                dl_paragraph(ui->d, body_type, why, 20, 0, t->danger, failed, -1);
+                ui_access(ui, ID("share-trouble"), why, "status", failed, NULL);
+                if (ui_button(ui, ID("share-again"), under ? rect(in.x, y + room, bw, ROW) : rect(in.x + list_w - bw, y + roundf((room - ROW) / 2), bw, ROW), IC_NONE, again, BTN_PLAIN)) share_list(sh.kind, sh.id, told, ask_next(false));
             } else ui_text(ui, rect(in.x, y, list_w, LINE), T_BODY, t->text2, -1, tr("Asking the server"));
         } else if (!sh.with.n) {
             const char *only = tr("Nobody but you.");

@@ -316,6 +316,9 @@ static void one_name(const char *name, const char *is, bool with_rules) { // mon
     buf_free(&b);
 }
 static void test_names(void) {
+    // Names of before, which some systems leave out, and new ones, which old systems do not know yet: one of the two is enough
+    static const char *const pairs[][2] = {{"US/Eastern", "America/New_York"}, {"Asia/Calcutta", "Asia/Kolkata"}, {"America/Indianapolis", "America/Indiana/Indianapolis"}, {"Europe/Kiev", "Europe/Kyiv"}, {"Asia/Saigon", "Asia/Ho_Chi_Minh"}};
+    for (int i = 0; i < COUNT(pairs); i++) for (int m = 1; m <= 12; m++) CHECK(zone_name_sure(pairs[i][0]) && zone_name_sure(pairs[i][1]) && zone_to_utc(pairs[i][0], 2027, m, 15, 12, 0, 0) == zone_to_utc(pairs[i][1], 2027, m, 15, 12, 0, 0));
     for (int i = 0; i < COUNT(zone_names); i++) {
         const char *is = zone_names[i][3];
         for (int m = 1; m <= 12; m++) CHECK(zone_name_sure(zone_names[i][0]) && zone_to_utc(zone_name_sure(zone_names[i][0]), 2027, m, 15, 12, 0, 0) == zone_to_utc(is, 2027, m, 15, 12, 0, 0)); // known by its key alone
