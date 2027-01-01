@@ -136,7 +136,7 @@ static void plan(void) {
     for (int i = 0; i < n; i++) {
         const Due *d = &due[i];
         const CalEvent *e = event_get(d->event);
-        if (!e || e->cancelled || e->my_status == 2) continue;
+        if (!e || e->cancelled || event_says(e, d->says) == 2) continue;
         if (d->at > now) { next = MIN(next, d->at); break; }
         if (was_told(e, d)) continue;
         due_note(e, d->start, d->at, false);
@@ -153,7 +153,7 @@ static void plan(void) {
         if (!e && v[i].at > now - 86400) continue; // after a start it may come in a moment
         Due d = {e ? e->id : 0, v[i].start, v[i].at};
         due_forget(i--);
-        if (!e || e->cancelled || e->my_status == 2) continue;
+        if (!e || e->cancelled || event_says(e, event_day_said(e, d.start) + 1) == 2) continue;
         if (!event_begins(e, d.start)) { // moved since, or that day is gone (836)
             if (event_series(e) || e->start <= now) continue;
             d.start = e->start;

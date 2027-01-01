@@ -2869,6 +2869,9 @@ static Net send_one(Acc *a, Rec *r) { // the letter, or the part whose turn it i
         jmap_db_commit(jmap_ops_db(), true);
     }
     if (r->submission) return sent(a, r, str_eq(r->submission, "?") ? 0 : hold);
+    // What the last try wrote down still waits for the disk. Each try writes the whole letter anew: one of a few megabytes would fill what may wait (MAX_FRAME) within a minute, and from then on nothing is written in this
+    // run, also when there is room again
+    if (r->unnoted && !jmap_db_commit(jmap_ops_db(), true)) { a->no_room = true, r->again = time(NULL) + 5; return NET_OK; }
     const bool nobody = whom_lost(r);
     if ((nobody || (!r->email_jid && !may_go(r, why))) && jmap_begun(r)) { // the copies are gone from this computer, and some have it
         if (r->email_jid) jmap_strs_add(&r->replaces, r->email_jid), free(r->email_jid), r->email_jid = NULL; // what lies on the server of this part goes at the end

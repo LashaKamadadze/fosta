@@ -175,7 +175,7 @@ void cal_quick_view(void) {
         Item *it;
         int k = items_between(s.first, s.last, &it);
         for (int i = 0; i < k; i++)
-            if (!it[i].span.all_day && it[i].e->busy && it[i].start < b && it[i].end > a && event_look(it[i].e) != LOOK_DECLINED) {
+            if (!it[i].span.all_day && it[i].e->busy && it[i].start < b && it[i].end > a && event_look(&it[i]) != LOOK_DECLINED) {
                 lines[n++] = (Line){IC_WARNING, arena_printf(&ui->frame, tr("At the same time as “%s”"), event_title(it[i].e)), true};
                 break;
             }

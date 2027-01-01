@@ -100,7 +100,7 @@ typedef struct {
 } CalView;
 extern CalView cal;
 
-typedef struct { CalEvent *e; i64 start, end; Span span; Color ink; } Item; // one occurrence, ready to draw
+typedef struct { CalEvent *e; i64 start, end; Span span; Color ink; int says; } Item; // one occurrence, ready to draw
 int items_between(Day first, Day last, Item **out);   // all of them, by the time here, whole days first
 int items_drawn(Day first, Day last, Item **out);     // as many as can be drawn: of a day with thousands the first ones
 int items_left(Day d);                                // how many of this day items_drawn left out // by day, whole days first, then by start; frame arena. with cal.asked, where the calendar does not have it
@@ -122,7 +122,7 @@ Color ink_tint(u32 color, bool dark);           // calendar_ink.c: the same with
 Color ink_wash(u32 color, Color sheet, bool dark, float strength);
 Color ink_on(u32 color, Color ground, Color text, bool dark);
 typedef enum { LOOK_NORMAL, LOOK_WAITING, LOOK_MAYBE, LOOK_DECLINED } EventLook;
-EventLook event_look(const CalEvent *e);
+EventLook event_look(const Item *it); // e, start and says: this one of a series may have another answer than the others
 const char *event_title(const CalEvent *e);
 const char *event_place(const CalEvent *e);     // in short, NULL without one; a web address is "Online"
 TextStyle medium(UI *ui, Type t);               // the same size, a little stronger

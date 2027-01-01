@@ -275,7 +275,7 @@ static void put_fields(Buf *b, const Field *v, int n) { put_i64(b, n); for (int 
 static void put_contact(Buf *b, const Contact *c) {
     put_str(b, c->name); put_str(b, c->company); put_str(b, c->title); put_str(b, c->nickname); put_str(b, c->notes);
     put_fields(b, c->emails.v, c->emails.n); put_fields(b, c->phones.v, c->phones.n); put_fields(b, c->addresses.v, c->addresses.n); put_fields(b, c->links.v, c->links.n);
-    put_i64(b, c->birthday); put_i64(b, c->favorite); put_i64(b, c->is_group);
+    put_i64(b, c->birthday); put_i64(b, c->favorite); put_i64(b, c->is_group); put_str(b, c->card);
     put_i64(b, c->members.n); for (int j = 0; j < c->members.n; j++) put_i64(b, c->members.v[j]);
     Buf im = {0};
     const Image *photo = c->photo;
@@ -305,7 +305,7 @@ static Contact *get_contact(In *r, int all) {
     Contact *c = xcalloc(1, sizeof *c);
     c->name = get_line(r); c->company = get_line(r); c->title = get_line(r); c->nickname = get_line(r); c->notes = get_str(r, false);
     get_fields(r, &c->emails, true); get_fields(r, &c->phones, true); get_fields(r, &c->addresses, false); get_fields(r, &c->links, true); // a postal address has lines
-    c->birthday = (int)get_in(r, 0, 99991231); c->favorite = get_bool(r); c->is_group = get_bool(r);
+    c->birthday = (int)get_in(r, 0, 99991231); c->favorite = get_bool(r); c->is_group = get_bool(r); c->card = get_str(r, false);
     for (int n = get_count(r, 8); n-- > 0 && !r->bad;) vec_push(&c->members, (int)get_in(r, -(i64)all, -1)); // places in the file
     size_t n;
     const char *im = get_bytes(r, &n);

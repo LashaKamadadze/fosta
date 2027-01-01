@@ -1,4 +1,4 @@
-// uses: base/base.c pim/outlook*.c pim/mime*.c pim/charset.c pim/ics*.c pim/zone.c pim/vcard.c mail/plain.c draw/image*.c draw/inflate.c draw/fill.c draw/path.c draw/svg*.c font/*.c pim/box_text.c sys/box.c sys/box_lock.c sys/box_image.c
+// uses: base/base.c base/json.c pim/outlook*.c pim/mime*.c pim/charset.c pim/ics*.c pim/zone.c pim/vcard.c mail/plain.c draw/image*.c draw/inflate.c draw/fill.c draw/path.c draw/svg*.c font/*.c pim/box_text.c sys/box.c sys/box_lock.c sys/box_image.c
 // winmail.dat and .msg. The meetings and what has to come out of them are those of [MS-OXCICAL] 3.4, the packed text is that of [MS-OXRTFCP] 3.1; the files around them are written here
 #include "pim/outlook.h"
 #include "sys/box.h"

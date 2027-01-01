@@ -243,7 +243,8 @@ static void fetched(const void *data, size_t n, const char *err, void *user) {
         if (other) data = NULL;
         if (data && !err && !w_->whole && !sealed && f->size && n != f->size) data = NULL, err = tr("This file cannot be read"); // half of it is not the file, and something else is not either
         if ((!data || err) && sealed && !other && (taken_soon(c) || mail_kept_there(f->blob) || mail_kept_comes(f->blob))) { f->progress = -1; loop_timer(.5, bring_again, (void *)(intptr_t)c->num); break; } // the open draft goes only when its bytes are here: they are on their way
-        if ((!data || err) && !sealed && w_->blind && (links_wait(c) || c->d.draft_email > 0 || c->held)) { f->progress = -1; loop_timer(.2, bring_again, (void *)(intptr_t)c->num); break; } // it lies open again after a sudden end, and that is known in a moment, or by now
+        const bool newer = c->held && beside_there(c) && !(f->kept && mail_kept_there(f->kept)); // it has the file perhaps, and may not be here yet. Not for ever: it can be gone as well, and our own copy is as good
+        if ((!data || err) && !sealed && w_->blind && (links_wait(c) || c->d.draft_email > 0 || newer)) { f->progress = -1; loop_timer(newer ? 1 : .2, bring_again, (void *)(intptr_t)c->num); break; } // it lies open again after a sudden end, and that is known in a moment, or by now
         if ((!data || err) && f->kept) { // sent again when the disk was full: the copy from the time before has the same bytes. What the server has keeps its name: it may only be out of reach (636)
             char *was = f->blob;
             f->blob = f->kept, f->kept = sealed ? NULL : was;
@@ -286,7 +287,7 @@ static bool bring(Composer *c, OutFile *f) {
     if (f->blob) {
         const int newer = !d->draft_email && c->beside ? draft_find(d->account, c->beside) : 0; // it came back older than that one, and the version whose file it names is gone from the server: the same file has another name there
         Draft as = *d;
-        if (newer) as.draft_email = newer;
+        if (newer) as.draft_email = newer, w_->blind = false;
         mail_draft_blob(&as, (int)(f - d->files.v), fetched, w_);
     }
     else w_->whole = true, mail_source(whole->id, fetched, w_);

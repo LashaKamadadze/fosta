@@ -15,6 +15,7 @@ static struct {
     bool adding;            // it was the one from the field
     bool known;             // the list is here
     bool reread;            // and older than a change that is over now
+    bool again;             // somebody wants it read once more, and there was no connection: as soon as there is one
     char *trouble;
     Vec(Person) with;
     Buf who;
@@ -106,7 +107,7 @@ static void found(const Shares *s, const char *err, void *user) {
 void share_open(ShareKind kind, int id) {
     if (!may_share(kind, id)) return;
     sh.open = true;
-    sh.started = sh.known = sh.asking = sh.reread = false;
+    sh.started = sh.known = sh.asking = sh.reread = sh.again = false;
     sh.kind = kind;
     sh.id = id;
     sh.may = SHARE_READ;
@@ -127,13 +128,14 @@ static const char *own_right(int may) { // ours, in what somebody else shares wi
     static const char *const NAMES[] = {[SHARE_BUSY] = "You can see when they are busy", [SHARE_READ] = "You can read", [SHARE_WRITE] = "You can read and change", [SHARE_ALL] = "You can read, change and share", [SHARE_OTHER] = "Other rights"};
     return tr(NAMES[may]);
 }
-static const Account *owner(void) { // of what somebody else shares with us, and lets us share on; NULL: it is ours
+static const Account *account(void) { // where it lies
     const Mailbox *b = sh.kind == SHARE_BOX ? box_get(sh.id) : NULL;
     const Calendar *c = sh.kind == SHARE_CALENDAR ? cal_get(sh.id) : NULL;
     const AddressBook *k = sh.kind == SHARE_BOOK ? book_get(sh.id) : NULL;
-    const Account *a = account_get(b ? b->account : c ? c->account : k ? k->account : 0);
-    return a && a->parent ? a : NULL;
+    return account_get(b ? b->account : c ? c->account : k ? k->account : 0);
 }
+static const Account *owner(void) { const Account *a = account(); return a && a->parent ? a : NULL; } // of what somebody else shares with us, and lets us share on; NULL: it is ours
+static bool online(void) { const Account *a = account(); return a && a->state == ACC_OK; }
 enum { NAMES_MAX = SHARE_OTHER + 1 };
 typedef struct { const char *name[NAMES_MAX]; int may[NAMES_MAX], n, at; } Choices;
 static Choices choices(int now) { // now: what somebody has. What cannot be given, or not by us, stands there only for whoever has it
@@ -350,6 +352,7 @@ void share_view(void) {
     const Theme *t = ui->t;
     const char *called = title_of();
     if (!called || !may_share(sh.kind, sh.id)) { sh.open = false; sh.serial++; return; } // deleted, or its account went away
+    if (sh.again && (sh.waiting || online())) sh.reread |= !sh.waiting, sh.again = false;
     if (sh.reread && !sh.asking && !(sh.waiting && sh.adding)) sh.reread = sh.known = false, share_list(sh.kind, sh.id, told, ask_next(false));
     TextStyle body_type = ui_type(ui, T_BODY);
     float w = MIN(560, ui->w - 32), in_w = w - 48, rw = MIN(rights_width(ui), in_w * .6f), list_w = in_w;
@@ -405,7 +408,10 @@ void share_view(void) {
                 Rect why = rect(in.x, y + roundf((room - fh) / 2), fw, fh);
                 dl_paragraph(ui->d, body_type, why, 20, 0, t->danger, failed, -1);
                 ui_access(ui, ID("share-trouble"), why, "status", failed, NULL);
-                if (ui_button(ui, ID("share-again"), under ? rect(in.x, y + room, bw, ROW) : rect(in.x + list_w - bw, y + roundf((room - ROW) / 2), bw, ROW), IC_NONE, again, BTN_PLAIN)) share_list(sh.kind, sh.id, told, ask_next(false));
+                if (ui_button(ui, ID("share-again"), under ? rect(in.x, y + room, bw, ROW) : rect(in.x + list_w - bw, y + roundf((room - ROW) / 2), bw, ROW), IC_NONE, again, BTN_PLAIN)) {
+                    if (online()) share_list(sh.kind, sh.id, told, ask_next(false));
+                    else sh.again = true, mail_sync_now(); // the next try of the connection may be a minute away: now, as the same button does over the window
+                }
             } else ui_text(ui, rect(in.x, y, list_w, LINE), T_BODY, t->text2, -1, tr("Asking the server"));
         } else if (!sh.with.n) {
             const char *only = tr("Nobody but you.");

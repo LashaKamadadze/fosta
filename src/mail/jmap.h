@@ -88,7 +88,6 @@ Json *jmap_days_healed(Arena *a, const Json *was, const Json *event); // the pat
 Json *jmap_days_whole(Arena *a, const Json *now, const Json *patch, bool told); // the patch, with changed days that say all of themselves. now NULL: the patch is a new event. told: guests are written to
 Json *jmap_card_fitted(Arena *a, const Json *was, const Json *now, const Json *patch); // made for the card `was`, NULL: not known; for the one that is there now: its paths lead to the same entries, and are cut where nothing is left for them to lead into
 Json *jmap_photo_patch(Arena *a, const Json *card, const Json *photo); // CARD_PHOTO as an ordinary patch of this card; photo NULL or null: it is taken away
-const Json *jmap_card_photo(const Json *card); // the entry of "media" that is shown: a photo, or where there is none the logo
 bool jmap_photo_src(const Json *card, char out[JMAP_SRC]); // which picture that is, as a short word; false: none
 
 // ── jmap_net.c: sessions and requests ───────────────────────────
@@ -302,6 +301,7 @@ typedef struct {
     int broken;                // this run only: so many of its letters, the last ones, the server cannot do anything with just now (run_looked)
     bool behind;               // this run only: an order that waits comes first, for it is about the same thing (queue_weigh)
     bool over;                 // this run only: the server has done it, and it is forgotten as soon as our own copy is on the disk for certain (letters_done)
+    bool over_said;            // and the interface has heard so, though the disk has not taken it
     double busy, aside;        // this run only: since when the server says that it is busy, and until when this order lets the others go first (jmap_once_more)
     bool drafted, tried, late; // drafted, tried: the letter, or its sending, may have reached the server; late: it waited long
     char *since;               // the server's state before the first try: what it has made after that may be ours
@@ -362,7 +362,7 @@ typedef struct { u64 key; int no; bool over; } AskedShare;   // over: the sync h
 typedef struct { char *ref, *jid; } Ref;                     // "#17" or "#archive" → id
 typedef struct {               // an op as the interface remembers it
     u64 uid, key;
-    OpType type;
+    int type;                  // OpType; SHADOW_OVER (jmap.c): it is over
     int temp;
     char *kind, *json, *mark, *name; // name: of a letter that is to be sent, its Message-ID; of an answer to one day of a series, that day
     Set ids;
@@ -379,7 +379,7 @@ typedef struct {               // an op as the interface remembers it
     bool tried; Strs before;   // of an order of an earlier run: it may have got through; and those that look like it and were there already are not it
     char *hid;                 // it lies here already, under this id, and the order does not know that yet: only one of the two is shown
     char *uid_made; bool fresh; // the uid of the contact or event that it makes; fresh: as in Op
-    char back[17]; // OP_WITHDRAW: of this letter (Draft.letter) it brings files here before the draft goes
+    Strs brings;               // OP_WITHDRAW: the names that the copies of these files are to have here (KEPT_BACK), before the draft goes
 } Shadow;
 typedef struct Job Job;
 typedef struct { int temp, to; u64 key; char *json; u64 brought; } Moved; // made in the new account: this op deletes it in the old one. brought: the key of the order that brought a letter
@@ -500,6 +500,7 @@ struct Acc {
     Strs again;                // "V<id>": objects to be shown again as they are in the store
     Vec(void *) uploading, unwanted; // users of the uploads that run; of those that are to end
     int threads, busy_slow, idle;
+    Set came_in;               // by id, the letters that an import has just made there, each as letters_known writes it: an order for one may come before it is fetched
     double imports_at; int import_fails; // no letter of an import goes up before that: the line broke, or the server was busy, so many times in a row (733)
     atomic_bool upload_own; // of a shared one: files go up into the account of whoever is signed in, and are taken from there. Stalwart wants it so: 1.x refuses them here, 0.15 does not find them again
     bool no_room;              // the disk does not take what has to be on it before a letter goes: see disk_knows
@@ -668,6 +669,7 @@ void jmap_run_fetch(Acc *a, Post *p);        // uid: the op; num: the other acco
 void jmap_run_moved(Acc *a, Post *p);
 void jmap_run_bring(Acc *a, Post *p);        // uid: the order; num, a, b: the other account, the letter there and the mark of that store; ids[0]: the order's json; flag: with its bytes
 void jmap_run_brought(Acc *a, Post *p);      // uid, kind: a Brought; a: why not, b: the letter's id there; ids[0]: its keywords and receivedAt; buf
+void jmap_run_no_older(Acc *a, Post *p);     // a: the mailbox, NULL: none has more
 void jmap_run_late(Acc *a, Post *p);
 void jmap_run_twice(Acc *a, Post *p), jmap_run_said(Acc *a, Post *p);        // a letter that has gone to another account stays here as well; a: why
 void jmap_run_open(Acc *none, Post *p);     // the keyring is open

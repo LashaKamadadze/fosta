@@ -11,7 +11,7 @@ exec 9>"$out/lib.lock"; flock 9 # two at a time would write one library
 # The parts of the program that need no window, built once
 lib=
 newest=$(ls -t src/*/*.h | head -1)
-for c in src/base/*.c src/crypto/*.c src/draw/*.c src/font/*.c src/html/*.c src/pim/*.c src/mail/jmap_map.c src/mail/plain.c src/app/compose_split.c src/sys/wire.c src/sys/box.c src/sys/box_lock.c src/sys/box_image.c; do
+for c in src/base/*.c src/crypto/*.c src/draw/*.c src/font/*.c src/html/*.c src/pim/*.c src/mail/jmap_map.c src/mail/draft_json.c src/mail/plain.c src/app/compose_split.c src/sys/wire.c src/sys/box.c src/sys/box_lock.c src/sys/box_image.c; do
     o=$out/lib/$(echo "$c" | tr / _ | sed 's/\.c$/.o/')
     { [ "$o" -nt "$c" ] && [ "$o" -nt "$newest" ]; } || run clang $flags -fsanitize=fuzzer-no-link -c -o "$o" "$c"
     lib="$lib $o"
@@ -23,9 +23,10 @@ __attribute__((weak)) char *secret_get(const char *a, const char *k) { (void)a; 
 __attribute__((weak)) char *secret_read(const char *a, const char *k, SecretStatus *is) { char *s = secret_get(a, k); if (is) *is = s ? SECRET_READ : SECRET_ABSENT; return s; }
 __attribute__((weak)) bool secret_set(const char *a, const char *k, const char *v) { (void)a; (void)k; (void)v; return false; }
 __attribute__((weak)) void secret_del(const char *a, const char *k) { (void)a; (void)k; }
+__attribute__((weak)) Account *account_get(int id) { (void)id; return NULL; }
 __attribute__((weak)) void draft_free(Draft *d) { (void)d; } // no op with a draft is made here
 __attribute__((weak)) void event_free(CalEvent *e) {
-    char *s[] = {e->jid, e->uid, e->title, e->place, e->notes, e->url, e->zone, e->rrule};
+    char *s[] = {e->jid, e->uid, e->title, e->place, e->notes, e->url, e->zone, e->zone_odd, e->rrule};
     for (int i = 0; i < COUNT(s); i++) free(s[i]);
     for (int i = 0; i < e->guests.n; i++) { free(e->guests.v[i].name); free(e->guests.v[i].email); }
     vec_free(&e->guests); vec_free(&e->exdates); vec_free(&e->alarms);

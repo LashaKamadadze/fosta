@@ -6,10 +6,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 dir=$(mktemp -d /tmp/fosta-book-XXXXXX); trap 'rm -rf "$dir"' EXIT
 . "$(dirname "$0")/../tools/how.sh"
 bad=0
-try() { # NAME, the script on standard input. ONLY=NAME: this one alone
+try() { # NAME, the script on standard input. ONLY=NAME: this one alone. PATIENT=N: what it waits for may take N seconds
     [ -z "${ONLY:-}" ] || [ "$ONLY" = "$1" ] || { cat >/dev/null; return 0; }
     [ -z "${KEEPS:-}" ] || trap - EXIT; { echo "size 1280 800 1"; echo "wait 300"; echo "cmd go-contacts"; echo "wait 300"; cat; } >"$dir/$1.txt"
-    if out=$(timeout 180 "$program" --demo --headless "$dir/$1.txt" 2>&1); then echo "ok      $1"; else code=$?; bad=1; echo "FAILED  $1"; how $code; tail -8 <<<"$out"; fi
+    if out=$(FOSTA_PATIENCE=${PATIENT:-${FOSTA_PATIENCE:-1}} timeout 180 "$program" --demo --headless "$dir/$1.txt" 2>&1); then echo "ok      $1"; else code=$?; bad=1; echo "FAILED  $1"; how $code; tail -8 <<<"$out"; fi
 }
 printf 'First Name,Last Name,E-mail 1 - Label,E-mail 1 - Value,Phone 1 - Label,Phone 1 - Value,Notes\nSalome,Kancheli,Work,salome@letters.example,Mobile,599 10 20 30,"Two\nlines"\n' >"$dir/google.csv"
 printf 'dn: cn=Otar,mail=otar@post.example\nobjectclass: person\ncn: Otar Lomidze\nmail: otar@post.example\n\ndn: cn=Choir\nobjectclass: groupOfNames\ncn: Choir of Otar\nmember: cn=Otar,mail=otar@post.example\n' >"$dir/BOOK.LDIF"
@@ -405,20 +405,22 @@ printf 'BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Goga Good\r\nEMAIL:goga@far.example\r\n
 awk 'BEGIN { printf "\xef\xbb\xbf"; for (i = 0; i < 200001; i++) printf "BEGIN:VCARD\r\nFN:N%d\r\nEND:VCARD\r\n", i }' >"$dir/big.vcf"
 # And the same file in a letter: it says so as well, and there is nothing to press
 { printf 'From: Lia Example <lia@far.example>\r\nTo: mariam@kobalia.example\r\nSubject: Far too many\r\nDate: %s\r\nMessage-ID: <many@far.example>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nHere.\r\n--b\r\nContent-Type: text/vcard; charset=utf-8; name=all.vcf\r\nContent-Disposition: attachment; filename=all.vcf\r\n\r\n' "$(LC_ALL=C date -R)"; cat "$dir/big.vcf"; printf -- '--b--\r\n'; } >"$dir/all.eml"
-try too_many_in_a_letter <<X
+# 200 001 people take a busy machine longer than anything else here. The program itself gives up after 15 seconds of reading (BOX_PATIENCE), and says another thing then
+PATIENT=30 try too_many_in_a_letter <<X
 cmd go-inbox
 wait 300
 drop "Inbox" treeitem $dir/all.eml
-wait 2500
+expect "Imported 1 letter into Inbox"
 cmd go-inbox
 wait 300
 click "Lia Example, Far too many" listitem
-wait 2500
+expect "all.vcf"
+wait 1000
 click "all.vcf"
 expect "There are more than 200000 contacts in this file. Nothing was imported. Split it into smaller files."
 never "Add all to the contacts"
 X
-try one_good_one_not <<X
+PATIENT=30 try one_good_one_not <<X
 drop 700 500 $dir/good.vcf + $dir/big.vcf
 wait 6000
 expect "“big.vcf”: There are more than 200000 contacts in this file."

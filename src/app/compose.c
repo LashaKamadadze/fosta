@@ -89,7 +89,8 @@ static Safety safety(Composer *c) {
     enum { DISK = 2, SERVER = 20 }; // seconds: the keyring may be asking for its password, the line may be slow
     if (app.demo) return c->dirty ? SAVING : SAFE;
     KeepState disk = keep_state(c->num);
-    if (disk == KEEP_DONE || (!only_here(c) && draft_safe(&c->d))) c->unsafe = 0;
+    const bool as_it_was = c->held && keep_has_old(c->num); // nobody has written on in it, and the file that it came out of has all of it: also while the disk is full, and no server is given it before it is closed
+    if (disk == KEEP_DONE || as_it_was || (!only_here(c) && draft_safe(&c->d))) c->unsafe = 0;
     else if (!c->unsafe) c->unsafe = now_s();
     double t = c->unsafe ? now_s() - c->unsafe : 0;
     if (!c->dirty && !c->unsafe) return SAFE;
@@ -290,6 +291,11 @@ static void bin_empty(void *user) { // user NULL: all of it
     for (int i = bin.n - 1; i >= 0; i--) {
         if (user && bin.v[i].num != (int)(intptr_t)user) continue;
         if (!user) loop_cancel(bin.v[i].timer);
+        // Nobody can undo it any more. Of a letter that was taken back the sealed copies of its files stood under its own names, and were left for that (keep_drop). A dead one may be closed and kept: the program ends
+        bool wanted = false;
+        for (int k = 0; k < app.composers.n && !wanted; k++) wanted = draft_has_copies(&app.composers.v[k]->d, bin.v[i].d.letter);
+        for (int k = 0; k < bin.n && !wanted; k++) wanted = k != i && draft_has_copies(&bin.v[k].d, bin.v[i].d.letter);
+        if (!wanted) mail_back_gone(bin.v[i].d.letter);
         draft_free(&bin.v[i].d);
         vec_del(&bin, i);
     }
@@ -491,6 +497,7 @@ static void leave_now(Composer *c, int how) {
     if (how == LEAVE_QUIT) { app_quit(); return; }
     remember(c);
     compose_leave(c, true);
+    if (!closed.email) closed.email = c->d.draft_email; // one that came back older goes among the drafts only now (Composer.held)
     if (app.ui && closed.email) ui_toast(app.ui, tr("Kept in Drafts"), tr("Open again"), open_again, (void *)(intptr_t)closed.email);
 }
 // Right after a letter was sent, closed or thrown away, undoing means the letter: the one of them that was last

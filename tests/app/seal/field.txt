@@ -10,6 +10,18 @@ wait 500
 click "Reply to Vera" button
 type I have read the plan
 wait 400
+# Nobody knows what the file is until it was looked into: Encrypt is on by then, and stays on until the person says something else (351, 471). It does not go
+expect "The original letter came with an encrypted file. Vera has no key: ask for it, or turn Encrypt off." status
+key ctrl+enter
+tells "Vera has no key" The letter cannot be encrypted for everyone
+never "Send anyway" button
+shot @SHOTS@/field0.png
+click "Keep writing" button
+# Answered once more, now that it was looked into: it goes out unencrypted, and says so
+click "Throw away" button
+wait 500
+click "Reply to Vera" button
+type I have read the plan
 expect "The original letter came with an encrypted file. Vera has no key, so this one goes out unencrypted." status
 wait 100
 shot @SHOTS@/field.png

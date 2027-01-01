@@ -7,12 +7,12 @@
 #include <unistd.h>
 
 // ── Properties ──────────────────────────────────────────────────
-Item *item_new(Outlook *o) {
-    if (o->all.n >= OUTLOOK_ITEMS) return NULL;
+static Item *item_made(Outlook *o) {
     Item *it = arena_alloc(&o->mem, sizeof *it);
     vec_push(&o->all, it);
     return it;
 }
+Item *item_new(Outlook *o) { return o->all.n < OUTLOOK_ITEMS ? item_made(o) : NULL; }
 void item_prop(Item *it, PropSet set, u32 id, u32 type, const void *p, size_t n) {
     if (!n || !p || set == SET_OTHER) return;
     if (it->props.n >= 5000) it->cut = true; else vec_push(&it->props, ((Prop){set, id, (u16)type, p, n}));
@@ -624,7 +624,7 @@ void box_do_outlook(const u8 *p, size_t n, Buf *out) { // what stands around it,
     const u8 *file = p + 5 + k;
     n -= 5 + k;
     o.worded = *p == 1, o.beside = strlen(around) < k ? around + strlen(around) + 1 : "";
-    Item *it = item_new(&o);
+    Item *it = item_made(&o); // the first one: there is always room for it
     mime_marks(hash_bytes(p, 5 + k + n, 7) | 1);
     const bool packed = tnef_read(&o, file, n, it, 0);
     buf_ch(out, OUTLOOK_ALL);

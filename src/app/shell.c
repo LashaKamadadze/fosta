@@ -216,6 +216,11 @@ static bool banner_now(Banner *b) {
         *b = (Banner){IC_WARNING, o.doubt ? t->warn : t->danger, text, tr("Show"), 4, true};
         return true;
     }
+    for (int i = 0; i < account_count(); i++) { // the letter itself says that it is on its way (disk_knows), and the settings are not where somebody looks for it
+        const Account *a = account_at(i);
+        const char *full = tr("The disk is full. Letters wait here until there is room on it.");
+        if (a->state == ACC_OK && str_eq(a->error, full)) { *b = (Banner){IC_WARNING, t->warn, full, tr("Try again"), 2, false}; return true; }
+    }
     bool offline = account_count() && !mail_online();
     for (int i = 0; i < account_count(); i++) if (account_at(i)->state != ACC_OFFLINE) offline = false; // connecting for the first time is not being offline
     if (!offline) {

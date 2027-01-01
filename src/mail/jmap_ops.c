@@ -231,10 +231,13 @@ static bool left_has(int temp) { for (int i = 0; i < keeping_left.n; i++) if (ke
 static void keeping_free(int i) { // under keeping_mu
     if (keepings.v[i]->due) atomic_fetch_sub(&jmap_files_due, 1);
     buf_free(&keepings.v[i]->b);
+    free(keepings.v[i]->path);
     free(keepings.v[i]);
     vec_del(&keepings, i);
     if (!keepings.n) vec_free(&keepings);
 }
+static void keeping_over(const Keeping *k) { for (int i = 0; i < keepings.n; i++) if (keepings.v[i] == k) { keeping_free(i); return; } } // this very one, and not by its name: of a letter that was sent again there may be two, and the other one may be written just now by somebody else
+static bool keeping_busy(void) { for (int i = 0; i < keepings.n; i++) if (keepings.v[i]->runs) return true; return false; }
 static int keeping_find(const char *key) { for (int i = 0; i < keepings.n; i++) if (str_eq(keepings.v[i]->key, key)) return i; return -1; }
 static void dropped_del(const Keeping *k) { // it runs; under keeping_mu, but not while the disk deletes it: the window takes that lock as well (890)
     if (!k->dropped) return;
@@ -266,7 +269,7 @@ static void *keeping_main(void *user) {
         k->runs = false, k->done = true;
         buf_free(&k->b);
         if (!ok && !left_has(k->temp)) vec_push(&keeping_left, k->temp);
-        if (k->dropped || !ok) keeping_free(keeping_find(k->key));
+        if (k->dropped || !ok) keeping_over(k);
         pthread_cond_broadcast(&keeping_cv);
     }
     keeping_runs = false;
@@ -313,7 +316,7 @@ bool jmap_finished_there(bool all, int temp) { // what was sent until now, by th
 }
 void jmap_finished_end(void) { // at the end of the program, before the disk is let go
     pthread_mutex_lock(&keeping_mu);
-    while (keeping_runs) pthread_cond_wait(&keeping_cv, &keeping_mu);
+    while (keeping_runs || keeping_busy()) pthread_cond_wait(&keeping_cv, &keeping_mu);
     while (keepings.n) keeping_free(0);
     pthread_mutex_unlock(&keeping_mu);
 }
@@ -342,7 +345,7 @@ static void keepings_again(bool *room) { // by a worker. Not more often than the
         dropped_del(k);
         k->runs = false;
         i = -1; // others may have come or gone meanwhile
-        for (int n = 0; n < keepings.n && (ok || k->dropped); n++) if (keepings.v[n] == k) { keeping_free(n); k = NULL; break; }
+        if (ok || k->dropped) keeping_over(k), k = NULL;
         if (k) { k->at = now_s() + MIN(ldexp(.5, MIN(k->tries, 5)), 10), k->tries++, *room = false; } else *room |= ok;
         pthread_cond_broadcast(&keeping_cv);
     }
@@ -1304,9 +1307,15 @@ static void letter_error(Acc *a, const Op *o, const char *jid, const Json *error
         int lies = 0, may = 0;
         for (const Json *b = in && in->type == J_OBJ ? in->child : NULL; b; b = b->next, lies++)
             for (const Json *x = boxes ? boxes->child : NULL; x; x = x->next) if (str_eq(json_str(x, "id"), b->key)) may += json_bool(json_get(x, "myRights"), right, false);
+        bool no_way = false; // where it was to go is not there for us any more
+        for (int k = 0; boxes && o->type == OP_BOXES && k < o->n_add; k++) {
+            bool is = *o->add[k] == '#';
+            for (const Json *x = boxes->child; x && !is; x = x->next) is = str_eq(json_str(x, "id"), o->add[k]);
+            no_way |= !is;
+        }
         const char *who = NULL;
         for (int i = 0; i < a->ses->all.n; i++) if (str_eq(a->ses->all.v[i].jid, a->jid)) who = a->ses->all.v[i].name;
-        if (jmap_said_gone(got, jid)) snprintf(out, ERR_TEXT, "%s", tr("This is no longer shared with you."));
+        if (jmap_said_gone(got, jid) || no_way) snprintf(out, ERR_TEXT, "%s", tr("This is no longer shared with you."));
         else if (lies && may == lies && who) snprintf(out, ERR_TEXT, tr("The server does not allow this. The letter lies in another mailbox of %.150s too, one that is not shared with you."), who);
     }
     jmap_req_free(&q);
@@ -1442,16 +1451,16 @@ static void letters_done(Acc *a, Rec **v, int n, int *at) { // at: where the que
     for (int i = 0; i < n; i++) v[i]->over = true, v[i]->tries = 0, v[i]->aside = 0;
     for (int i = 0; i < a->ops.n && !waiting; i++) waiting = a->ops.v[i]->over;
     if (!waiting) return;
-    if (!jmap_db_commit(a->store, true)) {
-        log_msg("ops: the disk does not take what came of it: the orders stay there, too");
-        for (int i = 0; i < n; i++) jmap_post_done(a, v[i]->uid); // for the interface it is over
-        return;
-    }
+    const bool kept = jmap_db_commit(a->store, true);
+    if (!kept) log_msg("ops: the disk does not take what came of it: the orders stay there, too");
     // One that stays for that is not over for the interface either: until the letter is here, only the order says what was done to it, and it may be shown for the first time just now
-    for (int i = 0; i < a->ops.n; i++) { // in their order: the last word is forgotten last
-        if (!a->ops.v[i]->over || unread_here(a, a->ops.v[i]->op)) continue;
+    for (int i = 0; i < a->ops.n; i++) { // in their order: the last word is forgotten last. Also by the interface, and where the disk is full: else a star that one of them has set is there again when the one that took it away is over
+        Rec *r = a->ops.v[i];
+        if (!r->over || unread_here(a, r->op)) continue;
+        if (!kept) { if (!r->over_said) jmap_post_done(a, r->uid); r->over_said = true; continue; } // for the interface it is over
         if (at && i < *at) --*at;
-        jmap_rec_done(a, a->ops.v[i--]);
+        jmap_rec_done(a, r);
+        i--;
     }
 }
 // ── What a server does late ─────────────────────────────────────

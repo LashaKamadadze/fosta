@@ -30,7 +30,24 @@ wait 500
 click "Vera, Filed two"
 wait 300
 cmd reply
-absent "Encrypted" chip
+# What the file is nobody knows until it was looked into, and what is found out then does not take Encrypt off by itself (351, 471): the mark says who has no key,
+# and the letter does not go. That is for the person to say, and then the plain warning stands there
+expect "Vera has no key" chip
+never "Encrypted" chip
+click "Letter" text
+type Nothing for other eyes
+key ctrl+enter
+tells "Vera has no key" The letter cannot be encrypted for everyone
+never "Send anyway" button
+click "Keep writing" button
+click "More"
+click "Sign and encrypt" menuitem
+wait 300
+click "Encrypt" switch
+expect "Turn Encrypt off?" heading
+click "Turn it off" button
+never "Vera has no key" chip
+never "Encrypted" chip
 expect "The original letter came with an encrypted file. Vera has no key, so this one goes out unencrypted." status
 shot @SHOTS@/about-off.png
 click "Throw away" button

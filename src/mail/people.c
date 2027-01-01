@@ -564,7 +564,7 @@ static void kc_put(int id, const void *from_, const void *to) {
     Contact *old = contact_get(id), *from = (Contact *)from_;
     const Contact *t = to;
     if (!old && (!t || from)) return; // somebody has deleted them elsewhere: that is not ours to take back
-    const Contact *there = old ? NULL : stayed(t);
+    const Contact *there = old || !t ? NULL : stayed(t);
     if (there) { dict_set(&became, (u64)id, there->id); return; } // and somebody who was to be deleted, but stayed since another computer has written into the card (961), is there: made anew he would be there twice
     char *card = old ? card_of(old) : NULL;
     if (!t && from && !from->went && card) from->went = xstrdup(card); // the first time; done again it is still this that lies in the other one, whatever has been written here since
@@ -824,7 +824,7 @@ static Contact *contact_with(const Contact *old, const Contact *new) {
 // Nothing in new that is not in old to the letter: contact_with would change nothing. In doubt false. Of a file that is brought in once more that is so for each of 50,000
 static bool nothing_new(const Contact *old, const Contact *new) {
     #define IN(f) (!new->f || !*new->f || str_eq(old->f, new->f))
-    if (!IN(name) || !IN(company) || !IN(title) || !IN(nickname) || !(IN(notes) || (old->notes && strstr(old->notes, new->notes)))) return false;
+    if (!IN(name) || !IN(company) || !IN(title) || !IN(nickname) || !(IN(notes) || (old->notes && text_within(old->notes, new->notes)))) return false;
     #undef IN
     if ((new->birthday && new->birthday != old->birthday) || (new->favorite && !old->favorite) || (new->photo && !old->photo && !old->photo_there)) return false;
     for (int i = 0; i < new->members.n; i++) if (!ints_has(old->members.v, old->members.n, new->members.v[i])) return false;
@@ -839,6 +839,13 @@ static bool gained(const Contact *a, const Contact *b) { // b is what contact_wi
            a->emails.n != b->emails.n || a->phones.n != b->phones.n || a->addresses.n != b->addresses.n || a->links.n != b->links.n || a->members.n != b->members.n ||
            a->birthday != b->birthday || !a->photo != !b->photo;
     #undef SAME
+}
+static bool says_more(const Contact *old, const char *more) { // the card in the file has something that is not shown and that his does not say. more NULL: it has nothing of that kind
+    if (!more) return false;
+    char *card = card_of(old), *joined = card_joined_json(card, more, fields_match);
+    const bool is = !str_eq(joined, "{}");
+    free(card), free(joined);
+    return is;
 }
 static const char *called(const Contact *c) { return c->name && *c->name ? c->name : c->company ? c->company : ""; }
 // Who is here while a file comes in, by address and by name. The usual index is made anew after every change, which is too slow for that
@@ -869,12 +876,12 @@ static void here_look(Here *h, int id) { u64 *keys = here_keys(contact[id]); her
 // Whom the file means, of those who are here; NULL: somebody new. An address alone does not say who it is: a family has one, an office has one
 // for everybody. So the names have to agree too, and when in doubt they stay two. In this account before any other, or in no other (only)
 static Contact *here_find(const Here *h, const Contact *c, const u64 *keys, int account, bool only) { // keys: his here_keys
-    const int first = dict_get(&h->names, keys[0]); // groups among groups
+    const int first = dict_get(&h->names, keys[0]), least = only; // groups among groups
     #define EACH(from, x) (int i = from, at; i && (at = h->same.v[i - 1].id, true); i = h->same.v[i - 1].next) if ((x = contact[at]))
     Contact *x;
     if (c->emails.n && !c->is_group) {
-        for (int own = 1; own >= only; own--) for EACH(first, x) if ((x->account == account) == own && fields_share(&x->emails, &c->emails, false) && contacts_agree(x, c)) return x;
-        for (int own = 1; own >= only; own--) {
+        for (int own = 1; own >= least; own--) for EACH(first, x) if ((x->account == account) == own && fields_share(&x->emails, &c->emails, false) && contacts_agree(x, c)) return x;
+        for (int own = 1; own >= least; own--) {
             Contact *one = NULL;
             bool several = false;
             for (int k = 0; k < c->emails.n; k++) for EACH(dict_get(&h->emails, keys[k + 1]), x) {
@@ -886,7 +893,7 @@ static Contact *here_find(const Here *h, const Contact *c, const u64 *keys, int 
             if (one) return several ? NULL : one;
         }
     }
-    for (int own = 1; own >= only; own--) for EACH(first, x) {
+    for (int own = 1; own >= least; own--) for EACH(first, x) {
         if ((x->account == account) != own) continue;
         if (c->is_group) { if (*called(c)) return x; continue; }
         // Without an address: the name, and the number, for an office has one number for many. Who has no number either: the name and the company
@@ -911,30 +918,93 @@ void contacts_read(const char *path, ContactFile *out) {
     unmap(f);
 }
 extern __typeof(vcard_set) vcard_set __attribute__((weak)); // tests without pim
+static char *uid_new(void) {
+    char *bare = contact_to_json(&(Contact){.is_group = true}, NULL);
+    Arena arena = {0};
+    char *uid = xstrdup(json_str(json_parse(&arena, bare, strlen(bare)), "uid"));
+    arena_free(&arena), free(bare);
+    return uid;
+}
+static u64 uid_hash(const char *uid) { return hash_str(str_istarts(uid, "urn:uuid:") ? uid + 9 : uid); }
+// Of cards that say more than is shown here (vcard.c), and that shows as much as a server's would. Each gets a uid of its own, for the one in the file may be that of somebody who is here; who is named in another one as her
+// husband is still that
+static void cards_read(ContactFile *f) {
+    Dict who = {0};
+    for (int i = 0; i < f->n; i++) {
+        Contact *c = f->v[i];
+        char *card = c->card;
+        Arena a = {0};
+        const Json *j = card ? json_parse(&a, card, strlen(card)) : NULL;
+        c->card = NULL;
+        if (!j || j->type != J_OBJ) free(card);
+        else {
+            card_shown(c, card);
+            f->made[i].uid = uid_new();
+            if (json_str(j, "uid")) dict_set(&who, uid_hash(json_str(j, "uid")), i + 1);
+        }
+        arena_free(&a);
+    }
+    for (int i = 0; i < f->n; i++) {
+        if (!f->v[i]->card) continue;
+        Arena a = {0};
+        Json *j = json_parse(&a, f->v[i]->card, strlen(f->v[i]->card)), *uid = json_get(j, "uid"), *related = json_get(j, "relatedTo"), own = {.type = J_STR, .key = "uid", .next = j->child};
+        Buf b = {0};
+        if (!uid) uid = j->child = &own;
+        *uid = (Json){.type = J_STR, .key = "uid", .str = f->made[i].uid, .len = (int)strlen(f->made[i].uid), .next = uid->next};
+        for (Json *x = related && related->type == J_OBJ ? related->child : NULL; x; x = x->next) { const int k = dict_get(&who, uid_hash(x->key)); if (k) x->key = f->made[k - 1].uid, x->b = true; }
+        json_write(j, &b);
+        free(f->v[i]->card), f->v[i]->card = b.p, b = (Buf){0};
+        // And for somebody who is here already, what he may not have. Not who of this file is his: they may be here too, and go by another name
+        for (Json **x = related && related->type == J_OBJ ? &related->child : NULL; x && *x;) if ((*x)->b) *x = (*x)->next; else x = &(*x)->next;
+        json_write(j, &b);
+        char *shown = contact_to_json(f->v[i], NULL), *more = card_joined_json(shown, b.p, fields_match);
+        if (str_eq(more, "{}")) buf_free(&b); else f->made[i].more = b.p;
+        free(shown), free(more);
+        arena_free(&a);
+    }
+    dict_free(&who);
+}
+static char *photo_put(char *json, const Image *im) { // takes json. Of several the first is shown: this one. Other pictures that his card has stay behind it
+    const Buf file = {.p = (char *)im->file, .n = im->file_n};
+    Arena a = {0};
+    const Json *media = json_get(json_parse(&a, json, strlen(json)), "media");
+    if (!media || media->type != J_OBJ) { arena_free(&a); return contact_photo_json(json, true, &file); }
+    char *with = contact_photo_json(object_patched_json(json, "{\"media\":null}"), true, &file);
+    Json *j = json_parse(&a, with, strlen(with)), *now = json_get(j, "media");
+    if (now) {
+        for (Json *x = media->child; x; x = x->next) if (json_get(now, x->key)) x->key = "photo-before";
+        now->child->next = media->child;
+        Buf b = {0};
+        json_write(j, &b);
+        free(json), json = b.p;
+    }
+    free(with), arena_free(&a);
+    return json;
+}
 void contacts_file_of(Contact **v, int n, ContactFile *out) { // the only place where one is made. Takes them
     *out = (ContactFile){.v = v, .n = n};
     // Most of them will be new: what that takes is made here, beside the window
     if (n > 0) out->made = xcalloc((size_t)n, sizeof *out->made);
+    cards_read(out);
     for (int i = 0; i < out->n; i++) {
         out->made[i].keys = here_keys(out->v[i]);
         if (out->v[i]->is_group) { // who is in it is known when it comes; its name among the programs already now
-            char *bare = contact_to_json(&(Contact){.is_group = true}, NULL);
-            Arena arena = {0};
-            out->made[i].uid = xstrdup(json_str(json_parse(&arena, bare, strlen(bare)), "uid"));
-            arena_free(&arena), free(bare);
+            if (!out->made[i].uid) out->made[i].uid = uid_new();
             continue;
         }
         Contact *c = contact_copy(out->v[i]);
-        char *json = contact_to_json(c, NULL);
-        Arena arena = {0};
-        const char *uid = json_str(json_parse(&arena, json, strlen(json)), "uid");
-        out->made[i].uid = uid ? xstrdup(uid) : NULL;
-        arena_free(&arena);
-        card_shown(c, xstrdup(json));
+        char *json = c->card ? xstrdup(c->card) : contact_to_json(c, NULL);
+        if (!c->card) {
+            Arena arena = {0};
+            const char *uid = json_str(json_parse(&arena, json, strlen(json)), "uid");
+            out->made[i].uid = uid ? xstrdup(uid) : NULL;
+            arena_free(&arena);
+            card_shown(c, xstrdup(json));
+        }
         c->photo_there |= c->photo != NULL;
         if (c->photo) {
             photo_encode(c->photo);
-            json = contact_photo_json(json, true, &(Buf){.p = (char *)((Image *)c->photo)->file, .n = ((Image *)c->photo)->file_n});
+            json = photo_put(json, c->photo);
         }
         out->made[i].is = c, out->made[i].after = contact_copy(c), out->made[i].json = json;
     }
@@ -960,7 +1030,7 @@ static void *file_free(void *user) { // on any thread
     for (int i = 0; i < f->n; i++) {
         contact_free(f->v[i]);
         if (f->made && f->made[i].is) contact_free(f->made[i].is), contact_free(f->made[i].after), free(f->made[i].json);
-        if (f->made) free(f->made[i].keys), free(f->made[i].uid);
+        if (f->made) free(f->made[i].keys), free(f->made[i].uid), free(f->made[i].more);
     }
     free(f->v); free(f->made);
     if (f->in) import_free(f->in);
@@ -1032,7 +1102,13 @@ static void group_named(Contact *c, const char *uid, int turn, int account) { //
     char *is = uid_turn(uid, turn), *bare;
     members_of = account;
     bare = contact_to_json(c, member_uid);
-    buf_fmt(&b, "{\"uid\":\"%s\"}", is);
+    buf_fmt(&b, "{\"uid\":\"%s\"", is);
+    if (c->card) { // what the file says of it, with those who are in it here
+        Arena a = {0};
+        buf_str(&b, ",\"members\":"), json_write(json_get(json_parse(&a, bare, strlen(bare)), "members"), &b);
+        arena_free(&a), free(bare), bare = xstrdup(c->card);
+    }
+    buf_ch(&b, '}');
     free(c->card), c->card = object_patched_json(bare, b.p);
     free(is), free(bare), buf_free(&b);
 }
@@ -1089,14 +1165,15 @@ static void import_one(Import *x, int i) {
             x->out[i] = o ? o->id : 0;
             if (!old && o) { // does it say anything that does not stand there?
                 Contact *b = nothing_new(o, c) ? NULL : contact_with(o, c);
-                if (!b || !gained(o, b)) old = o;
+                if ((!b || !gained(o, b)) && !says_more(o, f->made[i].more)) old = o;
                 if (b) contact_free(b);
             }
         }
         if (old && c->members.n && old->account != home) old = NULL;
         c->account = old ? old->account : home;
-        Contact *both = old && !nothing_new(old, c) ? contact_with(old, c) : NULL;
-        const bool more = !old || (both && gained(old, both));
+        const bool unseen = old && says_more(old, f->made[i].more);
+        Contact *both = old && (unseen || !nothing_new(old, c)) ? contact_with(old, c) : NULL;
+        const bool more = !old || unseen || (both && gained(old, both));
         if (x->counting) {
             x->ids[i] = old ? old->id : 0, whole &= !more;
             if (old) *import_seen(x, old->id) |= CAME;
@@ -1109,7 +1186,11 @@ static void import_one(Import *x, int i) {
         *seen |= !old ? OURS : more ? CAME | NEWS : CAME;
         x->fresh += !old && !c->is_group;
         if (!old && f->made[i].is) here_add(&x->here, contact_new(id, home, &f->made[i]), f->made[i].keys);
-        else if (more) change(K_CONTACT, id, both ? both : c), here_look(&x->here, id);
+        else if (more) {
+            if (unseen) vec_push(&along, f->made[i].more);
+            change(K_CONTACT, id, both ? both : c), here_look(&x->here, id);
+            vec_free(&along);
+        }
         if (both) contact_free(both);
     } while (who.n);
     x->all++, x->there += whole;
@@ -1123,7 +1204,7 @@ static bool import_some(Import *x, double until) { // true: all of it
             if (c && !contact_readonly(c) && !(*import_seen(x, x->looked) & OURS)) here_look(&x->here, x->looked); // where nothing can be added to somebody, they come in beside
         }
         if (x->i >= x->f->n) { x->i = 0; if (++x->pass > 1) return true; } // people first, then the groups they are in
-        else if (n % 8 == 7 && now_s() >= until) return false;
+        else if ((n % 8 == 7 || (n && x->f->made[x->i].more)) && now_s() >= until) return false; // his card comes from the disk
         for (; x->i < x->f->n && x->f->v[x->i]->is_group != (x->pass == 1); x->i++) {}
         if (x->i < x->f->n) import_one(x, x->i++);
     }
@@ -1364,7 +1445,7 @@ bool contacts_import_read(ContactFile *f, char err[256]) {
     return n > 0;
 }
 // The file is written beside the window (loop_aside): of photos that did not come from the server each takes 12 ms, and the disk, or a stick, its own time
-typedef struct { Contact **v; int n, late; char *path; bool ok; char err[256]; ExportFn fn; void *user; } BookOut;
+typedef struct { Contact **v; int n, at, late; char *path; bool ok; char err[256]; ExportFn fn; void *user; } BookOut;
 static BookOut *book_out; // the one that is under way
 static bool photo_came_as(const void *image, Buf *file) {
     Image *im = (Image *)image;
@@ -1373,19 +1454,34 @@ static bool photo_came_as(const void *image, Buf *file) {
     buf_add(file, im->file, im->file_n);
     return true;
 }
+static char *card_without(char *card, bool photo, int *late) { // takes card. Without the photo that is shown, which goes along as a file; late: pictures that lie at the server alone
+    Arena a = {0};
+    Json *j = json_parse(&a, card, strlen(card)), *media = json_get(j, "media");
+    const Json *shown = photo ? jmap_card_photo(j) : NULL;
+    for (Json **f = media && media->type == J_OBJ ? &media->child : NULL; f && *f;) if (*f == shown) *f = (*f)->next; else *late += json_str(*f, "blobId") && !json_str(*f, "uri"), f = &(*f)->next;
+    if (shown) {
+        if (!media->child) media->type = J_NULL;
+        Buf b = {0};
+        json_write(j, &b);
+        free(card), card = b.p;
+    }
+    arena_free(&a);
+    return card;
+}
+static bool book_cards(BookOut *x, double until) { // what is not shown of them, as their servers have it: from the disk, so a few at a time. True: all of them
+    for (int n = 0; x->at < x->n; x->at++) {
+        if (n++ % 32 == 31 && now_s() >= until) return false;
+        Contact *c = x->v[x->at];
+        if (!c->card) c->card = engine_object(c->account, "ContactCard", c->jid);
+        if (c->card && strstr(c->card, "\"media\"")) c->card = card_without(c->card, c->photo, &x->late); else x->late += c->photo_there && !c->photo; // a photo that has not come from the server yet
+    }
+    return true;
+}
 static BookOut *book_begin(const char *path) { // what it takes from here; the photos are only held
     BookOut *x = xcalloc(1, sizeof *x);
-    contacts_sort();
     x->path = xstrdup(path);
-    x->v = xmalloc((size_t)MAX(by_name.n, 1) * sizeof *x->v);
-    for (int i = 0; i < by_name.n; i++) {
-        Contact *c = contact[by_name.v[i]];
-        char *card = c->card;
-        c->card = NULL; // not asked for
-        x->v[x->n++] = contact_copy(c);
-        c->card = card;
-        x->late += c->photo_there && !c->photo; // a photo that has not come from the server yet
-    }
+    x->v = xmalloc((size_t)MAX(n_contact, 1) * sizeof *x->v);
+    for (int i = 1; i < n_contact; i++) if (contact[i]) x->v[x->n++] = contact_copy(contact[i]); // as they came, for so their cards lie together on the disk. By their names it would take a minute, here and when the file comes in again
     return x;
 }
 static void book_write(BookOut *x) { // any thread
@@ -1406,16 +1502,18 @@ static void book_done(void *user) {
     free(x->path); free(x);
 }
 static void book_run(void *user) { book_write(user); }
+static void book_on(void *user) { if (book_cards(user, now_s() + act_long_piece)) loop_aside(book_run, book_done, user); else loop_timer(.001, book_on, user); }
 bool contacts_export_then(const char *path, ExportFn fn, void *user) {
     if (book_out) return false;
     BookOut *x = book_out = book_begin(path);
     x->fn = fn, x->user = user;
     exports_other(1);
-    loop_aside(book_run, book_done, x);
+    book_on(x);
     return true;
 }
 bool contacts_export(const char *path, char err[256]) { // now, for who can wait
     BookOut *x = book_begin(path);
+    book_cards(x, INFINITY);
     book_write(x);
     const bool ok = x->ok;
     if (x->err[0]) snprintf(err, 256, "%s", x->err);

@@ -23,28 +23,34 @@
 // ── The threads outside ─────────────────────────────────────────
 // What a thread may not do, the programs it starts may not do either: a browser could not put up its own walls, and nothing
 // with rights of its own (sudo, a browser's helper) would work. It counts for each thread alone, though, and for those it
-// starts. So this one, and the one that starts the boxes (box.c), begin before the lock, and do nothing but start programs
-static struct { pthread_mutex_t one, lock; pthread_cond_t asked, done; void (*fn)(void *); void *user; bool on; } out =
-    {.one = PTHREAD_MUTEX_INITIALIZER, .lock = PTHREAD_MUTEX_INITIALIZER, .asked = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER};
-static void *outside(void *unused) {
-    pthread_mutex_lock(&out.lock);
+// starts. So these two, and the one that starts the boxes (box.c), begin before the lock, and do nothing but start programs and
+// what has to do with names elsewhere: open, move, delete. The window has one of them for itself: the others may be at a stick or
+// a disk that hangs, and it would stand behind them
+typedef struct { pthread_mutex_t one, lock; pthread_cond_t asked, done; void (*fn)(void *); void *user; } Out;
+#define OUT {.one = PTHREAD_MUTEX_INITIALIZER, .lock = PTHREAD_MUTEX_INITIALIZER, .asked = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER}
+static Out outs[2] = {OUT, OUT}; // the window's, and that of all others
+static bool out_on;
+static void *outside(void *user) {
+    Out *out = user;
+    pthread_mutex_lock(&out->lock);
     for (;;) {
-        while (!out.fn) pthread_cond_wait(&out.asked, &out.lock);
-        out.fn(out.user);
-        out.fn = NULL;
-        pthread_cond_signal(&out.done);
+        while (!out->fn) pthread_cond_wait(&out->asked, &out->lock);
+        out->fn(out->user);
+        out->fn = NULL;
+        pthread_cond_signal(&out->done);
     }
-    return unused;
+    return NULL;
 }
 void sys_outside(void (*fn)(void *user), void *user) {
-    if (!out.on) { fn(user); return; }
-    pthread_mutex_lock(&out.one);
-    pthread_mutex_lock(&out.lock);
-    out.fn = fn, out.user = user;
-    pthread_cond_signal(&out.asked);
-    while (out.fn) pthread_cond_wait(&out.done, &out.lock);
-    pthread_mutex_unlock(&out.lock);
-    pthread_mutex_unlock(&out.one);
+    if (!out_on) { fn(user); return; }
+    Out *out = &outs[gettid() != getpid()];
+    pthread_mutex_lock(&out->one);
+    pthread_mutex_lock(&out->lock);
+    out->fn = fn, out->user = user;
+    pthread_cond_signal(&out->asked);
+    while (out->fn) pthread_cond_wait(&out->done, &out->lock);
+    pthread_mutex_unlock(&out->lock);
+    pthread_mutex_unlock(&out->one);
 }
 
 // ── What is taken away ──────────────────────────────────────────
@@ -56,7 +62,7 @@ void sys_outside(void (*fn)(void *user), void *user) {
 bool self_locked;
 #ifdef OUR_ARCH
 static const u16 forbidden[] = {
-    // Other programs: they are started by the thread outside alone
+    // Other programs: they are started by the threads outside alone
     SYS_execve, SYS_execveat,
     // Other processes
     SYS_process_vm_readv, SYS_process_vm_writev, SYS_kcmp, SYS_pidfd_getfd, SYS_process_madvise, SYS_move_pages, SYS_migrate_pages,
@@ -138,10 +144,11 @@ void self_lock(void) {
     sigset_t all, old;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &old); // signals are for the others
-    out.on = !pthread_create(&t, NULL, outside, NULL);
+    bool on = true;
+    for (int i = 0; i < COUNT(outs) && on; i++) if ((on = !pthread_create(&t, NULL, outside, &outs[i]))) pthread_detach(t);
     pthread_sigmask(SIG_SETMASK, &old, NULL);
-    if (out.on) pthread_detach(t);
-    if (!out.on || !box_outside()) return; // without them no box and no browser would start
+    out_on = on;
+    if (!on || !box_outside()) return; // without them no box and no browser would start
     run_outside = sys_outside;
     self_locked = filter_on();
     if (!self_locked) log_msg("self: the kernel does not lock us: %s", strerror(errno));
@@ -160,7 +167,7 @@ static bool gate(int rules, const char *path, u64 rights) {
 }
 bool self_fenced;
 void self_fence(const char *const *folders, int n) {
-    if (!self_locked || SANITIZED) return; // the thread outside is needed for the rest; and from behind the fence the leak sanitizer cannot look at that thread
+    if (!self_locked || SANITIZED) return; // the threads outside are needed for the rest; and from behind the fence the leak sanitizer cannot look at those
     long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, 1 /* which version */);
     if (abi < 2) return; // the first one forbids moving a file from one folder of ours to another
     u64 all = FS_WRITE | FS_REMOVE_DIR | FS_REMOVE_FILE | FS_MAKE | FS_REFER | (abi >= 3 ? FS_TRUNCATE : 0);

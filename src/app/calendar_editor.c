@@ -825,7 +825,7 @@ static int busy_spans(const char *email, Day d, Span **spans, Knowing *how) { //
     out = *spans = arena_alloc(&app.ui->frame, (size_t)(m + 1) * sizeof *out);
     for (int i = 0; i < m; i++) {
         const CalEvent *e = it[i].e;
-        if (e->all_day || !e->busy || e->id == ed.e->id || (!email && event_look(e) == LOOK_DECLINED)) continue;
+        if (e->all_day || !e->busy || e->id == ed.e->id || (!email && event_look(&it[i]) == LOOK_DECLINED)) continue;
         bool with = !email;
         for (int g = 0; g < e->guests.n; g++) with |= email && str_ieq(e->guests.v[g].email, email) && e->guests.v[g].status != 2;
         Span s = span_of(it[i].start, it[i].end, false, zone_arg());

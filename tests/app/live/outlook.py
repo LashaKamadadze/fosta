@@ -367,13 +367,15 @@ def chosen_day_of_a_series():
         t = day(24 + 7 * k, 10); s = f"Chosen {how}"; uid = ms_uid(90 + k)
         by_outlook(s, "REQUEST", outlook("REQUEST", uid, s, t, t + hour, rule="FREQ=DAILY;COUNT=5")); look(s, "Petra Wyss"); a.do('click "Yes" button', "wait 800"); same(lambda: days_told(PETRA, s), [("Accepted", "all")], f"{how}: she hears of it", 20); a.quiet()
         a.do('click "Show in the calendar" button', "wait 600", "key esc", "key d", "wait 300", "key right", "wait 200", "key right", "wait 400")
-        if how == "card": a.do(f'click "{s}" event', "wait 500", 'click "No" button', "wait 400")
+        if how == "card":  # with a note, and not sent at first: what was written stays on the card
+            a.do(f'click "{s}" event', "wait 500", 'click "Answer with a note" button', "wait 200", "type Leider nicht", 'click "No" button', "wait 400", 'click "Cancel" button', "wait 500"); a.shot("chosen-cancelled"); a.do('click "No" button', "wait 400")
         else: a.do(f'rclick "{s}" event', "wait 300", 'click "Answer no" menuitem', "wait 400")
         a.shot(f"chosen-{how}"); check(seen("Only this one", "button") and not seen("This and later ones", "button"), f"{how}: it is asked which ones"); time.sleep(1); check(told(PETRA, s) == [f"Accepted: {s}"], f"{how}: she has heard nothing yet", told(PETRA, s))
         a.tell('click "All of them" button' if how == "all" else 'click "Only this one" button')
         same(lambda: days_told(PETRA, s), [("Accepted", "all"), ("Declined", "all" if how == "all" else local(t + 2 * next_))], f"{how}: and for that she gets a no", 20)
         if how != "all": same(lambda: sorted((e["recurrence"], e["my_status"]) for e in here(uid)), [(0, 1), (epoch(t + 2 * next_), 2)], f"{how}: she comes to the others", 20)
         if how != "all": a.quiet(); same(lambda: held(uid), ["declined"], f"{how}: and so it stands on the server", 20)
+        if how == "card": check(b"COMMENT:Leider nicht" in email.message_from_bytes(reply(f"Declined: {s}")).get_payload()[1].get_payload(decode=True), "with the note, which was not lost when the question was put away")
         a.tell("key esc")
 
 @test("moved")
@@ -408,9 +410,40 @@ def all_days_of_a_series():
         if how == "theirs": a.quit(); a = app[0] = App("one", size="1300x1200"); a.do("wait 1500"); becomes(lambda: here(uid), "after a new start", 30)
         open_(t, s, 1); a.shot(f"days-{how}-no"); check(seen("2 guests, 1 coming", "label"), f"{how}: and its card says so", a.tell("sheet")[1][-600:])
         if how == "theirs": press(s, t, 1, "Yes", "Only this one"); first = sorted(first + [("Accepted", local(tue))]); same(lambda: days_told(PETRA, s), first, "yes to that day after all: she hears of it", 20); a.quiet(); press(s, t, 1, "No", "Only this one"); first = sorted(first + [("Declined", local(tue))]); same(lambda: days_told(PETRA, s), first, "and no again", 20); a.quiet()
-        press(s, t, 2, "Yes", "All of them"); a.shot(f"days-{how}-all"); first = sorted(first + [("Accepted", local(tue))]); same(lambda: days_told(PETRA, s), first, f"{how}: yes to all of them, and that day is one of them", 20); a.quiet()
+        if how == "theirs":  # as the calendar draws them: declined the one, maybe the next, yes the others
+            press(s, t, 3, "Maybe", "Only this one"); first = sorted(first + [("Tentative", local(t + 3 * next_))]); same(lambda: days_told(PETRA, s), first, "maybe to another day", 20); a.quiet(); a.tell("key esc")
+            for v, k in (("month", "m"), ("week", "w"), ("agenda", "a"), ("day", "d")): a.do(f"key {k}", "wait 500"); a.shot(f"days-view-{v}")
+        press(s, t, 2, "Yes", "All of them"); a.shot(f"days-{how}-all"); first += [("Accepted", local(t + 3 * next_))] if how == "theirs" else []; first = sorted(first + [("Accepted", local(tue))]); same(lambda: days_told(PETRA, s), first, f"{how}: yes to all of them, and that day is one of them", 20); a.quiet()
         open_(t, s, 1); check(seen("2 guests, 2 coming", "label"), f"{how}: here as well", a.tell("sheet")[1][-600:]); a.tell("key esc")
         if how == "own": same(lambda: held(uid), ["accepted"], "and on the server", 20)
+
+@test("days")
+def days_in_two_calendars():
+    """The same meeting lies in our calendar and in one that a colleague lets us read: an answer in his is one to ours. Only in his: what we said of it is noted here. And a series of whole days"""
+    a = app[0]; hour = datetime.timedelta(hours=1); next_ = datetime.timedelta(days=1); dato = Server("dato"); home = dato.ask("Calendar/get", ids=None)["list"][0]["id"]
+    def open_(t, s, k): a.tell("key esc"); a.do("cmd go-calendar", "wait 300", "key t", "wait 300", "key d", "wait 200", *["key right"] * ((t.date() - datetime.datetime.now().date()).days + k), "wait 500", f'click "{s}" event', "wait 500")
+    def press(s, t, k, button, which): open_(t, s, k); a.do(f'click "{button}" button', "wait 400", f'click "{which}" button', "wait 600")
+    def theirs(s, uid, t):
+        who = lambda m, role: {"@type": "Participant", "calendarAddress": f"mailto:{m}", "roles": {role: True}, "participationStatus": "accepted"}
+        r = dato.ask("CalendarEvent/set", create={"x": {"@type": "Event", "calendarIds": {home: True}, "title": s, "uid": uid, "start": t.strftime("%Y-%m-%dT%H:%M:%S"), "timeZone": "Asia/Tbilisi", "duration": "PT1H", "organizerCalendarAddress": f"mailto:{PETRA}",
+            "recurrenceRule": {"@type": "RecurrenceRule", "frequency": "daily", "count": 5}, "participants": {"o": who(PETRA, "owner"), "m": who(ANA, "attendee")}}}); check(r.get("created"), f"{s} lies in his calendar", r)
+    refused = lambda: seen("The server refused this") or [x["error"] for x in a.model("none")["accounts"] if x.get("error")]
+    t = day(3, 9); s = "Both ours"; uid = ms_uid(120); his = "Both his"
+    by_outlook(s, "REQUEST", outlook("REQUEST", uid, s, t, t + hour, rule="FREQ=DAILY;COUNT=5")); look(s, "Petra Wyss"); theirs(his, uid, t); theirs("Only his", ms_uid(121), t + 2 * hour)
+    r = dato.ask("Calendar/set", update={home: {"shareWith": {ana.id: {"mayReadItems": True}}}}); check(r.get("updated"), "he shares it, for reading only", r)
+    look(s, "Petra Wyss"); a.do('click "Yes" button', "wait 800"); first = [("Accepted", "all")]; same(lambda: days_told(PETRA, s), first, "yes, from the letter", 20); a.quiet()
+    a.do("cmd refresh", "wait 1000"); becomes(lambda: len([e for e in here(uid) if not e["recurrence"]]) == 2, "it is here twice", 90)
+    press(his, t, 1, "No", "Only this one"); first = sorted(first + [("Declined", local(t + next_))]); same(lambda: days_told(PETRA, "Both"), first, "no to one day, in his: she hears it once", 20); a.quiet(); time.sleep(2)
+    check(days_told(PETRA, "Both") == first, "and not twice", days_told(PETRA, "Both")); same(lambda: sorted(x for x in held(uid)), ["declined"], "it stands in ours, on the server", 20)
+    for x in (s, his): open_(t, x, 1); check(seen("2 guests, 1 coming", "label"), f"{x}: the card says so", a.tell("sheet")[1][-400:])
+    a.tell("key esc"); a.shot("both-day"); a.do("key a", "wait 500"); a.shot("both-agenda"); a.do("key d")
+    press(his, t, 2, "Maybe", "All of them"); first = sorted(first + [("Tentative", "all"), ("Tentative", local(t + next_))]); same(lambda: days_told(PETRA, "Both"), first, "maybe to all, in his: each word once", 20); a.quiet(); check(not refused(), "the server refuses nothing", refused())
+    s = "Only his"; press(s, t, 2, "No", "All of them"); same(lambda: days_told(PETRA, s), [("Declined", "all")], "no to all of what only he has", 20); a.quiet(); time.sleep(1); check(not refused(), "and the server was not asked for what it refuses", refused())
+    a.do("cmd refresh", "wait 2000"); a.quit(); a = app[0] = App("one", size="1300x1200"); a.do("wait 1500"); becomes(lambda: here(ms_uid(121)), "after a new start", 30)
+    for k in (0, 2): open_(t, s, k); check(seen("2 guests, 1 coming", "label"), "the card says no, on each day", a.tell("sheet")[1][-400:])
+    a.do('click "No" button', "wait 400", 'click "All of them" button', "wait 600"); check(seen("This is your answer already."), "once more: it has been said"); time.sleep(2); check(days_told(PETRA, s) == [("Declined", "all")], "and nothing goes", days_told(PETRA, s))
+    s = "Whole days"; uid = ms_uid(122); whole = t.replace(hour=0); by_outlook(s, "REQUEST", outlook("REQUEST", uid, s, whole, whole + next_, rule="FREQ=DAILY;COUNT=5", allday=True)); look(s, "Petra Wyss"); a.do('click "Yes" button', "wait 800"); a.quiet(); same(lambda: len(told(PETRA, s)), 1, "yes to whole days", 20)
+    press(s, t, 1, "No", "Only this one"); a.shot("whole-days"); same(lambda: told(PETRA, s), [f"Accepted: {s}", f"Declined: {s}"], "no to one of them", 20); a.quiet(); same(lambda: held(uid), ["declined"], "and so it stands on the server", 20); check(not refused(), "which refused nothing", refused())
 
 @test("apart")
 def a_day_apart_under_the_card():

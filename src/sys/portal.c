@@ -309,7 +309,7 @@ char *portal_proxies(const char *url) {
         said &= b.n || !any; // something, but nothing that can be read, is not "none"
     }
     if (!said) log_msg("portal: no word about proxies: %s", r && r->error ? r->error : r ? "nothing that can be read" : "no answer");
-    const bool nobody = said && r->type != MSG_RETURN;
+    const bool nobody = said && r && r->type != MSG_RETURN;
     msg_free(r);
     conn_close(c);
     if (said && !b.p) return xstrdup(nobody ? "?" : "");

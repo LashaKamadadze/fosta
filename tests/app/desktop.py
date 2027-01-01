@@ -593,7 +593,8 @@ def test_locked(d):
     holds(soon(still, 40), 'to the last letter')
     holds(d.stop(p) == 0, 'it ends well')
     handed = d.path('run/fosta-open')
-    holds(not os.path.isdir(handed) or not os.listdir(handed), 'and leaves nothing that it handed out')
+    left = [os.path.relpath(os.path.join(at, n), handed) for at, dirs, files in os.walk(handed) for n in dirs + files]
+    holds(not left, 'and leaves nothing that it handed out: ' + ', '.join(left))
 
 
 def test_first_letter(d):

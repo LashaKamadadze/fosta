@@ -65,7 +65,7 @@ bool tnef_read(Outlook *o, const u8 *p, size_t n, Item *it, int depth) {
     Item *file = NULL;
     u32 id, len, rows;
     while (r.p < r.end) {
-        const u8 *level = take(&r, 1);
+        const u8 *level = r.p++;
         while (level < r.end && (!*level || *level == '\r' || *level == '\n')) level++;
         if (level == r.end) break; // filled up
         level = r.p - 1;

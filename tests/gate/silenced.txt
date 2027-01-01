@@ -19,6 +19,7 @@ bufferAccessOutOfBounds	src/(crypto/aead|draw/image_jpeg)\.c	registers of the pr
 varFuncNullUB	.	NULL is a pointer on every system with Wayland
 clang-analyzer-core\.uninitialized\.Assign|clang-analyzer-core\.UndefinedBinaryOperatorResult|clang-analyzer-core\.CallAndMessage|-Wanalyzer-use-of-uninitialized-value|-Wanalyzer-out-of-bounds	src/pim/pdf_color\.c	every operator checks before how much lies on the stack (need[]), and a function without inputs is refused
 clang-analyzer-core\.uninitialized\.Assign	src/crypto/(crypto_int\.h|hash\.c)	cleared, or filled by the call, just before
+clang-analyzer-core\.UndefinedBinaryOperatorResult	src/crypto/crypto_int\.h:.*'>>'	mont_mul has filled all words of the number, and a key has as many as its bytes need (key_load); the analyzer does not follow that count (read)
 clang-analyzer-core\.uninitialized\.Assign|clang-analyzer-core\.CallAndMessage	src/draw/render\.c	the row was painted by the call before
 clang-analyzer-core\.UndefinedBinaryOperatorResult	src/(draw/icons|font/fit|mail/people|net/tls|pim/charset|pim/smime_store)\.c	tables with an entry at the end; names that str_eq has just compared; a digit of two that is shifted out
 clang-analyzer-core\.CallAndMessage|-Wanalyzer-use-of-uninitialized-value	src/app/calendar_grid\.c	there is always one page

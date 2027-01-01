@@ -1,6 +1,8 @@
-// uses: base/base.c pim/vcard.c pim/ics_line.c pim/mime_code.c pim/charset.c draw/image*.c draw/inflate.c
+// uses: base/base.c base/json.c pim/vcard.c pim/ics_line.c pim/mime_code.c pim/charset.c draw/image*.c draw/inflate.c
+#include "base/json.h"
 #include "pim/pim.h"
 #include "pim/mime_code.h"
+#include "whole_card.h"
 #include <iconv.h>
 #include <time.h>
 
@@ -23,6 +25,7 @@ static void drop_all(Contact **v, int n) {
         for (int k = 0; k < c->links.n; k++) { free(c->links.v[k].label); free(c->links.v[k].value); }
         vec_free(&c->emails); vec_free(&c->phones); vec_free(&c->addresses); vec_free(&c->links); vec_free(&c->members);
         if (c->photo) image_free(c->photo);
+        free(c->card);
         free(c);
     }
     free(v);
@@ -191,7 +194,8 @@ static u32 seed = 3;
 static u32 rnd(void) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
 static void test_noise(void) {
     static const char *const bits[] = {"BEGIN:VCARD\n", "END:VCARD\n", "N:", "FN:", "ORG:", "ADR;", "HOME", ";TYPE=", "ENCODING=b", "ENCODING=QUOTED-PRINTABLE:", "CHARSET=utf-7:", "=C3", "=\n", "\\", ";", ",", ":", "\n ", "\n",
-        "item1.EMAIL:a", "item1.X-ABLabel:_$!<", ">!$_\n", "BDAY:", "--04", "1999-12-31", "PHOTO;ENCODING=b:", PNG, "MEMBER:", "UID:", "a@b", "\"", "^n", "TEL;PREF:1", "EMAIL;PREF:2\n", "KIND:group\n", "\xE1\x83", "data:image/png;base64,"};
+        "item1.EMAIL:a", "item1.X-ABLabel:_$!<", ">!$_\n", "BDAY:", "--04", "1999-12-31", "PHOTO;ENCODING=b:", PNG, "MEMBER:", "UID:", "a@b", "\"", "^n", "TEL;PREF:1", "EMAIL;PREF:2\n", "KIND:group\n", "\xE1\x83", "data:image/png;base64,",
+        "item1.ADR;PROP-ID=", "a1", ";PROP-ID=1", "\nJSPROP;JSPTR=", "emails/1/", "a1/b", "~", "{\"a\":[1,", "null", "}", "]", "RELATED;TYPE=", "N:;;", "ORG;PROP-ID=:;", "BDAY;PROP-ID=b:", "ANNIVERSARY:", "T101010Z", "X-Y;VALUE=text:", "URL;SERVICE-TYPE=", "HOBBY;LEVEL=low;INDEX=-9:", "PREF=x"};
     Buf b = {0}, o = {0};
     for (int i = 0; i < 30000; i++) {
         b.n = 0;
@@ -336,7 +340,147 @@ static void test_categories(void) { // as many as there are cards: each is a gro
     for (int i = 0; i < n; i++) vcard_contact_free(v[i]);
     free(v), buf_free(&b);
 }
+// ── The whole card: what a server keeps of somebody and is not shown here ──
+static bool whole_comes_back(const char *json, int version, Buf *file) { // out and in again
+    Contact c = {.name = "Somebody", .card = (char *)json};
+    const Contact *p = &c;
+    Contact **v = NULL;
+    Arena a = {0};
+    Buf why = {0};
+    file->n = 0;
+    vcard_write_with(&p, 1, version, NULL, file);
+    char *exact = malloc(file->n);
+    memcpy(exact, file->p, file->n);
+    const int n = vcard_parse(exact, file->n, &v);
+    free(exact);
+    const Json *was = json_parse(&a, json, strlen(json)), *is = n == 1 && v[0]->card ? json_parse(&a, v[0]->card, strlen(v[0]->card)) : NULL;
+    const bool same_ = n == 1 && (is || !v[0]->card) && (!is || as_said(was, is, 0, &why)) && vcard_set()->sure;
+    if (!same_) printf("%d cards, %s\n%s\n%s\n", n, why.p ? why.p : "", json, file->p);
+    for (int i = 0; i < n; i++) vcard_contact_free(v[i]);
+    free(v), arena_free(&a), buf_free(&why);
+    return same_;
+}
+static void test_whole(void) {
+    Buf b = {0};
+    for (int version = 30; version <= 40; version += 10) CHECK(whole_comes_back(WHOLE_CARD, version, &b));
+    // Other programs find what they know in its own line, whatever the folding
+    Contact c = {.name = "Dr. Nino Maria Beridze", .card = (char *)WHOLE_CARD};
+    const Contact *p = &c;
+    Buf flat = {0};
+    b.n = 0;
+    vcard_write(&p, 1, &b);
+    for (const char *l = b.p; *l;) { const size_t n = strcspn(l, "\n"); CHECK(n && n <= 76 && l[n - 1] == '\r'); l += n + 1; }
+    for (const char *s = b.p; *s; s++) if (!strncmp(s, "\r\n ", 3)) s += 2; else buf_ch(&flat, *s);
+    static const char *const lines[] = {"FN:Dr. Nino Maria Beridze\r\n", "N:Beridze;Nino;Maria;Dr.;\r\n", "ORG;PROP-ID=o1:Post\\, Ltd\\; Tbilisi;Letters;Stamps\r\n", "ORG;PROP-ID=o2;TYPE=HOME:Choir\r\n", "TITLE;PROP-ID=t1:Director\r\n", "ROLE;PROP-ID=t2:Singer\r\n",
+        "EMAIL;PROP-ID=e1;TYPE=INTERNET,HOME,PREF;PREF=1:home@x.example\r\n", "item1.EMAIL;PROP-ID=e2;TYPE=INTERNET,WORK:work@x.example\r\nitem1.X-ABLabel:Boat\\, blue\r\n", "TEL;PROP-ID=p1;TYPE=CELL,TEXT,PREF;PREF=1:+995-599-12-34-56\r\n",
+        "NOTE;PROP-ID=n2:a second one\r\n", "BDAY;PROP-ID=b1:1990-05-24\r\n", "RELATED;TYPE=spouse,friend;VALUE=uri:urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6\r\n", "HOBBY;PROP-ID=i2;LEVEL=low:reading\r\n", "URL;PROP-ID=s1;SERVICE-TYPE=Mastodon;USERNAME=@nini@x.example:https://x.example/@nini\r\n",
+        "TIMEZONE", ":;3;12 Rustaveli Ave;Tbilisi;;0108;Georgia\r\n", "ADR;PROP-ID=a2;TYPE=WORK:;;Somewhere 5\\nUpstairs\\, left;;;;\r\n", "CATEGORIES:old\\, friends,kiln\r\n", "GENDER;VALUE=text:F\r\n", "JSPROP;JSPTR=\"example.com:extra\":{\"deep\":[1\\,2.5\\,{\"x\":null}]"};
+    for (int i = 0; i < COUNT(lines); i++) CHECK(strstr(flat.p, lines[i]) || str_eq(lines[i], "TIMEZONE") || (printf("  not there: %s", lines[i]), false));
+    CHECK(!strstr(flat.p, "addressBookIds") && !strstr(flat.p, "c7"));
+    // What another program has added to such a file comes in too, with a name of its own
+    Contact **v;
+    static const char more[] = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ana\r\nEMAIL;PROP-ID=1:a@x.example\r\nEMAIL;TYPE=work:b@x.example\r\nEMAIL;PROP-ID=1:c@x.example\r\nANNIVERSARY:20150607\r\nX-SHOE-SIZE:38\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:4.0\r\nFN:Gio\r\nANNIVERSARY:20150607\r\nEND:VCARD\r\n";
+    CHECK(vcard_parse(more, sizeof more - 1, &v) == 2);
+    SAME(v[0]->card, "{\"@type\":\"Card\",\"version\":\"1.0\",\"name\":{\"full\":\"Ana\"},\"emails\":{\"1\":{\"@type\":\"EmailAddress\",\"address\":\"a@x.example\"},\"2\":{\"@type\":\"EmailAddress\",\"address\":\"b@x.example\",\"contexts\":{\"work\":true}},\"3\":{\"@type\":\"EmailAddress\",\"address\":\"c@x.example\"}},"
+        "\"anniversaries\":{\"1\":{\"@type\":\"Anniversary\",\"kind\":\"wedding\",\"date\":{\"@type\":\"PartialDate\",\"year\":2015,\"month\":6,\"day\":7}}},\"vCardProps\":[[\"x-shoe-size\",{},\"unknown\",\"38\"]]}");
+    CHECK(!v[1]->card); SAME(v[1]->notes, "Anniversary: 20150607"); // no such card: as before
+    drop_all(v, 2);
+    buf_free(&b), buf_free(&flat);
+}
+static void test_name_parts(void) { // which word is the family's is not guessed where the card says it, however the name is written out
+    static const struct { const char *parts, *n; } NAMES[] = {
+        {"{\"kind\":\"given\",\"value\":\"Gabriel\"},{\"kind\":\"surname\",\"value\":\"Garcia Marquez\"}", "\r\nN:Garcia Marquez;Gabriel;;;\r\n"}, {"{\"kind\":\"given\",\"value\":\"Gabriel\"},{\"kind\":\"surname\",\"value\":\"Garcia\"},{\"kind\":\"surname2\",\"value\":\"Marquez\"}", "\r\nN:Garcia Marquez;Gabriel;;;\r\n"},
+        {"{\"kind\":\"surname\",\"value\":\"Garcia Marquez\"},{\"kind\":\"separator\",\"value\":\", \"},{\"kind\":\"given\",\"value\":\"Gabriel\"},{\"kind\":\"given2\",\"value\":\"Jose\"},{\"kind\":\"generation\",\"value\":\"Jr.\"}", "\r\nN:Garcia Marquez;Gabriel;Jose;;Jr.\r\n"},
+        {NULL, "\r\nN;DERIVED=TRUE:Marquez;Gabriel Garcia;;;\r\n"}}; // nobody has said it: 3.0 wants the line all the same, and it is marked
+    Buf b = {0}, j = {0};
+    for (int i = 0; i < COUNT(NAMES); i++) for (int full = NAMES[i].parts == NULL; full < 2; full++) for (int version = 30; version <= 40; version += 10) {
+        j.n = 0;
+        buf_fmt(&j, "{\"uid\":\"u1\",\"name\":{%s", full ? "\"full\":\"Gabriel Garcia Marquez\"" : "");
+        if (NAMES[i].parts) buf_fmt(&j, "%s\"components\":[%s]", full ? "," : "", NAMES[i].parts);
+        buf_str(&j, "}}");
+        CHECK(whole_comes_back(j.p, version, &b) && strstr(b.p, NAMES[i].n));
+    }
+    buf_free(&b), buf_free(&j);
+}
+static void odd_text(Buf *b) { // as JSON
+    static const char *const bits[] = {"a", "Nino", " ", "\\r\\n", "\\n", "\\r", ",", ";", ":", "\\\\", "\\\"", "'", "^", "^n", "\\t", "\\u0001", "\\u007f", "ნინო", "李", "👩‍👩‍👧", "\\u2028", "=", "=3D", "\\\\n", "END:VCARD", "\\nEND:VCARD\\n", "BEGIN:VCARD", "~", "/", "~1", "http://", "tel:", "data:,", "QUOTED-PRINTABLE", "ENCODING=b", "title", "true", "--0229", "\xC3\xA9", "null", "0"};
+    buf_ch(b, '"');
+    for (u32 n = rnd() % 5; n-- > 0;) buf_str(b, bits[rnd() % COUNT(bits)]);
+    if (rnd() % 300 == 0) for (int i = 0; i < 5000; i++) buf_str(b, i % 7 ? "x" : "ქ");
+    buf_ch(b, '"');
+}
+static void odd_value(Buf *b, int deep);
+static void odd_object(Buf *b, int deep, bool names) {
+    static const char *const keys[] = {"@type", "kind", "name", "full", "address", "number", "uri", "user", "service", "label", "pref", "contexts", "features", "components", "units", "value", "note", "date", "utc", "year", "month", "day", "level", "listAs", "relation", "language", "pronouns", "mediaType", "sortAs", "place", "private", "mobile", "a/b", "~0", "", "x\\u0007", "x\\ny", "created", "coordinates", "blobId2"};
+    const u32 from = rnd();
+    buf_ch(b, '{');
+    for (u32 i = 0, n = rnd() % 5; i < n; i++) { // each name once
+        if (i) buf_ch(b, ',');
+        if (names) buf_fmt(b, "\"%s%u\":", (const char *const[]){"e", "", "A b;c:", "ქ/~"}[rnd() % 4], i); else buf_fmt(b, "\"%s\":", keys[(from + i * 7) % COUNT(keys)]);
+        odd_value(b, deep + 1);
+    }
+    buf_ch(b, '}');
+}
+static void odd_value(Buf *b, int deep) {
+    const u32 k = rnd() % (deep > 4 ? 6 : 10);
+    if (k < 3) odd_text(b);
+    else if (k == 3) buf_fmt(b, "%d", (int)(rnd() % 130) - 10);
+    else if (k == 4) buf_str(b, rnd() % 3 ? "true" : "false");
+    else if (k == 5) buf_str(b, (const char *const[]){"null", "1.5", "1e300", "-0.25"}[rnd() % 4]);
+    else if (k < 9) odd_object(b, deep, false);
+    else { buf_ch(b, '['); for (u32 n = rnd() % 4, i = 0; i < n; i++) { if (i) buf_ch(b, ','); odd_value(b, deep + 1); } buf_ch(b, ']'); }
+}
+static void test_whole_odd(void) { // cards as no server would make them: whatever stands in them comes back, and nothing of it leaves its line
+    static const struct { const char *top, *prop, *more; } lists[] = {{"emails", "address", ""}, {"phones", "number", ",\"features\":{\"fax\":true,\"own\":true}"}, {"addresses", "full", ",\"countryCode\":\"GE\""}, {"organizations", "name", ""}, {"links", "uri", ",\"kind\":\"contact\""}, {"onlineServices", "uri", ""}, {"onlineServices", "user", ",\"service\":\"X\""},
+        {"nicknames", "name", ""}, {"titles", "name", ",\"kind\":\"role\""}, {"notes", "note", ""}, {"personalInfo", "value", ",\"kind\":\"hobby\",\"level\":\"high\""}, {"directories", "uri", ",\"kind\":\"entry\""}, {"cryptoKeys", "uri", ""}, {"calendars", "uri", ",\"kind\":\"freeBusy\""},
+        {"preferredLanguages", "language", ""}, {"media", "uri", ",\"kind\":\"sound\""}, {"anniversaries", "label", ",\"kind\":\"wedding\",\"date\":{\"year\":2001,\"month\":2,\"day\":3}"}, {"schedulingAddresses", "uri", ""}};
+    static const char *const tops[] = {"name", "speakToAs", "keywords", "relatedTo", "language", "created", "prodId", "kind", "vCardProps", "localizations", "example.com:x", "x/y", "emails", "addresses", "anniversaries", "organizations", "titles", "media"};
+    Buf j = {0}, file = {0};
+    int lost = 0;
+    const int turns = getenv("TURNS") ? atoi(getenv("TURNS")) : 6000;
+    if (getenv("SEED")) seed = (u32)atoi(getenv("SEED")) | 1;
+    for (int i = 0; i < turns && lost < 3; i++) {
+        j.n = 0;
+        buf_str(&j, "{\"uid\":\"u1\"");
+        const u32 a = rnd() % COUNT(lists), b = rnd() % COUNT(tops);
+        buf_fmt(&j, ",\"%s\":{", lists[a].top);
+        for (u32 k = 0, n = rnd() % 4; k < n; k++) {
+            buf_fmt(&j, "%s\"%s%u\":{\"%s\":", k ? "," : "", rnd() % 4 ? "k" : "", k, lists[a].prop);
+            odd_text(&j);
+            if (rnd() % 2) buf_str(&j, lists[a].more);
+            if (rnd() % 2 && !str_eq(lists[a].prop, "label")) buf_str(&j, ",\"label\":"), odd_text(&j);
+            if (rnd() % 2) buf_fmt(&j, ",\"pref\":%u,\"contexts\":{\"work\":true}", rnd() % 103);
+            buf_ch(&j, '}');
+        }
+        buf_ch(&j, '}');
+        if (!str_eq(tops[b], lists[a].top)) { buf_fmt(&j, ",\"%s\":", tops[b]); if (rnd() % 3) odd_object(&j, 0, rnd() % 2); else odd_value(&j, 0); }
+        buf_ch(&j, '}');
+        lost += !whole_comes_back(j.p, rnd() % 2 ? 30 : 40, &file);
+    }
+    CHECK(!lost);
+    // Ways that lead nowhere, lists without an end, depth
+    static const char head[] = "BEGIN:VCARD\r\nFN:Eve\r\nEMAIL;PROP-ID=1:e@x.example\r\n";
+    for (int kind = 0; kind < 6; kind++) {
+        Contact **v;
+        file.n = 0;
+        buf_str(&file, head);
+        if (kind == 0) { buf_str(&file, "JSPROP;JSPTR=\""); for (int i = 0; i < 100000; i++) buf_str(&file, "a/"); buf_str(&file, "\":1\r\n"); }
+        if (kind == 1) { buf_str(&file, "JSPROP;JSPTR=x:"); for (int i = 0; i < 100000; i++) buf_ch(&file, '['); buf_str(&file, "\r\n"); }
+        if (kind == 2) for (int i = 0; i < 30000; i++) buf_fmt(&file, "TEL;PROP-ID=%d:%d\r\n", i, i);
+        if (kind == 3) buf_str(&file, "JSPROP;JSPTR=emails/1/address/x:1\r\nJSPROP;JSPTR=uid:\"mine\"\r\nJSPROP;JSPTR=:1\r\nJSPROP;JSPTR=/emails/1/label:\"L\"\r\nJSPROP:1\r\nJSPROP;JSPTR=y:{\r\nJSPROP;JSPTR=emails/1/pref:null\r\n");
+        if (kind == 4) { buf_str(&file, "JSPROP;JSPTR=x:[0"); for (int i = 0; i < 3000000; i++) buf_str(&file, "\\,0"); buf_str(&file, "]\r\n"); }
+        if (kind == 5) for (int i = 0; i < 20000; i++) buf_str(&file, "END:VCARD\r\nBEGIN:VCARD\r\nFN:x\r\n");
+        if (kind != 5) buf_str(&file, "END:VCARD\r\n");
+        const int n = vcard_parse(file.p, file.n, &v);
+        CHECK(n == (kind == 5 ? 20001 : 1) && v[0]->card); SAME(v[0]->emails.v[0].value, "e@x.example");
+        if (kind == 3) CHECK(strstr(v[0]->card, "\"label\":\"L\"") && !strstr(v[0]->card, "mine"));
+        for (int i = 0; i < n; i++) vcard_contact_free(v[i]);
+        free(v);
+    }
+    buf_free(&j), buf_free(&file);
+}
 int main(void) {
+    test_whole(); test_name_parts(); test_whole_odd();
     test_photo_file();
     test_categories();
     test_lines(); test_preferred();

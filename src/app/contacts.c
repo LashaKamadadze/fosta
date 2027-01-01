@@ -611,7 +611,7 @@ static void events_part(Sheet *s, const Contact *c) {
         bool with = false;
         for (int g = 0; g < it[i].e->guests.n; g++)
             for (int m = 0; m < c->emails.n; m++) with |= str_ieq(it[i].e->guests.v[g].email, c->emails.v[m].value);
-        if (!with || it[i].end <= now_t || event_look(it[i].e) == LOOK_DECLINED) continue;
+        if (!with || it[i].end <= now_t || event_look(&it[i]) == LOOK_DECLINED) continue;
         char day[64], at[16];
         day_text(day, sizeof day, it[i].span.first, true);
         clock_text(at, sizeof at, it[i].span.from);

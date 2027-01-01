@@ -1101,7 +1101,8 @@ bool crl_issuer(Der list, Der *name) {
     DerItem seq, body, it;
     if (!take(&list, 0x30, &seq) || !take(&seq.body, 0x30, &body)) return false;
     take(&body.body, 0x02, &it);
-    if (!take(&body.body, 0x30, &it) || !take(&body.body, 0x30, &it) || !valid_name(it.whole)) return false;
+    if (!take(&body.body, 0x30, &it)) return false; // how it is signed
+    if (!take(&body.body, 0x30, &it) || !valid_name(it.whole)) return false;
     *name = it.whole;
     return true;
 }

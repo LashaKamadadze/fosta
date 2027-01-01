@@ -79,7 +79,8 @@ Account *account_get(int id) { return id == 1 ? &account : NULL; }
 Composer *compose_by_num(int num) { for (int i = 0; i < app.composers.n; i++) if (app.composers.v[i]->num == num) return app.composers.v[i]; return NULL; }
 static const char *opening; // the letter that was taken back and waits for the disk
 bool sent_opens(const Draft *d) { return opening && str_eq(d->letter, opening); }
-static UNUSED int fetched_home; UNUSED void files_home(Composer *c) { (void)c; fetched_home++; }
+static int went_up; static const Composer *went_home; UNUSED void files_home(Composer *c) { went_home = c; }
+void files_upload(Composer *c) { went_up += went_home == c; } // after that
 void draft_file_out(Draft *d, int i) { OutFile *f = &d->files.v[i]; free(f->name), free(f->type), free(f->blob), free(f->mark); vec_del(&d->files, i); }
 void draft_free(Draft *d) { free(d->subject), free(d->mark), free(d->html), free(d->text); *d = (Draft){0}; }
 void taking_add(Composer *c, int number, const char *mark, int in) { if (number) { vec_push(&c->taking, number); vec_push(&c->was, ((Was){xstrdup(mark), in})); } }
@@ -102,6 +103,7 @@ static const char *saved_letter; static char older_letter[17]; // whose it is; N
 UNUSED int draft_saved_rev(const char *l) { return *l && (!saved_letter || str_eq(l, saved_letter)) ? saved_rev : 0; }
 UNUSED char *draft_saved_mark(const char *l) { (void)l; return NULL; }
 static bool newest_here; // it waits in our own queue
+UNUSED static int waits_over; UNUSED void draft_waits_over(void) { waits_over++; }
 UNUSED bool draft_waits_here(int a_, const char *mark_, Draft *out) { (void)a_; (void)mark_; if (!newest_here) return false; *out = (Draft){.account = 1, .mark = xstrdup("m1"), .subject = xstrdup("Newest"), .html = xstrdup("<p>the newest words</p>")}; return true; }
 bool mail_kept(void) { return written; }
 bool mail_to_disk(void) { syncs++; return certain; }
@@ -156,6 +158,7 @@ static int count(const char *part) { // files whose name has it; NULL: letters
 }
 static Composer *letter(const char *subject) { Draft d = {.subject = xstrdup(subject), .encrypt = true}; Composer *c = compose_open(&d); compose_save(c); settle(); return c; }
 static bool open_with(const char *subject) { for (int i = 0; i < app.composers.n; i++) if (str_eq(app.composers.v[i]->d.subject, subject)) return true; return false; }
+static int opened_times(const char *subject) { int n = 0; for (int i = 0; i < app.composers.n; i++) n += !app.composers.v[i]->dead && str_eq(app.composers.v[i]->d.subject, subject); return n; }
 static void next_start(void) { // the program begins anew; the files are what is left
     app.composers.n = 0;
     settle();
@@ -332,11 +335,15 @@ int main(void) {
             const bool beside = way == 1 || way == 2;
             next_start();
             if (!start) setrlimit(RLIMIT_FSIZE, &none);
+            went_up = 0, went_home = NULL;
             keep_restore(); settle();
             const Composer *is = NULL;
             for (int i = 0; i < app.composers.n; i++) if (str_eq(app.composers.v[i]->d.subject, NAME[way])) is = app.composers.v[i];
             CHECK(is && is->d.mark && is->d.encrypt == (way > 1) && str_eq(is->d.mark, "m7") == !beside && (!beside || (!is->d.draft_email && strcmp(is->d.letter, older_letter) && str_eq(is->beside, "m7") && is->held == (way == 1 ? 5 : 0))));
             CHECK((strstr(said, "A newer version of this letter") != NULL) == beside);
+            CHECK(went_up == (way == 1)); // its files have no names there any more, so they go up anew
+            keep_restore(), settle(); // the keyring opens, and the files are looked at once more: it lies open already, and is there once
+            CHECK(opened_times(NAME[way]) == 1);
             if (way == 1 && start) { // there is room, and it is written anew, under its own number: at the next start too it is a copy in which nobody has written on
                 setrlimit(RLIMIT_FSIZE, &all);
                 write_again(NULL); settle();
@@ -344,6 +351,10 @@ int main(void) {
                 is = NULL;
                 for (int i = 0; i < app.composers.n; i++) if (str_eq(app.composers.v[i]->d.subject, NAME[way])) is = app.composers.v[i];
                 CHECK(is && is->held == 5 && is->beside && str_eq(is->beside, "m7") && str_eq(is->d.mark, name_then));
+                next_start(), keep_restore(), keep_restore(), settle(); // both have read the same file before it opens
+                CHECK(opened_times(NAME[way]) == 1);
+                is = NULL;
+                for (int i = 0; i < app.composers.n; i++) if (str_eq(app.composers.v[i]->d.subject, NAME[way])) is = app.composers.v[i];
             }
             if (is && is->d.mark) { CHECK(!start || str_eq(name_then, is->d.mark)); snprintf(name_then, sizeof name_then, "%s", is->d.mark); }
         }
@@ -364,14 +375,14 @@ int main(void) {
         char *z = xcalloc(1, DRAFT_DATA + 1);
         buf_add(&f.data, z, DRAFT_DATA + 1), free(z);
         vec_push(&d.files, f);
-        *aside_there = 0, aside_full = true, key_slow = 300;
+        *aside_there = 0; aside_full = true; key_slow = 300;
         Composer *c = compose_open(&d);
         keep_write(c);
         for (double end = now_s() + STEADY; now_s() < end && !key_asked;) usleep(1000);
         keep_write(c);
         settle();
         CHECK(!*aside_there && (keep_state(c->num) != KEEP_DONE || keep_bare(c->num)));
-        aside_full = false, key_slow = 0;
+        aside_full = false; key_slow = 0;
         keep_write(c); settle();
         CHECK(*aside_there && keep_state(c->num) == KEEP_DONE && !keep_bare(c->num));
         *aside_there = 0;
@@ -386,8 +397,9 @@ int main(void) {
         snprintf(older->d.letter, sizeof older->d.letter, "00000000000000b%d", way);
         older->d.rev = 4;
         keep_write(older); settle();
-        saved_rev = 8, newest_here = true, loaded = true, newest = 2, mails[2].jid = "#draft7";
+        waits_over = 0, saved_rev = 8, newest_here = true, loaded = true, newest = 2, mails[2].jid = "#draft7";
         next_start(); keep_restore(); settle();
+        CHECK(waits_over == 1); // and the words of it are let go
         const Composer *is = NULL;
         for (int i = 0; i < app.composers.n; i++) { if (str_eq(app.composers.v[i]->d.subject, "Newest")) is = app.composers.v[i]; CHECK(!str_eq(app.composers.v[i]->d.subject, "Not newest")); }
         CHECK(is && str_eq(is->d.mark, "m1") && !is->beside && !is->held && is->d.encrypt == way && is->d.rev > 8 && str_ifind(is->d.html, "newest words") && !strstr(said, "A newer version"));

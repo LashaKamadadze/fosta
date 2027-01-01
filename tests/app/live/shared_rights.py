@@ -112,10 +112,13 @@ def taken_back():
     seen = a.model("none"); hers = next(x["email"] for x in seen["accounts"] if x["id"] == next(q["account"] for q in seen["boxes"] if q["name"] == "Every"))
     # 439: done just after it was taken back
     share("Every", None)
-    a.do(f'do move "Run 1" {hers}/Add', f'do move "Run 2" {hers}/Add', f'do move "Stays" {hers}/Every', 'do star "Run 3"'); a.quiet(20); time.sleep(2); a.shot("rights-back-moved")
+    # All four in one piece: the program obeys them before it looks at the line again, where it hears that the mailbox has gone. "Stays" is the last, so what it is told for stands there
+    orders = [f'do move "Run 1" {hers}/Add', f'do move "Run 2" {hers}/Add', 'do star "Run 3"', f'do move "Stays" {hers}/Every']; a.p.stdin.write("".join(x + "\n" for x in orders).encode())
+    for x in orders: how = a.line(30 * kit.SLOW); check(how.split(" ")[0] == "ok", f"command: {x}", how)
+    a.quiet(20); time.sleep(2); a.shot("rights-back-moved")
     check(ana.where("Stays") == ["Add"] and a.email("Stays") and [str(x).lower() for x in a.email("Stays")["where"]] == ["add"], "what was moved into it lies where it was", (ana.where("Stays"), a.email("Stays")))
     check(ana.where("Run 1") == ["Every"] and ana.where("Run 2") == ["Every"], "on the server they have not moved", (ana.where("Run 1"), ana.where("Run 2")))
-    check(any("no longer shared" in x for x in said()), "it is said that this is not done", said())
+    check(said() and all("no longer shared" in x for x in said()), "it is said that this is not done, and why: the mailbox has gone, and no letter lies in another one", said())
     check(not a.email("Run 1") and not a.email("Run 2") and not a.email("Run 3"), "and they do not stand in Add", (a.email("Run 1"), a.email("Run 3")))
     # 438: the rest goes with the mailbox, and stays away
     a.do("cmd refresh"); check(until(lambda: not any(a.email(s) for s in runs + ["Also inside"]), 20), "the letters of the mailbox are gone", [s for s in runs if a.email(s)])

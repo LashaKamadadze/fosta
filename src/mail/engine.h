@@ -109,6 +109,7 @@ void engine_back_name(const char *letter, const char *mark, char out[80]);
 void engine_letter_kept(const char *letter, int rev); // a copy of this open letter is on the disk; INT_MAX: it was sent, or nobody wants it any more. Until then the server's draft of it stays, when the letter goes on without it
 void engine_letter_open(const char *letter);          // it was over, and lies open again
 bool engine_draft_waits(int account, const char *mark, Draft *out); // see draft_waits_here
+void engine_draft_waits_over(void);         // and draft_waits_over
 bool engine_back_comes(const char *kept);   // an order still waits that brings the files of its letter here, as from an open draft while the disk is full
 bool engine_back_there(const char *kept);   // "#kept/back/...", of either kind
 bool engine_back_has(const char *letter, int rev, int file);  // is that sealed copy on the disk?
@@ -129,7 +130,7 @@ bool engine_withdrawing(int temp);           // that OP_WITHDRAW, or one of an e
 void engine_upload_stop(int account, void *user); // that upload is not wanted any more: fn is told so, soon
 void engine_watch(int account); // its mailbox is on the screen. No server tells of news in what others share: it is looked for more often then
 void engine_unsure(int account, const char *jid); // another letter looks like this one: does the server still have it under this id?
-void engine_older(int account, const char *box_jid); // fetch further back; NULL: everywhere
+void engine_older(int account, const char *box_jid); // fetch further back; NULL: everywhere. Letters come, or model_nothing_older
 void engine_search(int account, const char *query, int token); // on the server; answers with model_search_result
 typedef void (*ImportFn)(const char *jid, const char *err, void *user); // jid: its id on the server now, "" when it was there already; NULL: it is not there
 typedef struct { u32 flags; i64 date; const char *mid; bool look, sure; } ImportAs; // flags: F_SEEN, F_STAR, F_ANSWERED, F_FORWARDED. date: where its header has none, 0: nothing known. mid: its Message-ID, NULL: none. look: it may lie there already, and only the server can tell. sure: date counts, whatever the header says
@@ -148,6 +149,7 @@ char *engine_load_blob(const char *key);    // malloc'd or NULL
 Account *model_account(int id, const char *email); // finds or creates
 Mailbox *model_box(int account, const char *jid);  // finds or creates; fill it in, then model_changed(CH_BOXES)
 void model_box_gone(int account, const char *jid);
+void model_nothing_older(int account, const char *box_jid); // to engine_older: there is nothing that is not here; NULL: in no mailbox
 void model_box_called(int id);                      // its name or its place is another one now, and not by us: rules name it
 Email *email_known(int id); // as email_get, but also one that is hidden: the draft of a letter in the outbox
 int model_box_id(int account, const char *jid);

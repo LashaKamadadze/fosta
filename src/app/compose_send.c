@@ -389,7 +389,6 @@ static void sent_said(void *p, int certain) {
     void *user = (void *)(intptr_t)s->box;
     const double left = s->undo - (now_s() - s->at);
     if (!s->back && app.ui && !app.locked) { // nobody is named on the lock
-        toast_gone(undo_it, user);
         char unsaved[300];
         Arena arena = {0};
         const char *its = NULL; // the one that is named is meant: others may wait as well
@@ -397,11 +396,12 @@ static void sent_said(void *p, int certain) {
         if (its && *its) snprintf(unsaved, sizeof unsaved, tr("“%.90s” is not saved on the disk yet."), arena_clip(&arena, its, 80));
         else snprintf(unsaved, sizeof unsaved, "%s", tr("This letter is not saved on the disk yet."));
         arena_free(&arena);
-        if (!certain && (left <= 0 || s->later)) ui_toast(app.ui, unsaved, s->later ? tr("Undo") : NULL, undo_it, user);
-        else if (!certain) ui_toast_for(app.ui, unsaved, tr("Undo"), left, undo_it, user);
-        else if (s->later) ui_toast(app.ui, s->text, tr("Undo"), undo_it, user);
-        else if (left <= 0) ui_toast(app.ui, s->text, NULL, NULL, NULL);
-        else ui_toast_for(app.ui, s->text, tr("Undo"), left, undo_it, user);
+        const char *say = certain ? s->text : unsaved;
+        const bool undo = s->later || left > 0;
+        if (!undo || !ui_toast_reword(app.ui, say, s->later ? 0 : left, undo_it, user)) { // in place: he may be pressing Undo just now
+            toast_gone(undo_it, user);
+            if (!undo) ui_toast(app.ui, say, NULL, NULL, NULL); else if (s->later) ui_toast(app.ui, say, tr("Undo"), undo_it, user); else ui_toast_for(app.ui, say, tr("Undo"), left, undo_it, user);
+        }
         ui_repaint(app.ui);
     }
     if (!certain) return;

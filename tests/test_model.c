@@ -11,6 +11,7 @@
 #include "pim/pim.h"
 #include "some_events.h"
 #include "steady.h"
+#include "whole_card.h"
 #include <pthread.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
@@ -143,7 +144,8 @@ u64 engine_telling(void) { return telling; }
 int engine_bringing(int *to, int *all, bool *slow) { *to = *all = 0, *slow = false; return 0; }
 static int ups_; // how often one began
 void engine_upload(int a, const void *p, size_t n, const char *t, void (*fn)(const char *, const char *, float, void *), void *u) { ups_++; (void)a; (void)p; (void)t; char id[32]; snprintf(id, sizeof id, "blob-%zu", n); fn(id, NULL, 1, u); }
-void engine_older(int a, const char *b) { (void)a; (void)b; }
+static int older_asked;
+void engine_older(int a, const char *b) { (void)a; (void)b; older_asked++; }
 void engine_unsure(int a, const char *j) { (void)a; (void)j; }
 void engine_watch(int a) { (void)a; }
 static int searches; static char last_query[200];
@@ -188,7 +190,8 @@ void engine_push_with(Op *o, const char *k, const char *j) {
     engine_push(o);
     engine_save_blob(k, j);
 }
-char *engine_load_blob(const char *k) { if (shut) return NULL; for (int i = 0; i < kept_keys.n; i++) if (str_eq(kept_keys.v[i], k)) return xstrdup(kept_json.v[i]); return NULL; }
+static int said_reads; // so often a list of answers to single days was asked for
+char *engine_load_blob(const char *k) { if (shut) return NULL; said_reads += str_starts(k, "op-said/"); for (int i = 0; i < kept_keys.n; i++) if (str_eq(kept_keys.v[i], k)) return xstrdup(kept_json.v[i]); return NULL; }
 
 bool host_ascii(const char *host, char out[256]) { snprintf(out, 256, "%.255s", host); return true; } // crypto/x509.c has it
 
@@ -608,6 +611,7 @@ static void words_of_others(void) {
         Contact there = {.account = other, .name = xstrdup("Meant Elsewhere")};
         vec_push(&there.emails, ((Field){xstrdup(""), xstrdup("meant@example.org")}));
         const int id = contact_save(&there), was = contact_count();
+        contact_clear(&there);
         FILE *w = fopen(people, "w");
         fputs("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Meant Elsewhere\r\nEMAIL:meant@example.org\r\nTEL:+995599000001\r\nEND:VCARD\r\n", w);
         fclose(w);
@@ -1607,6 +1611,74 @@ static void undone_beside(void) { // while another computer has been at the same
     act_reset();
     ops_clear();
 }
+// Contacts go out into a file with all that their server has of them, and come into an empty account as they were
+static const char *const MOVING[] = {"c1", WHOLE_CARD, "c2", "{\"@type\":\"Card\",\"version\":\"1.0\",\"uid\":\"urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6\",\"name\":{\"full\":\"Gio Beridze\"},\"emails\":{\"1\":{\"@type\":\"EmailAddress\",\"address\":\"gio@x.example\"}},\"media\":{\"m\":{\"kind\":\"photo\",\"blobId\":\"B9\"},\"photo\":{\"kind\":\"photo\",\"uri\":\"https://x.example/gio.jpg\"}}}",
+    "c3", "{\"uid\":\"g-1\",\"kind\":\"group\",\"name\":{\"full\":\"Choir\"},\"notes\":{\"n\":{\"note\":\"on Mondays\"},\"m\":{\"note\":\"bring tea\"}},\"links\":{\"z\":{\"uri\":\"https://choir.example\",\"label\":\"Songs\"}},\"members\":{\"urn:uuid:03a0e51f-d1aa-4385-8a53-e29025acd8af\":true,\"urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6\":true}}"};
+static char *moving(const char *kind, const char *jid) { for (int i = 0; i < COUNT(MOVING); i += 2) if (str_eq(kind, "ContactCard") && str_eq(jid, MOVING[i])) return xstrdup(MOVING[i + 1]); return NULL; }
+static void moving_in(void) {
+    static Arena a;
+    Contact *c[3];
+    ContactPhoto photo;
+    mail_shutdown(); mail_init(false); model_account(1, "me@post.example");
+    for (int i = 0; i < 3; i++) jmap_contact_from_json(json_parse(&a, MOVING[2 * i + 1], strlen(MOVING[2 * i + 1])), c[i] = model_contact(1, MOVING[2 * i]), &photo);
+    vec_push(&c[2]->members, c[0]->id), vec_push(&c[2]->members, c[1]->id);
+    photo_given(c[1], 0x3366CC);
+    touch(CH_CONTACTS);
+    object_there = moving;
+}
+static void whole_cards(void) {
+    char err[256] = "", path[300];
+    Buf file = {0}, why = {0};
+    Arena a = {0};
+    snprintf(path, sizeof path, "%s/whole.vcf", getenv("HOME"));
+    moving_in();
+    CHECK(contacts_to(path, err)); SAME(err, ""); // the one that is shown goes along, and the other one lies on the web
+    CHECK(read_file(path, &file));
+    // Where everybody is, the file has nothing new
+    ops_clear();
+    CHECK(brings(file.p, 0, 2, 3, NULL) && !ops.n);
+    // Into an empty account
+    for (int turn = 0; turn < 2; turn++) {
+        mail_shutdown(); mail_init(false); model_account(1, "me@post.example"); object_there = NULL; ops_clear();
+        ContactFile f;
+        contacts_read_text(file.p, file.n, &f);
+        if (!turn) CHECK(contacts_import_read(&f, err)); else { CHECK(f.n == 3); contacts_import_into(1); CHECK(contacts_import_read(&f, err)); contacts_import_into(0); }
+        CHECK(contact_count() == 3);
+        const Json *is[3] = {0};
+        for (int i = 0; i < ops.n; i++) if (ops.v[i]->type == OP_PUT) { const Json *j = json_parse(&a, ops.v[i]->json, strlen(ops.v[i]->json)); const char *n = json_str(json_get(j, "name"), "full"); is[str_eq(n, "Gio Beridze") ? 1 : str_eq(n, "Choir") ? 2 : 0] = j; }
+        for (int i = 0; i < 3; i++) {
+            Json *was = json_parse(&a, MOVING[2 * i + 1], strlen(MOVING[2 * i + 1]));
+            if (i == 1) { // his photo is a file here, before what there is besides
+                Json *media = json_get(is[1], "media"), *theirs = json_get(was, "media");
+                CHECK(media && media->len == 2 && str_starts(json_str(media->child, "uri"), "data:image/") && str_eq(json_str(media->child->next, "uri"), "https://x.example/gio.jpg"));
+                if (media) media->type = theirs->type = J_NULL;
+            }
+            if (!i && is[1]) json_get(was, "relatedTo")->child->key = json_str(is[1], "uid"); // her husband is who he is here
+            why.n = 0;
+            CHECK(is[i] && !str_eq(json_str(is[i], "uid"), json_str(was, "uid")));
+            CHECK((is[i] && as_said(was, is[i], 0, &why)) || (printf("    %s\n", why.p), false));
+        }
+        CHECK(is[2] && is[0] && is[1] && json_get(is[2], "members")->len == 2 && json_get(json_get(is[2], "members"), json_str(is[0], "uid")) && json_get(json_get(is[2], "members"), json_str(is[1], "uid")));
+        for (int i = 0; i < contact_count(); i++) { const Contact *c = contact_at(i); if (str_starts(c->name, "Dr.")) { SAME(c->company, "Post, Ltd; Tbilisi"); SAME(c->notes, "one\ntwo, three;"); CHECK(c->emails.n == 2 && c->birthday == 19900524 && c->favorite); } if (c->is_group) CHECK(c->members.n == 2); }
+        CHECK(act_undo(NULL, 0) && !contact_count() && act_redo(NULL, 0) && contact_count() == 3);
+        // Once more, and nothing comes
+        const int n = ops.n;
+        CHECK(brings(file.p, 0, 2, 3, NULL) && ops.n == n);
+    }
+    // Where she is known already, with less: what is not shown comes to her too, once, and goes with Undo
+    mail_shutdown(); mail_init(false); model_account(1, "me@post.example"); ops_clear();
+    CHECK(brings(CARD("FN:Dr. Nino Maria Beridze\r\nEMAIL:home@x.example\r\nNOTE:mine\r\n"), 1, 0, 1, "Imported 1 contact"));
+    CHECK(contacts_import_text(file.p, file.n, err) && contact_count() == 3);
+    const Contact *she = contact_by_email("home@x.example");
+    CHECK(she && she->card && strstr(she->card, "Only a department") && strstr(she->card, "\"wedding\"") && strstr(she->card, "a second one") && strstr(she->card, "example.com:extra") && str_starts(she->notes, "mine"));
+    const int ops_then = ops.n;
+    CHECK(contacts_import_text(file.p, file.n, err) && ops.n == ops_then);
+    CHECK(act_undo(NULL, 0) && contact_count() == 1 && !strstr(contact_at(0)->card, "wedding"));
+    unlink(path);
+    object_there = NULL;
+    mail_shutdown(); mail_init(false); model_account(1, "me@post.example"); ops_clear();
+    arena_free(&a), buf_free(&file), buf_free(&why);
+}
 static void numbered(void) { // 1024: an entry whose name is a number goes in with the whole list, or Stalwart 0.15 refuses the merge, or the Undo, of a contact made here
     static const char *const T[][3] = { // what is there, the patch, what goes out
         {"{\"emails\":{\"k1\":{\"address\":\"a@x\"}}}", "{\"emails/k1/address\":\"c@x\",\"emails/1\":{\"address\":\"b@x\"},\"emails/f2\":{\"address\":\"d@x\"},\"notes/1\":{\"note\":\"n\"}}",
@@ -1863,6 +1935,19 @@ static void files(void) {
     buf_free(&there);
     CHECK(read_file(AT("three.mbox.part"), &there) && there.n == 4);
     buf_free(&there);
+    // One of them is deleted while the others are being written: they are kept, and it is said that one is missing
+    {
+        const Email *gone = email_get(whole.v[1]);
+        const int its = gone->account;
+        CHECK(mail_export(whole.v, 2, AT("some.mbox"), true, err));
+        model_email_gone(its, gone->jid);
+        COMES(!exports_busy());
+        CHECK(read_file(AT("some.mbox"), &there) && there.n > 200 && account_get(its)->error && strstr(account_get(its)->error, "Not every letter could be exported"));
+        buf_free(&there);
+        bool about_letter;
+        free(account_heard(account_of(its), &about_letter));
+        vec_del(&whole, 1);
+    }
     CHECK(mail_export(whole.v, whole.n, AT("never.mbox"), true, err));
     const int unfinished = exports_busy();
     exports_stop();
@@ -2574,6 +2659,31 @@ static void said_for_good(void) { // 781: the order says what the question said
         CHECK(o && lost == (way == 1) && str_eq(o->kind, FOR_GOOD) == lost);
         over();
     }
+}
+static void nothing_older(void) { // the server counts more than it gives: that is asked once, and not in each frame, as long as the count stands
+    one_account();
+    Account *a = account_get(1);
+    Mailbox *b = box_get(model_box_id(1, "Mi"));
+    a->state = ACC_OK, a->sync = 1;
+    told_of(1, "a", "ana@x.example", "Mi", 0);
+    const Query all[] = {{.box = b->id}, {.box = SMART_ALL_INBOXES}, {.box = SMART_ALL_MAIL}};
+    for (int k = 0; k < COUNT(all); k++) {
+        b->odd = 0, b->total = 3, older_asked = 0;
+        CHECK(mail_list(&all[k]).more && mail_list_more(&all[k]) && older_asked == 1 && mail_missing(b->id) == 2);
+        model_nothing_older(1, k ? NULL : b->jid);
+        for (int i = 0; i < 1000; i++) CHECK(!mail_list_more(&all[k]));
+        CHECK(older_asked == 1 && !mail_list(&all[k]).more && !mail_missing(b->id) && !box_unfetched(b->id));
+        b->total = 4; // one more: that may be a letter
+        CHECK(mail_list(&all[k]).more && mail_list_more(&all[k]) && older_asked == 2 && mail_missing(b->id) == 1);
+        a->state = ACC_OFFLINE;
+        CHECK(mail_list(&all[k]).more && !mail_list_more(&all[k]) && older_asked == 2); // nobody is there to be asked
+        a->state = ACC_OK;
+        b->total = 1;
+        CHECK(!mail_list(&all[k]).more);
+        b->total = 2; // it has been right meanwhile: what was odd before says nothing any more
+        CHECK(mail_list(&all[k]).more && mail_list_more(&all[k]) && older_asked == 3);
+    }
+    over();
 }
 static void read_over_a_restart(void) { // 783
     one_account();
@@ -4922,6 +5032,53 @@ static void note_of_before(void) {
         kept_keys.n = kept_json.n = 0;
     }
 }
+// Undo, and it was written on and saved among the drafts, while the disk was full: the outbox has the older words still, and they may neither take the place of the newer ones nor take them away
+static void undone_and_saved_since(void) {
+    for (int way = 0; way < 6; way++) { // 5: it was, with nothing changed, as right after Undo. 0: nothing was saved since; 1: it was; 2: under another mark; 3: as 1, and only the order says that it was taken back; 4: it was in doubt, and nothing says so
+        const bool older = way == 1 || way == 3 || way == 4;
+        mail_init(false);
+        model_account(1, "me@post.example");
+        Draft d = {.account = 1, .subject = xstrdup("Older words"), .html = xstrdup("<p>x&nbsp;y</p>"), .rev = 7}, back;
+        addr_push(&d.to, NULL, "you@post.example");
+        draft_name(&d);
+        char *mark = xstrdup(d.mark), letter[17], key[40], note[90];
+        snprintf(letter, sizeof letter, "%s", d.letter);
+        Draft later = {0};
+        draft_copy(&later, &d), later.rev = 9, free(later.html), later.html = xstrdup("<p>x y</p>"); // a blank is written anew when the letter opens
+        snprintf(key, sizeof key, "op-saved/%s", letter);
+        draft_save(&later), draft_save_now(&later);
+        char *same = engine_load_blob(key);
+        CHECK(same);
+        draft_free(&later);
+        const int out = mail_send(&d, 30), temp = op_last(OP_SEND)->temp;
+        if (way == 4) model_sent(temp, SENT_DOUBT, "Nobody knows.");
+        keep_now();
+        char *disk = engine_load_blob("outbox");
+        CHECK(mail_unsend(out, &back));
+        if (way < 3 || way == 5) { free(disk); disk = engine_load_blob("outbox"); }
+        draft_free(&back);
+        mail_shutdown(); ops_clear();
+        engine_save_blob("outbox", disk);
+        snprintf(note, sizeof note, "%lld %d %s", (long long)clock_now(), way ? 9 : 7, way == 2 ? "0123456789abcdef01234567" : mark);
+        if (way == 5) snprintf(note, sizeof note, "%s", same ? same : "");
+        free(same);
+        engine_save_blob(key, note);
+        for (int start = 0; start < 2; start++) { // the same each time
+            mail_init(false);
+            model_account(1, "me@post.example");
+            if (way == 3 && !start) model_called_off(temp);
+            CHECK(outbox_count() == 1 && outbox_at(0).state == 2 && !!strstr(outbox_at(0).error, "A newer version") == older);
+            if (!start) { keep_now(); free(disk); disk = engine_load_blob("outbox"); mail_shutdown(), ops_clear(); engine_save_blob("outbox", disk); }
+        }
+        char *own = mark_beside(mark, 7);
+        CHECK(outbox_count() == 1 && mail_unsend(outbox_at(0).id, &back) && str_eq(back.mark, older ? own : mark) && str_eq(back.letter, letter) && back.rev == 7);
+        draft_free(&back);
+        free(own), free(mark), free(disk);
+        mail_shutdown(); ops_clear();
+        for (int i = 0; i < kept_keys.n; i++) { free(kept_keys.v[i]); free(kept_json.v[i]); }
+        kept_keys.n = kept_json.n = 0;
+    }
+}
 // The same, and the end came between the outbox and the order: the note still says that the letter was sent. The composer's copy has the path of a file that has
 // been deleted since, and the file comes from the copy that was made when it was sent (569)
 static void undone_and_its_file(void) {
@@ -5779,6 +5936,7 @@ static void answer_one_day(void) { // of a series that stands in the calendar: t
         CHECK(event_answer_day(in, day, 2, NULL) && posts_to("Declined: Kiln", "me@post.example") == 1);
         const Op *o = op_last(OP_SEND);
         CHECK(o && strstr(o->json, "RECURRENCE-ID") && strstr(o->json, "20310305T100000") && !strstr(o->json, "RRULE"));
+        CHECK(!op_last(OP_PUT) && (op_last(OP_ANSWER) == NULL) == readonly); // the answer makes the day at the server, or it would be made again in a series that has ended meanwhile
         const CalEvent *own = event_get(event_find(1, "one-day", day));
         CHECK(event_get(in)->my_status == 1 && (readonly || (own && own->my_status == 2 && own->start == day)));
         CHECK(!event_answer_day(in, day + 3600, 2, NULL)); // no such day
@@ -5875,21 +6033,24 @@ static void answer_all_days(void) {
         CHECK(event_answer_day(in, day, 1, NULL) && posts_day("Accepted: Kiln", "20310304T100000") == 1 && DAY_SAYS(1) && outbox_count() == 1); // the no has not left yet, and does not
         CHECK(event_answer_day(in, day, 2, NULL) && DAY_SAYS(2));
         ops_clear();
-        CHECK(event_answer(in, 1, NULL) && posts_day("Accepted: Kiln", "20310304T100000") == 1 && !posts_day("Accepted: Kiln", "") && DAY_SAYS(1)); // all of them had a yes but for that day
+        CHECK(event_answer_all(in, 1, NULL) && posts_day("Accepted: Kiln", "20310304T100000") == 1 && !posts_day("Accepted: Kiln", "") && DAY_SAYS(1)); // all of them had a yes but for that day
         CHECK(!posts_day("Accepted: Kiln", "20310307T100000") && !posts_to("Accepted: Kiln", "bob@else.example") && event_get(bobs)->my_status == 2);
         CHECK(event_answered()->n_told == 1 && event_answered()->told[0].start == day && !event_answered()->n_said && !event_answered()->n);
         ops_clear();
-        CHECK(event_answer(in, 1, NULL) && !op_last(OP_SEND) && event_answered()->n_said == 1);
-        CHECK(event_answer(in, 2, NULL) && posts_day("Declined: Kiln", "") == 1 && posts_day("Declined: Kiln", "20310304T100000") == 1 && DAY_SAYS(2) && event_get(in)->my_status == 2);
+        CHECK(event_answer_all(in, 1, NULL) && !op_last(OP_SEND) && event_answered()->n_said == 1);
+        CHECK(event_answer_all(in, 2, NULL) && posts_day("Declined: Kiln", "") == 1 && posts_day("Declined: Kiln", "20310304T100000") == 1 && DAY_SAYS(2) && (readonly ? event_day_said(event_get(in), 0) : event_get(in)->my_status) == 2);
         CHECK(event_get(apart)->my_status == 2 && !posts_day("Declined: Kiln", "20310306T100000")); // he has his own word
+        if (readonly) CHECK(!op_last(OP_ANSWER) && !op_last(OP_PUT)); // the server would refuse it
         ops_clear();
-        CHECK(event_answer(in, 1, NULL) && !posts_day("Accepted: Kiln", "20310306T100000") && event_get(apart)->my_status == 2);
+        CHECK(event_answer_all(in, 1, NULL) && !posts_day("Accepted: Kiln", "20310306T100000") && event_get(apart)->my_status == 2);
         if (readonly) { // the letter is taken back: what the organiser has is not known then, so the next one goes in any case
             CHECK(event_answer_day(in, day, 2, NULL));
             CHECK(event_answer_back(event_reply(&(CalEvent){.recurrence = day, .uid = (char *)"all-days", .calendar = c->id, .guests = event_get(in)->guests}).id) && event_day_said(event_get(in), day) == 0);
             ops_clear();
             CHECK(event_answer_day(in, day, 1, NULL) && posts_day("Accepted: Kiln", "20310304T100000") == 1);
         }
+        ops_clear();
+        CHECK(event_answer_all(in, 1, NULL) && event_answer(in, 3, NULL) && !posts_day("Tentative: Kiln", "20310304T100000") && DAY_SAYS(1)); // without "all" it keeps its own
         #undef DAY_SAYS
         vec_free(&asked.guests);
         kept_none();
@@ -5913,7 +6074,7 @@ static void answer_far_days(void) {
     CHECK(event_answer_day(in, far, 2, NULL) && event_day_said(event_get(in), far) == 2);
     ops_clear();
     double t = now_s();
-    CHECK(event_answer(in, 1, NULL) && posts_to("Accepted: Kiln", "me@post.example") == 1 && event_day_said(event_get(in), far) == 1);
+    CHECK(event_answer_all(in, 1, NULL) && posts_to("Accepted: Kiln", "me@post.example") == 1 && event_day_said(event_get(in), far) == 1);
     const double first = now_s() - t;
     ops_clear();
     for (int i = 0; i < MANY; i++) CHECK(event_answer_day(in, far + i * (i64)86400, 2, NULL));
@@ -5922,8 +6083,25 @@ static void answer_far_days(void) {
     const double ask = now_s() - t;
     ops_clear();
     t = now_s();
-    CHECK(event_answer(in, 1, NULL) && posts_to("Accepted: Kiln", "me@post.example") == MANY);
+    CHECK(event_answer_all(in, 1, NULL) && posts_to("Accepted: Kiln", "me@post.example") == MANY);
     printf("  a daily series without an end, five years ahead: one day found and answered in %.1f ms, %d in %.1f ms; asked for one of them: %.3f ms\n", first * 1000, MANY, (now_s() - t) * 1000, ask);
+    // And the calendar shows it so, each day by its own answer: in what it draws, what it reminds of and what stands at the same time. The list is read once for it, however often it is asked
+    vec_push(&event_get(in)->alarms, 10);
+    event_get(in)->busy = true;
+    ops_clear();
+    CHECK(event_answer_day(in, far + 86400, 2, NULL) && event_answer_day(in, far + 2 * 86400, 3, NULL));
+    const Occurrence *occ;
+    const int shown = cal_range_all(far, far + 4 * 86400, &occ);
+    CHECK(shown == 4);
+    for (int i = 0; i < shown; i++) CHECK(event_says(event_get(in), occ[i].says) == "1231"[i] - '0');
+    CHECK(event_conflicts(far, far + 3600, 0) == 1 && !event_conflicts(far + 86400, far + 86400 + 3600, 0) && event_conflicts(far + 2 * 86400, far + 2 * 86400 + 3600, 0) == 1);
+    Due due[8];
+    CHECK(cal_due(far - 3600, far + 3 * 86400 - 3600, due, 8) == 3 && event_says(event_get(in), due[0].says) == 1 && event_says(event_get(in), due[1].says) == 2 && event_says(event_get(in), due[2].says) == 3);
+    const int read = said_reads;
+    for (int i = 0; i < 1000; i++) event_day_said(event_get(in), far), cal_range_all(far + i * (i64)86400, far + (i + 7) * (i64)86400, &occ);
+    CHECK(said_reads == read || (printf("    read %d times\n", said_reads - read), false));
+    CHECK(event_answer_all(in, 1, NULL) && cal_range_all(far, far + 4 * 86400, &occ) == 4 && event_says(event_get(in), occ[1].says) == 1 && event_says(event_get(in), occ[2].says) == 1);
+    CHECK(said_reads > read);
     vec_free(&asked.guests);
     kept_none();
 }
@@ -6172,7 +6350,7 @@ static void whose_copy(void) {
     }
 }
 // The open copy has a file that the outbox lacks, so the program takes the letter back by itself, and is killed before anybody has read that: the next start says it again, that it was not sent, or that nobody knows
-static const char *hears_now(void) { bool letter; char *t, *last = NULL; while ((t = account_heard(account_get(1), &letter))) free(last), last = t; return last ? last : ""; }
+static const char *hears_now(void) { static char *last; bool letter; char *t; free(last), last = NULL; while ((t = account_heard(account_get(1), &letter))) free(last), last = t; return last ? last : ""; } // good until the next one
 static void by_itself_and_killed(void) {
     for (int doubt = 0; doubt < 2; doubt++) {
         mail_init(false);
@@ -6778,6 +6956,22 @@ static void files_with_it(void) {
     *back_gone_ = 0;
     mail_back_gone(d.letter);
     CHECK(str_ends(back_gone_, " 0 0")); // whatever else there is of it: also of one that was never sent
+    { // and not while another letter that goes has one of its files there: an older copy of it that was sent as a letter of its own
+        Draft older = {.account = d.account, .letter = "feedfeedfeedfeed"};
+        set_str(&older.subject, "Older");
+        vec_push(&older.to, ((Addr){.email = xstrdup("beka@example.org")}));
+        vec_push(&older.files, ((OutFile){.name = xstrdup("a.txt"), .size = 3, .blob_in = d.account, .progress = 1}));
+        Buf its = {0};
+        buf_fmt(&its, "#kept/back/%s/0/sAB", d.letter), older.files.v[0].blob = its.p;
+        CHECK(draft_has_copies(&older, d.letter) && draft_has_copies(&older, older.letter) && !draft_has_copies(&older, "") && !draft_has_copies(&older, "feed"));
+        *back_gone_ = 0;
+        const int sent = mail_send(&older, 30);
+        mail_back_gone(d.letter);
+        CHECK(!*back_gone_ && outbox_count() == 1);
+        Draft again = {0};
+        CHECK(mail_unsend(sent, &again));
+        draft_free(&again), draft_free(&older);
+    }
     *back_gone_ = 0;
     mail_send(&d, 0);
     mail_back_gone(d.letter);
@@ -9738,7 +9932,8 @@ static void beside_the_shown(void) {
     static const char MEANT[] = "{\"start\":\"2031-03-04T09:00:00\",\"timeZone\":\"Etc/UTC\",\"duration\":\"PT1H\",\"recurrenceRule\":{\"frequency\":\"daily\",\"count\":4},\"recurrenceOverrides\":{\"2031-03-05T09:00:00\":{\"start\":\"2031-03-05T12:00:00\"}}}";
     const i64 nine = time_parse_iso("2031-03-04T09:00:00Z"), noon = time_parse_iso("2031-03-05T12:00:00Z"), hour = 3600, whole_day = 86400;
     const struct { const char *day; i64 seen[4]; bool is; } SEEN[] = {{NULL, {0}, true}, {NULL, {nine, nine + hour}, true}, {NULL, {nine, nine + 2 * hour}, false}, {NULL, {nine - hour, nine}, false}, {NULL, {nine - hour, nine, nine, nine + hour}, true}, {"2031-03-05T09:00:00", {noon, noon + hour}, true},
-        {"2031-03-05T09:00:00", {nine + whole_day, nine + whole_day + hour}, false}, {"2031-03-06T09:00:00", {nine + 2 * whole_day, nine + 2 * whole_day + hour}, true}, {"2031-03-06T09:00:00", {nine, nine + hour}, false}};
+        {"2031-03-05T09:00:00", {nine + whole_day, nine + whole_day + hour}, false}, {"2031-03-06T09:00:00", {nine + 2 * whole_day, nine + 2 * whole_day + hour}, true}, {"2031-03-06T09:00:00", {nine, nine + hour}, false}, {"2031-03-06T09:00:00", {0}, true},
+        {"2031-03-09T09:00:00", {nine + 5 * whole_day, nine + 5 * whole_day + hour}, false}, {"2031-03-09T09:00:00", {0}, false}}; // the last two: the series has ended before, and no answer makes that day again
     for (int i = 0; i < COUNT(SEEN); i++) { Arena a = {0}; CHECK(jmap_answer_meant(&a, json_parse(&a, MEANT, strlen(MEANT)), SEEN[i].day, SEEN[i].seen) == SEEN[i].is || (printf("  seen %d\n", i), false)); arena_free(&a); }
     object_there = NULL; served_clear();
 }
@@ -10094,12 +10289,164 @@ static void other_account(void) {
     CHECK(!ops.n && act_left_alone().why == MAY_NOT_ENTER);
     over();
 }
+static CalEvent kiln(const char *uid, int me) {
+    const i64 begin = time_parse_iso("2031-03-03T10:00:00Z");
+    CalEvent e = {.title = "Kiln", .uid = (char *)uid, .start = begin, .end = begin + 3600, .zone = "UTC", .rrule = "FREQ=DAILY;COUNT=9", .my_status = me};
+    vec_push(&e.guests, ((Guest){.name = "Ana", .email = "ana@else.example", .organizer = true, .status = 1}));
+    vec_push(&e.guests, ((Guest){.name = "Me", .email = "me@post.example", .status = me}));
+    return e;
+}
+// One day is answered from its letter, and its series lies in a calendar that one may only read
+static void letter_day_readonly(void) {
+    mail_init(false);
+    model_account(1, "me@post.example");
+    Calendar *c = model_calendar(1, "home");
+    c->is_default = true;
+    model_changed(CH_CALENDAR);
+    CalEvent e = kiln("ro", 1);
+    const int in = event_save(&e, 0, 0);
+    const i64 day = e.start + 86400;
+    c->readonly = true;
+    CalEvent *a = cal_asked(cal_letter("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:ro\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Kiln\r\nRECURRENCE-ID:20310304T100000Z\r\nDTSTART:20310304T100000Z\r\nDTEND:20310304T110000Z\r\nORGANIZER:mailto:ana@else.example\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@post.example\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"));
+    ops_clear();
+    CHECK(event_answer_to(a, 2, NULL) && posts_day("Declined: Kiln", "20310304T100000") == 1);
+    CHECK(!op_last(OP_PUT)); // nothing can be written there
+    CHECK(event_day_said(event_get(in), day) == 2);
+    event_free(a);
+    vec_free(&e.guests);
+    kept_none();
+}
+// no: on its way; yes: behind it; then the no is refused by the server, and taken out of the outbox
+static void back_of_an_older(void) {
+    mail_init(false);
+    model_account(1, "me@post.example");
+    Calendar *c = model_calendar(1, "home");
+    c->is_default = true;
+    model_changed(CH_CALENDAR);
+    CalEvent e = kiln("old", 1);
+    const int in = event_save(&e, 0, 0);
+    const i64 day = e.start + 86400;
+    c->readonly = true;
+    CHECK(event_answer_day(in, day, 2, NULL));
+    const CalEvent of = {.recurrence = day, .uid = (char *)"old", .calendar = c->id, .guests = event_get(in)->guests};
+    const int no = event_reply(&of).id, temp = op_last(OP_SEND)->temp;
+    const TakenBack was = taken_back;
+    taken_back = TAKEN_TOO_LATE;
+    CHECK(event_answer_day(in, day, 1, NULL) && event_answered()->after);
+    const int yes = event_reply(&of).id;
+    taken_back = was;
+    model_sent(temp, SENT_NO, "no");
+    CHECK(yes != no && event_day_said(event_get(in), day) == 1);
+    event_answer_back(no);
+    CHECK(event_day_said(event_get(in), day) == 1 || (printf("    the yes goes out, and it is noted: %d\n", event_day_said(event_get(in), day)), false));
+    vec_free(&e.guests);
+    kept_none();
+}
+static void letter_then_all(void) { // a letter brings a series and one of its days, which has an answer of its own: whatever becomes of that by an answer to the series in the letter, the organiser hears it
+    for (int way = 0; way < 2; way++) { // maybe; yes once more
+        mail_init(false);
+        model_account(1, "me@post.example");
+        model_calendar(1, "home")->is_default = true;
+        model_changed(CH_CALENDAR);
+        #define ME "ORGANIZER:mailto:ana@else.example\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@post.example\r\nEND:VEVENT\r\n"
+        CalEvent *e = cal_asked(cal_letter("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:both\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Kiln\r\nDTSTART:20310303T100000Z\r\nDTEND:20310303T110000Z\r\nRRULE:FREQ=DAILY;COUNT=9\r\n" ME
+            "BEGIN:VEVENT\r\nUID:both\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Kiln\r\nRECURRENCE-ID:20310305T100000Z\r\nDTSTART:20310305T150000Z\r\nDTEND:20310305T160000Z\r\n" ME "END:VCALENDAR\r\n"));
+        #undef ME
+        CHECK(event_answer_to(e, 1, NULL));
+        const int own = event_find(1, "both", time_parse_iso("2031-03-05T10:00:00Z"));
+        CHECK(event_get(own)->recurrence && event_get(own)->my_status == 1 && event_answer(own, 2, NULL) && posts_day("Declined: Kiln", "20310305T100000") == 1);
+        ops_clear();
+        event_answer_to(e, way ? 1 : 3, NULL);
+        const int is = event_get(own)->my_status, letters = posts_day(way ? "Accepted: Kiln" : "Tentative: Kiln", "20310305T100000");
+        CHECK((is == (way ? 1 : 3) && letters == 1 && event_answered()->n_told == 2 - way) || (printf("    the day says %d here, and %d letters say it\n", is, letters), false));
+        event_free(e);
+        kept_none();
+    }
+}
+static int answers_out(void) { int n = 0; for (int i = 0; i < ops.n; i++) n += ops.v[i]->type == OP_SEND; return n; }
+// A meeting in a calendar that somebody only lets us see. Alone it is noted here what we have said, for the server takes nothing there; and where one of our own calendars has it too, an answer there is
+// one to that: one letter, and never none because the other copy says it already
+static void answer_in_theirs(void) {
+    const i64 begin = time_parse_iso("2031-03-03T10:00:00Z"), day = begin + 86400;
+    enum { ALONE, SERIES, DAY_ONLY, OTHER_ADDRESS, WAYS };
+    for (int way = 0; way < WAYS; way++) for (int once = 0; once < 2; once++) {
+        mail_init(false);
+        model_account(1, "me@post.example");
+        vec_push(&account_of(1)->identities, ((Identity){.id = xstrdup("i1"), .name = xstrdup("Me"), .email = xstrdup("me@post.example")}));
+        vec_push(&account_of(1)->identities, ((Identity){.id = xstrdup("i2"), .name = xstrdup("Press"), .email = xstrdup("press@post.example")}));
+        model_account(2, "beka@post.example")->parent = 1;
+        Calendar *home = model_calendar(1, "home"), *hers = model_calendar(2, "team");
+        home->is_default = true;
+        model_changed(CH_CALENDAR);
+        CalEvent e = kiln("theirs", 1);
+        if (once) e.rrule = NULL;
+        e.busy = true;
+        e.calendar = hers->id;
+        const int there = event_save(&e, 0, 0);
+        set_str(&event_get(there)->uid, "theirs");
+        int mine = 0;
+        if (way != ALONE && !(way == DAY_ONLY && once)) {
+            CalEvent ours_ = kiln("theirs", 0);
+            ours_.calendar = home->id;
+            if (once) ours_.rrule = NULL;
+            if (way == DAY_ONLY) ours_.rrule = NULL, ours_.recurrence = day, ours_.start = day, ours_.end = day + 3600;
+            if (way == OTHER_ADDRESS) ours_.guests.v[1].email = "press@post.example";
+            mine = event_save(&ours_, 0, 0);
+            set_str(&event_get(mine)->uid, "theirs");
+            vec_free(&ours_.guests);
+        }
+        hers->readonly = true;
+        const bool by_mine = way == SERIES || way == DAY_ONLY;
+        const Occurrence *occ;
+        ops_clear();
+        if (!once) {
+            CHECK(event_answer_day(there, day, 2, NULL) && answers_out() == 1 && posts_day("Declined: Kiln", "20310304T100000") == 1);
+            CHECK((op_last(OP_ANSWER) != NULL) == (by_mine && mine)); // only for what we may write to
+            CHECK(event_day_said(event_get(there), day) == 2 && event_day_said(event_get(there), day + 86400) == (way == SERIES ? 0 : -1));
+            ops_clear();
+            CHECK(event_answer_day(there, day, 2, NULL) && !answers_out() && event_answered()->n_said == 1);
+            const int n = cal_range_all(day, day + 3600, &occ);
+            for (int i = 0; i < n; i++) CHECK(event_says(event_get(occ[i].event), occ[i].says) == (way == OTHER_ADDRESS && occ[i].event == mine ? 0 : 2));
+            CHECK(n == 1 + (mine != 0) && event_conflicts(day, day + 3600, 0) == 0);
+        }
+        ops_clear();
+        // All of it. Hers says yes already; where ours does not, the letter goes all the same
+        CHECK(event_answer_all(there, 1, NULL) && answers_out() == (once ? way == SERIES : way == SERIES ? 2 : 1));
+        if (way == SERIES) CHECK(event_get(mine)->my_status == 1);
+        ops_clear();
+        CHECK(event_answer_all(there, 1, NULL) && !answers_out());
+        CHECK(event_answer_all(there, 2, NULL) && answers_out() == (once ? 1 : 2) && event_day_said(event_get(there), once ? 0 : begin) == 2);
+        CHECK(way == SERIES || !op_last(OP_ANSWER) || (way == DAY_ONLY && !once)); // the server would refuse it
+        if (way == ALONE) { // it is asked anew for another time: then the no holds no more
+            event_get(there)->start += 7200, event_get(there)->end += 7200;
+            CHECK(event_day_said(event_get(there), 0) == -1);
+        }
+        vec_free(&e.guests);
+        kept_none();
+    }
+    // What is over goes out of the list, and with its last day the list
+    CHECK(said_over("5 1 0 100\n6 2 0 200\n", 200) && !said_over("5 1 0 100\n6 2 0 200\n", 199) && said_over("", 1));
+    mail_init(false);
+    model_account(1, "me@post.example");
+    Calendar *c = model_calendar(1, "home");
+    c->is_default = true;
+    model_changed(CH_CALENDAR);
+    CalEvent e = kiln("past", 1);
+    e.start = clock_now() / 86400 * 86400 - 2 * 86400, e.end = e.start + 60;
+    const int in = event_save(&e, 0, 0);
+    c->readonly = true;
+    CHECK(event_answer_day(in, e.start + 86400, 2, NULL) && event_day_said(event_get(in), e.start + 86400) == 2);
+    CHECK(event_answer_day(in, e.start + 5 * 86400, 2, NULL) && event_day_said(event_get(in), e.start + 86400) == -1 && event_day_said(event_get(in), e.start + 5 * 86400) == 2);
+    vec_free(&e.guests);
+    kept_none();
+}
 int main(int argc, char **argv) {
     setenv("TZ", "Asia/Tbilisi", 1);
     setvbuf(stdout, NULL, _IOLBF, 0);
     loop_init();
     if (argc > 1 && str_eq(argv[1], "hung")) { mail_init(true); hung(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
-    if (argc > 1 && str_eq(argv[1], "answers")) { answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
+    if (argc > 1 && str_eq(argv[1], "cards")) { mail_init(true); whole_cards(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
+    if (argc > 1 && str_eq(argv[1], "answers")) { answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); letter_then_all(); letter_day_readonly(); back_of_an_older(); answer_in_theirs(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "other")) { other_account(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "index")) { index_beside(); no_number(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "mbox")) { brought_back(); mbox_marks(); mbox_there(); mbox_waits(); mbox_strange(); mbox_round(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
@@ -10108,6 +10455,7 @@ int main(int argc, char **argv) {
     // ONLY=1: these alone. STORIES=n: so many; STORY=n: that one, with every order it makes
     if (getenv("ONLY") && str_eq(getenv("ONLY"), "2")) { undo_among_others(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (getenv("ONLY")) { undo_stories(); undo_among_others(); beside_the_shown(); series_changed(); days_asked_for(); who_hears(); since_then(); box_to_come(); box_just_made(); rules_follow(); let_be_and_back(); stories(); whole_calendars(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
+    mail_init(true); whole_cards(); mail_shutdown();
     unanswered();
     other_account();
     double t = cpu();
@@ -10145,14 +10493,14 @@ int main(int argc, char **argv) {
     first_rules(); two_computers();
     box_comes_back();
     server_finds();
-    as_shown(); no_trash(); said_for_good(); read_over_a_restart(); called_elsewhere(); box_to_come(); saved_says_so(); nothing_stays(); moved_since(); held_then_moved(); heard_meanwhile(); box_gone_meanwhile(); no_way_back(); box_just_made(); rules_follow(); named_apart(); only_that();
+    as_shown(); no_trash(); said_for_good(); nothing_older(); read_over_a_restart(); called_elsewhere(); box_to_come(); saved_says_so(); nothing_stays(); moved_since(); held_then_moved(); heard_meanwhile(); box_gone_meanwhile(); no_way_back(); box_just_made(); rules_follow(); named_apart(); only_that();
     engine_talk();
     words_first();
     waiting_letters();
     account_leaves(); nobody_is_told(); undo_among_others(); beside_the_shown(); undo_stories(); out_of_files(); out_of_letters(); said_in_letters(); cal_dues(); series_changed(); days_asked_for(); who_hears(); since_then(); stories(); whole_calendars();
     own_order(); copies_late();
     sealed_letters(); one_line_each(); answers_as_oneself(); whom_it_goes_to(); preferred_address(); bodies(); only_here();
-    numbers(); saved_version(); out_while_read(); note_lags(); index_beside(); order_gone(); still_held(); doubt_without_order(); answer_again(); answer_back(); answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); import_cut_off(); undone_and_dead(); undone_and_its_file(); note_of_before(); whose_copy(); undone_by_order(); no_second_try(); not_to_all(); no_sent_there(); joined_again(); in_the_calendar(); not_read_yet(); order_lost(); opens_unsent(); by_itself_and_killed(); let_be_and_back(); one_letter(); refused_after_doubt(); taken_back_twice(); at_once(); files_with_it(); brought_back(); mbox_marks(); mbox_there(); mbox_waits(); mbox_strange(); mbox_round(); no_archive(); photos_asked(); no_number(); two_lunches(); let_be_and_moved(); draft_told_again(); draft_goes();
+    numbers(); saved_version(); out_while_read(); note_lags(); index_beside(); order_gone(); still_held(); doubt_without_order(); answer_again(); answer_back(); answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); letter_then_all(); letter_day_readonly(); back_of_an_older(); answer_in_theirs(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); import_cut_off(); undone_and_dead(); undone_and_saved_since(); undone_and_its_file(); note_of_before(); whose_copy(); undone_by_order(); no_second_try(); not_to_all(); no_sent_there(); joined_again(); in_the_calendar(); not_read_yet(); order_lost(); opens_unsent(); by_itself_and_killed(); let_be_and_back(); one_letter(); refused_after_doubt(); taken_back_twice(); at_once(); files_with_it(); brought_back(); mbox_marks(); mbox_there(); mbox_waits(); mbox_strange(); mbox_round(); no_archive(); photos_asked(); no_number(); two_lunches(); let_be_and_moved(); draft_told_again(); draft_goes();
     large();
     address_book();
     vec_free(&whole); vec_free(&up); vec_free(&ops); vec_free(&kept_keys); vec_free(&kept_json);

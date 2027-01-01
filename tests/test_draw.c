@@ -3,6 +3,7 @@
 //   test_draw          checks and showcase
 //   test_draw bench    timings
 #include "draw/draw.h"
+#include "draw/cmd.h"
 #include <math.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -379,6 +380,7 @@ static void check_append(void) { // two lists joined look like one list
     CHECK(!memcmp(p.px, q.px, 600 * 450 * 4), "a list at alpha 0 leaves something");
     Image *gone = image_new(40, 30);
     for (int i = 0; i < 1200; i++) gone->px[i] = 0xFF000000 | (u32)i * 7919;
+    gone->kept = xstrdup("1/photo"), gone->file = (u8 *)xstrdup("as a file"), gone->file_n = 9; // as the photo of a contact: that stays its own, and the copies have none of it
     dl_begin(one, w, h, 1.5f);
     dl_image(one, gone, 0, rect(10, 10, 100, 80), 5, 1);
     dl_stamp(one, rect(150, 10, 60, 72), "a", "A", 0, 0, gone, true);
@@ -389,6 +391,14 @@ static void check_append(void) { // two lists joined look like one list
     render_shutdown(); // no cache may help
     draw_new(one, q);
     CHECK(!memcmp(p.px, q.px, 600 * 450 * 4), "owned pictures look different");
+    // One that somebody else holds as well: a copy of it is nobody's but the list's, and goes with it
+    Image *held = image_hold(image_new(4, 4));
+    for (int i = 0; i < 3; i++) {
+        dl_begin(one, w, h, 1);
+        dl_image(one, held, 0, rect(0, 0, 4, 4), 0, 1);
+        CHECK(dl_own_images(one, 16) && one->own.n == 1 && one->own.v[0] != held && !one->own.v[0]->held, "the copy of a picture that is held is held, too");
+    }
+    image_free(held); image_free(held);
     target_free(t);
     free(p.px); free(q.px);
     dl_free(one); dl_free(two); dl_free(sum);

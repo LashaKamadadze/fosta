@@ -63,6 +63,7 @@ char *contact_to_json(const Contact *c, const char *(*member)(int id)); // a new
 char *contact_patch_json(const char *card, const Contact *from, const Contact *to, const char *(*member)(int id)); // what the person has made of `from`
 typedef struct { const char *data, *blob; } ContactPhoto; // "data:…", or on the server
 void jmap_contact_from_json(const Json *j, Contact *c, ContactPhoto *photo);
+const Json *jmap_card_photo(const Json *card); // the entry of "media" that is shown: a photo, or where there is none the logo
 char *card_step_json(const char *now, const char *from, const char *to);  // undo and redo: from one state of the card to another, without what somebody else has changed since
 char *card_joined_json(const char *card, const char *other, bool (*same)(const char *a, const char *b, bool phone)); // everything that only the other one has
 char *card_again_json(const char *card); // of one that was deleted: whole, to be made once more
@@ -78,6 +79,7 @@ char *object_moved_json(const char *raw, const char *patch, const CalEvent *was,
 // event_exception_json has it, for `on`, the event as JSON; NULL when that knows no such day
 char *exception_within_json(const char *whole, const char *on);
 char *object_patched_json(const char *on, const char *patch);
+bool said_over(const char *list, i64 now); // of answers that a calendar cannot say (calmodel.c, said_write): nothing in it is still to come
 char *answer_patch_json(const Json *event, const char *day, const Json *say, bool (*me)(const char *email, void *user), void *user); // say: from event_answer_json; day: of a series, by its name there, NULL: all of it. NULL: we are not among the guests
 char *patches_joined_json(const char *before, const char *then); // one patch that does both, one after the other; NULL: the second reaches into what the first sets
 bool jmap_event_from_json(const Json *j, CalEvent *e, bool (*mine)(const char *email, void *user), void *user);

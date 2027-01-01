@@ -16,6 +16,11 @@ def end_of(path): # local.log has room put by behind its end, all zeros (521): t
     with open(path, "rb") as f: return len(f.read().rstrip(b"\0"))
 def sizes(d):
     p = data(d); return {f: end_of(os.path.join(p, f)) for f in os.listdir(p) if f.endswith(".log")}
+def frames(path, at): # of the log, from there on: where each begins and ends. A frame says at its head how long it is, and that stands there in the open (store.c: seal_frame)
+    with open(path, "rb") as f: raw = f.read()
+    all = []
+    while raw[at:at + 4] == b"FRAM": end = at + 28 + int.from_bytes(raw[at + 4:at + 8], "little") + 16; all.append((at, end)); at = end
+    return all
 def die_at_growth(d, line, nth):
     """The sizes before, and at the end. Dead within microseconds of the n-th growth, or after 2 s"""
     first = was = sizes(d); d.a.p.stdin.write((line + "\n").encode()); d.a.p.stdin.flush(); end, seen = time.time() + 2, 0
@@ -46,11 +51,19 @@ def dead_at_the_nth_write():
         line = f'do outbox-retry "{s}"' if order.startswith("do") else f"let-be {s}"
         a, z, seen = die_at_growth(d, line, nth); grown = {f: (a.get(f, 0), z[f]) for f in z if z[f] != a.get(f, 0)}
         time.sleep(1.5); went = at_beka(s) - before # it may have been on its way when it was killed
+        steps = {f: [b - a for a, b in frames(os.path.join(data(d), f), x)] for f, (x, y) in grown.items()}
         if tear and not went:
+            # The order and what the outbox says of it are one frame, and the longest. Before it may stand that the letter counts as sent (1107); behind it, in the same moment, what the worker noted before anything went
+            # on the wire (1123, 1293). So it is not the last one that is torn, but that one: what stands before it is there, and what came after it is not
+            own = steps.get("local.log", []); at = own.index(max(own)) if own else 0
+            check(own and own[at] > 1000, f"{name}: the order is among what was written", (steps, grown))
             for f, (x, y) in grown.items():
-                if y - tear > x: os.truncate(os.path.join(data(d), f), y - tear)
+                if steps[f]: os.truncate(os.path.join(data(d), f), x + sum(steps[f][:at + 1] if f == "local.log" else steps[f]) - tear)
+            # and what waited in memory for the disk, which a start after a kill takes up, and rightly (ram_add in store.c): the power takes that, too
+            for p, _, all in os.walk(d.a.home):
+                for f in all if p.endswith("/fosta-open") else (): f.endswith(".line") and os.unlink(os.path.join(p, f))
         d.start(); quiet(d); doubt, what = judge(d, name, order, s, before)
-        note(f"{name}: {seen} writes, {grown}, {'in doubt as before' if doubt else 'done'} {what}")
+        note(f"{name}: {seen} writes, {grown}, frames {steps}, {'in doubt as before' if doubt else 'done'} {what}")
         if tear and not went: check(doubt, f"{name}: the torn step has not happened at all", what)
         d.quit(); d.start(); quiet(d); judge(d, name, order, s, before, ", one more start")
         if sealed: sealed_doubt.closed(w, f"{name}: nothing in the open")

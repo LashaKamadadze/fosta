@@ -22,7 +22,7 @@ static void month_label(UI *ui, Rect r, Color pen, const char *s, bool struck) {
 // "14:00 Dentist", written in the pen of its calendar
 static void written(UI *ui, Rect r, const Item *it, bool hot, bool past, bool narrow) {
     const Theme *t = ui->t;
-    EventLook look = event_look(it->e);
+    EventLook look = event_look(it);
     bool struck = look == LOOK_DECLINED;
     cal_drawn(it, r);
     bool on = hot || cal_is_chosen(it);
@@ -60,7 +60,7 @@ static void more_view(UI *ui) {
         Hit h = ui_hit(ui, ID("more%d-%lld", it[i].e->id, (long long)it[i].start), r);
         if (as_bar(&it[i], it[i].span)) {
             dl_rect(ui->d, r, cal_wash(it[i].e, h.hover ? 1.5f : 1), 5);
-            label_struck(ui, medium(ui, T_SMALL), inset(r, 6, 0), cal_pen(it[i].e, h.hover ? 1.5f : 1), event_title(it[i].e), event_look(it[i].e) == LOOK_DECLINED);
+            label_struck(ui, medium(ui, T_SMALL), inset(r, 6, 0), cal_pen(it[i].e, h.hover ? 1.5f : 1), event_title(it[i].e), event_look(&it[i]) == LOOK_DECLINED);
         } else written(ui, r, &it[i], h.hover, false, false);
         ui_access(ui, ID("more%d-%lld", it[i].e->id, (long long)it[i].start), r, "event", event_title(it[i].e), NULL);
         if (h.clicked) chosen = i, at = r;
@@ -175,7 +175,7 @@ static void month_page(UI *ui, const MonthGeo *q, Day month, bool live) {
             Rect r = rect(q->x + (float)(b[i].first - d0) * q->col + 4, y + 30 + (float)b[i].row * q->line, (float)(b[i].last - b[i].first + 1) * q->col - 7, q->line - 2);
             Id id = ID("mbar%d-%lld-%d", e->e->id, (long long)e->start, row);
             Hit h = live && !hold.kind ? ui_hit(ui, id, r) : (Hit){0};
-            EventLook look = event_look(e->e);
+            EventLook look = event_look(e);
             bool held = hold_item(e);
             cal_drawn(e, r);
             if (held) dl_shadow(ui->d, r, 5, 14, 4, t->shadow);
@@ -271,7 +271,7 @@ static void small_page(UI *ui, const MonthGeo *q, Day month, bool live) {
         int has = 0;
         Color ink[3];
         for (int k = 0; k < n; k++) {
-            if (d < it[k].span.first || d > it[k].span.last || event_look(it[k].e) == LOOK_DECLINED) continue;
+            if (d < it[k].span.first || d > it[k].span.last || event_look(&it[k]) == LOOK_DECLINED) continue;
             if (has < 3) ink[has] = m == this_month ? it[k].ink : with_alpha(it[k].ink, .5f);
             has++;
         }

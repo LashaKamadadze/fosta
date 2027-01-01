@@ -2881,7 +2881,19 @@ static const Json *day_of(Arena *arena, const Json *event, const char *id) { // 
     for (const Json *p = members(json_get(day, "participants")); p; p = p->next) if (guest_address(p)) put_last(arena, who, &(Json){.type = J_BOOL, .b = json_bool(json_get(p, "roles"), "optional", false)}, guest_address(p));
     return patched(arena, day, "participants", who);
 }
+// Has the series still that day? An answer may have waited while its organiser ended the series before it: as a day of its own it would stand in the calendar again
+static bool day_stands(Arena *arena, const Json *event, const char *day) {
+    const Json at = {.type = J_STR, .str = day, .len = (int)strlen(day)};
+    CalEvent all = {0}, one = {0};
+    i64 is;
+    if (json_get(json_get(event, OVER), day)) return true;
+    const bool can = jmap_event_from_json(event, &all, NULL, NULL) && jmap_event_from_json(patched(arena, event, "start", &at), &one, NULL, NULL);
+    const bool stands = can && rrule_expand(&all, one.start, one.start + 1, &is, 1) == 1;
+    event_clear(&all), event_clear(&one);
+    return stands;
+}
 bool jmap_answer_meant(Arena *arena, const Json *event, const char *day, const i64 seen[4]) {
+    if (day && !day_stands(arena, event, day)) return false;
     if (!seen[0] && !seen[2]) return true;
     if (day) {
         const Json at = {.type = J_STR, .str = day, .len = (int)strlen(day)}, *own = json_get(json_get(event, OVER), day);
@@ -3165,6 +3177,11 @@ char *event_patch_json(const char *raw, const CalEvent *e, const CalEvent *old, 
 static bool path_under(const char *path, const char *top) { size_t n = strlen(top); return !strncmp(path, top, n) && path[n] == '/'; }
 // Who is asked for one day only, or anew for a day that has moved, stands in that day under a name of its own there, and the one that he has in the series may be crossed out in it. His answer
 // goes to where he stands (982)
+bool said_over(const char *list, i64 now) {
+    long long until;
+    for (const char *s = list; *s; s += strcspn(s, "\n"), s += *s == '\n') if (sscanf(s, "%*s %*s %*s %lld", &until) == 1 && until > now) return false;
+    return true;
+}
 char *answer_patch_json(const Json *event, const char *day, const Json *say, bool (*me)(const char *email, void *user), void *user) {
     Arena a = {0};
     const Json *own = day ? json_get(json_get(event, "recurrenceOverrides"), day) : NULL, *all = json_get(own && own->type == J_OBJ ? jmap_json_patched(&a, event, own) : event, "participants"), *who = NULL;

@@ -532,7 +532,12 @@ def app_jobs(kind, shots):
         jobs.append((rel[:-4], (["env", f"TZ={zone[1]}"] if zone else []) + [p, "--demo", "--headless", f], shots, 180 * slow, shots))
     for f in sorted(glob.glob(f"{T}/tests/app/*.sh")):
         name = os.path.basename(f)[:-3]
-        if name != "run" and not needs_more(f):
+        if name == "photos_outside":  # it asks the unit test about photos, not the program; built apart, for the steps with the unit tests may be at theirs just now
+            cc, b, san = KINDS[kind]
+            top = f"{os.path.dirname(b)}/outside-{kind}"
+            exe = f"{top}/{'san' if san == 'SAN=1' else 'obj'}/tests/photo"
+            jobs.append((name, ["bash", "-c", f"make -s -j{JOBS} B={top} {san} T=photo CC={cc} {exe} && exec {f} {exe}"], T, 400 * slow, shots))
+        elif name != "run" and not needs_more(f):
             jobs.append((name, [f, p], T, 400 * slow, shots))
     so = clock() or sys.exit("tests/gate/clock.c does not build")
     return jobs, {"LIMIT": str(180 * slow), "FOSTA_PATIENCE": str(10 * slow), "LD_PRELOAD": so, "GATE_SHIFT": one_day(), "LANG": "en_US.UTF-8", "ASAN_OPTIONS": "detect_leaks=1:verify_asan_link_order=0"}

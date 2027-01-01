@@ -239,7 +239,16 @@ static void test_earlier(int id, const char *from) {
         put_away();
     }
     CHECK(outbox_count() == was + 1);
-    o->body = BODY_READY, e->references = before, e->thread = thread;
+    // It is known already that it came encrypted, and only the words of this one are on their way: no Reply, and nothing to wait for
+    const u32 flags = o->flags;
+    const int body = e->body;
+    o->body = BODY_READY, o->flags |= F_ENCRYPTED, e->body = BODY_LOADING;
+    CHECK(about_secret(e) == ABOUT_UNKNOWN && !offers(id));
+    told.actions[0] = 0, note_waits = 0;
+    vec_push(&fresh, id), notes_show(NULL);
+    CHECK(told.actions[0] && !strstr(told.actions, "reply") && !fresh.n);
+    o->flags = flags; CHECK(about_secret(e) == ABOUT_UNKNOWN && offers(id));
+    e->body = body, o->body = BODY_READY, e->references = before, e->thread = thread;
 }
 // The notification names him who wrote. An answer that goes to a list, or to anybody else, is not typed there: one could not see it (651)
 static void test_to_others(int id) {

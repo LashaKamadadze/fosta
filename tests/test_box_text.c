@@ -1,4 +1,4 @@
-// uses: base/base.c pim/mime*.c pim/charset.c pim/ics*.c pim/zone.c pim/vcard.c draw/image*.c draw/inflate.c sys/box.c sys/box_lock.c sys/box_image.c mail/plain.c
+// uses: base/base.c base/json.c pim/mime*.c pim/charset.c pim/ics*.c pim/zone.c pim/vcard.c draw/image*.c draw/inflate.c sys/box.c sys/box_lock.c sys/box_image.c mail/plain.c
 // Letters, calendars and contacts through the box: the same as without it, and nothing believed that a box says.
 #include "../src/pim/box_text.c"
 #include <dirent.h>
@@ -238,7 +238,7 @@ static void lies(void) {
     put_i64(&card, 1); put_str(&card, "utf-8"); put_i64(&card, 1); put_i64(&card, 0); put_str(&card, "Ana"); for (int i = 0; i < 4; i++) put_str(&card, NULL); // one person, as vcard_box writes it
     Field f[] = {{(char *)"work", (char *)"a@x.ge"}};
     put_fields(&card, f, 1); put_fields(&card, NULL, 0); put_fields(&card, NULL, 0); put_fields(&card, NULL, 0);
-    put_i64(&card, 19900524); put_i64(&card, 1); put_i64(&card, 0); put_i64(&card, 1); put_i64(&card, -1);
+    put_i64(&card, 19900524); put_i64(&card, 1); put_i64(&card, 0); put_str(&card, "{}"); put_i64(&card, 1); put_i64(&card, -1);
     Buf im = {0};
     Image *face = image_new(3, 3);
     image_to_box(face, 3, 3, -1, &im);

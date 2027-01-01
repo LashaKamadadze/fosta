@@ -358,12 +358,20 @@ bool read_file(const char *path, Buf *out) {
     if (out->secret) explicit_bzero(tmp, sizeof tmp), regs_wipe();
     return r == 0;
 }
-static bool write_beside(const char *path, const void *p, size_t n, int mode, bool held) {
+typedef struct { const char *path, *how; int mode, err, fd; FILE *f; bool ok; } Chosen;
+static void chosen_new(void *user) { Chosen *c = user; c->fd = open(c->path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, c->mode); c->err = errno; }
+static void chosen_named(void *user) { Chosen *c = user; c->ok = !rename(c->path, c->how); c->err = errno; }
+static void chosen_gone(void *user) { Chosen *c = user; c->ok = !unlink(c->path) || errno == ENOENT; c->err = errno; }
+static bool write_beside(const char *path, const void *p, size_t n, int mode, bool held, bool chosen) { // chosen: where the fence does not let us its name is made outside, and no more: what may take long, the bytes and the disk, is this thread's own, and nobody else waits for it
     static atomic_uint count; // two threads may write the same file
     char tmp[4096];
     if (snprintf(tmp, sizeof tmp, "%s.new%d-%u", path, (int)getpid(), atomic_fetch_add(&count, 1)) >= (int)sizeof tmp) return false;
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
-    if (fd < 0) return false;
+    Chosen c = {.path = tmp, .how = path, .mode = mode};
+    chosen_new(&c);
+    const bool away = c.fd < 0 && c.err == EACCES && chosen;
+    if (away) run_outside(chosen_new, &c);
+    const int fd = c.fd;
+    if (fd < 0) { errno = c.err; return false; }
     while (held && flock(fd, LOCK_EX) && errno == EINTR) {}
     const char *s = p;
     bool ok = true;
@@ -375,18 +383,23 @@ static bool write_beside(const char *path, const void *p, size_t n, int mode, bo
     }
     ok = ok && !fsync(fd);
     if (!held) ok = !close(fd) && ok;
-    ok = ok && !rename(tmp, path);
-    if (!ok) unlink(tmp);
+    c.err = errno;
+    if (ok && away) run_outside(chosen_named, &c), ok = c.ok; else if (ok) chosen_named(&c), ok = c.ok;
+    const int why = c.err;
+    if (!ok && away) run_outside(chosen_gone, &c); else if (!ok) unlink(tmp);
     if (held) close(fd);
+    errno = why;
     return ok;
 }
-bool write_file(const char *path, const void *p, size_t n, int mode) { return write_beside(path, p, n, mode, false); }
-bool write_file_held(const char *path, const void *p, size_t n, int mode) { return write_beside(path, p, n, mode, true); }
+bool write_file(const char *path, const void *p, size_t n, int mode) { return write_beside(path, p, n, mode, false, false); }
+bool write_file_held(const char *path, const void *p, size_t n, int mode) { return write_beside(path, p, n, mode, true, false); }
 bool sync_path(const char *path) { // a file, or a directory: the names in it. What is not there is not missing
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return errno == ENOENT;
-    bool ok = !fsync(fd);
+    const bool ok = !fsync(fd);
+    const int why = errno; // the callers ask for it, and close may say something else
     close(fd);
+    errno = why;
     return ok;
 }
 bool folders_sure(const char *dir, int n) {
@@ -402,11 +415,9 @@ bool folders_sure(const char *dir, int n) {
 }
 static void just_run(void (*fn)(void *), void *user) { fn(user); }
 void (*run_outside)(void (*fn)(void *user), void *user) = just_run;
-typedef struct { const char *path, *how; const void *p; size_t n; int mode, err; FILE *f; bool ok; } Chosen;
-static void chosen_write(void *user) { Chosen *c = user; errno = 0; c->ok = write_file(c->path, c->p, c->n, c->mode); c->err = errno; }
 static void chosen_open(void *user) { Chosen *c = user; errno = 0; c->f = fopen(c->path, c->how); c->err = errno; }
 static void chosen_dirs(void *user) { Chosen *c = user; errno = 0; c->ok = make_dirs(c->path); c->err = errno; }
-bool write_chosen(const char *path, const void *p, size_t n, int mode) { Chosen c = {.path = path, .p = p, .n = n, .mode = mode}; run_outside(chosen_write, &c); errno = c.err; return c.ok; }
+bool write_chosen(const char *path, const void *p, size_t n, int mode) { return write_beside(path, p, n, mode, false, true); }
 bool write_linked(const char *path, const void *p, size_t n, int mode) {
     struct stat st;
     char *real = realpath(path, NULL);
@@ -418,7 +429,6 @@ bool write_linked(const char *path, const void *p, size_t n, int mode) {
     errno = no;
     return ok;
 }
-static void chosen_gone(void *user) { Chosen *c = user; errno = 0; c->ok = !unlink(c->path) || errno == ENOENT; c->err = errno; }
 int file_sure(const char *path, const void *p, size_t n, int mode) {
     char *real = realpath(path, NULL), dir[1200];
     const char *at = real ? real : path;
@@ -428,7 +438,7 @@ int file_sure(const char *path, const void *p, size_t n, int mode) {
     mode &= 0777;
     Chosen c = {.path = path};
     struct stat st;
-    if (!p) run_outside(chosen_gone, &c);
+    if (!p) { chosen_gone(&c); if (!c.ok && c.err == EACCES) run_outside(chosen_gone, &c); }
     else if (!real && !lstat(path, &st) && S_ISLNK(st.st_mode)) c.err = ENOENT; // see write_linked
     else c.ok = make_dirs_chosen(dir) && write_chosen(at, p, n, mode), c.err = errno;
     if (c.ok && slash && !sync_path(dir) && errno != EINVAL && errno != ENOTSUP && errno != ENOSYS) c.ok = false, c.err = errno; // its name as well
@@ -439,7 +449,7 @@ static void later_now(const char *path, const void *p, size_t n, int mode, FileD
 void (*file_later)(const char *path, const void *p, size_t n, int mode, FileDone done, void *user) = later_now;
 bool (*late_read)(const char *path, Buf *out) = read_file;
 FILE *open_chosen(const char *path, const char *mode) { Chosen c = {.path = path, .how = mode}; run_outside(chosen_open, &c); errno = c.err; return c.f; }
-bool make_dirs_chosen(const char *path) { Chosen c = {.path = path}; run_outside(chosen_dirs, &c); errno = c.err; return c.ok; }
+bool make_dirs_chosen(const char *path) { if (make_dirs(path)) return true; Chosen c = {.path = path}; run_outside(chosen_dirs, &c); errno = c.err; return c.ok; }
 bool make_dirs(const char *path) {
     char t[4096];
     if (snprintf(t, sizeof t, "%s", path) >= (int)sizeof t) return false;

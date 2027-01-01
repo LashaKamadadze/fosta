@@ -59,6 +59,7 @@ typedef struct {
     bool may_share, shared; // may_share: ask the function of that name. shared: others see this one of ours
     i64 read_to; // all of it was marked as read then, and some is still to be fetched: what is older comes as read. 0: no
     i64 read_down; // with it: they come from the newest to the oldest, and it has got as far as this date
+    int odd;       // so many more than it gives the server counts in it, or than are shown: nobody asks for them again (model_nothing_older)
 } Mailbox;
 typedef struct { char *part, *blob, *name, *type, *cid; u64 size; bool inline_; char *mark, method[16]; } Attachment; // mark: OutFile.mark, of a draft that Fosta has saved. method: of a calendar, what its head says that it is for (REQUEST, CANCEL …), or ""
 enum { F_SEEN = 1, F_STAR = 2, F_ANSWERED = 4, F_FORWARDED = 8, F_DRAFT = 16, F_JUNK = 32, F_MUTED = 64, F_PINNED = 128, F_ATTACH = 256,
@@ -187,7 +188,7 @@ List mail_list(const Query *q);        // cached; cheap to call for every frame
 // Date and pin of row i of the list asked for last, without making its Thread: the view goes over all of them whenever one changes
 bool mail_list_row(int i, i64 *date, bool *pinned);
 int mail_missing(int box);             // so many letters of this mailbox are on the server and not here yet
-void mail_list_more(const Query *q);   // scrolled near the end: fetch older mail
+bool mail_list_more(const Query *q);   // scrolled near the end: fetch older mail. false: none is coming, for nobody can be asked just now or has more
 bool mail_unread(const Query *q);      // is there anything for mail_mark_read
 void mail_mark_read(const Query *q);   // the letters that this list shows, and no others; of a whole mailbox also those still to be fetched
 Email *email_get(int id);
@@ -361,6 +362,7 @@ const char *draft_trouble(const Draft *d);      // why the server did not take w
 void draft_discard(Draft *d);
 void draft_name(Draft *d);                      // gives it a mark, if it has none: before anything of it is kept
 char *draft_saved_mark(const char *letter);   // and its mark, malloc'd; NULL: not known
+void draft_waits_over(void);                   // nobody asks for these any more: they leave the memory
 bool draft_waits_here(int account, const char *mark, Draft *out); // the newest version of it has not left yet: this is the draft in its order. out is empty before
 int draft_saved_rev(const char *letter);       // the version of it (Draft.rev) that was given last to be saved among the drafts on the server, in this run or an earlier one; 0: none, or it was taken from there
 int draft_find(int account, const char *mark);  // the newest version of that draft, as an email; 0: not here, or not loaded yet
@@ -385,6 +387,7 @@ bool mail_outbox_has(const char *letter);
 int mail_unsent(const Draft *copy);         // before mail_posted and mail_posted_join: if it opens now, was it to go, as far as the person knows? 0: taken back, or in doubt, and that is said; -1: nobody knows anything of this version
 void mail_files_back(Draft *copy);          // it is open again: files that are gone where they were have been copied when it was sent
 void mail_back_gone(const char *letter);    // it was closed or thrown away: nobody wants the sealed copies of its files any more. Nothing happens while the outbox has it
+bool draft_has_copies(const Draft *d, const char *letter); // is it that letter, or does one of its files lie in a sealed copy that was made for it?
 bool mail_file_sealed(Draft *d, int file);      // the file is gone or is another one by now, and the letter was about to go when the program ended: a copy may lie there that no order names yet. True: kept names it; its hash says later whether it is the right one
 const char *mail_file_aside(Draft *d, int file); // a file that is only in memory, and too large for the composer's own copy, or that lies only where it was taken from, gets a sealed one beside it: under this name it has to be written now (mail_aside_put). NULL: it needs none, or it is there
 bool mail_file_back(Draft *d, int file);         // the original is gone, and that copy of it takes its place, as a blob of ours. False: it is there, or there is no copy
@@ -484,7 +487,8 @@ typedef struct {
     int letter;             // the email that brought it (event_from_email), 0: none
     char *raw;              // JSON; only of one that has been deleted here: all that the server had of it, for Undo
 } CalEvent;
-typedef struct { int event; i64 start, end; } Occurrence;
+typedef struct { int event; i64 start, end; int says; } Occurrence; // says: see event_says
+static inline int event_says(const CalEvent *e, int says) { return says ? says - 1 : e->my_status; } // our answer to this one of them. says: 1 and what was said of it alone where the calendar cannot say it; 0: nothing was
 int cal_count(void);
 Calendar *cal_at(int i);
 Calendar *cal_get(int id);
@@ -493,7 +497,7 @@ void cal_delete(int id, bool tell); // tell: guests and organisers of what is st
 void cal_delete_hears(int id, int *guests, int *organisers); // how many of its meetings they are, a series is one
 int cal_range_all(i64 from, i64 to, const Occurrence **out); // the same, whole; until the next call
 int cal_range(i64 from, i64 to, Occurrence *out, int max); // sorted, hidden calendars left out
-typedef struct { int event; i64 start, at; } Due; // a reminder: of which occurrence, and when
+typedef struct { int event; i64 start, at; int says; } Due; // a reminder: of which occurrence, and when
 int cal_due(i64 after, i64 until, Due *out, int max); // those between the two, the first ones first, however long before its event one is
 // What was said of it, and what was put off to `at`: kept over a restart, so by names that stay. day: CalEvent.recurrence
 typedef struct { int account; char *uid; i64 day, start, at; bool snoozed; } DueNote;
@@ -509,7 +513,8 @@ void event_delete(int id, int scope, i64 occurrence);
 // Malloc'd; NULL: it is no longer there, or that day of it. occurrence: as for event_save; it becomes the one that it is now
 CalEvent *event_meanwhile(const CalEvent *was, const CalEvent *is, i64 *occurrence);
 // Answers go to the organiser as a letter, from the address that was invited. true: one goes out
-bool event_answer(int id, int status, const char *comment); // of a series also for the days that were answered by themselves
+bool event_answer(int id, int status, const char *comment); // of a series: the days that were answered by themselves keep their answers
+bool event_answer_all(int id, int status, const char *comment); // those days as well
 bool event_answer_day(int id, i64 day, int status, const char *comment); // of a series this one alone
 int event_day_said(const CalEvent *e, i64 day); // what was answered for it alone where the calendar cannot be written to, and so does not say it. 0: not known any more; -1: it is as the series
 // What became of the last one of these two beside that. after: an earlier answer may be on its way already, so this one goes after it. missed: of days that were answered with it, those for which nothing goes out
@@ -532,6 +537,7 @@ int event_known(const CalEvent *e);             // that event in the calendar of
 int event_version(const CalEvent *e);
 int event_my_answer(const CalEvent *saved, const CalEvent *shown); // what the calendar has of the address of ours that `shown` is for. Another one of us may have said something else
 const Guest *event_me(const CalEvent *e);       // which guest we are, in the account of its calendar (without a calendar: in any); NULL: somebody else was invited
+const Guest *event_organiser(const CalEvent *e); // whom an answer goes to; NULL: nobody
 bool event_foreign(const CalEvent *e);          // somebody else is the organiser
 // Guests are invited by the server, and only for an event that has an organiser: whoever asks others to come
 int event_others(const CalEvent *e);            // how many guests there are beside us
@@ -646,7 +652,7 @@ typedef struct {
     bool favorite, is_group;
     int book;               // 0: not known, or none yet
     Vec(int) members;
-    char *card;             // the model's own: the whole card as JSON, of one that was changed here, so that Undo brings back also what is not shown. NULL: ask the engine
+    char *card;             // the model's own: the whole card as JSON, of one that was changed here, so that Undo brings back also what is not shown. NULL: ask the engine. Of one that vcard.c has read: what his file says, where that is more than is shown; NULL: it is not
     char *went; // only of one that an action keeps: the card as it was when it was deleted first, and so what went into the one it was merged with
     char *left; // of the same: how the server called the one who was deleted last. Who has that name still has stayed; who has his uid alone may be another one
 } Contact;
@@ -670,6 +676,7 @@ bool fields_match(const char *a, const char *b, bool phone); // the same address
 bool fields_share(const void *a, const void *b, bool phone); // any two of these Vec(Field)
 char *text_folded(const char *s);
 bool text_same(const char *a, const char *b); // but for capitals and spaces
+bool text_within(const char *a, const char *b); // b stands in a, to the letter, and not as a piece of a word
 void contact_join(Contact *c, const Contact *more); // everything more says comes into c: where there is no room, into the notes. Not its photo
 int contact_merge(const Contact *c, const int *others, int n); // c, what they become together, takes the place of the contact with its id; the others are deleted, and what their cards have that is not shown goes along
 void contact_delete(int id);
@@ -684,7 +691,7 @@ int contact_complete(const char *prefix, Addr *out, int max); // contacts and pe
 int contact_complete_to(const char *prefix, Addr *out, int max); // and behind them whoever has written: only to choose from. Nothing that tells friends from strangers may ask this
 bool contacts_import(const char *path, char err[256]);
 bool contacts_import_text(const char *vcards, size_t n, char err[256]);
-typedef struct { Contact *is, *after; char *json, *uid; u64 *keys; } ContactMade;   // one of the file as somebody new, all but his number: how he is kept, the same for Undo, and what the server gets
+typedef struct { Contact *is, *after; char *json, *uid, *more; u64 *keys; } ContactMade;   // one of the file as somebody new, all but his number: how he is kept, the same for Undo, and what the server gets. more: his card in the file, where it has what is not shown; NULL: it has not
 typedef struct { Contact **v; ContactMade *made; struct Import *in; int n; char err[256], set[16]; bool unsure; } ContactFile; // n -1: it could not be read, err says why. made: beside v; is NULL: a group. unsure: it does not say its character set, and set may be the wrong one (vcard_set)
 bool contacts_many(int n, int photos);                            // so many that a deed with them has to go a little at a time
 void contacts_read(const char *path, ContactFile *out);           // on any thread

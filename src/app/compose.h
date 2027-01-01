@@ -244,6 +244,7 @@ void keep_taken(int num, const char *mark); // a file was taken out: known from 
 void keep_seal(int num);                  // Encrypt was switched on: known from here on, before the copy that says so is written
 void keep_instead(int num, char *old);    // the letter came out of this file, which stays until it is written again; takes the string
 void keep_try_again(void);                // the keyring may be open by now
+bool keep_has_old(int num);                // and it is there
 bool beside_there(const Composer *c);     // the newer version, which is open, lies in Drafts still (Composer.beside)
 void keep_drop(int num);                  // it was sent, closed or thrown away. Its copy goes as soon as what took its place is on the disk
 void keep_leave(double seconds);          // the program ends: what cannot go within that time stays, and the next start sees to it
@@ -334,7 +335,7 @@ void taking_add(Composer *c, int number, const char *mark, int account); // take
 void open_take_back(Composer *c);          // no version that others could read is to stay on the server
 About about_secret(const Email *e);      // only from what is here. ABOUT_NOTHING: as far as anybody can know who takes a file for what it says it is
 bool about_open_so_far(const Email *e);    // nothing speaks against an answer in the clear yet: enough to offer one, never to send it
-bool about_sealed_file(const Email *e);         // one of its files is called as an encrypted one: nothing that is found out later makes Reply fit for it
+bool about_sealed_near(const Email *e);         // one of its files is called as an encrypted one, or a letter that it answers came encrypted: nothing that is found out later makes Reply fit for it
 bool about_looking(const Email *e);        // that is under way
 void about_learn(const Email *e);          // fetches what is missing for that; cheap when it is under way
 void secret_begin(Composer *c, bool isnew);           // compose_seal.c: a new letter: Encrypt goes on by itself when it should and can

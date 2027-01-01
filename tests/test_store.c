@@ -7,6 +7,7 @@
 #include "lock_order.h"
 #include "base/loop.h"
 #include <dlfcn.h>
+#include <malloc.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -14,6 +15,7 @@
 #include <signal.h>
 #include <dirent.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -29,10 +31,12 @@ static int sets; // so often it was to be saved
 static bool sealed_before; // and something was sealed by then
 bool secret_set(const char *a, const char *k, const char *v) { CHECK(str_eq(a, "cache") && str_eq(k, "key")); sets++, sealed_before |= jmap_anything_kept(); if (full_disk) return false; free(kept); kept = xstrdup(v); return !half_kept; }
 static bool no_more; // the disk fails while a folder is being read
+static atomic_bool hangs_dir, reads_dir; // the disk takes its time with a folder; and somebody is at it
 struct dirent *readdir(DIR *d) {
     static struct dirent *(*real)(DIR *);
     if (!real) real = (struct dirent *(*)(DIR *))dlsym(RTLD_NEXT, "readdir");
     if (no_more) { errno = EIO; return NULL; }
+    if (hangs_dir) for (reads_dir = true; hangs_dir;) usleep(1000);
     return real(d);
 }
 static bool closed; // the keyring
@@ -47,6 +51,27 @@ ssize_t pread(int fd, void *p, size_t n, off_t at) {
     return real(fd, p, n, at);
 }
 
+static const char *bad_sector; // the disk does not give the file with this in its name. mmap alone does not notice that
+static bool no_map; // and here it does
+static char mapped[300];
+void *mmap(void *at, size_t n, int prot, int flags, int fd, off_t from) {
+    static void *(*real)(void *, size_t, int, int, int, off_t);
+    if (!real) real = (typeof(real))dlsym(RTLD_NEXT, "mmap");
+    if (fd >= 0 && bad_sector) {
+        char link[40];
+        snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+        const ssize_t k = readlink(link, mapped, sizeof mapped - 1);
+        mapped[MAX(k, 0)] = 0;
+        if (no_map && strstr(mapped, bad_sector)) { errno = ENOMEM; return MAP_FAILED; }
+    }
+    return real(at, n, prot, flags, fd, from);
+}
+int madvise(void *p, size_t n, int what) {
+    static int (*real)(void *, size_t, int);
+    if (!real) real = (typeof(real))dlsym(RTLD_NEXT, "madvise");
+    if (what == MADV_POPULATE_READ && bad_sector && strstr(mapped, bad_sector)) { errno = EFAULT; return -1; }
+    return real(p, n, what);
+}
 static ino_t synced, named_file; // the file that was brought to the disk last, and the one that got a name last
 static _Atomic i64 renamed; // how large the last file was that took another one's place
 static int small_as; // so often small-a was written
@@ -71,12 +96,13 @@ static const char *no_room_for; // a file with these words in it does not fit an
 static atomic_int file_gone_after; // so many writes into a store were done when a kept file was deleted last
 static atomic_int store_writes;
 static atomic_int waiting, syncs;
+static int part_of, room_left; // the disk takes so many bytes of a frame, and then it is full
 static void hang(atomic_bool *on);
 static bool of_store(int fd, const char *what) { char link[40], path[300] = ""; snprintf(link, sizeof link, "/proc/self/fd/%d", fd); return readlink(link, path, sizeof path - 1) > 0 && strstr(path, what); }
 ssize_t pwrite(int fd, const void *p, size_t n, off_t at) {
     static ssize_t (*real)(int, const void *, size_t, off_t);
     if (!real) real = (ssize_t (*)(int, const void *, size_t, off_t))dlsym(RTLD_NEXT, "pwrite");
-    if (of_store(fd, ".log")) { hang(&hangs_write); hang(&hangs_first); if (slow_write) usleep(20000); if (no_room) { errno = ENOSPC; return -1; } store_writes++; }
+    if (of_store(fd, ".log")) { hang(&hangs_write); hang(&hangs_first); if (slow_write) usleep(20000); if (no_room) { errno = ENOSPC; return -1; } if (part_of) { if (room_left <= 0) { room_left = part_of; errno = ENOSPC; return -1; } n = MIN(n, (size_t)room_left), room_left = 0; } store_writes++; }
     return real(fd, p, n, at);
 }
 ssize_t write(int fd, const void *p, size_t n) {
@@ -86,12 +112,14 @@ ssize_t write(int fd, const void *p, size_t n) {
     if ((no_room && of_store(fd, "/early.box")) || (no_room_for && n && memmem(p, n, no_room_for, strlen(no_room_for)))) { errno = ENOSPC; return -1; }
     return real(fd, p, n);
 }
-ssize_t read(int fd, void *p, size_t n) {
+static ssize_t read_it(int fd, void *p, size_t n) {
     static ssize_t (*real)(int, void *, size_t);
     if (!real) real = (ssize_t (*)(int, void *, size_t))dlsym(RTLD_NEXT, "read");
     if (hangs_seal && of_store(fd, "/key.public")) hang(&hangs_seal);
     return real(fd, p, n);
 }
+ssize_t read(int fd, void *p, size_t n) { return read_it(fd, p, n); }
+ssize_t __read_chk(int fd, void *p, size_t n, size_t room) { (void)room; return read_it(fd, p, n); } // clang calls this one wherever the size of the buffer is known. Not through read(): it takes that for a call of itself that never comes back
 int unlink(const char *path) {
     static int (*real)(const char *);
     if (!real) real = (int (*)(const char *))dlsym(RTLD_NEXT, "unlink");
@@ -271,6 +299,71 @@ static void unread(void) {
     CHECK(failed == 4);
 }
 
+// The disk does not give a file just now, or a part of it. It stays where it is, and is there when the disk gives it again: nothing takes its place, and nobody dies of it
+static void not_given(void) {
+    Db *s = jmap_db_open("given");
+    put(s, "op/1", "precious"), jmap_db_close(s);
+    CHECK(jmap_kept_put("given-file", "precious", 8));
+    for (int way = 0; way < 2; way++) {
+        bad_sector = "/given.log", no_map = way;
+        s = jmap_db_open("given");
+        CHECK(!s);
+        jmap_db_close(s);
+        bad_sector = NULL;
+        s = jmap_db_open("given");
+        CHECK(is(s, "op/1", "precious") && !jmap_db_damaged(s));
+        jmap_db_loaded(s), jmap_db_close(s);
+        Buf b = {0};
+        bad_sector = "/out/";
+        CHECK(!jmap_kept_get("given-file", &b));
+        bad_sector = NULL;
+        CHECK(jmap_kept_get("given-file", &b) && b.n == 8);
+        buf_free(&b);
+    }
+    jmap_db_remove("given"), jmap_kept_del("given-file");
+}
+// The disk fails to make it certain. The kernel takes the pages for clean then, and a second question would be answered with yes, whatever the disk has: so all of it is written once more before that
+static void unsure_once(void) {
+    Db *s = jmap_db_open("unsure");
+    jmap_db_loaded(s);
+    put(s, "op/1", "one");
+    no_sync = true;
+    CHECK(!jmap_db_commit(s, true));
+    no_sync = false;
+    const int wrote = store_writes;
+    CHECK(jmap_db_commit(s, true) && store_writes == wrote + 1);
+    CHECK(jmap_db_commit(s, true) && store_writes == wrote + 1);
+    jmap_db_close(s);
+    s = jmap_db_open("unsure");
+    CHECK(is(s, "op/1", "one") && !jmap_db_damaged(s));
+    jmap_db_loaded(s), jmap_db_close(s), jmap_db_remove("unsure");
+}
+
+// One byte of the head of a frame is another one: what stands behind that frame was on the disk for certain, and stays. Zeros there are a power cut: what was behind it nobody was promised
+static void head_damaged(void) {
+    char path[300];
+    snprintf(path, sizeof path, "%s/data/fosta/head.log", dir);
+    for (int way = 0; way < 3; way++) { // the sign by which it is known; how long it is; zeros
+        Db *s = jmap_db_open("head");
+        for (int i = 1; i <= 5; i++) { char k[20]; snprintf(k, sizeof k, "op/%d", i); put(s, k, "precious"); CHECK(jmap_db_commit(s, true)); }
+        jmap_db_close(s);
+        Buf b = {0};
+        CHECK(read_file(path, &b));
+        size_t at = 32;
+        for (int i = 1; i < 3; i++) { u32 n; memcpy(&n, b.p + at + 4, 4); at += 28 + n + 16; } // the third
+        if (way < 2) b.p[at + (way ? 6 : 1)] ^= 0x41; else memset(b.p + at, 0, 28);
+        CHECK(write_file(path, b.p, b.n, 0600));
+        buf_free(&b);
+        for (int again = 0; again < 2; again++) {
+            s = jmap_db_open("head");
+            CHECK((is(s, "op/1", "precious") && is(s, "op/2", "precious") && !is(s, "op/3", "precious") && is(s, "op/4", "precious") == (way < 2) && is(s, "op/5", "precious") == (way < 2) && jmap_db_damaged(s) == (way < 2)) || (printf("    way %d, %d\n", way, again), false));
+            jmap_db_loaded(s);
+            put(s, "op/6", "after that"), CHECK(jmap_db_commit(s, true) && is(s, "op/6", "after that"));
+            jmap_db_close(s);
+        }
+        jmap_db_remove("head");
+    }
+}
 // The keyring opens while others are at the file: none of them may be left waiting
 static Db *shared;
 static atomic_long beats;
@@ -425,6 +518,18 @@ static void large(void) {
     CHECK(x.n == 100000 && x.bytes == 50000 * 440);
     printf("50 000 emails (%zu MB) read in %.0f ms\n", x.bytes >> 20, t * 1000);
     jmap_db_close(s);
+}
+static void *trims(void *user) { jmap_cache_trim(); return user; }
+static void size_asked(void) { // by the window, while a slow disk is still being looked through
+    pthread_t t;
+    CHECK(jmap_cache_put("size", "x", 1));
+    reads_dir = false, hangs_dir = true;
+    CHECK(!pthread_create(&t, NULL, trims, NULL) && HAPPENS(reads_dir));
+    alarm(30); // the old way it would stand here for ever
+    CHECK(jmap_cache_size() > 0);
+    alarm(0);
+    hangs_dir = false;
+    pthread_join(t, NULL);
 }
 static void blobs(void) {
     Buf b = {0};
@@ -765,7 +870,8 @@ static void one_step_only(void) {
     }
     CHECK((last == 304 && steps > 3) || (printf("    last %d, %d steps, %zu bytes\n", last, steps, all.n), false));
     // In the middle, over a frame of another thread: each frame that names the outbox names its order
-    for (size_t n = 32; n < all.n; n += 97) { CHECK(write_file(path, all.p, n, 0600)); s = jmap_db_open("one"); said(s); jmap_db_loaded(s); jmap_db_close(s); }
+    for (size_t n = 32; n < all.n; n += MAX(97, all.n / 3000)) { // how much the other thread has written hangs on how busy the computer is: a megabyte took a quarter of an hour
+        CHECK(write_file(path, all.p, n, 0600)); s = jmap_db_open("one"); said(s); jmap_db_loaded(s); jmap_db_close(s); }
     // Large ones, up to what one record may hold
     unlink(path);
     s = jmap_db_open("one");
@@ -1263,8 +1369,8 @@ static void in_line(void) {
     jmap_db_loaded(s);
     jmap_db_close(s);
 }
-static bool line_left(mode_t *mode);
-static bool reads(const char *path, const char *what);
+
+static bool reads(const char *path, const char *what), line_left(mode_t *mode);
 static void in_line_and_killed(void) {
     for (int round = 0; round < 12; round++) {
         const pid_t pid = fork();
@@ -1338,6 +1444,45 @@ static void killed_and_full(void) {
         CHECK((box || is(s, "op/10", "newer")) && !jmap_db_damaged(s) && jmap_db_commit(s, true) && mail_to_disk() && !line_left(NULL));
         jmap_db_close(s);
     }
+}
+// The disk is full, and the program is ended in peace. What was still waiting is there at the next start, as after a kill; and a store that is opened again in the same run has it too
+static void ended_while_full(void) {
+    for (int way = 0; way < 3; way++) { // given by the window; by a worker; by him, and opened once more
+        const pid_t pid = fork();
+        if (!pid) {
+            Db *s = jmap_db_open("ended-full");
+            jmap_db_early(s, "op"), jmap_db_loaded(s);
+            jmap_db_hurry(!way);
+            char k[20];
+            snprintf(k, sizeof k, "op/%d", way);
+            put(s, k, "there"), jmap_db_commit(s, true);
+            no_room = true;
+            put(s, k, "send this"), jmap_db_commit(s, false);
+            put(s, "op/more", k), jmap_db_commit(s, false);
+            if (jmap_db_kept(s)) _exit(3);
+            jmap_db_close(s);
+            if (way == 2) {
+                s = jmap_db_open("ended-full");
+                jmap_db_early(s, "op"), jmap_db_loaded(s);
+                if (!is(s, k, "send this") || !is(s, "op/more", k)) _exit(4);
+                jmap_db_close(s);
+            }
+            mail_files_end(.2);
+            _exit(0);
+        }
+        int st;
+        waitpid(pid, &st, 0);
+        CHECK(WIFEXITED(st) && !WEXITSTATUS(st) && line_left(NULL));
+        mail_files_begin();
+        char k[20];
+        snprintf(k, sizeof k, "op/%d", way);
+        Db *s = jmap_db_open("ended-full");
+        jmap_db_early(s, "op"), jmap_db_loaded(s);
+        CHECK((is(s, k, "send this") && is(s, "op/more", k)) || (printf("    way %d\n", way), false));
+        CHECK(jmap_db_commit(s, true) && mail_to_disk() && !line_left(NULL));
+        jmap_db_close(s);
+    }
+    jmap_db_remove("ended-full");
 }
 // No thread is to be had: the window does not wait for the disk in its place, and what it gave is written as soon as there is one
 static bool no_threads;
@@ -1417,6 +1562,17 @@ static void first_in_order(void) {
     no_threads = false;
     for (double end = now_s() + 20; now_s() < end && strlen(came) < strlen(ALL);) loop_step(.02);
     CHECK(str_eq(came, "h123n") || (printf("    %s\n", came), false));
+    // Encrypt is off, and the word that it was on is to go; then it is switched on once more, and that word goes before what waits. It stays: the older order must not come after it
+    char head[1100], word[1100];
+    snprintf(head, sizeof head, "%s/first-h", dir_data()), snprintf(word, sizeof word, "%s/first-word", dir_data());
+    no_threads = true;
+    file_later(head, "x", 1, 0600, NULL, NULL), file_later(word, NULL, 0, 0, NULL, NULL), file_later(word, "", 0, 0600 | FILE_KEEP | FILE_FIRST, NULL, NULL);
+    Buf b = {0};
+    CHECK(late_read(word, &b));
+    buf_free(&b);
+    no_threads = false;
+    mail_files_end(60);
+    CHECK(!access(word, F_OK));
 }
 static void small_files(void) {
     char a[1100], b[1100], no[1100];
@@ -1746,6 +1902,112 @@ static void box_full(void) {
     jmap_db_close(s);
     jmap_db_remove("large");
 }
+// An address book with its pictures comes as one, and is larger than half a frame may be. The store that took it goes on, and the next run finds all of it
+static void much_at_once(void) {
+    enum { MANY = 40, EACH = 1 << 20 };
+    char *v = xmalloc(EACH), k[20];
+    memset(v, 'x', EACH);
+    Db *s = jmap_db_open("much");
+    jmap_db_loaded(s);
+    for (int i = 0; i < MANY; i++) snprintf(k, sizeof k, "K%d", i), CHECK(jmap_db_put(s, k, v, EACH));
+    CHECK(jmap_db_commit(s, true) && jmap_db_kept(s));
+    put(s, "state", "after that");
+    CHECK(jmap_db_commit(s, true) && jmap_db_kept(s) && jmap_db_has(s, "state"));
+    jmap_db_close(s);
+    s = jmap_db_open("much");
+    CHECK(jmap_db_count(s) == MANY + 1 && jmap_db_has(s, "state") && !jmap_db_damaged(s));
+    jmap_db_loaded(s);
+    // Much more than may wait in line, on a full disk, and then there is room: all of it is there, in this run already
+    no_room = true;
+    for (int i = 0; i < 2 * MANY; i++) snprintf(k, sizeof k, "L%d", i), jmap_db_put(s, k, v, EACH), CHECK(!jmap_db_commit(s, false));
+    CHECK(!jmap_db_kept(s) && jmap_db_count(s) == 3 * MANY + 1 && is(s, "state", "after that"));
+    no_room = false;
+    CHECK(jmap_db_commit(s, true) && jmap_db_kept(s));
+    put(s, "last", "one"), CHECK(jmap_db_commit(s, true) && jmap_db_kept(s));
+    jmap_db_close(s);
+    s = jmap_db_open("much");
+    CHECK(jmap_db_count(s) == 3 * MANY + 2 && jmap_db_has(s, "L79") && is(s, "last", "one") && !jmap_db_damaged(s));
+    jmap_db_close(s);
+    jmap_db_remove("much");
+    free(v);
+}
+// A full disk, and somebody writes on in a long letter: each time the whole of it is written down. Only the last version waits, whatever belongs to it with it, and in little memory. Then there is room; or the
+// program is ended, or killed, or the power goes, which takes with it what was only in memory: then it is what the disk had before, all of one time
+static i64 line_size(void) {
+    char p[1200];
+    struct stat st;
+    snprintf(p, sizeof p, "%s/fosta-open/%016llx.line", getenv("XDG_RUNTIME_DIR"), (unsigned long long)hash_str(dir_data()));
+    return stat(p, &st) ? 0 : st.st_size;
+}
+static bool is_all_of(Db *s, int i) { // version i, and what was written down with it
+    char n[20];
+    Buf b = {0};
+    snprintf(n, sizeof n, "%d", i);
+    const bool letter = jmap_db_get(s, "op/letter", &b) && b.n > 20 && atoi(b.p) == i;
+    buf_free(&b);
+    return letter && is(s, "op/a", n) && is(s, "op/b", n) && is(s, "op/odd", i % 2 ? n : NULL) && is(s, "op/old", i ? NULL : "0") && is(s, "op/once", i < 7 ? NULL : "7");
+}
+static void version(Db *s, int i, char *letter, size_t size) {
+    char n[20];
+    snprintf(n, sizeof n, "%d", i);
+    memset(letter, ' ', size), memcpy(letter, n, strlen(n));
+    jmap_db_together(s, true);
+    jmap_db_put(s, "op/letter", letter, size), put(s, "op/a", n), put(s, "op/b", n);
+    if (i % 2) put(s, "op/odd", n); else jmap_db_del(s, "op/odd");
+    if (!i) put(s, "op/old", n); else jmap_db_del(s, "op/old");
+    if (i == 7) put(s, "op/once", n);
+    jmap_db_together(s, false);
+}
+static void versions_wait(void) {
+    enum { MB = 1 << 20, TIMES = 300 };
+    for (int way = 0; way < 8; way++) { // room again; ended; killed; the power goes. And all that with the first one of them written in part, and the worker at it as well
+        const int how = way % 4;
+        const pid_t pid = fork();
+        if (!pid) {
+            char *letter = xmalloc(MB);
+            Db *s = jmap_db_open("versions");
+            jmap_db_early(s, "op"), jmap_db_loaded(s);
+            jmap_db_hurry(true);
+            version(s, 0, letter, MB);
+            jmap_db_commit(s, true);
+            if (way > 3) part_of = 300000; else no_room = true;
+            i64 most = 0;
+            double slowest = 0;
+            for (int i = 1; i <= TIMES; i++) {
+                { const double t_ = now_s(); version(s, i, letter, MB); slowest = MAX(slowest, now_s() - t_); }
+                if (way > 3 && i % 10 == 0) jmap_db_hurry(false), jmap_db_settled(s), jmap_db_hurry(true);
+                most = MAX(most, line_size());
+                if (i % 50 == 0 && !is_all_of(s, i)) _exit(3);
+            }
+            if (most > 12 * MB || most < MB || mallinfo2().uordblks + mallinfo2().hblkhd > 24 * MB) { printf("    %lld bytes in line, %zu in all\n", (long long)most, mallinfo2().uordblks + mallinfo2().hblkhd); fflush(stdout), _exit(4); }
+            if (getenv("TIMES")) printf("way %d: at most %lld KB in line, %zu KB in all, %.0f ms for one\n", way, (long long)most >> 10, (mallinfo2().uordblks + mallinfo2().hblkhd) >> 10, slowest * 1000), fflush(stdout);
+            if (jmap_db_kept(s)) _exit(5);
+            if (how == 0) {
+                no_room = false, part_of = 0, jmap_db_hurry(false);
+                if (!jmap_db_settled(s) || !jmap_db_commit(s, true) || !jmap_db_kept(s) || !is_all_of(s, TIMES)) _exit(6);
+                version(s, TIMES + 1, letter, MB);
+                if (!jmap_db_kept(s)) _exit(7);
+            }
+            if (how == 1) jmap_db_close(s), mail_files_end(.2), _exit(0);
+            kill(getpid(), SIGKILL);
+        }
+        int st;
+        waitpid(pid, &st, 0);
+        CHECK(how == 1 ? WIFEXITED(st) && !WEXITSTATUS(st) : WIFSIGNALED(st) || (printf("    way %d: %d\n", way, WEXITSTATUS(st)), false));
+        if (how == 3) CHECK(!system("rm -rf \"$XDG_RUNTIME_DIR/fosta-open\""));
+        mail_files_begin();
+        Db *s = jmap_db_open("versions");
+        jmap_db_early(s, "op"), jmap_db_loaded(s);
+        CHECK((is_all_of(s, how == 3 ? 0 : TIMES + !how) && !jmap_db_damaged(s)) || (printf("    way %d\n", way), false));
+        put(s, "op/after", "that");
+        CHECK(jmap_db_commit(s, true) && mail_to_disk() && !line_size());
+        jmap_db_close(s);
+        s = jmap_db_open("versions");
+        CHECK(is(s, "op/after", "that") && is_all_of(s, how == 3 ? 0 : TIMES + !how) && !jmap_db_damaged(s));
+        jmap_db_close(s);
+        jmap_db_remove("versions");
+    }
+}
 static void read_far_and_wide(void) { // thousands, each from another place, between writings: each is what was put last
     enum { KEYS = 3000 };
     static int is[KEYS];
@@ -1791,22 +2053,22 @@ int main(int argc, char **argv) {
     snprintf(env, sizeof env, "%s/cache", dir); setenv("XDG_CACHE_HOME", env, 1);
     snprintf(env, sizeof env, "%s/config", dir); setenv("XDG_CONFIG_HOME", env, 1);
     snprintf(env, sizeof env, "%s/run", dir); setenv("XDG_RUNTIME_DIR", env, 1), mkdir(env, 0700);
-    if (argc > 1) { basics(); killed_and_full(); passwords_first(); without_threads(); printf(bad ? "%d wrong\n" : "store, a part: good\n", bad); return bad != 0; }
+    if (argc > 1) { basics(); versions_wait(); much_at_once(); size_asked(); head_damaged(); not_given(); unsure_once(); killed_and_full(); ended_while_full(); first_in_order(); passwords_first(); without_threads(); printf(bad ? "%d wrong\n" : "store, a part: good\n", bad); return bad != 0; }
     made_and_killed();
     no_room_for_the_key();
     not_certain_yet(); basics(); room_put_by();
     killed();
     torn();
-    unread();
+    unread(); head_damaged(); not_given(); unsure_once();
     not_certain();
     opened_among_others();
     before_the_key(); box_as_one(); box_and_full_disk(); box_cut_short(); deleted_on_full_disk(); files_of_old();
-    read_far_and_wide();
+    read_far_and_wide(); much_at_once(); versions_wait();
     large();
-    blobs();
+    size_asked(); blobs();
     sweeping();
     one_step_only();
-    slow_disk(); slow_and_anew(); slow_files(); in_line(); in_line_and_killed(); killed_and_full(); first_in_order(); small_files(); passwords_first(); without_threads(); two_are_certain(); box_full(); line_never_empty(); anew_at_last(); anew_among_others();
+    slow_disk(); slow_and_anew(); slow_files(); in_line(); in_line_and_killed(); killed_and_full(); ended_while_full(); first_in_order(); small_files(); passwords_first(); without_threads(); two_are_certain(); box_full(); line_never_empty(); anew_at_last(); anew_among_others();
     gave_the_key_up();
     snprintf(env, sizeof env, "rm -rf %s", dir);
     if (system(env)) bad++;

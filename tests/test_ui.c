@@ -789,6 +789,24 @@ static void test_toast_aimed(void) {
     CHECK(is.w > 0 && is.y > 800 - 5 * 48, "the stack does not climb up the window: %.0f", is.y);
     ui_toast_drop(ui, on_pressed), settle(8);
     memset(pressed_undo, 0, sizeof pressed_undo);
+    // It says something else by now, as "Sent to" when the disk has the letter: it is the same one, and a press on its button counts, also where that has just moved
+    for (int way = 0; way < 3; way++) {
+        memset(pressed_undo, 0, sizeof pressed_undo);
+        move(5, 5);
+        ui_toast_for(ui, "On its way", "Undo", 30, on_pressed, &pressed_undo[0]); settle(.5);
+        stand("On its way", &was);
+        if (way == 1) move(was.x + was.w / 2, was.y + was.h / 2), press(BTN_LEFT, 1), step(.02); // he is pressing it
+        CHECK(!ui_toast_reword(ui, "Of another one", 20, on_pressed, &pressed_undo[1]) && ui_toast_reword(ui, "Sent to somebody with a long name, whom everybody knows", 20, on_pressed, &pressed_undo[0]), "only the one that is meant");
+        step(.02);
+        stand("Sent to somebody with a long name, whom everybody knows", &is);
+        CHECK(!there("On its way") && is.w > 0 && !ui_near(is.x, was.x), "it is there in its new words: %.0f, %.0f", was.x, is.x);
+        if (way == 1) release(BTN_LEFT, 1), step(.02); else press_at(way ? is : was);
+        CHECK(pressed_undo[0] == 1, "way %d: and its button was pressed: %d", way, pressed_undo[0]);
+        settle(1);
+        CHECK(!ui_toast_reword(ui, "Again", 20, on_pressed, &pressed_undo[0]), "once it is over there is none to change");
+        ui_toast_drop(ui, on_pressed), settle(1);
+    }
+    memset(pressed_undo, 0, sizeof pressed_undo);
     // Under the pointer it stays, whatever comes or goes
     memset(pressed_undo, 0, sizeof pressed_undo);
     move(5, 5);

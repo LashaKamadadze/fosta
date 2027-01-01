@@ -30,6 +30,7 @@ App app; // app.ui is NULL: the window is closed
 CalView cal;
 static CalEvent ev[20];
 static int n_ev, raised, shown_at;
+static int apart; // this one has an answer of its own, which its series does not say: no
 static u64 version = 1;
 static struct { char title[64], body[256], actions[256]; void (*fn)(const char *, const char *, const char *, void *); void *user; } note[32];
 static int notes;
@@ -51,12 +52,13 @@ u64 mail_version(void) { return version; }
 CalEvent *event_get(int id) { return id > 0 && id <= n_ev ? &ev[id - 1] : NULL; }
 int cal_due(i64 after, i64 until, Due *out, int max) {
     int k = 0;
-    for (int i = 0; i < n_ev; i++) for (int j = 0; j < ev[i].alarms.n && k < max; j++) { i64 at = ev[i].start - ev[i].alarms.v[j] * 60ll; if (at > after && at <= until) out[k++] = (Due){i + 1, ev[i].start, at}; }
+    for (int i = 0; i < n_ev; i++) for (int j = 0; j < ev[i].alarms.n && k < max; j++) { i64 at = ev[i].start - ev[i].alarms.v[j] * 60ll; if (at > after && at <= until) out[k++] = (Due){i + 1, ev[i].start, at, i + 1 == apart ? 3 : 0}; }
     for (int i = 1; i < k; i++) for (int j = i; j > 0 && out[j].at < out[j - 1].at; j--) { Due d = out[j]; out[j] = out[j - 1]; out[j - 1] = d; }
     return k;
 }
 bool event_begins(const CalEvent *e, i64 start) { return e->start == start; }
 bool event_series(const CalEvent *e) { (void)e; return false; }
+int event_day_said(const CalEvent *e, i64 day) { return apart && e == &ev[apart - 1] && day == e->start ? 2 : -1; }
 Calendar *cal_get(int id) { (void)id; return NULL; }
 static DueNote kept[64];
 static int n_kept;
@@ -146,6 +148,9 @@ int main(void) {
     note[1].fn("default", "token", NULL, note[1].user);
     note[1].fn("default", "token", NULL, note[1].user); // answered twice: harmless
     CHECK(raised == 2 && shown_at == (int)((now + 120) & 0xffffff) && cal.event == 4);
+    add("No thanks that day", now + 120, 10)->my_status = 1, apart = n_ev; // and a reminder of it that was put off before
+    due_note(&ev[apart - 1], now + 120, now - 1, true);
+    version++;
     run(1.2);
     CHECK(notes == 2);
     // Locked, or without previews: nobody reads the title over a shoulder. Those that still stand there say no more either (670), and can

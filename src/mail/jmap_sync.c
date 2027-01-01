@@ -1351,8 +1351,13 @@ static Net sync_types(Acc *a) { // everything in a->want
 }
 
 // ── Older letters and searches ──────────────────────────────────
-static Net older(Acc *a, const char *box) {
-    if (a->fill.complete) return NET_OK;
+static void no_older(Acc *a, const char *box) {
+    Post *p = jmap_post_new(a, jmap_run_no_older);
+    if (box) p->a = arena_strndup(&p->arena, box, strlen(box));
+    jmap_post_send(p);
+}
+static Net older(Acc *a, const char *box) { // letters come, or the word that there are none: else the list asks again at once
+    if (a->fill.complete) { no_older(a, NULL); return NET_OK; }
     if (!*box) { a->fill.limit = MAX(a->fill.limit, a->fill.next) + OLDER_STEP; return NET_OK; }
     Net r = NET_OK;
     int found = 0;
@@ -1372,12 +1377,13 @@ static Net older(Acc *a, const char *box) {
         for (const Json *i = n ? ids->child : NULL; i; i = i->next)
             if (i->type == J_STR && good_id(i->str) && want.n < 200 && !jmap_set_has(&a->known[T_EMAIL], i->str)) jmap_strs_add(&want, i->str);
         if (r == NET_OK) r = jmap_sync_fetch_full(a, (const char *const *)want.v, want.n, false);
-        found += want.n;
+        for (int i = 0; i < want.n; i++) found += jmap_set_has(&a->known[T_EMAIL], want.v[i]); // one that it lists and does not give is none that comes: asked for again it would be the same
         at += n;
         jmap_strs_free(&want);
         jmap_req_free(&q);
         if (!n) break;
     }
+    if (r == NET_OK && !found) no_older(a, box);
     return r;
 }
 static bool newer_search(Acc *a) {
@@ -1795,7 +1801,8 @@ static void put_back(Acc *a, char *query, int token) { // a search that could no
     if (newer) jmap_search_over(a, token, SEARCH_CUT);
 }
 static const char *pause_text(PutOff is) {
-    return is >= PUT_FILES ? jmap_bar_text((Bar)(is - PUT_FILES + BAR_FILES)) : is == PUT_LOST ? tr("The server lost a letter before sending it. Fosta kept it and will try again.")
+    const Bar bar = is == PUT_FILES ? BAR_FILES : is == PUT_STATE ? BAR_STATE : is == PUT_BUSY ? BAR_BUSY : BAR_NONE;
+    return bar ? jmap_bar_text(bar) : is == PUT_LOST ? tr("The server lost a letter before sending it. Fosta kept it and will try again.")
                           : tr("The mail server takes no more letters just now. Yours are kept, and Fosta sends them as soon as it may.");
 }
 static void run_put_off(Acc *a, Post *p) { // beside whatever else there is to say about the account
@@ -1915,6 +1922,11 @@ static void letter_look(Acc *a, const Json *e, Found *f) {
         bool ours = false, named = false; // a version of what was written here bears the mark of it in its name, and that is on the disk with the order
         if (json_str(k, "mark")) { // another mark does not make another mailbox of it: then nobody knows
             ours = mid && mid->type == J_STR && str_starts(mid->str, json_str(k, "mark"));
+            k = NULL;
+        } else if (json_bool(k, "own", false)) { // nor does a letter of an import, of which only our own reading is known (import_known)
+            Found one = {0};
+            letter_is(e, json_str(k, "mid"), (u64)json_int(k, "size", 0), json_int(k, "date", 0), &one);
+            ours = one.ours;
             k = NULL;
         }
         if (k) letter_is(e, json_str(k, "mid"), (u64)json_int(k, "size", 0), json_int(k, "date", 0), f);

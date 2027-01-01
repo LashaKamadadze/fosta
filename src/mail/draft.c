@@ -252,6 +252,31 @@ static void open_drop(Open *o) {
     free(o);
 }
 static void saved_key(const char *letter, char out[40]) { snprintf(out, 40, "op-saved/%.16s", letter); }
+static u64 draft_says(const Draft *d) { // all that somebody would miss of it. After Undo the letter is saved once more with nothing changed: that one is later, and not newer (out_older)
+    Buf b = {0};
+    const Addrs *to[] = {&d->to, &d->cc, &d->bcc};
+    for (int l = 0; l < COUNT(to); l++) for (int i = 0; i < to[l]->n; i++) buf_fmt(&b, "%d %s\n", l, to[l]->v[i].email ? to[l]->v[i].email : "");
+    buf_fmt(&b, "%s\n%d %d %d\n", d->subject ? d->subject : "", d->plain, d->sign, d->ask_receipt);
+    const char *words = d->plain || !d->html ? d->text : d->html;
+    for (const char *c = words ? words : ""; *c;) { // the blanks are written anew when a letter opens, as &nbsp; or as a space
+        const int blank = str_starts(c, "&nbsp;") ? 6 : str_starts(c, "\xC2\xA0") ? 2 : (u8)*c <= ' ';
+        if (!blank) buf_ch(&b, *c); else if (b.p[b.n - 1] != ' ') buf_ch(&b, ' ');
+        c += blank ? blank : 1;
+    }
+    for (int i = 0; i < d->files.n; i++) buf_fmt(&b, "\n%s %llu", d->files.v[i].name ? d->files.v[i].name : "", (unsigned long long)d->files.v[i].size);
+    const u64 is = hash_bytes(b.p, b.n, 7);
+    buf_free(&b);
+    return is;
+}
+static bool saved_same(const Draft *d) { // does what was saved last say the same?
+    char key[40];
+    unsigned long long says = 0;
+    saved_key(d->letter, key);
+    char *is = engine_load_blob(key);
+    const bool same = is && sscanf(is, "%*d %*d %*60s %llx", &says) == 1 && says == draft_says(d);
+    free(is);
+    return same;
+}
 int draft_saved_rev(const char *letter) {
     char key[40];
     saved_key(letter, key);
@@ -271,6 +296,8 @@ char *draft_saved_mark(const char *letter) {
 }
 extern __typeof(engine_draft_waits) engine_draft_waits __attribute__((weak)); // single tests go without
 bool draft_waits_here(int account, const char *mark, Draft *out) { return !m.demo && mark && engine_draft_waits && engine_draft_waits(account, mark, out); }
+extern __typeof(engine_draft_waits_over) engine_draft_waits_over __attribute__((weak));
+void draft_waits_over(void) { if (!m.demo && engine_draft_waits_over) engine_draft_waits_over(); }
 static void saved_gone(const Draft *d) { // it lies there no more
     char key[40];
     if (m.demo || !d || !draft_saved_rev(d->letter)) return;
@@ -291,8 +318,8 @@ static void open_send(void *user) {
     o->waiting++;
     if (m.demo || !*op->draft->letter) { send_op(op); return; }
     // Which version it is, in one record with the order: the composer's copy may be an older one, when the disk was full or slow, and then it may not take the place of this one after the next start
-    char key[40], rev[120];
-    saved_key(op->draft->letter, key), snprintf(rev, sizeof rev, "%lld %d %.60s", (long long)clock_now(), op->draft->rev, op->draft->mark ? op->draft->mark : ""); // the time: notes_over
+    char key[40], rev[140];
+    saved_key(op->draft->letter, key), snprintf(rev, sizeof rev, "%lld %d %.60s %llx", (long long)clock_now(), op->draft->rev, op->draft->mark ? op->draft->mark : "", (unsigned long long)draft_says(&o->last)); // the time: notes_over
     engine_push_with(op, key, rev);
 }
 static Vec(char *) unused; // marks of this run under which nothing was saved yet: there is nothing to look for
@@ -992,9 +1019,20 @@ void mail_posted_whole(const char *letter) {
     posted_put(letter, p);
 }
 static void back_gone(const Out *o) { if (*o->d.letter && !m.demo) engine_back_gone(o->d.letter, o->d.rev, o->d.files.n); }
+bool draft_has_copies(const Draft *d, const char *letter) {
+    char own[40];
+    const int n = snprintf(own, sizeof own, "#kept/back/%.16s/", letter);
+    bool is = *letter && str_eq(d->letter, letter);
+    for (int i = 0; i < d->files.n && *letter && !is; i++) {
+        const OutFile *f = &d->files.v[i];
+        is = (f->kept && !strncmp(f->kept, own, (size_t)n)) || (f->blob && !strncmp(f->blob, own, (size_t)n));
+    }
+    return is;
+}
 void mail_back_gone(const char *letter) {
     Posted p = {0};
-    if (m.demo || !*letter || mail_outbox_has(letter)) return;
+    if (m.demo || !*letter) return;
+    for (int i = 0; i < outbox.n; i++) if (draft_has_copies(&outbox.v[i]->d, letter)) return; // also one that an older copy of it was sent as (letter_beside)
     const bool back = posted_get(letter, &p) && p.rev < 0 && p.kept;
     engine_back_gone(letter, back ? p.sent : 0, back ? p.kept : 0);
     if (back) p.kept = 0, posted_put(letter, p);
@@ -1541,12 +1579,27 @@ static void undone_once(void) {
         keep(KEEP_OUTBOX);
     }
 }
+// Taken back, written on, and saved among the drafts; but the disk was full, and has neither a copy of the later words nor that this one is over, or not even that it was taken back. So it stands here still, and is older than the draft.
+// Under the mark of that one it would take its place as soon as it is opened, and take it away as soon as it is sent: it is a letter of its own from here on (mark_beside), and that is said
+static void out_older(Out *o) {
+    Draft *d = &o->d;
+    char *newer = !m.demo && d->mark && draft_saved_rev(d->letter) > d->rev && !saved_same(d) ? draft_saved_mark(d->letter) : NULL, *own = newer ? mark_beside(newer, d->rev) : NULL;
+    if (newer && str_eq(newer, d->mark)) free(d->mark), d->mark = xstrdup(own), d->id = 0;
+    const char *say = tr("A newer version of this letter is in Drafts.");
+    if (own && str_eq(own, d->mark) && o->error && !strstr(o->error, say)) {
+        Buf both = {0};
+        buf_fmt(&both, "%s %s", o->error, say);
+        free(o->error), o->error = both.p;
+    }
+    free(newer), free(own);
+}
 void model_called_off(int temp) { // as it would have been read (outbox_load): so an open copy of the letter and this one know each other (585)
     for (int i = 0; i < outbox.n; i++) {
         Out *o = outbox.v[i];
         if (o->temp != temp || o->undone) continue;
         o->undone = o->failed = true;
         set_str(&o->error, tr("You took this letter back, and Fosta closed right after that. It was not sent."));
+        out_older(o);
         undone_once(); // o may be gone
         keep(KEEP_OUTBOX);
         touch(CH_OUTBOX);
@@ -1781,7 +1834,7 @@ void outbox_load(const Json *j) {
         o->answers = mail_name_read(o->answers_in, json_str(b, "answers")); o->forwards = mail_name_read(o->forwards_in, json_str(b, "forwards"));
         o->old = true;
         model_answer_name(d, d->sealed);
-        posted_mend(o);
+        posted_mend(o), out_older(o);
         vec_push(&outbox, o);
     }
     undone_once();
@@ -2886,16 +2939,19 @@ static void part_open(void *user) {
     if (!x->f && (!plain || errno == EACCES || errno == EPERM || errno == EROFS)) x->f = fopen(x->path, "wbe"); // only this one file may be written
     x->why = errno; // of this thread
 }
-static void part_close(void *user) { // whole, or gone
+static void part_named(void *user) {
     Export *x = user;
+    if (!x->broken && rename(x->part, x->path)) x->broken = true, x->why = errno;
+    if (x->broken) remove(x->part);
+}
+static void part_close(Export *x) { // whole, or gone. The stick's own time is this thread's: outside is only what has to do with the name
     if (!x->f) return;
     bool ok = !x->broken && !fflush(x->f) && !ferror(x->f) && (!x->part || !fsync(fileno(x->f)));
     x->why = errno;
     if (fclose(x->f) && ok) ok = false, x->why = errno; // a full disk may show only here
     x->f = NULL;
-    if (ok && x->part && rename(x->part, x->path)) ok = false, x->why = errno;
-    if (!ok && x->part) remove(x->part);
     x->broken = !ok;
+    if (x->part) run_outside(part_named, x);
 }
 typedef struct { ExportDone done; void *user; char missing[256]; } Exporting;
 static void export_saved(void *user, int why) {
@@ -2915,7 +2971,7 @@ static void export_run(void *user) { // by that thread: the window does not touc
     errno = 0;
     if (x->step == EXPORT_OPENS && (x->mbox || x->single)) run_outside(part_open, x);
     else if (x->step == EXPORT_OPENS) x->why = make_dirs_chosen(x->path) ? 0 : errno ? errno : EIO;
-    else if (x->step == EXPORT_CLOSES) run_outside(part_close, x);
+    else if (x->step == EXPORT_CLOSES) part_close(x);
     else if (x->f) x->broken |= fwrite(x->b.p, 1, x->b.n, x->f) != x->b.n || ferror(x->f);
     else x->why = write_chosen(x->name, x->b.p ? x->b.p : "", x->b.n, 0600) ? 0 : errno ? errno : EIO;
 }
@@ -2962,7 +3018,7 @@ void exports_stop(void) { // the program ends: what is not whole goes, and answe
         vec_del(&exports, 0);
         if (!through && x->busy) continue; // that thread has it
         x->broken |= !x->busy || x->step != EXPORT_CLOSES;
-        run_outside(part_close, x);
+        part_close(x);
         if (!x->busy) export_free(x); // else export_ran does, should it still be called
     }
     export_gathers = false;
@@ -2988,7 +3044,7 @@ void exports_account_gone(int id) { // before its letters go: a file with some o
 }
 static void export_got(const void *p, size_t n, const char *err, void *user);
 static void export_next(Export *x) {
-    while (x->next < x->ids.n && !email_live(x->ids.v[x->next])) x->next++;
+    for (; x->next < x->ids.n && !email_live(x->ids.v[x->next]); x->next++) if (!x->stopped && !x->broken) snprintf(x->err, sizeof x->err, "%s", tr("Not every letter could be exported. Try again when the server can be reached.")); // it was there when this began, and has been deleted since, here or elsewhere
     if (x->next >= x->ids.n) { export_done(x); return; }
     mail_source(x->ids.v[x->next], export_got, (void *)(intptr_t)x->num);
 }
@@ -3055,7 +3111,7 @@ bool mail_export(const int *emails, int n, const char *path, bool mbox, char err
     for (int i = 0; i < n && !x->account; i++) if (email_live(emails[i])) x->account = m.em[emails[i]]->account;
     x->single = !mbox && n == 1;
     x->path = xstrdup(path);
-    for (int i = 0; i < n; i++) vec_push(&x->ids, emails[i]);
+    for (int i = 0; i < n; i++) if (email_live(emails[i])) vec_push(&x->ids, emails[i]);
     vec_push(&exports, x);
     export_go(x, EXPORT_OPENS);
     return true;

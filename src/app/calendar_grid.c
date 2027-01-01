@@ -34,11 +34,11 @@ static Day day_at_x(const Geo *q, Day first, float x) { return first + CLAMP((in
 // ── One event ───────────────────────────────────────────────────
 // How strong the wash is. Not answered yet: only an outline, to be filled in
 static float strength_of(const Item *it, bool hot, bool past) {
-    EventLook look = event_look(it->e);
+    EventLook look = event_look(it);
     return (look == LOOK_NORMAL ? past ? .5f : 1 : look == LOOK_MAYBE ? .45f : 0) + (hot || cal_is_chosen(it) || it->e == cal.asked ? .55f : 0);
 }
 static void slip(UI *ui, Rect r, const Item *it, bool hot, bool lifted, bool past) {
-    EventLook look = event_look(it->e);
+    EventLook look = event_look(it);
     bool chosen = cal_is_chosen(it) || it->e == cal.asked;
     cal_drawn(it, r);
     float radius = MIN(6, r.h / 3);
@@ -49,7 +49,7 @@ static void slip(UI *ui, Rect r, const Item *it, bool hot, bool lifted, bool pas
 }
 static void slip_words(UI *ui, Rect r, const Item *it, Span s, bool hot, bool past, bool live) {
     const CalEvent *e = it->e;
-    bool struck = event_look(e) == LOOK_DECLINED;
+    bool struck = event_look(it) == LOOK_DECLINED;
     // Events that are over have less ink under them; their words stay readable
     Color pen = struck ? ui->t->text2 : cal_pen(e, strength_of(it, hot, past)), quiet = pen;
     TextStyle head = medium(ui, T_SMALL), small = ui_type(ui, T_TINY);
@@ -313,8 +313,8 @@ static void strip_page(UI *ui, const Geo *q, Rect strip, Day first, float dx, co
             ui_access(ui, id, r, "event", event_title(e->e), when);
         }
         slip(ui, r, e, hot, hold_item(e), past);
-        Color pen = event_look(e->e) == LOOK_DECLINED ? ui->t->text2 : cal_pen(e->e, strength_of(e, hot, past));
-        label_struck(ui, medium(ui, T_SMALL), rect(r.x + 7, r.y, r.w - 12, r.h), pen, event_title(e->e), event_look(e->e) == LOOK_DECLINED);
+        Color pen = event_look(e) == LOOK_DECLINED ? ui->t->text2 : cal_pen(e->e, strength_of(e, hot, past));
+        label_struck(ui, medium(ui, T_SMALL), rect(r.x + 7, r.y, r.w - 12, r.h), pen, event_title(e->e), event_look(e) == LOOK_DECLINED);
     }
     if (shown < rows)
         for (int c = 0; c < q->n; c++) {

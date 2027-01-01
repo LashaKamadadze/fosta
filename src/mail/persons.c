@@ -22,9 +22,20 @@ bool text_same(const char *a, const char *b) {
     free(x); free(y);
     return yes;
 }
-static bool holds(const char *a, const char *b) { // b stands in a
+bool text_within(const char *a, const char *b) { // b stands in a, and not as a piece of a word: SAP is not in Sappi, and "room 5" not in "room 55"
+    const size_t n = strlen(b);
+    const char *first = b, *end = a + strlen(a);
+    const bool word = n && cp_is_word(utf8_next(&first, b + n));
+    for (const char *p = a; (p = strstr(p, b)); p++) {
+        const char *before = a + utf8_prev(a, (int)(p - a)), *after = p + n, *last = b + utf8_prev(b, (int)n);
+        if ((p == a || !word || !cp_is_word(utf8_next(&before, p))) && (after == end || !n || !cp_is_word(utf8_next(&last, b + n)) || !cp_is_word(utf8_next(&after, end)))) return true;
+        if (!*p) break;
+    }
+    return false;
+}
+static bool holds(const char *a, const char *b) { // the same, however it is written
     char *x = text_folded(a), *y = text_folded(b);
-    bool yes = strstr(x, y) != NULL;
+    bool yes = text_within(x, y);
     free(x); free(y);
     return yes;
 }
@@ -34,12 +45,17 @@ static size_t digits_of(const char *s, char out[40]) {
     out[n] = 0;
     return n;
 }
+static bool ends_with(const char *all, const char *end) { const size_t n = strlen(all), k = strlen(end); return k >= 7 && k <= n && !strcmp(all + n - k, end); }
 bool fields_match(const char *a, const char *b, bool phone) {
     char x[40], y[40];
     if (str_ieq(a, b)) return true;
-    size_t nx = phone ? digits_of(a, x) : 0, ny = phone ? digits_of(b, y) : 0, n = MIN(MIN(nx, ny), 9);
-    if (nx == ny && nx && (*a == '+') == (*b == '+')) return n >= 7 && !strcmp(x, y); // both of them whole: +1 212 555 1234 is not +1 312 555 1234 (963)
-    return n >= 7 && !strcmp(x + nx - n, y + ny - n); // +995 599 12 34 56 and 599 12 34 56 are the same line
+    const size_t nx = phone ? digits_of(a, x) : 0, ny = phone ? digits_of(b, y) : 0;
+    const bool same = (*a == '+') == (*b == '+'), first = nx != ny ? nx < ny : *a != '+';
+    if (nx == ny && nx && same) return nx >= 7 && !strcmp(x, y); // both of them whole: +1 212 555 1234 is not +1 312 555 1234 (963)
+    // +995 599 12 34 56 and 599 12 34 56 are the same line: all of the shorter one stands in the other, but for what is dialled before it within a country, 0, 00 or the Russian 8. Not 312 555 1234 in +1 212 555 1234
+    const char *in = first ? y : x, *s = first ? x : y;
+    while (*s == '0') s++;
+    return ends_with(in, s) || (*s == '8' && strlen(s) == 11 && ends_with(in, s + 1)) || (same && *a == '+' && nx > 9 && ny > 9 && !strcmp(x + nx - 9, y + ny - 9)); // the last: +44 (0)20 ...
 }
 typedef Vec(Field) Fields;
 bool fields_share(const void *fa, const void *fb, bool phone) {
@@ -135,7 +151,7 @@ bool contacts_agree(const Contact *a, const Contact *b) {
 
 // ── One out of two ──────────────────────────────────────────────
 static void note_add(Contact *c, const char *s) {
-    if (!s || !*s || (c->notes && strstr(c->notes, s))) return;
+    if (!s || !*s || (c->notes && text_within(c->notes, s))) return;
     Buf b = {0};
     if (c->notes && *c->notes) buf_fmt(&b, "%s\n", c->notes);
     buf_str(&b, s);

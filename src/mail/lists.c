@@ -578,15 +578,24 @@ static int box_have(int box) {
     }
     return box > 0 && box < n ? have[box] : 0;
 }
-bool box_unfetched(int id) { const Mailbox *b = box_get(id); return b && b->total > box_have(id); }
-int mail_missing(int box) { const Mailbox *b = m.demo ? NULL : box_get(box); return b ? MAX(b->total - box_have(box), 0) : 0; }
+static int missing(Mailbox *b) {
+    const int n = MAX(b->total - box_have(b->id), 0);
+    b->odd = MIN(b->odd, n);
+    return n - b->odd;
+}
+bool box_unfetched(int id) { Mailbox *b = box_get(id); return b && missing(b); }
+int mail_missing(int box) { Mailbox *b = m.demo ? NULL : box_get(box); return b ? missing(b) : 0; }
+void model_nothing_older(int account, const char *jid) { // the server may count otherwise, or a letter is not shown. Else the list would ask for it in each frame, and nobody would rest again
+    for (int i = 1; i < m.n_box; i++) if (m.box[i] && m.box[i]->account == account && (!jid || str_eq(m.box[i]->jid, jid))) m.box[i]->odd = MAX(m.box[i]->total - box_have(i), 0);
+    touch(CH_BOXES | CH_EMAILS);
+}
 static bool more(const Query *q) {
     if (m.demo || (q->search && *q->search)) return false;
-    if (q->box > 0) { Mailbox *b = box_get(q->box); return b && b->total > box_have(q->box); }
+    if (q->box > 0) return box_unfetched(q->box);
     for (int i = 1; i < m.n_box; i++) {
         Mailbox *b = m.box[i];
         if (!b || (q->account && b->account != q->account) || (q->box == SMART_ALL_INBOXES && b->role != ROLE_INBOX)) continue;
-        if (b->total > box_have(i)) return true;
+        if (missing(b)) return true;
     }
     return false;
 }
@@ -615,19 +624,24 @@ bool mail_list_row(int i, i64 *date, bool *pinned) {
 }
 int list_count(const Query *q) { return entry_for(q)->it.n; }
 int list_ids(const Query *q, const int **ids) { Entry *L = entry_for(q); *ids = L->ids; return L->it.n; }
-void mail_list_more(const Query *q) {
-    if (m.demo) return;
+bool mail_list_more(const Query *q) {
+    if (m.demo) return false;
     if (q->box > 0) {
         Mailbox *b = box_get(q->box);
-        if (b && box_ready(b) && more(q)) engine_older(b->account, b->jid);
-        return;
+        const Account *a = b ? account_of(b->account) : NULL;
+        const bool asks_ = a && a->state == ACC_OK && box_ready(b) && more(q);
+        if (asks_) engine_older(b->account, b->jid);
+        return asks_;
     }
+    bool any = false;
     for (int i = 0; i < m.accounts.n; i++) {
         int a = m.accounts.v[i]->id;
-        if (q->account && q->account != a) continue;
+        if ((q->account && q->account != a) || m.accounts.v[i]->state != ACC_OK || !more(&(Query){.box = q->box, .account = a})) continue;
         Mailbox *in = q->box == SMART_ALL_INBOXES ? box_role(a, ROLE_INBOX) : NULL;
         engine_older(a, in ? in->jid : NULL);
+        any = true;
     }
+    return any;
 }
 
 // ── What the list in view says about a thread ───────────────────

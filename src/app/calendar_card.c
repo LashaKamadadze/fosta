@@ -93,7 +93,7 @@ static void answer_for(const CalEvent *e, i64 day, int status, const char *note)
     const CalEvent *there = answered(e); // it may hold for the whole series, and one day of it is asked about
     bool again = there && event_my_answer(there, e) == status && !(note && *note) && (ours || there->recurrence == e->recurrence);
     CalEvent *kept = !ours && version_of(e) == SAYS_KEPT ? in_calendar(e) : NULL;
-    bool told = day ? event_answer_day(e->id, day, status, note) : ours ? event_answer(e->id, status, note) : event_answer_as(kept ? kept : e, e, status, note);
+    bool told = day ? event_answer_day(e->id, day, status, note) : ours ? event_answer_all(e->id, status, note) : event_answer_as(kept ? kept : e, e, status, note);
     CalEvent of = *e; // it borrows
     if (day) of.recurrence = day, of.start = day, of.end = day + e->end - e->start;
     bool later = event_reply(&of).offline;
@@ -108,7 +108,7 @@ static void answer_for(const CalEvent *e, i64 day, int status, const char *note)
         if (went->after) buf_fmt(&all, "\n%s", tr("Your earlier answer may have gone out already. This one goes after it, and it is the one that counts."));
         ui_toast(app.ui, arena_printf(&app.ui->frame, "%s", all.p), NULL, NULL, NULL);
         buf_free(&all);
-    } else if (again && !went->n_told) ui_toast(app.ui, tr("This is your answer already."), NULL, NULL, NULL); // nothing goes out
+    } else if ((again || went->n_said) && !went->n_told) ui_toast(app.ui, tr("This is your answer already."), NULL, NULL, NULL); // nothing goes out
     else if (told && went->after) ui_toast(app.ui, tr("Your earlier answer may have gone out already. This one goes after it, and it is the one that counts."), NULL, NULL, NULL);
     else if (told && later) ui_toast(app.ui, tr(status == 1 ? "Accepted. The organiser will be told when you are online." : status == 2 ? "Declined. The organiser will be told when you are online." : "You said maybe. The organiser will be told when you are online."), NULL, NULL, NULL);
     else ui_toast(app.ui, !told ? tr(status == 1 ? "Accepted. The organiser cannot be told: the invitation has no address for that." : status == 2 ? "Declined. The organiser cannot be told: the invitation has no address for that." : "You said maybe. The organiser cannot be told: the invitation has no address for that.")
@@ -542,7 +542,7 @@ static float card(UI *ui, const CalEvent *e, Rect r, bool draw) {
         Item *it;
         int n = e->busy && e->end > time(NULL) ? items_between(s.first, s.last, &it) : 0;
         for (int i = 0; i < n && !other; i++)
-            if (it[i].e->id != id && !(e->uid && str_eq(it[i].e->uid, e->uid)) && it[i].e->busy && it[i].start < e->end && it[i].end > e->start && event_look(it[i].e) != LOOK_DECLINED)
+            if (it[i].e->id != id && !(e->uid && str_eq(it[i].e->uid, e->uid)) && it[i].e->busy && it[i].start < e->end && it[i].end > e->start && event_look(&it[i]) != LOOK_DECLINED)
                 other = event_title(it[i].e);
         if (other) {
             snprintf(text, sizeof text, tr("At the same time as “%s”"), other);
@@ -704,7 +704,7 @@ static void write_guests(const CalEvent *e) {
     compose_open(&d);
 }
 enum { EM_OPEN = 1, EM_EDIT, EM_COPY, EM_DUPLICATE, EM_WRITE, EM_DELETE, EM_ANSWER = 10, EM_CAL = 100 };
-static int event_items(const CalEvent *e, MenuItem *items, bool in_card) {
+static int event_items(const CalEvent *e, int says, MenuItem *items, bool in_card) { // says: our answer
     int n = 0, cals = -1;
     bool edit = cal_can_edit(e);
     if (!in_card) {
@@ -721,7 +721,7 @@ static int event_items(const CalEvent *e, MenuItem *items, bool in_card) {
     }
     if (!in_card && event_invited(e) && event_me(e)) {
         items[n++] = (MenuItem){0};
-        for (int i = 0; i < 3; i++) items[n++] = (MenuItem){.label = tr(i == 0 ? "Answer yes" : i == 1 ? "Answer maybe" : "Answer no"), .id = EM_ANSWER + i, .checked = e->my_status == answer_status[i]};
+        for (int i = 0; i < 3; i++) items[n++] = (MenuItem){.label = tr(i == 0 ? "Answer yes" : i == 1 ? "Answer maybe" : "Answer no"), .id = EM_ANSWER + i, .checked = says == answer_status[i]};
     }
     if (cals >= 0) {
         items[cals].submenu = n;
@@ -765,7 +765,7 @@ void cal_card_view(void) {
     MenuItem items[64] = {0};
     CalEvent *live = event_get(menu.event);
     if (live) {
-        int n = event_items(live, items, false), got = ui_menu(ui, fixed_id("event-menu"), items, n, false);
+        int n = event_items(live, event_says(live, event_day_said(live, menu.occurrence) + 1), items, false), got = ui_menu(ui, fixed_id("event-menu"), items, n, false);
         if (got) event_menu_do(got, live, menu.occurrence);
     }
     if (!c.e) return;
@@ -813,7 +813,7 @@ void cal_card_view(void) {
     }
     Rect more = cut_left(&foot, 32);
     if (ui_icon_button(ui, ID("card-more"), more, IC_MORE, tr("More"), 0)) ui_menu_open_rect(ui, fixed_id("card-menu"), more);
-    int n = event_items(live, items, true), pick = ui_menu(ui, fixed_id("card-menu"), items, n, false);
+    int n = event_items(live, live->my_status, items, true), pick = ui_menu(ui, fixed_id("card-menu"), items, n, false);
     if (pick) got = pick;
     if (!ui_typing(ui)) {
         if (edit && ui_shortcut(ui, "e")) got = EM_EDIT;

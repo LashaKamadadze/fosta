@@ -88,8 +88,8 @@ def take_back_after_a_restart(): choice("Sealfour", True, "take-back")
 def a_file_in_it():
     """Attached with Encrypt on: neither it nor a part of it goes there by itself, and it is in the finished letter, whatever is chosen, when the file is long gone"""
     d = posting.A
-    for order, who in (("let-be", ana), ("do outbox-retry", beka), ("take-back", None)):
-        ready(d); before = kept(d); name = "File" + order.split()[-1].replace("-", "")
+    for order, who, then in (("let-be", ana, ""), ("do outbox-retry", beka, ""), ("take-back", None, "sent"), ("take-back", None, "thrown")):
+        ready(d); before = kept(d); name = "File" + order.split()[-1].replace("-", "") + then
         path, data = a_file(name.lower())
         s, w = doubtful(d, name, name.lower() + "w", file=path)
         if not s: continue
@@ -102,7 +102,20 @@ def a_file_in_it():
             check(kind == "multipart/encrypted" and w in text and files.get(name.lower() + ".txt") == data, f"{order}: the letter lies there encrypted, with its words and its file", (kind, text[:200], {k: len(v) for k, v in files.items()}))
         left = sorted(set(kept(d)) - set(before))
         if who: check(not left, f"{order}: no finished message is left here", left)
-        else: check(len(left) <= 1 and not any(f"{name.lower()}secretline".encode() in open(f, "rb").read() for f in left), f"{order}: only the sealed copy of its file, for the letter is open again and the file is gone (573)", left)
+        else:
+            # Two at most, both of its file and of nothing else: one was made when it was attached, as whoever deletes the original has nothing but that (mail_file_aside), the other one when it was sent. While the letter is open both stay (573)
+            raw = [open(f, "rb").read() for f in left]
+            check(1 <= len(left) <= 2 and all(len(r) == len(data) + 36 for r in raw) and not any(f"{name.lower()}secretline".encode() in r for r in raw), f"{order}: only sealed copies of its file, for the letter is open again and the file is gone (573)", [(f, len(r)) for f, r in zip(left, raw)])
+            check(any(w in x["text"] for x in d.writing()), f"{order}: it is open", d.writing())
+            if then == "sent":
+                had = sum(x["subject"] == s for x in beka.emails()); d.do("key ctrl+enter"); until(lambda: sum(x["subject"] == s for x in beka.emails()) > had, 30)
+                kind, text, files = opened(beka, s)
+                check(sum(x["subject"] == s for x in beka.emails()) == had + 1 and kind == "multipart/encrypted" and w in text and files.get(name.lower() + ".txt") == data, f"{order}, and sent: it arrives encrypted, with its words and the file that is gone here", (had, kind, text[:200], {k: len(v) for k, v in files.items()}, outbox(d)))
+            else: # with the button of the letter, and not by its tab: one press. For ten seconds it can be undone, and until then they stay
+                check(d.tell('click "Throw away" button')[0], "the button is there"); d.tell("wait 300"); check(not d.writing(), f"{order}, and thrown away", d.writing())
+            until(lambda: not set(kept(d)) - set(before), 20); d.quiet(); left = sorted(set(kept(d)) - set(before))
+            check(not left, f"{order}, and {then}: none of them is left here", left)
+            closed(w, f"{order}, and {then}: no word in the open"); check(not on_its_disk(f"{name.lower()}secretline"), "nor the file")
     reset()
 @test()
 def the_finished_one_is_lost():

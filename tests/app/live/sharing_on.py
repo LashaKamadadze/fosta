@@ -263,14 +263,6 @@ def name_of_digits():
     a.do('click "Done"')
 
 @test("share")
-def alone():
-    """Stalwart 0.15 answers with everybody it has when it finds nobody: when there is one person in all, that is not their second address"""
-    if not V0: return note("1.x answers with nobody")
-    for who in ("beka", "big", "dato", *(f"p{i}" for i in range(34))): deleted(who)
-    time.sleep(1); got = ana.ask("Principal/query", filter={"email": "nobody@example.org"})["ids"]; note(f"it answers {got}")
-    a = app[0]; dialog(a, "Choir"); a.do("wait 500", "type nobody@example.org", "wait 100", 'click "Share" button'); becomes(lambda: has(a, "Your mail server names nobody with the address nobody@example.org"), "nobody is nobody", 8); check(rights("Choir") == {}, "nothing is shared")
-    a.do('click "Done"')
-@test("share")
 def not_known_any_more():
     """It is done there, and the line breaks before the program has read what there is now: who stood in the list before may do more by now, so he does not stand there as if nothing had been, and nothing can be clicked about him"""
     import other_account # what stands before a server
@@ -283,6 +275,21 @@ def not_known_any_more():
     becomes(lambda: has(a, "The change was sent to the server, but it is not known what became of it."), "it is said that it is not known", 40); check(rights("Brass") != was, "and he may do more by now", rights("Brass"))
     def nobody(when): check(has(a, "Who sees it now", "heading") and has(a, "Try again", "button") and not any(has(a, x) for x in ("Beka Test", "What Beka Test may do", "Stop sharing with Beka Test", "Nobody but you.")), f"{when}: the warning with its button, and nobody as if it were known")
     nobody("not known"); a.shot("on-unsure"); n = front.calls("Mailbox/get"); a.do('click "Try again" button'); becomes(lambda: front.calls("Mailbox/get") > n and has(a, "Try again", "button"), "asked again, and the line is still broken", 40); nobody("and still not")
-    front.times = 0; time.sleep(1); a.do('click "Try again" button'); becomes(lambda: has(a, "What Beka Test may do", "combobox"), "the line is there: he stands in the list again", 30)
+    front.times = 0; time.sleep(1); a.tell('click "Try again" button'); becomes(lambda: has(a, "What Beka Test may do", "combobox"), "the line is there: he stands in the list again", 30) # the click before asked for it, and it may have come by itself already
     check(not has(a, "Try again") and a.tell('tells "What Beka Test may do" Can read and change')[0], "with what he may do now"); a.shot("on-unsure-over"); a.do('click "Done"'); a.quit()
+@test("share")
+def line_comes_back():
+    """There is no connection while somebody looks who sees it, and the next try may be a minute away: Try again tries it now, and one click is enough"""
+    import other_account
+    front = other_account.Front(URL); a = app[1] = App("away", size="1400x960"); a.do('expect "Welcome to Fosta"'); other_account.by_hand(a, "ana", front); becomes(lambda: "Choir" in names(a), "hers is here", 15)
+    front.cut(); becomes(lambda: a.model("none")["accounts"][0]["state"] != 0, "the line is away", 30); dialog(a, "Choir"); becomes(lambda: has(a, "There is no connection to the server right now."), "it says so", 8)
+    time.sleep(20); front.cut(False); a.do('click "Try again" button'); becomes(lambda: has(a, "Nobody but you."), "one click, and the list is there", 6); a.shot("on-line-back"); a.tell('click "Done"'); a.quit()
+@test("share")
+def alone():
+    """The last one, for it deletes everybody else. Stalwart 0.15 answers with everybody it has when it finds nobody: when there is one person in all, that is not their second address"""
+    if not V0: return note("1.x answers with nobody")
+    for who in ("beka", "big", "dato", *(f"p{i}" for i in range(34))): deleted(who)
+    time.sleep(1); got = ana.ask("Principal/query", filter={"email": "nobody@example.org"})["ids"]; note(f"it answers {got}")
+    a = app[0]; dialog(a, "Choir"); a.do("wait 500", "type nobody@example.org", "wait 100", 'click "Share" button'); becomes(lambda: has(a, "Your mail server names nobody with the address nobody@example.org"), "nobody is nobody", 8); check(rights("Choir") == {}, "nothing is shared")
+    a.do('click "Done"')
 if __name__ == "__main__": main("second_address")

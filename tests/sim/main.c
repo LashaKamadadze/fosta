@@ -204,7 +204,7 @@ static int many(const u64 *seeds, u64 from, long n, int jobs, double seconds, lo
     return sh->bads ? 1 : 0;
 }
 static int list(const char *path, int jobs) { // seeds.txt: first those as they are, then those of each kind
-    static const char *const KIND[] = {"", "files", "moves", "moves+encrypt", "moves+busy", "busy"};
+    static const char *const KIND[] = {"", "files", "moves", "moves+encrypt", "moves+busy", "busy", "encrypt", "full", "full+files", "slow+files", "slow+encrypt", "busy+encrypt", "closes+encrypt"};
     Buf t = {0};
     static u64 v[COUNT(KIND)][1000];
     int n[COUNT(KIND)] = {0}, bad = 0;
@@ -219,7 +219,9 @@ static int list(const char *path, int jobs) { // seeds.txt: first those as they 
         if (n[k] < COUNT(v[0])) v[k][n[k]++] = seed;
     }
     for (int i = 0; i < COUNT(KIND); i++) {
-        all_files = i == 1, all_moves = i > 1 && i < 5, all_encrypt = i == 3, all_busy = i >= 4;
+        #define HAS(x) (strstr(KIND[i], x) != NULL)
+        all_files = HAS("files"), all_moves = HAS("moves"), all_encrypt = HAS("encrypt"), all_busy = HAS("busy"), all_full = HAS("full"), all_slow = HAS("slow"), all_closes = HAS("closes");
+        #undef HAS
         printf("%d seeds that are always run%s%s\n", n[i], i ? ": " : "", KIND[i]);
         bad |= many(v[i], 0, n[i], jobs, 0, 0);
     }

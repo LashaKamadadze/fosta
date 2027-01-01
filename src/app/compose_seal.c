@@ -496,11 +496,16 @@ static About about_find(const Email *e, bool *own) {
     return within_ ? ABOUT_WITHIN : !sure ? ABOUT_UNKNOWN : file ? ABOUT_FILE : reply ? ABOUT_REPLY : missing ? ABOUT_MISSING : ABOUT_NOTHING; // of all of them the one that asks for most care: for the first two Encrypt is on whoever has a key
 }
 About about_secret(const Email *e) { return about_find(e, &(bool){0}); }
-bool about_sealed_file(const Email *e) { for (int i = 0; i < e->files.n; i++) if (file_sealed(e, &e->files.v[i])) return true; return false; }
+bool about_sealed_near(const Email *e) {
+    for (int i = 0; i < e->files.n; i++) if (file_sealed(e, &e->files.v[i])) return true;
+    const Before *b = before(e);
+    for (int i = 0; i < b->n; i++) { const Email *o = email_get(b->v[i]); if (o && email_seal(o) == SEALED_YES) return true; }
+    return false;
+}
 bool about_open_so_far(const Email *e) {
     bool own;
     const About a = about_find(e, &own);
-    return a == ABOUT_NOTHING || a == ABOUT_MISSING || (a == ABOUT_UNKNOWN && (!own || (e->body != BODY_READY && email_seal(e) == SEALED_NO && !(e->flags & F_ATTACH))));
+    return a == ABOUT_NOTHING || a == ABOUT_MISSING || (a == ABOUT_UNKNOWN && !about_sealed_near(e) && (!own || (e->body != BODY_READY && email_seal(e) == SEALED_NO && !(e->flags & F_ATTACH))));
 }
 static const Email *original(const Composer *c) {
     const Draft *d = &c->d;

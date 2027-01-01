@@ -202,8 +202,11 @@ class Desk:
     def press(self, name, role=None):
         roles = (role,) if role else ('button', 'toggle button', 'switch', 'check box', 'radio button', 'page tab', 'tree item', 'list item', 'menu item', 'link', 'combo box')
         n = until(lambda: next((n for r in roles for n in [self.find(name, r)] if n), None), 8, 'to press "%s"' % name)
-        if not self.at(self.owner, n[4], 'DoAction', GLib.Variant('(i)', (0,)), 'Action')[0]:
-            raise Failed('"%s" cannot be pressed' % name)
+        end = time.time() + 8  # it may be grey for a moment, as Print while the pages are being laid out: a person waits as well
+        while not self.at(self.owner, n[4], 'DoAction', GLib.Variant('(i)', (0,)), 'Action')[0]:
+            if time.time() > end:
+                raise Failed('"%s" cannot be pressed' % name)
+            time.sleep(0.05)
         time.sleep(0.15)
 
     def stop(self, p, seconds=5):

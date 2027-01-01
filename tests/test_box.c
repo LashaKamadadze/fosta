@@ -401,6 +401,16 @@ static void started(void *user) { // a program, as sys_spawn starts one: what do
     if (!posix_spawnp(&p, "grep", &f, NULL, argv, environ)) waitpid(p, NULL, 0);
     posix_spawn_file_actions_destroy(&f);
 }
+// A disk that hangs: whoever makes a file certain waits as long as this stands, and no longer than the test has patience
+static _Atomic int hangs, waiting;
+static void hang(void) { waiting++; for (double end = now_s() + 4; hangs && now_s() < end;) usleep(1000); waiting--; }
+int fsync(int fd) { char at[64], to[200] = ""; snprintf(at, sizeof at, "/proc/self/fd/%d", fd); if (readlink(at, to, sizeof to - 1) > 0 && strstr(to, "/slow")) hang(); return (int)syscall(SYS_fsync, fd); }
+static void hangs_outside(void *unused) { (void)unused; hang(); }
+static void nothing_outside(void *did) { *(bool *)did = true; }
+static void *is_outside(void *unused) { sys_outside(hangs_outside, NULL); return unused; }
+static void *writes_slowly(void *path) { return write_chosen(path, "x", 1, 0600) ? path : NULL; }
+static void *writes_quickly(void *path) { double from = now_s(); return write_chosen(path, "x", 1, 0600) && now_s() - from < 2 ? path : NULL; }
+static bool at_it(void) { for (double end = now_s() + 4; !waiting && now_s() < end;) usleep(1000); return waiting; }
 static void *nothing(void *flag) { *(bool *)flag = syscall(SYS_bpf, 0, NULL, 0) < 0 && errno == EPERM; return NULL; }
 static int locks_itself(void) { // the second layer, in a process of its own: it cannot be taken off again
     prctl(PR_SET_DUMPABLE, 1);
@@ -433,6 +443,16 @@ static int locks_itself(void) { // the second layer, in a process of its own: it
     BoxHolds h;
     if (!box_job(JOB_IMAGE, (char[]){NOTHING}, 1, NULL, STEADY, &o, NULL) || !str_eq(o.p, "alive")) bad++, puts("the program itself: no box");
     if (!(h = box_holds()).self || h.calls != 1 || h.files != 1 || h.network != 1) bad++, puts("the program itself: its boxes are not as before");
+    // Another thread is at something outside that hangs: the window does not stand behind it, a link that is clicked opens
+    bool did = false;
+    hangs = 1;
+    if (pthread_create(&t, NULL, is_outside, NULL)) bad++; else {
+        const bool is = at_it();
+        const double from = now_s();
+        sys_outside(nothing_outside, &did);
+        if (!is || !did || now_s() - from > 2) bad++, printf("the program itself: the window waits %.1f s for what hangs outside\n", now_s() - from);
+        hangs = 0; pthread_join(t, NULL);
+    }
     sys_outside(started, &p[1]);
     if (read(p[0], said, sizeof said - 1) <= 0 || !str_eq(said, before)) bad++, printf("the program itself: what it starts is locked: %s\n", said);
     return MIN(bad, 70);
@@ -513,6 +533,23 @@ static int writes_at_home(void) { // the fence: the program's own folders, and e
     CAN(f && fputs("chosen", f) >= 0 && !fclose(f) && there(c));
     CAN(!write_chosen("/proc/not/there", "x", 1, 0600) && errno == ENOENT);
     CAN(!open_chosen("/proc/not/there", "w") && errno == ENOENT);
+    // A stick that hangs while a file is made certain on it: who else writes where the person has chosen does not wait for that. Of a file that could not be written nothing stays
+    pthread_t slow;
+    hangs = 1;
+    AT(b, other, "slow"), AT(c, other, "quick");
+    void *wrote = NULL, *quick = NULL;
+    if (pthread_create(&slow, NULL, writes_slowly, b)) bad++; else {
+        CAN(at_it() && !pthread_create(&t, NULL, writes_quickly, c) && !pthread_join(t, &quick) && quick == c && there(c) && !there(b));
+        hangs = 0; pthread_join(slow, &wrote);
+        CAN(wrote == b && there(b));
+    }
+    CAN(mkdir(AT(b, other, "deep/er/folder"), 0700) && errno == EACCES && make_dirs_chosen(b) && !write_chosen(b, "x", 1, 0600) && errno == EISDIR && !there(AT(c, other, "deep/er/folder.new")));
+    int left = 0;
+    DIR *in_it = opendir(AT(c, other, "deep/er"));
+    for (struct dirent *e; in_it && (e = readdir(in_it));) left += strstr(e->d_name, ".new") != NULL;
+    if (in_it) closedir(in_it);
+    CAN(in_it && !left);
+    CAN(!file_sure(AT(b, other, "quick"), NULL, 0, 0) && !there(b) && !file_sure(AT(b, own, "here"), "x", 1, 0600) && there(b) && !file_sure(b, NULL, 0, 0) && !there(b));
     said = NULL; // and every thread that starts later has the same fence
     AT(a, other, "from-a-thread");
     if (pthread_create(&t, NULL, writes, a) || pthread_join(t, &said) || said || there(a)) bad++, puts("behind the fence: a thread is not");

@@ -7,6 +7,7 @@
 #include "draw/image.h"
 #include <math.h>
 static void blob_key(const Acc *a, const char *blob, char out[300]);
+static bool kept_to_see(const Acc *a, const char *store, const char *blob, Buf *out);
 
 typedef enum { JOB_BODY, JOB_BLOB, JOB_SOURCE, JOB_BRING, JOB_PHOTO, JOB_UPLOAD, JOB_IMPORT, JOB_BUSY, JOB_SHARE, JOB_REMOTE, JOB_POST, JOB_PROBE, JOB_TRIM, JOB_AHEAD, JOB_LIST } JobType;
 struct Job {
@@ -91,11 +92,9 @@ static void begins_pack(const Acc *a, const Json *letter, Buf *out) { // only wh
     int n = 0;
     for (const Json *f = files ? files->child : NULL; f && n < BEGIN_MOST; f = f->next) {
         const char *blob = picture_in(f, &size);
-        char key[300];
         Buf b = {0};
         if (!blob || (all += size) > BEGIN_LETTER) continue; // the text waits for it: a few milliseconds at most
-        blob_key(a, blob, key);
-        if (jmap_cache_get(key, &b) && b.n) {
+        if (kept_to_see(a, NULL, blob, &b) && b.n) {
             u32 h[2] = {(u32)strlen(blob), (u32)MIN(b.n, (size_t)BEGIN_EACH)};
             buf_add(out, h, sizeof h), buf_add(out, blob, h[0]), buf_add(out, b.p, h[1]);
             n++;
@@ -277,6 +276,7 @@ static bool bodies_ask(Acc *a, HttpClient *h, Session *s, const char *const *ids
 }
 bool jmap_bodies_fetch(Acc *a, HttpClient *h, const char *const *ids, int n, bool tell) {
     Session *s = jmap_acc_session(a);
+    for (int i = 0; !s && tell && i < n; i++) answer_body(a, ids[i], NULL, 0); // the connection went a moment ago: else the letter would be opening for ever
     if (!s) return false;
     const bool ok = bodies_ask(a, h, s, ids, n, tell, 4 << 20);
     jmap_session_drop(s);
@@ -552,11 +552,26 @@ static Net import_there(Acc *a, Job *j, const Session *s, const char *box, char 
     }
     return n;
 }
+// What it is, for an order that is given before the letter has been fetched: taken back while it goes up, it would be one that nobody knows, and it would stay (letter_look). Its name is
+// as we read it here. A server may read an odd one in another way, so this never proves another mailbox: "own"
+static void import_known(Acc *a, const Job *j, const char *id, i64 size, i64 date) {
+    if ((!j->id || !*j->id) && (!size || !date)) return;
+    JW w = {0};
+    jw_obj(&w); jw_kstr(&w, "id", id); jw_kbool(&w, "own", true);
+    if (j->id && *j->id) jw_kstr(&w, "mid", j->id);
+    if (size && date) jw_kint(&w, "size", size), jw_kint(&w, "date", date);
+    jw_end_obj(&w);
+    pthread_mutex_lock(&a->mu);
+    jmap_map_put(&a->came_in, id, w.b.p);
+    pthread_mutex_unlock(&a->mu);
+    buf_free(&w.b);
+}
 extern atomic_int jmap_pause; // jmap_send.c
 static bool import(Acc *a, Job *j) { // false: not yet. It waits, and is tried again (733)
     enum { TRIES = 20 }; // of one letter that the server says it cannot take just now: some ten minutes at least. Without a connection it waits for ever
     char err[ERR_TEXT] = "", *blob = NULL, *made = NULL, *there = NULL, *box = jmap_ref_find(a, j->name && *j->name ? j->name : "#inbox");
     double wait = 0;
+    i64 size = 0;
     bool quota = false;
     Session *s = jmap_acc_session(a);
     Net n = !s ? NET_OFFLINE : !box ? NET_LATER : NET_OK;
@@ -588,6 +603,7 @@ static bool import(Acc *a, Job *j) { // false: not yet. It waits, and is tried a
             const Json *res = jmap_req_result(&q, c, "Email/import"), *bad = json_path(res, "notCreated/m");
             const char *id = json_str(json_path(res, "created/m"), "id"), *type = res ? json_str(bad, "type") : jmap_req_error(&q, c), *why = res ? json_str(bad, "description") : jmap_req_error_text(&q, c);
             j->sent = false;
+            size = json_int(json_path(res, "created/m"), "size", 0);
             if (id || str_eq(type, "alreadyExists")) made = xstrdup(id ? id : "");
             else {
                 if (a->parent && str_eq(type, "blobNotFound")) atomic_store(&a->upload_own, true);
@@ -601,6 +617,7 @@ static bool import(Acc *a, Job *j) { // false: not yet. It waits, and is tried a
     j->strange = 0;
     const Bar bar = n == NET_OFFLINE ? j->line->bar : BAR_NONE; // it cannot go to this server: it waits, and that is said
     const bool over = made || n == NET_REFUSED || (n == NET_LATER && !quota && ++j->tries >= TRIES);
+    if (made && *made) import_known(a, j, made, size, import_date(j)); // before anybody hears of it
     if (over) answer_import(j, made, made ? NULL : err);
     pthread_mutex_lock(&a->mu);
     if (quota && (!a->import_told || now_s() > a->import_told + 3600)) a->import_told = now_s(), jmap_post_send(jmap_post_new(a, run_import_slow));
@@ -1082,7 +1099,7 @@ static Net share_change(Acc *a, const Job *j, const Session *s, Buf *what, bool 
     Net n = NET_OK;
     for (int i = 0; i < 5 && moved && !*gone; i++) { // where something has changed since the look nothing is written, and it is looked at again. Stalwart 0.15 heeds that for mailboxes only
         *err = 0;
-        what->n = 0;
+        buf_free(what); // of the look before
         n = share_once(a, j, s, what, &moved, sent, gone, err);
     }
     return n;
@@ -1457,7 +1474,7 @@ void jmap_job_blob(Acc *a, const char *blob, const char *name, const char *type,
 void jmap_job_file(Acc *a, const Draft *d, int file, BlobFn fn, void *user) {
     const OutFile *f = &d->files.v[file];
     Job *j = job_new(JOB_BLOB, f->blob, f->name ? f->name : "", f->type ? f->type : "application/octet-stream");
-    if (*f->blob != '#') snprintf(j->whose, sizeof j->whose, "%s", *f->store ? f->store : "?"); // not that of now: the letter may have been open for days
+    if (!str_starts(f->blob, "#")) snprintf(j->whose, sizeof j->whose, "%s", *f->store ? f->store : "?"); // not that of now: the letter may have been open for days
     char copy[80];
     j->fn.blob = fn;
     j->user = user;

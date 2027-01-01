@@ -166,10 +166,12 @@ Color cal_pen(const CalEvent *e, float strength) {
     if (memo[slot].key != key || memo[slot].ground != ground) memo[slot].key = key, memo[slot].ground = ground, memo[slot].pen = ink_on(key, ground, t->text, t->dark);
     return memo[slot].pen;
 }
-EventLook event_look(const CalEvent *e) {
-    if (e->cancelled || e->my_status == 2) return LOOK_DECLINED;
-    if (e->my_status == 3) return LOOK_MAYBE;
-    return e->my_status == 0 && event_me(e) && event_invited(e) ? LOOK_WAITING : LOOK_NORMAL; // my own meetings carry no answer of mine
+EventLook event_look(const Item *it) {
+    const CalEvent *e = it->e;
+    const int says = event_says(e, it->says);
+    if (e->cancelled || says == 2) return LOOK_DECLINED;
+    if (says == 3) return LOOK_MAYBE;
+    return says == 0 && event_me(e) && event_invited(e) ? LOOK_WAITING : LOOK_NORMAL; // my own meetings carry no answer of mine
 }
 const char *event_title(const CalEvent *e) { return e->title && *e->title ? e->title : tr("No title"); }
 const char *event_place(const CalEvent *e) {
@@ -210,7 +212,7 @@ int items_between(Day first, Day last, Item **out) {
         if (!e) continue;
         Span s = span_of(occ[i].start, occ[i].end, e->all_day, NULL);
         if (s.last < first || s.first > last) continue;
-        v[k++] = (Item){e, occ[i].start, occ[i].end, s, cal_tint(calendar_color(e))};
+        v[k++] = (Item){e, occ[i].start, occ[i].end, s, cal_tint(calendar_color(e)), occ[i].says};
     }
     const CalEvent *p = cal.asked_only ? cal.asked : NULL;
     const Span ps = p ? span_of(p->start, p->end, p->all_day, NULL) : (Span){0};
@@ -238,7 +240,7 @@ int items_drawn(Day first, Day last, Item **out) {
         of_day = i && v[i].span.first == v[i - 1].span.first ? of_day + 1 : 0;
         const Day d = MAX(v[i].span.first, first);
         if (of_day < MOST || v[i].e == cal.asked || cal_is_chosen(&v[i])) v[k++] = v[i];
-        else if (d < first + COUNT(left_out)) left_out[(u32)d % COUNT(left_out)].n++, left_out[(u32)d % COUNT(left_out)].met += event_look(v[i].e) != LOOK_DECLINED;
+        else if (d < first + COUNT(left_out)) left_out[(u32)d % COUNT(left_out)].n++, left_out[(u32)d % COUNT(left_out)].met += event_look(&v[i]) != LOOK_DECLINED;
     }
     return k;
 }
@@ -359,7 +361,7 @@ Day mini_month(UI *ui, Id id, float x, float y, Day *shows, Day picked, Day band
         Item *it;
         int n = items_drawn(grid, grid + 41, &it);
         for (int i = 0; i < n; i++)
-            for (Day d = MAX(it[i].span.first, grid); d <= MIN(it[i].span.last, grid + 41); d++) busy[d - grid] |= event_look(it[i].e) != LOOK_DECLINED;
+            for (Day d = MAX(it[i].span.first, grid); d <= MIN(it[i].span.last, grid + 41); d++) busy[d - grid] |= event_look(&it[i]) != LOOK_DECLINED;
     }
     for (int row = 0; row < 6; row++) {
         Day a = MAX(band_first, grid + row * 7), b = MIN(band_last, grid + row * 7 + 6);

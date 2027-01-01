@@ -36,7 +36,7 @@ static const u8 *chain(Outlook *o, const Files *f, u32 at, size_t want, bool sma
 static const u8 *entry(const Files *f, int i) { return i >= 0 && (size_t)i < f->entries ? f->dir + (size_t)i * ENTRY : NULL; }
 static void name_of(const u8 *e, char out[33]) { // all of them are plain letters
     int n = 0;
-    for (int i = 0; i < 32 && le16(e + 2 * i); i++) { u32 c = le16(e + 2 * i); out[n++] = c < 128 ? (char)c : '?'; }
+    for (int i = 0; e && i < 32 && le16(e + 2 * i); i++) { u32 c = le16(e + 2 * i); out[n++] = c < 128 ? (char)c : '?'; }
     out[n] = 0;
 }
 typedef Vec(int) Places;

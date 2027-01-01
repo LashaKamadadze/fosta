@@ -412,6 +412,17 @@ void ui_toast_for(UI *ui, const char *text, const char *action, double seconds, 
     Toast *t = toast_add(ui, 0, text, action, fn, user);
     t->left = t->total = (float)CLAMP(seconds, .5, 3600);
 }
+bool ui_toast_reword(UI *ui, const char *text, double seconds, void (*fn)(void *), const void *user) {
+    for (int i = 0; ui && text && fn && i < ui->s->toasts.n; i++) {
+        Toast *t = &ui->s->toasts.v[i];
+        if (t->fn != fn || t->user != user || t->leaving || !t->action) continue;
+        if (strcmp(t->text, text)) free(t->text), t->text = xstrdup(text), ui_a11y_say(text);
+        t->left = seconds > 0 ? (float)CLAMP(seconds, .5, 3600) : ui_reading(text), t->total = seconds > 0 ? t->left : 0;
+        ui_repaint(ui);
+        return true;
+    }
+    return false;
+}
 static void toasts_drop(UI *ui, void (*fn)(void *), bool all, const void *user) {
     if (!ui || !fn) return;
     for (int i = 0; i < ui->s->toasts.n; i++) {
@@ -587,6 +598,7 @@ bool ui_toast_aimed(UI *ui, float *x, float *y, bool down) {
         for (int k = 0; k < s->toasts.n; k++) other |= !s->toasts.v[k].leaving && inside(s->toasts.v[k].button, *x, *y);
         if (!other) serial = s->aims.v[i].serial;
     }
+    for (int k = 0; k < s->toasts.n && down && !serial; k++) if (!s->toasts.v[k].leaving && inside(s->toasts.v[k].button, *x, *y)) { s->toast_pressed = s->toasts.v[k].serial; return false; } // right on it: it may move before he lets go, for it says something else by then
     s->toast_pressed = down ? serial : 0;
     for (int k = 0; serial && k < s->toasts.n; k++) if (s->toasts.v[k].serial == serial && !s->toasts.v[k].leaving && s->toasts.v[k].button.w > 0) {
         if (!down && s->moved) return false; // drawn away from it: not meant after all

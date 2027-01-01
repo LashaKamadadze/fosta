@@ -2683,6 +2683,17 @@ static void test_beside(void) {
         put_away();
         free(name);
     }
+    // A file of it that nobody has any more, neither the server nor the newer one: that is said, and not waited for without an end
+    for (int way = 0; way < 2; way++) { // 1: the newer one has been deleted as well
+        Draft d = {.account = account_at(0)->id, .mark = mark_beside(name_of_it, 4), .subject = xstrdup("An older copy, and its file"), .html = xstrdup("<p>old words</p>")};
+        vec_push(&d.files, ((OutFile){.name = xstrdup("gone.pdf"), .type = xstrdup("application/pdf"), .blob = xstrdup("no-such-blob"), .size = 5, .progress = 1}));
+        Composer *c = compose_open(&d);
+        c->held = 4, c->touched = c->dirty = true, c->beside = xstrdup(way ? "0123456789abcdef01234567" : name_of_it);
+        compose_save(c), files_home(c);
+        SOON(c->d.files.v[0].error);
+        CHECK(c->d.files.n == 1 && c->d.files.v[0].error && c->d.files.v[0].progress >= 0);
+        put_away();
+    }
     free(name_of_it);
 }
 static void test_right_file(void) {

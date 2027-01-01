@@ -58,23 +58,28 @@ wait 300
 expect "440" label
 X
 FOSTA_PATIENCE=${FOSTA_PATIENCE:-5} "$program" --demo --headless "$dir/s.txt" || { cp "$dir/m.png" "${SHOTS:-/tmp}/many.png" 2>/dev/null; echo "FAILED  calendar_many"; exit 1; }
-# Hundreds that were declined: in the narrow month they are neither counted nor have they a colour
-python3 - "$dir/no.ics" <<'P'
+# Hundreds that were declined: in the narrow month they are neither counted nor have they a colour. The demo has something of its own on some
+# days, and today decides on which: so that day has to say what it says when only the next one has got something
+python3 - "$dir" <<'P'
 import sys
-with open(sys.argv[1], "w", newline="") as f:
-    f.write("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//t//EN\r\n")
-    for i in range(650):
-        f.write(f"BEGIN:VEVENT\r\nUID:n{i}\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20310313T{i // 60:02}{i % 60:02}00\r\nDURATION:PT5M\r\nSUMMARY:No {i}\r\nORGANIZER:mailto:x@example.org\r\nATTENDEE;PARTSTAT=DECLINED:mailto:mariam@kobalia.example\r\nEND:VEVENT\r\n")
-    f.write("END:VCALENDAR\r\n")
+def write(name, day, n, more):
+    with open(f"{sys.argv[1]}/{name}.ics", "w", newline="") as f:
+        f.write("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//t//EN\r\n")
+        for i in range(n):
+            f.write(f"BEGIN:VEVENT\r\nUID:{name}{i}\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:203103{day}T{i // 60:02}{i % 60:02}00\r\nDURATION:PT5M\r\nSUMMARY:No {i}\r\n{more}END:VEVENT\r\n")
+        f.write("END:VCALENDAR\r\n")
+write("no", 13, 650, "ORGANIZER:mailto:x@example.org\r\nATTENDEE;PARTSTAT=DECLINED:mailto:mariam@kobalia.example\r\n")
+write("other", 14, 2, "")
 P
-cat >"$dir/n.txt" <<X
+says() { # FILE EVENTS: what stands beside the 13th when they have been imported
+    cat >"$dir/n.txt" <<X
 size 420 800 1
 wait 300
 cmd go-calendar
 key m
 wait 300
-drop 200 500 $dir/no.ics
-expect "Imported 650 events"
+drop 200 500 $dir/$1.ics
+expect "Imported $2 events"
 wait 600
 key esc
 wait 200
@@ -82,9 +87,13 @@ key m
 wait 500
 expect "Thursday 13 March 2031" button
 expect "Friday 14 March 2031" button
-tells "Thursday 13 March 2031" event
+tells "Thursday 13 March 2031" what it never says
 X
-if said=$("$program" --demo --headless "$dir/n.txt" 2>&1); then echo "FAILED  calendar_many: declined ones are counted"; exit 1; fi
-case $said in *"it tells: nothing"*) ;; *) echo "$said"; echo "FAILED  calendar_many, declined"; exit 1 ;; esac
+    said=$("$program" --demo --headless "$dir/n.txt" 2>&1) || true
+    case $said in *"it tells: "*) echo "${said##*it tells: }" ;; *) echo "$said"; return 1 ;; esac
+}
+without=$(says other 2) || { echo "$without"; echo "FAILED  calendar_many, the day alone"; exit 1; }
+with=$(says no 650) || { echo "$with"; echo "FAILED  calendar_many, declined"; exit 1; }
+[ "$with" = "$without" ] || { echo "FAILED  calendar_many: declined ones are counted: $with, and without them $without"; exit 1; }
 [ -n "${SHOTS:-}" ] && cp "$dir/m.png" "$SHOTS/many.png"
 echo "ok      calendar_many"

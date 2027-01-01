@@ -82,6 +82,7 @@ void vcard_write(const Contact *const *c, int n, Buf *out);
 void vcard_write_version(const Contact *const *c, int n, int version, Buf *out); // 21, 30 (what vcard_write does) or 40
 void vcard_write_with(const Contact *const *c, int n, int version, PhotoFn photo, Buf *out);
 // vcard_parse: members of a group are -1 - the position of the contact in *out, to be mapped to real ids after saving
+// Contact.card, in both directions: the whole card as JSON (RFC 9553). Written, it is what counts, and the fields are not asked; but for `photo` and `members`, which it should not have as well. NULL: there are only the fields
 
 // ── Photos ──────────────────────────────────────────────────────
 // A photo or a film without anything but what shows it: no place, no date, no camera, no words. It is written anew from a list of the parts that are needed (photo_keep.c),

@@ -319,10 +319,19 @@ static void one_of_each(Found *f) {
 // open ones away has outlived this, it is the letter itself. As long as the disk is full this very copy is found at each start, so it gets the same number and the same mark each time; and when something
 // was saved under those too, it is older than that as well. Was it sent, or is there a copy of the later one, it does not open
 static void take_newest(Kept *k_);
+static bool needs(int num, const char *path) { // it came out of this very file, and is not written anew yet
+    pthread_mutex_lock(&k.lock);
+    const Standing *s = note_of(num);
+    const bool is = s && s->old && str_eq(s->old, path);
+    pthread_mutex_unlock(&k.lock);
+    return is;
+}
 static void set_beside(Found *f) {
     for (int i = f->v.n; i-- > 0;) {
         Kept *k_ = &f->v.v[i];
-        bool over = false;
+        bool over = false, needed = false; // needed: it lies open beside the newer one already, for the files are looked at once more when the keyring opens
+        for (int c = 0; c < app.composers.n && !needed; c++) needed = !app.composers.v[c]->dead && needs(app.composers.v[c]->num, k_->path);
+        if (needed) { kept_free(k_); vec_del(&f->v, i); continue; }
         take_newest(k_);
         for (int level = 0; level < 50 && !over && k_->d.mark && *k_->d.letter && !draft_was_sealed(k_->d.mark) && draft_saved_rev(k_->d.letter) > k_->d.rev; level++) {
             char *newer = draft_saved_mark(k_->d.letter), *own = mark_beside(k_->d.mark, k_->d.rev);
@@ -332,6 +341,7 @@ static void set_beside(Found *f) {
             k_->d.draft_email = 0, k_->held = k_->d.rev;
             free(k_->links[LINK_SAVED]), k_->links[LINK_SAVED] = NULL;
             for (int j = 0; j < f->v.n; j++) over |= j != i && str_eq(f->v.v[j].d.letter, k_->d.letter);
+            for (int c = 0; c < app.composers.n; c++) over |= !app.composers.v[c]->dead && str_eq(app.composers.v[c]->d.letter, k_->d.letter); // and has been written anew
             over |= mail_posted(&k_->d);
         }
         if (!over) continue;
@@ -347,7 +357,7 @@ static void take_newest(Kept *k_) {
     char *mark = draft_saved_mark(k_->d.letter);
     Draft is = {0};
     if (draft_waits_here(k_->d.account, mark ? mark : k_->d.mark, &is)) {
-        is.encrypt = k_->d.encrypt, is.sign = k_->d.sign, is.rev = there;
+        is.encrypt = k_->d.encrypt, is.rev = there; // Sign stands in the order, as it was last
         snprintf(is.letter, sizeof is.letter, "%s", k_->d.letter);
         is.id = is.draft_email = 0, is.reply_to_email = k_->d.reply_to_email, is.forward_email = k_->d.forward_email; // the numbers are of another run
         if (!is.mark) is.mark = xstrdup(mark ? mark : k_->d.mark);
@@ -405,7 +415,7 @@ static void bring_back(void *user) {
         else if (!c->win) c->place = PLACE_DOCK;
         keep_instead(c->num, f->v.v[i].path);
         compose_save(c);
-        if (c->held) files_home(c); // while the newer one is there, which has them
+        if (c->held) files_home(c), files_upload(c); // while the newer one is there, which has them; and by names of its own, or Send would wait for them for ever
     }
     if (n && app.ui) ui_toast(app.ui, n == 1 ? tr("The letter you were writing is back.") : tr("The letters you were writing are back."), NULL, NULL, NULL);
     if (besides && app.ui) ui_toast(app.ui, tr("A newer version of this letter is in Drafts."), NULL, NULL, NULL);
@@ -413,10 +423,11 @@ static void bring_back(void *user) {
     forms_found(f->forms.v, f->forms.n);
     vec_free(&f->forms);
     free(f);
+    draft_waits_over();
     outbox_copies_wait(NULL);
 }
 static void key_waits(void *user) { outbox_copies_wait(user ? "This computer’s security chip does not answer. Unfinished letters come back when it does." : "Your keyring is locked. Unfinished letters come back when it is open."); }
-static void none_there(void *user) { (void)user; outbox_copies_wait(NULL); }
+static void none_there(void *user) { (void)user; draft_waits_over(); outbox_copies_wait(NULL); }
 static void read_back(void) {
     if (!waiting_files() || !have_key()) { // not now: they stay where they are
         if (!waiting_files() || key_is == KEY_GONE) loop_post(none_there, NULL);
@@ -861,6 +872,13 @@ bool keep_works(void) {
     for (int i = 0; i < k.notes.n; i++) ok &= k.notes.v[i].is != KEEP_FAILED;
     pthread_mutex_unlock(&k.lock);
     return ok;
+}
+bool keep_has_old(int num) { // the file of an earlier run that it came out of is there still
+    pthread_mutex_lock(&k.lock);
+    const Standing *n = note_of(num);
+    const bool is = n && n->old;
+    pthread_mutex_unlock(&k.lock);
+    return is;
 }
 bool keep_asks(void) { return atomic_load(&asking); }
 bool keep_no_disk(int num) {

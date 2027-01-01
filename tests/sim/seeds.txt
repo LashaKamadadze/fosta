@@ -33,3 +33,7 @@
 213085375 moves  it has come there and lies elsewhere by now: not known by its mark, and shown twice
 218107224 moves+busy by way of three accounts: after a start it is shown as the first one knew it, without the star that it got in the second
 700001023 busy  a minute of trouble, and then the first answer leaves one out: a draft that the person deletes is given up, though nobody has changed it
+684030831 full  the file of a letter that was sent again is written twice at the same time, and the one that is through takes the memory of the other
+662057917 slow+files  an older copy lies open beside the newer draft, and its file has no name on the server any more: Send waits for it for ever
+655024170 files  a letter is taken back while the disk is full, and its file, which is on its way from the open draft, is called gone
+92000834 slow+encrypt  a newer version waited in our own queue, and a word of it went in the open though Encrypt was on

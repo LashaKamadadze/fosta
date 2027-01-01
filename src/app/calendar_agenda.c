@@ -59,7 +59,7 @@ static void agenda_row(UI *ui, Rect r, const Item *it, Day d, bool narrow) {
     const Theme *t = ui->t;
     const CalEvent *e = it->e;
     i64 now = time(NULL);
-    bool past = it->end <= now, struck = event_look(e) == LOOK_DECLINED, two = r.h > two_lines() - 4;
+    bool past = it->end <= now, struck = event_look(it) == LOOK_DECLINED, two = r.h > two_lines() - 4;
     Id id = ID("ag%d-%lld-%d", e->id, (long long)it->start, d);
     Hit h = ui_hit(ui, id, r);
     float ink = h.hover ? 1 : cal_is_chosen(it) ? 1.3f : 0;
@@ -92,7 +92,7 @@ static void agenda_row(UI *ui, Rect r, const Item *it, Day d, bool narrow) {
         stamp_view(rect(right, r.y + r.h / 2 - 13, 22, 26), &who, 0, 0);
     }
     if (e->rrule && *e->rrule && !narrow) right -= 24, dl_icon(ui->d, IC_REPEAT, right, r.y + r.h / 2 - 7, 14, t->text3);
-    EventLook look = event_look(e);
+    EventLook look = event_look(it);
     if (look == LOOK_WAITING || look == LOOK_MAYBE) {
         const char *s = tr(look == LOOK_WAITING ? "Not answered" : "Maybe");
         TextStyle st = ui_type(ui, T_SMALL);

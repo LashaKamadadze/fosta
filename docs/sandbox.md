@@ -47,12 +47,14 @@ HTML, CSS, MIME, calendar or contact files on such bytes.
   namespaces, io_uring, perf, userfaultfd, keyctl and others. Refused, not killed.
 - Landlock (from Linux 5.19): it writes only below its own folders (settings, data, cache, the files it hands to other programs), to /dev/null and to the TPM.
   Reading stays free: a person attaches files from anywhere.
-- One thread begins before the lock and is not locked: it starts other programs (`sys_outside`, `sys_spawn`), so that a browser has all its rights, and
-  writes to places that a person chose. **A file that goes where the person said is written with `write_chosen`, `open_chosen` or `make_dirs_chosen`
+- Two threads begin before the lock and are not locked: one works for the window alone, the other for everybody else, so that the window never stands behind a
+  disk or a stick that hangs. They start other programs (`sys_outside`, `sys_spawn`), so that a browser has all its rights, and open, name and delete files in
+  places that a person chose. What is written there, and the wait until the disk has it, is done by whoever asked, on the open file (`write_beside` in base.c);
+  in our own folders nobody goes outside. **A file that goes where the person said is written with `write_chosen`, `open_chosen` or `make_dirs_chosen`
   (base.h); `write_file` works only in our own folders.** Never give them a name that somebody else chose without `file_safe_name`.
 - It is a fence, not a wall. It stops a file name that leads elsewhere and holes in rarely used parts of the kernel. Whoever already runs code in the
-  program shares the memory of that thread and can talk to the session bus. The wall is the box.
-- Builds with the sanitizer have no fence (its leak check could not look at the thread outside); all else is the same there.
+  program shares the memory of those threads and can talk to the session bus. The wall is the box.
+- Builds with the sanitizer have no fence (its leak check could not look at the threads outside); all else is the same there.
 - If one of our folders cannot be made at the start there is no fence. If somebody deletes one while the program runs, the new one of that name is not
   ours to write: drafts say "Not saved", and after a new start all is well.
 

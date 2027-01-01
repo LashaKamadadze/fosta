@@ -400,7 +400,7 @@ static Net later(Acc *a, Rec *r, Net n, const char *why) { // the server says no
     r->aside = 0; // it stands in nobody's way
     return more ? NET_OK : NET_REFUSED;
 }
-static void failed(Acc *a, Rec *r, const char *why) { char text[ERR_TEXT]; snprintf(text, sizeof text, "%s", why); jmap_rec_failed(a, r, text); a->want |= 1u << T_BOX; } // why may lie in r
+static void failed(Acc *a, Rec *r, const char *why) { char text[ERR_TEXT]; snprintf(text, sizeof text, "%s", why); jmap_rec_failed(a, r, text); a->want |= 1u << T_BOX, a->boxes_hash = 0; } // why may lie in r. The numbers are told also when they are as before: here the letter was counted already
 // What an order of ours has made bears a mark until the order is over, one that nobody else can know: so it is found when the answer was lost, and nothing else is ever taken for it, were it
 // the same to the byte. sure: this server keeps such marks, and so "none" means that there is none
 static void mark_name(const Rec *r, char out[48]) { snprintf(out, 48, CAME_KEYWORD "%llx", (unsigned long long)r->key); }

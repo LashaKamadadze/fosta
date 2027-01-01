@@ -42,6 +42,8 @@ int main(void) {
     // Two numbers in two towns, both written with their country, are two (963)
     CHECK(!fields_match("+1 212 555 1234", "+1 (312) 555-1234", true) && !fields_match("212 555 1234", "312 555 1234", true) && fields_match("+1 212 555 1234", "+1 (212) 555-1234", true));
     CHECK(fields_match("+995 599 12 34 56", "0599 123456", true) && fields_match("+7 912 345 67 89", "8 912 345 67 89", true) && !fields_match("112", "1 12 ", true));
+    CHECK(!fields_match("+1 212 555 1234", "312 555 1234", true) && !fields_match("1 212 555 1234", "312 555 1234", true) && fields_match("212 555 1234", "+1 212 555 1234", true));
+    CHECK(fields_match("+44 20 7946 0958", "020 7946 0958", true) && fields_match("+44 (0)20 7946 0958", "+44 20 7946 0958", true) && fields_match("00995 599 123456", "+995 599 123456", true) && fields_match("599 123456", "0599 123456", true) && !fields_match("+995 599 123456", "699 123456", true));
     char t[64];
     birthday_text(19900524, t, sizeof t); CHECK(!strcmp(t, "24 May 1990"), "%s", t);
     birthday_text(229, t, sizeof t); CHECK(!strcmp(t, "29 February"), "%s", t);
@@ -89,6 +91,17 @@ int main(void) {
     Contact *both = contacts_merged((const Contact *const[]){one, two}, 2);
     CHECK(both->birthday == 19900524 && !strcmp(both->company, "Post") && both->notes && !strcmp(both->notes, "Nini\nChoir\nSinger\nNinka\nTea\nBirthday: 1991-05-05"), "%s", both->notes);
     contact_free(one), contact_free(two), contact_free(both);
+    // A piece of a word is not the word: what the other one says would be gone, or stand in the place of ours
+    for (int turn = 0; turn < 2; turn++) {
+        one = person(1, "Nino Beridze", "a@x.ge", NULL), two = person(2, "Nino Beridze", "b@x.ge", NULL);
+        Contact *x = turn ? two : one, *y = turn ? one : two;
+        x->company = xstrdup("SAP"), x->nickname = xstrdup("Ann"), x->title = xstrdup("Clerk"), x->notes = xstrdup("Room 5");
+        y->company = xstrdup("Sappi"), y->nickname = xstrdup("Annette"), y->title = xstrdup("Head clerk"), y->notes = xstrdup("Room 55");
+        both = contacts_merged((const Contact *const[]){one, two}, 2);
+        CHECK(!strcmp(both->company, one->company) && !strcmp(both->nickname, one->nickname) && !strcmp(both->title, "Head clerk"), "%s, %s, %s", both->company, both->nickname, both->title);
+        CHECK(!strcmp(both->notes, turn ? "Room 55\nSAP\nAnn\nRoom 5" : "Room 5\nSappi\nAnnette\nRoom 55"), "%s", both->notes);
+        contact_free(one), contact_free(two), contact_free(both);
+    }
     // Everybody is looked at, in a moment (747)
     enum { MANY = 50000 };
     Contact **crowd = xmalloc(MANY * sizeof *crowd);

@@ -1495,8 +1495,8 @@ void view_list(Rect r) {
     ui_pop_id(ui);
     if (lay.more) {
         float y = r.y + lay.height - off;
-        if (y < r.y + r.h * 2) mail_list_more(&app.query);
-        if (y < r.y + r.h) {
+        const bool coming = y < r.y + r.h * 2 && mail_list_more(&app.query);
+        if (coming && y < r.y + r.h) { // without a connection nothing turns, and nothing is drawn again for it
             ui_spinner(ui, r.x + r.w / 2 - 66, y + 28, 7, t->text2);
             ui_text(ui, rect(r.x + r.w / 2 - 50, y + 16, 160, 24), T_SMALL, t->text2, -1, tr("Fetching older letters"));
         }

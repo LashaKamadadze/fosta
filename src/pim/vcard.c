@@ -1,5 +1,6 @@
 // vCard 2.1, 3.0 (RFC 2426) and 4.0 (RFC 6350), both ways, with what Apple,
 // Google and Outlook make of them.
+#include "base/json.h"
 #include "pim/ics_line.h"
 #include "pim/mime_code.h"
 #include <time.h>
@@ -11,8 +12,10 @@ typedef struct { char *group; int list, at; } InGroup;       // list: 0 emails, 
 typedef struct { char *group, *label; } GroupLabel;
 typedef struct { char *uid; Vec(char *) members, categories; } Uids; // of each card read, to join groups at the end
 typedef struct { char *group, *title, *value; } Extra;       // what has no field here
+typedef struct Whole Whole;
 typedef struct {
     Contact *c;
+    Whole *whole;             // of a card that says more than there are fields for: all of it
     char *family_first, *formatted, *role, *uid;
     int pref_email;           // of the one that stands first: 1 to 100, the smallest is the one he likes best; 0: none
     bool logo;                // the photo is only that
@@ -172,7 +175,7 @@ static Image *photo_small(Image *im) {
 static void extra(Card *d, const CardLine *l, const char *title, char *value) { // takes value
     size_t n = strlen(value);
     while (n && (u8)value[n - 1] <= 32) value[--n] = 0;
-    if (!n || n > MAX_WORDS || d->extras.n >= MAX_EXTRAS) { free(value); return; }
+    if (d->whole || !n || n > MAX_WORDS || d->extras.n >= MAX_EXTRAS) { free(value); return; }
     for (int i = 0; i < d->extras.n; i++) if (str_eq(d->extras.v[i].value, value) && str_eq(d->extras.v[i].title, title)) { free(value); return; }
     vec_push(&d->extras, ((Extra){l->group ? xstrdup(l->group) : NULL, xstrdup(title), value}));
 }
@@ -218,6 +221,205 @@ static void other_line(Card *d, const CardLine *l) {
     extra(d, l, title, pieces_text(l));
     free(title); free(type);
 }
+
+// ── The whole card ──────────────────────────────────────────────
+// A server keeps more of somebody than is shown here (JSContact, RFC 9553). What vCard has a line for is written as that line (RFC 9555), with the name of its entry, PROP-ID. Such lines are read
+// again as soon as they are written, and where that gives something else than what stood there, the rest follows to the letter: JSPROP;JSPTR="the way to it":JSON. So nothing has to be listed here to
+// come back; what is listed is what other programs can read. A card with PROP-ID or JSPROP in it is read so, whoever wrote it; any other as above
+enum { WHOLE_LINES = 10000, WHOLE_JSON = 4 << 20, WHOLE_DEEP = 16 }; // of one card: lines; bytes of JSPROP; steps of a way
+typedef struct { const char *name, *top, *kind, *prop, *type; } Way;
+static const Way ways[] = { // of one list those with a kind first
+    {"EMAIL", "emails", NULL, "address", "EmailAddress"}, {"TEL", "phones", NULL, "number", "Phone"}, {"ADR", "addresses", NULL, NULL, "Address"}, {"ORG", "organizations", NULL, NULL, "Organization"},
+    {"CONTACT-URI", "links", "contact", "uri", "Link"}, {"URL", "links", NULL, "uri", "Link"}, {"SOCIALPROFILE", "onlineServices", NULL, "uri", "OnlineService"}, {"NICKNAME", "nicknames", NULL, "name", "Nickname"},
+    {"ROLE", "titles", "role", "name", "Title"}, {"TITLE", "titles", NULL, "name", "Title"}, {"NOTE", "notes", NULL, "note", "Note"},
+    {"BDAY", "anniversaries", "birth", NULL, "Anniversary"}, {"DEATHDATE", "anniversaries", "death", NULL, "Anniversary"}, {"ANNIVERSARY", "anniversaries", "wedding", NULL, "Anniversary"},
+    {"EXPERTISE", "personalInfo", "expertise", "value", "PersonalInfo"}, {"HOBBY", "personalInfo", "hobby", "value", "PersonalInfo"}, {"INTEREST", "personalInfo", "interest", "value", "PersonalInfo"},
+    {"ORG-DIRECTORY", "directories", "directory", "uri", "Directory"}, {"SOURCE", "directories", "entry", "uri", "Directory"}, {"KEY", "cryptoKeys", NULL, "uri", "CryptoKey"},
+    {"CALURI", "calendars", "calendar", "uri", "Calendar"}, {"FBURL", "calendars", "freeBusy", "uri", "Calendar"}, {"CALADRURI", "schedulingAddresses", NULL, "uri", "SchedulingAddress"},
+    {"LANG", "preferredLanguages", NULL, "language", "LanguagePref"}, {"PRONOUNS", "speakToAs/pronouns", NULL, "pronouns", "Pronouns"},
+    {"PHOTO", "media", "photo", "uri", "Media"}, {"LOGO", "media", "logo", "uri", "Media"}, {"SOUND", "media", "sound", "uri", "Media"}};
+static const Way *way_of(const char *name) { for (int i = 0; i < COUNT(ways); i++) if (str_eq(ways[i].name, name)) return &ways[i]; return NULL; }
+static const struct { const char *type, *in, *flag; } flags[] = {{"HOME", "contexts", "private"}, {"WORK", "contexts", "work"}, {"BILLING", "contexts", "billing"}, {"DELIVERY", "contexts", "delivery"},
+    {"CELL", "features", "mobile"}, {"VOICE", "features", "voice"}, {"TEXT", "features", "text"}, {"FAX", "features", "fax"}, {"PAGER", "features", "pager"}, {"VIDEO", "features", "video"}, {"TEXTPHONE", "features", "textphone"}, {"MAIN-NUMBER", "features", "main-number"}};
+static bool flag_fits(int i, const Way *w) { return *flags[i].in == 'c' || str_eq(w->top, "phones"); }
+static const char *const levels[][2] = {{"low", "beginner"}, {"medium", "average"}, {"high", "expert"}}; // of what somebody knows: each has its own words
+static const char *const name_parts[] = {"surname", "given", "given2", "title", "credential"}, *const address_parts[] = {"postOfficeBox", "apartment", "name", "locality", "region", "postcode", "country"};
+static const struct { const char *param, *prop; } beside[] = {{"MEDIATYPE", "mediaType"}, {"SERVICE-TYPE", "service"}, {"USERNAME", "user"}}, address_beside[] = {{"LABEL", "full"}, {"CC", "countryCode"}, {"GEO", "coordinates"}, {"TZ", "timeZone"}};
+static const struct { const char *name, *prop; } single[] = {{"KIND", "kind"}, {"X-ADDRESSBOOKSERVER-KIND", "kind"}, {"LANGUAGE", "language"}, {"PRODID", "prodId"}, {"UID", "uid"}};
+// Of the server it lies on, or said otherwise here
+static bool theirs(const char *key) { static const char *const list[] = {"@type", "version", "uid", "id", "blobId", "addressBookIds", "myRights", "updated", "members"}; return in_list(key, list, COUNT(list)); }
+
+struct Whole { Arena a; Json *card; Vec(InGroup) labels; Vec(Json *) named; Vec(Json *) rest; int lines; size_t json; }; // named: beside labels, where list is 1: this is a label, and 0: this entry has one
+static Json *put_in(Arena *a, Json *o, const char *key, Json v) { // in the place of the one of this name, or as the last one. key NULL: in a list
+    Json **at = &o->child;
+    while (*at && !(key && str_eq((*at)->key, key))) at = &(*at)->next;
+    Json *x = *at;
+    if (!x) x = *at = arena_alloc(a, sizeof *x), o->len++, v.next = NULL; else v.next = x->next;
+    *x = v;
+    x->key = key ? arena_strndup(a, key, strlen(key)) : NULL;
+    return x;
+}
+static void text_in(Arena *a, Json *o, const char *key, const char *s) { if (s) put_in(a, o, key, (Json){.type = J_STR, .str = arena_strndup(a, s, strlen(s)), .len = (int)strlen(s)}); }
+static void number_in(Arena *a, Json *o, const char *key, int n) { put_in(a, o, key, (Json){.type = J_NUM, .num = n}); }
+static Json *object_in(Arena *a, Json *o, const char *key, JType type) { Json *x = json_get(o, key); return x ? x : put_in(a, o, key, (Json){.type = type}); }
+static Whole *whole_new(void) { Whole *d = xcalloc(1, sizeof *d); d->card = arena_alloc(&d->a, sizeof *d->card), d->card->type = J_OBJ; text_in(&d->a, d->card, "@type", "Card"); text_in(&d->a, d->card, "version", "1.0"); return d; }
+static void whole_free(Whole *d) {
+    if (!d) return;
+    for (int i = 0; i < d->labels.n; i++) free(d->labels.v[i].group);
+    vec_free(&d->labels), vec_free(&d->named), vec_free(&d->rest);
+    arena_free(&d->a);
+    free(d);
+}
+static const char *next_of(const char *at, const LineReader *r, const char *what) { // the first one from here on; the end: there is none
+    if (at && at >= r->p) return at;
+    at = r->p < r->end ? memmem(r->p, (size_t)(r->end - r->p), what, strlen(what)) : NULL;
+    return at ? at : r->end;
+}
+static void way_set(Whole *d, const char *way, const Json *v) { // what the way leads through is made where it is not there
+    Json *o = d->card;
+    way += *way == '/';
+    for (int deep = 0; deep < WHOLE_DEEP; deep++) {
+        size_t n = strcspn(way, "/"), k = 0;
+        char *key = arena_strndup(&d->a, way, n);
+        for (size_t i = 0; i < n; i++) key[k++] = way[i] == '~' && i + 1 < n && (way[i + 1] == '0' || way[i + 1] == '1') ? "~/"[way[++i] - '0'] : way[i];
+        key[k] = 0;
+        if (!deep && theirs(key)) return;
+        if (way[n]) { o = object_in(&d->a, o, key, J_OBJ), way += n + 1; if (o->type != J_OBJ) return; continue; }
+        if (v->type != J_NULL) { put_in(&d->a, o, key, *v); return; }
+        for (Json **x = &o->child; *x; x = &(*x)->next) if (str_eq((*x)->key, key)) { *x = (*x)->next, o->len--; return; }
+        return;
+    }
+}
+static Json *entry_new(Whole *d, const Way *w, const char *id) { // under its own name, or where another one has that, or it has none, under a number
+    Json *map = str_eq(w->name, "PRONOUNS") ? object_in(&d->a, object_in(&d->a, d->card, "speakToAs", J_OBJ), "pronouns", J_OBJ) : object_in(&d->a, d->card, w->top, J_OBJ);
+    char key[16];
+    for (int i = map->len; !id || !*id || json_get(map, id); id = key) snprintf(key, sizeof key, "%d", ++i);
+    Json *e = put_in(&d->a, map, id, (Json){.type = J_OBJ});
+    text_in(&d->a, e, "@type", w->type);
+    if (w->kind) text_in(&d->a, e, "kind", w->kind);
+    return e;
+}
+static bool time_read(const char *s, char out[24]) { // 20221001T120000Z
+    int v[6];
+    char z = 0;
+    if (sscanf(s, "%4d%2d%2dT%2d%2d%2d%c", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &z) != 7 || z != 'Z') return false;
+    for (int i = 0; i < 6; i++) if (v[i] < 0) return false;
+    snprintf(out, 24, "%04d-%02d-%02dT%02d:%02d:%02dZ", v[0], v[1], v[2], v[3], v[4], v[5]);
+    return true;
+}
+static void time_bare(const char *s, Buf *out) { for (; *s; s++) if (*s != '-' && *s != ':') buf_ch(out, *s); }
+static void whole_other(Whole *d, const CardLine *l, const char *text) { // "vCardProps": what nobody has another place for
+    Arena *a = &d->a;
+    Json *v = put_in(a, object_in(a, d->card, "vCardProps", J_ARR), NULL, (Json){.type = J_ARR}), *params;
+    const char *type = "unknown";
+    char *low = arena_strndup(a, l->name, strlen(l->name));
+    #define LOW(s) for (char *c_ = s; *c_; c_++) if (*c_ >= 'A' && *c_ <= 'Z') *c_ = (char)(*c_ + 32)
+    LOW(low);
+    text_in(a, v, NULL, low);
+    params = put_in(a, v, NULL, (Json){.type = J_OBJ});
+    for (int i = 0; i < l->params.n; i++) {
+        low = arena_strndup(a, l->params.v[i].name, strlen(l->params.v[i].name));
+        LOW(low);
+        if (str_eq(low, "value")) type = l->params.v[i].value; else text_in(a, params, low, l->params.v[i].value);
+    }
+    if (l->group) text_in(a, params, "group", l->group);
+    low = arena_strndup(a, type, strlen(type));
+    LOW(low);
+    text_in(a, v, NULL, low), text_in(a, v, NULL, text);
+}
+static void parts_read(Whole *d, Json *to, const char *v, const char *const *names, int n) {
+    Json *list = NULL;
+    char *part;
+    for (int i = 0; i < n && (part = ics_line_piece(&v, ';')); i++) {
+        if (*part) {
+            if (!list) list = object_in(&d->a, to, "components", J_ARR);
+            Json *x = put_in(&d->a, list, NULL, (Json){.type = J_OBJ});
+            text_in(&d->a, x, "kind", names[i]), text_in(&d->a, x, "value", part);
+        }
+        free(part);
+    }
+}
+static bool entry_line(Whole *d, const Way *w, const CardLine *l, const char *v, const char *t) { // false: it says something else than such a line does
+    Arena *a = &d->a;
+    const char *id = ics_line_param(l, "PROP-ID"), *pref = ics_line_param(l, "PREF"), *enc = ics_line_param(l, "ENCODING"), *level = ics_line_param(l, "LEVEL"), *index = ics_line_param(l, "INDEX");
+    char time[24];
+    int day = 0;
+    if (!t[strspn(t, w->prop ? "" : " ;")] && !ics_line_param(l, "LABEL")) return true; // an empty one
+    if (enc && (str_ieq(enc, "b") || str_ieq(enc, "BASE64"))) return false;
+    Buf bare = {0};
+    time_bare(t, &bare);
+    const bool date = *w->top == 'a' && w->kind, timed = date && time_read(bare.p ? bare.p : "", time);
+    buf_free(&bare);
+    if (date && !timed) { const char *omit = ics_line_param(l, "X-APPLE-OMIT-YEAR"); day = birthday_of(t, omit ? atoi(omit) : -1); if (!day) return false; }
+    Json *e = entry_new(d, w, id);
+    if (str_eq(w->top, "addresses")) {
+        parts_read(d, e, v, address_parts, COUNT(address_parts));
+        const Json *parts = json_get(e, "components"), *one = parts && parts->len == 1 ? parts->child : NULL;
+        if (one && str_eq(json_str(one, "kind"), "name") && !ics_line_param(l, "LABEL")) { const char *full = json_str(one, "value"); e->child = NULL, e->len = 0; text_in(a, e, "@type", w->type), text_in(a, e, "full", full); } // the lines as they are: nobody has said which is the town
+        for (int i = 0; i < COUNT(address_beside); i++) text_in(a, e, address_beside[i].prop, ics_line_param(l, address_beside[i].param));
+    } else if (str_eq(w->top, "organizations")) {
+        char *part;
+        for (int i = 0; (part = ics_line_piece(&v, ';')); i++, free(part)) if (i) text_in(a, put_in(a, object_in(a, e, "units", J_ARR), NULL, (Json){.type = J_OBJ}), "name", part); else if (*part) text_in(a, e, "name", part);
+    } else if (date) {
+        Json *on = object_in(a, e, "date", J_OBJ);
+        text_in(a, on, "@type", timed ? "Timestamp" : "PartialDate");
+        if (timed) text_in(a, on, "utc", time);
+        if (day >= 10000) number_in(a, on, "year", day / 10000);
+        if (day) number_in(a, on, "month", day / 100 % 100), number_in(a, on, "day", day % 100);
+    } else if (!str_eq(w->top, "onlineServices") || !str_ieq(ics_line_param(l, "VALUE"), "text")) text_in(a, e, w->prop, t);
+    else if (!ics_line_param(l, "USERNAME")) text_in(a, e, "user", t);
+    for (int i = 0; i < COUNT(flags); i++) if (flag_fits(i, w) && ics_line_has_type(l, flags[i].type)) put_in(a, object_in(a, e, flags[i].in, J_OBJ), flags[i].flag, (Json){.type = J_BOOL, .b = true});
+    for (int i = 0; i < COUNT(beside); i++) text_in(a, e, beside[i].prop, ics_line_param(l, beside[i].param));
+    if (pref || ics_line_has_type(l, "PREF")) number_in(a, e, "pref", pref ? CLAMP(atoi(pref), 1, 100) : 1);
+    if (index) number_in(a, e, "listAs", CLAMP(atoi(index), 1, 1 << 20));
+    for (int i = 0; i < COUNT(levels) && level && str_eq(w->top, "personalInfo"); i++) if (str_ieq(level, levels[i][*w->kind == 'e'])) text_in(a, e, "level", levels[i][0]);
+    if (l->group) vec_push(&d->labels, ((InGroup){.group = xstrdup(l->group)})), vec_push(&d->named, e);
+    return true;
+}
+static void whole_line(Whole *d, const CardLine *l) {
+    static const char *const nothing[] = {"BEGIN", "END", "VERSION", "REV", "MEMBER", "X-ADDRESSBOOKSERVER-MEMBER"}; // who is in a group is found out elsewhere
+    const char *n = l->name;
+    Arena *a = &d->a;
+    if (!*n || in_list(n, nothing, COUNT(nothing)) || ++d->lines > WHOLE_LINES) return;
+    if ((str_eq(n, "PHOTO") || str_eq(n, "LOGO")) && !ics_line_param(l, "PROP-ID")) return; // the one that is shown
+    if ((str_eq(n, "N") || str_eq(n, "FN")) && str_ieq(ics_line_param(l, "DERIVED"), "true")) return;
+    char *v = value_of(l), *t = ics_line_text(v), time[24];
+    const Way *w = way_of(str_eq(n, "IMPP") || (str_eq(n, "URL") && (ics_line_param(l, "SERVICE-TYPE") || ics_line_param(l, "USERNAME"))) ? "SOCIALPROFILE" : n);
+    int is = 0;
+    while (is < COUNT(single) && !str_eq(single[is].name, n)) is++;
+    if (is < COUNT(single)) text_in(a, d->card, single[is].prop, t);
+    else if (str_eq(n, "JSPROP")) {
+        const char *way = ics_line_param(l, "JSPTR");
+        Json *j = way && (d->json += strlen(t)) <= WHOLE_JSON ? json_parse(a, t, strlen(t)) : NULL;
+        if (j) j->key = arena_strndup(a, way, strlen(way)), vec_push(&d->rest, j);
+    } else if (str_eq(n, "X-ABLABEL")) { if (l->group) { Json *j = arena_alloc(a, sizeof *j); j->str = arena_strndup(a, t, strlen(t)), vec_push(&d->named, j), vec_push(&d->labels, ((InGroup){.group = xstrdup(l->group), .list = 1})); } }
+    else if (str_eq(n, "FN")) { if (!json_str(json_get(d->card, "name"), "full")) text_in(a, object_in(a, d->card, "name", J_OBJ), "full", t); } // the first one; others are in other languages
+    else if (str_eq(n, "N")) { if (!json_path(d->card, "name/components")) parts_read(d, object_in(a, d->card, "name", J_OBJ), v, name_parts, COUNT(name_parts)); }
+    else if (str_eq(n, "GRAMGENDER")) text_in(a, object_in(a, d->card, "speakToAs", J_OBJ), "grammaticalGender", t);
+    else if (str_eq(n, "CREATED")) { if (time_read(t, time)) text_in(a, d->card, "created", time); }
+    else if (str_eq(n, "CATEGORIES") || str_eq(n, "X-FAVORITE")) {
+        const char *s = str_eq(n, "X-FAVORITE") ? str_ieq(t, "true") ? "favorite" : NULL : v;
+        for (char *one; (one = ics_line_piece(&s, ',')); free(one)) if (*one) put_in(a, object_in(a, d->card, "keywords", J_OBJ), one, (Json){.type = J_BOOL, .b = true});
+    } else if (str_eq(n, "RELATED")) {
+        Json *e = *t ? put_in(a, object_in(a, d->card, "relatedTo", J_OBJ), t, (Json){.type = J_OBJ}) : NULL;
+        if (e) text_in(a, e, "@type", "Relation");
+        for (int i = 0; i < l->params.n && e; i++) if (str_eq(l->params.v[i].name, "TYPE")) for (char *s = l->params.v[i].value; *s;) {
+            const size_t k = strcspn(s, ",");
+            char *type = arena_strndup(a, s, k);
+            LOW(type);
+            if (k) put_in(a, object_in(a, e, "relation", J_OBJ), type, (Json){.type = J_BOOL, .b = true});
+            s += k + (s[k] == ',');
+        }
+    } else if (!w || !entry_line(d, w, l, v, t)) whole_other(d, l, t);
+    free(v), free(t);
+}
+static void whole_done(Whole *d) { // all lines are read
+    for (int i = 0; i < d->labels.n; i++) for (int k = 0; k < d->labels.n && !d->labels.v[i].list; k++)
+        if (d->labels.v[k].list && str_ieq(d->labels.v[i].group, d->labels.v[k].group)) { if (!str_eq(json_str(d->named.v[i], "service"), d->named.v[k]->str)) text_in(&d->a, d->named.v[i], "label", d->named.v[k]->str); break; }
+    for (int i = 0; i < d->rest.n; i++) way_set(d, d->rest.v[i]->key, d->rest.v[i]);
+}
+static char *whole_text(Whole *d) { Buf b = {0}; whole_done(d); json_write(d->card, &b); return b.p; }
+
 static void read_photo(Contact *c, const CardLine *l, PhotoTime *t) {
     if (c->photo) return;
     const char *v = l->value, *enc = ics_line_param(l, "ENCODING"), *kind = ics_line_param(l, "VALUE");
@@ -242,6 +444,12 @@ static void one_more(Card *d, const CardLine *l, char **to, const char *title, c
 static void card_line(Card *d, const CardLine *l, PhotoTime *photos) {
     Contact *c = d->c;
     const char *n = l->name;
+    if (d->whole) {
+        const bool named = ics_line_param(l, "PROP-ID"), photo = str_eq(n, "PHOTO");
+        if (photo && named && !c->photo) { read_photo(c, l, photos); if (c->photo) return; } // the first one is shown. We write it before all others
+        whole_line(d->whole, l);
+        if (str_eq(n, "CATEGORIES") || str_eq(n, "JSPROP") || (named && (photo || str_eq(n, "LOGO")))) return; // words of its own, and other pictures
+    }
     if (str_eq(n, "FN")) take(&d->formatted, text_of(l));
     else if (str_eq(n, "N")) { char *v = value_of(l); take(&d->family_first, name_text(v)); free(v); }
     else if (str_eq(n, "ORG")) {
@@ -352,7 +560,7 @@ static bool card_end(Card *d) { // false if there is nothing in it
     if (d->extras.n) free(c->notes), c->notes = notes.p;
     if (!c->name) c->name = xstrdup(c->company ? c->company : c->nickname ? c->nickname : c->emails.n ? c->emails.v[0].value : c->phones.n ? c->phones.v[0].value : c->links.n ? c->links.v[0].value : "");
     if (!*c->name && c->addresses.n) free(c->name), c->name = xstrndup(c->addresses.v[0].value, strcspn(c->addresses.v[0].value, "\n"));
-    return *c->name || c->notes || c->photo;
+    return *c->name || c->notes || c->photo || d->whole;
 }
 void vcard_contact_free(Contact *c) {
     vec_free(&c->members);
@@ -361,9 +569,11 @@ void vcard_contact_free(Contact *c) {
     int n[] = {c->emails.n, c->phones.n, c->addresses.n, c->links.n};
     for (int k = 0; k < 4; k++) { for (int i = 0; i < n[k]; i++) { free(lists[k][i].label); free(lists[k][i].value); } free(lists[k]); }
     if (c->photo) image_free(c->photo);
+    free(c->card);
     free(c);
 }
 static void card_clear(Card *d) {
+    whole_free(d->whole);
     free(d->family_first); free(d->formatted); free(d->role); free(d->uid);
     for (int i = 0; i < d->grouped.n; i++) free(d->grouped.v[i].group);
     for (int i = 0; i < d->labels.n; i++) { free(d->labels.v[i].group); free(d->labels.v[i].label); }
@@ -473,15 +683,21 @@ int vcard_parse(const char *p, size_t n, Contact ***out) {
     Card d = {0};
     PhotoTime photos = {0};
     int inner = 0; // a card within a card: the agent, whom nobody wants
+    const char *over = NULL, *named = NULL, *rest = NULL;
     for (bool more = true; more;) {
         more = ics_line_next(&r, &l);
         bool begin = more && str_eq(l.name, "BEGIN") && str_ieq(l.value, "VCARD"), end = !more || (str_eq(l.name, "END") && str_ieq(l.value, "VCARD"));
         if (begin && d.c && str_eq(l.name, "BEGIN")) { inner++; continue; }
         if (end && more && inner) { inner--; continue; }
         if (begin && cards.n >= MAX_CARDS) taken.cut = true;
-        else if (begin) d.c = xcalloc(1, sizeof *d.c);
+        else if (begin) { // does it come from a card that says more? Each place is looked for once, however many cards there are
+            d.c = xcalloc(1, sizeof *d.c);
+            over = next_of(over, &r, "END:VCARD"), named = next_of(named, &r, ";PROP-ID="), rest = next_of(rest, &r, ";JSPTR=");
+            if (MIN(named, rest) < over) d.whole = whole_new();
+        }
         else if (end && d.c) {
             if (card_end(&d)) {
+                if (d.whole) d.c->card = whole_text(d.whole);
                 vec_push(&cards, d.c);
                 Uids u = {.uid = d.uid};
                 d.uid = NULL;
@@ -612,7 +828,7 @@ static void uid_of(const Contact *c, char out[64]) { // the same each time for t
     if (c->jid && *c->jid) b = hash_bytes(c->jid, strlen(c->jid), 77 + (u64)c->account);
     snprintf(out, 64, "urn:uuid:%08x-%04x-8%03x-8%03x-%012llx", (u32)(a >> 32), (u32)(a >> 16) & 0xFFFF, (u32)a & 0xFFF, (u32)(b >> 48) & 0xFFF, (unsigned long long)(b & 0xFFFFFFFFFFFF));
 }
-static void put_name(Writer *w, const char *name) { // the last word is taken for the family name
+static void put_name(Writer *w, const char *as, const char *name) { // the last word is taken for the family name
     size_t n = strlen(name);
     while (n && name[n - 1] == ' ') n--;
     const char *sp = memrchr(name, ' ', n);
@@ -622,54 +838,276 @@ static void put_name(Writer *w, const char *name) { // the last word is taken fo
     buf_ch(&b, ';');
     add_escaped(w, given, &b);
     buf_str(&b, ";;;");
-    put(w, "N", b.p);
+    put(w, as, b.p);
     buf_free(&b);
     free(family);
     free(given);
 }
+
+// ── Writing the whole card ──────────────────────────────────────
+static bool clean(const char *s) { // it goes into a parameter and comes out the same; that word there would be taken for the encoding of the line
+    for (const char *c = s; c && *c; c++) if (((u8)*c < 32 && *c != '\n') || *c == 127) return false;
+    return s && !strcasestr(s, "QUOTED-PRINTABLE");
+}
+static void add_param(Buf *b, const char *name, const char *v) { if (v && *v && clean(v)) buf_fmt(b, ";%s=", name), ics_line_param_value(v, b); }
+static bool clean_keys(const Json *o) { for (const Json *x = o->child; x; x = x->next) if (!clean(x->key)) return false; return true; }
+static bool same_json(const Json *a, const Json *b) { // with or without the names of the types
+    if (!a || !b || a->type != b->type) return false;
+    if (a->type == J_STR) return str_eq(a->str, b->str);
+    if (a->type == J_NUM) return a->num == b->num;
+    if (a->type == J_BOOL) return a->b == b->b;
+    const Json *x = a->child, *y = b->child;
+    if (a->type == J_ARR) { while (x && y && same_json(x, y)) x = x->next, y = y->next; return !x && !y; }
+    for (; x; x = x->next) if (!same_json(x, json_get(b, x->key)) && !(str_eq(x->key, "@type") && !json_get(b, x->key))) return false;
+    for (; y; y = y->next) if (!json_get(a, y->key) && !str_eq(y->key, "@type")) return false;
+    return true;
+}
+static void put_json(Writer *w, const Buf *way, const Json *j) {
+    Buf b = {0}, name = {0};
+    buf_str(&name, "JSPROP;JSPTR="), ics_line_param_value(way->p, &name);
+    json_write(j, &b);
+    if (b.n <= WHOLE_JSON) put_text(w, name.p, "", b.p, "");
+    buf_free(&b), buf_free(&name);
+}
+static void put_rest(Writer *w, const Json *got, const Json *want, Buf *way) { // whatever want says and got does not
+    const size_t n = way->n;
+    #define STEP(key_) do { if (n) buf_ch(way, '/'); for (const char *s_ = key_; *s_; s_++) if (*s_ == '~') buf_str(way, "~0"); else if (*s_ == '/') buf_str(way, "~1"); else buf_ch(way, *s_); } while (0)
+    for (const Json *x = want->child; x; x = x->next) {
+        const Json *g = json_get(got, x->key);
+        if ((!n && theirs(x->key)) || !clean(x->key) || (!g && (x->type == J_NULL || str_eq(x->key, "@type")))) continue;
+        if (same_json(g, x)) continue;
+        STEP(x->key);
+        if (g && g->type == J_OBJ && x->type == J_OBJ && x->child && clean_keys(x)) put_rest(w, g, x, way); else put_json(w, way, x);
+        way->p[way->n = n] = 0;
+    }
+    for (const Json *g = got->child; g; g = g->next) if (!json_get(want, g->key) && !str_eq(g->key, "@type") && (n || !theirs(g->key))) { STEP(g->key); put_json(w, way, &(Json){0}); way->p[way->n = n] = 0; }
+    #undef STEP
+}
+static void put_parts(Writer *w, const Json *list, const char *const *names, int n, Buf *out) { // what has no place of its own stands in the third: of a name one given name more, of an address the street. The family's second name and a "junior" have theirs
+    for (int i = 0; i < n; i++) {
+        bool any = false;
+        if (i) buf_ch(out, ';');
+        for (const Json *c = list->child; c; c = c->next) {
+            const char *kind = json_str(c, "kind"), *v = json_str(c, "value");
+            int at = 0;
+            if (!v || !*v || str_eq(kind, "separator")) continue;
+            if (n == COUNT(name_parts)) kind = str_eq(kind, "surname2") ? "surname" : str_eq(kind, "generation") ? "credential" : kind;
+            while (at < n && !str_eq(names[at], kind)) at++;
+            if ((at < n ? at : 2) != i) continue;
+            if (any) buf_ch(out, ' ');
+            add_escaped(w, v, out), any = true;
+        }
+    }
+}
+static bool put_time(const char *s, bool wide, Buf *out) { // false: it is none
+    char time[24];
+    Buf b = {0};
+    time_bare(s, &b);
+    const bool is = time_read(b.p ? b.p : "", time);
+    buf_free(&b);
+    if (is && wide) buf_str(out, time); else if (is) time_bare(time, out);
+    return is;
+}
+static bool put_date(Writer *w, const Json *on, Buf *more, Buf *out) {
+    const char *utc = json_str(on, "utc");
+    const i64 y = json_int(on, "year", 0), m = json_int(on, "month", 0), d = json_int(on, "day", 0);
+    if (utc) put_time(utc, w->version != 40, out);
+    else if (m < 1 || m > 12 || d < 1 || d > 31 || y < 0 || y > 9999) return false; // only a year, or a month: no line that everybody reads says that
+    else if (w->version == 40 && !y) buf_fmt(out, "--%02d%02d", (int)m, (int)d);
+    else buf_fmt(out, w->version == 40 ? "%04d%02d%02d" : "%04d-%02d-%02d", y ? (int)y : 1604, (int)m, (int)d);
+    if (!utc && !y && w->version != 40) buf_str(more, ";X-APPLE-OMIT-YEAR=1604");
+    return out->n;
+}
+static void put_entry(Writer *w, const Way *way, const Json *e) {
+    const bool v3 = w->version != 40, service = str_eq(way->top, "onlineServices");
+    const char *name = way->name, *s = way->prop ? json_str(e, way->prop) : NULL, *label = json_str(e, "label"), *level = json_str(e, "level");
+    const i64 pref = json_int(e, "pref", 0), index = json_int(e, "listAs", 0);
+    Buf v = {0}, more = {0}, b = {0}, types = {0};
+    if (e->type != J_OBJ || !*e->key || !clean(e->key)) return;
+    if (str_eq(way->top, "organizations")) {
+        add_escaped(w, json_str(e, "name"), &v);
+        const Json *units = json_get(e, "units");
+        for (const Json *u = units && units->type == J_ARR ? units->child : NULL; u; u = u->next) buf_ch(&v, ';'), add_escaped(w, json_str(u, "name"), &v);
+    } else if (str_eq(way->top, "addresses")) {
+        const Json *parts = json_get(e, "components");
+        const bool known = parts && parts->type == J_ARR && parts->child;
+        if (known) put_parts(w, parts, address_parts, COUNT(address_parts), &v);
+        else if (json_str(e, "full")) buf_str(&v, ";;"), add_escaped(w, json_str(e, "full"), &v), buf_str(&v, ";;;;"); // the lines as they are
+        for (int i = !known; i < COUNT(address_beside); i++) add_param(&more, address_beside[i].param, json_str(e, address_beside[i].prop));
+    } else if (*way->top == 'a') put_date(w, json_get(e, "date"), &more, &v);
+    else {
+        const bool web = str_istarts(s, "http:") || str_istarts(s, "https:"), file = str_eq(name, "KEY") || str_eq(way->top, "media");
+        if (service && !s) s = json_str(e, "user"), buf_str(&more, ";VALUE=text");
+        else if (service && v3) { // what programs that know 3.0 make a link of
+            if (!label) label = json_str(e, "service");
+            if (!web) name = "IMPP"; else if (json_str(e, "service")) name = "URL";
+        }
+        if (str_eq(way->top, "phones") && str_istarts(s, "tel:")) { if (v3) s += 4; else buf_str(&more, ";VALUE=uri"); }
+        if (file && v3) buf_str(&more, ";VALUE=uri");
+        bool plain = s && str_eq(way->prop, "uri") && (!v3 || str_istarts(s, "data:")); // 4.0 masks nothing in an address; readers of 3.0 end one at its comma
+        for (const char *c = s; plain && *c; c++) plain = (u8)*c >= 32 && *c != 127 && *c != '\\';
+        if (plain) buf_str(&v, s); else add_escaped(w, s, &v);
+    }
+    if (v.n && v.p[strspn(v.p, way->prop ? "" : ";")]) {
+        if (label && *label) buf_fmt(&b, "item%d.", ++w->groups);
+        buf_str(&b, name), add_param(&b, "PROP-ID", e->key);
+        if (v3 && str_eq(name, "EMAIL")) buf_str(&types, "INTERNET");
+        for (int i = 0; i < COUNT(flags); i++) if (flag_fits(i, way) && json_bool(json_get(e, flags[i].in), flags[i].flag, false)) buf_fmt(&types, "%s%s", types.n ? "," : "", flags[i].type);
+        if (v3 && pref == 1) buf_str(&types, types.n ? ",PREF" : "PREF");
+        if (types.n) buf_fmt(&b, ";TYPE=%s", types.p);
+        if (pref >= 1 && pref <= 100) buf_fmt(&b, ";PREF=%d", (int)pref);
+        for (int i = 0; i < COUNT(beside); i++) add_param(&b, beside[i].param, json_str(e, beside[i].prop));
+        for (int i = 0; i < COUNT(levels) && str_eq(way->top, "personalInfo"); i++) if (str_eq(level, levels[i][0])) add_param(&b, "LEVEL", levels[i][*way->kind == 'e']);
+        if (index > 0 && index <= 1 << 20) buf_fmt(&b, ";INDEX=%d", (int)index);
+        if (more.n) buf_str(&b, more.p);
+        put(w, b.p, v.p);
+        if (label && *label) { char t[32]; snprintf(t, sizeof t, "item%d.X-ABLabel", w->groups); put_text(w, t, "", label, ""); }
+    }
+    buf_free(&v), buf_free(&more), buf_free(&b), buf_free(&types);
+}
+static void put_entries(Writer *w, const char *top, const Json *map) {
+    for (const Json *e = map && map->type == J_OBJ ? map->child : NULL; e; e = e->next) {
+        const char *kind = json_str(e, "kind");
+        for (int i = 0; i < COUNT(ways); i++) if (str_eq(ways[i].top, top) && (!ways[i].kind || str_eq(ways[i].kind, kind))) { put_entry(w, &ways[i], e); break; }
+    }
+}
+static void put_others(Writer *w, const Json *list) { // "vCardProps": lines of other programs, [name, parameters, type, value]
+    static const char *const known[] = {"BEGIN", "END", "VERSION", "REV", "MEMBER", "FN", "N", "IMPP", "JSPROP", "GRAMGENDER", "CREATED", "CATEGORIES", "RELATED", "X-ABLABEL", "X-FAVORITE", "X-ADDRESSBOOKSERVER*"};
+    for (const Json *p = list->type == J_ARR ? list->child : NULL; p; p = p->next) {
+        const Json *of[4] = {json_at(p, 0), json_at(p, 1), json_at(p, 2), json_at(p, 3)};
+        bool fits = p->len == 4 && p->type == J_ARR && of[0]->type == J_STR && of[1]->type == J_OBJ && of[2]->type == J_STR && of[3]->type == J_STR && *of[0]->str;
+        Buf b = {0};
+        if (fits) buf_str(&b, of[0]->str);
+        #define TOKEN(s) (!(s)[strspn(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-")])
+        for (char *c = b.p; fits && *c; c++) if (*c >= 'a' && *c <= 'z') *c = (char)(*c - 32);
+        fits = fits && TOKEN(b.p) && TOKEN(of[2]->str) && !in_list(b.p, known, COUNT(known)) && !way_of(b.p);
+        for (int i = 0; i < COUNT(single) && fits; i++) fits = !str_eq(single[i].name, b.p);
+        for (const Json *x = fits ? of[1]->child : NULL; x && fits; x = x->next) if ((fits = x->type == J_STR && *x->key && TOKEN(x->key) && !str_ieq(x->key, "group"))) add_param(&b, x->key, x->str);
+        #undef TOKEN
+        if (fits && !str_eq(of[2]->str, "unknown")) add_param(&b, "VALUE", of[2]->str);
+        if (fits) put_text(w, b.p, "", of[3]->str, "");
+        buf_free(&b);
+    }
+}
+static void put_whole(Writer *w, const Json *card, const char *shown) { // shown: what he is called where the card does not say it
+    Buf *out = w->out, lines = {0}, way = {0};
+    const Json *name = json_get(card, "name"), *parts = json_get(name, "components");
+    const char *full = json_str(name, "full");
+    w->out = &lines;
+    if (full && *full) put_text(w, "FN", "", full, ""); else put_text(w, "FN;DERIVED=TRUE", "", shown, "");
+    if (parts && parts->type == J_ARR && parts->child) { Buf b = {0}; put_parts(w, parts, name_parts, COUNT(name_parts), &b); put(w, "N", b.p); buf_free(&b); }
+    else put_name(w, "N;DERIVED=TRUE", full && *full ? full : shown);
+    for (const Json *x = card->child; x; x = x->next) {
+        const char *k = x->key;
+        put_entries(w, k, x);
+        if (str_eq(k, "speakToAs")) put_text(w, "GRAMGENDER", "", json_str(x, "grammaticalGender"), ""), put_entries(w, "speakToAs/pronouns", json_get(x, "pronouns"));
+        else if (str_eq(k, "vCardProps")) put_others(w, x);
+        else if (x->type == J_STR && str_eq(k, "kind")) put_text(w, w->version != 40 && str_eq(x->str, "group") ? "X-ADDRESSBOOKSERVER-KIND" : "KIND", "", x->str, "");
+        else if (x->type == J_STR && str_eq(k, "language")) put_text(w, "LANGUAGE", "", x->str, "");
+        else if (x->type == J_STR && str_eq(k, "prodId")) put_text(w, "PRODID", "", x->str, "");
+        else if (x->type == J_STR && *x->str && (str_eq(k, "created") || str_eq(k, "updated"))) { Buf b = {0}; if (put_time(x->str, false, &b)) put(w, *k == 'c' ? "CREATED" : "REV", b.p); buf_free(&b); }
+        else if (x->type == J_OBJ && str_eq(k, "keywords")) {
+            Buf b = {0};
+            for (const Json *e = x->child; e; e = e->next) if (str_eq(e->key, "favorite")) put(w, "X-FAVORITE", json_bool(x, "favorite", false) ? "true" : "false"); else if (*e->key) { if (b.n) buf_ch(&b, ','); add_escaped(w, e->key, &b); }
+            if (b.n) put(w, "CATEGORIES", b.p);
+            buf_free(&b);
+        } else if (x->type == J_OBJ && str_eq(k, "relatedTo")) for (const Json *e = x->child; e; e = e->next) {
+            Buf b = {0};
+            buf_str(&b, "RELATED");
+            bool any = false;
+            const Json *is = json_get(e, "relation");
+            for (const Json *r = is && is->type == J_OBJ ? is->child : NULL; r; r = r->next) if (*r->key && !r->key[strspn(r->key, "abcdefghijklmnopqrstuvwxyz-")]) buf_fmt(&b, "%s%s", any ? "," : ";TYPE=", r->key), any = true;
+            buf_str(&b, strchr(e->key, ':') && !strchr(e->key, ' ') ? ";VALUE=uri" : ";VALUE=text");
+            put_text(w, b.p, "", e->key, "");
+            buf_free(&b);
+        }
+    }
+    Whole *d = whole_new();
+    LineReader r = {lines.p, lines.p + lines.n};
+    CardLine l = {0};
+    while (ics_line_next(&r, &l)) whole_line(d, &l);
+    ics_line_free(&l);
+    whole_done(d);
+    buf_str(&way, "");
+    put_rest(w, d->card, card, &way);
+    whole_free(d);
+    w->out = out;
+    buf_add(out, lines.p, lines.n);
+    buf_free(&lines), buf_free(&way);
+}
+static Json *card_read(Arena *a, const Contact *k, int version) { // NULL: there are only the fields. Without what its server alone can use: a picture that is not in it cannot be had by anybody else
+    Json *j = k->card && version != 21 ? json_parse(a, k->card, strlen(k->card)) : NULL, *media = json_get(j, "media");
+    for (Json **f = media && media->type == J_OBJ ? &media->child : NULL; f && *f;) {
+        bool there = false;
+        for (Json **x = (*f)->type == J_OBJ ? &(*f)->child : NULL; x && *x;) if (str_eq((*x)->key, "blobId")) *x = (*x)->next, there = true; else x = &(*x)->next;
+        if (!there || json_str(*f, "uri")) f = &(*f)->next; else if (!(*f = (*f)->next) && f == &media->child) media->type = J_NULL;
+    }
+    return j && j->type == J_OBJ ? j : NULL;
+}
 void vcard_write_with(const Contact *const *c, int n, int version, PhotoFn photo, Buf *out) {
     Writer w = {.out = out, .photo = photo, .version = version == 21 || version == 40 ? version : 30};
     if (!out->p) buf_add(out, "", 0);
-    Vec(Known) ids = {0}; // for the members of groups
-    for (int i = 0; i < n; i++) vec_push(&ids, ((Known){(u64)c[i]->id, i}));
+    Vec(Known) ids = {0}, uids = {0}; // for the members of groups
+    Vec(char *) uid = {0};
+    Arena arena = {0};
+    bool groups = false;
+    for (int i = 0; i < n; i++) vec_push(&ids, ((Known){(u64)c[i]->id, i})), groups |= c[i]->is_group;
+    for (int i = 0; i < n && groups; i++) {
+        char own[64];
+        arena_reset(&arena);
+        const char *s = json_str(card_read(&arena, c[i], w.version), "uid");
+        if (!s || !*s) uid_of(c[i], own), s = own;
+        vec_push(&uid, xstrdup(s)), vec_push(&uids, ((Known){hash_str(bare_uid(s)), i}));
+    }
     if (ids.n) qsort(ids.v, (size_t)ids.n, sizeof *ids.v, by_hash);
+    if (uids.n) qsort(uids.v, (size_t)uids.n, sizeof *uids.v, by_hash);
     for (int i = 0; i < n; i++) {
         const Contact *k = c[i];
-        const char *name = k->name && *k->name ? k->name : k->company && *k->company ? k->company : k->emails.n ? k->emails.v[0].value : "Unknown";
-        char uid[64];
-        uid_of(k, uid);
+        const char *name = k->name && *k->name ? k->name : k->company && *k->company ? k->company : k->emails.n ? k->emails.v[0].value : "Unknown", *member = w.version == 40 ? "MEMBER" : "X-ADDRESSBOOKSERVER-MEMBER";
+        char made[64];
+        arena_reset(&arena);
+        const Json *card = card_read(&arena, k, w.version), *in = json_get(card, "members");
+        const char *is = json_str(card, "uid");
+        if (!is || !*is) uid_of(k, made), is = made;
         w.groups = 0;
         buf_fmt(out, "BEGIN:VCARD\r\nVERSION:%s\r\n", w.version == 21 ? "2.1" : w.version == 40 ? "4.0" : "3.0");
-        put(&w, "UID", uid + (w.version == 40 ? 0 : 9));
-        if (k->is_group) put(&w, w.version == 40 ? "KIND" : "X-ADDRESSBOOKSERVER-KIND", "group");
-        put_text(&w, "FN", "", name, "");
-        put_name(&w, name);
-        put_text(&w, "NICKNAME", "", k->nickname, "");
-        put_text(&w, "ORG", "", k->company, "");
-        put_text(&w, "TITLE", "", k->title, "");
-        put_fields(&w, k->emails.v, k->emails.n, "EMAIL", "", "");
-        put_fields(&w, k->phones.v, k->phones.n, "TEL", "", "");
-        put_fields(&w, k->addresses.v, k->addresses.n, "ADR", ";;", ";;;;"); // the lines as they are: which is the town is not known
-        put_fields(&w, k->links.v, k->links.n, "URL", "", "");
-        int b = k->birthday, y = b / 10000, m = b / 100 % 100, d = b % 100;
-        if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-            char t[32];
-            if (w.version == 40 && !y) snprintf(t, sizeof t, "--%02d%02d", m, d);
-            else snprintf(t, sizeof t, w.version == 40 ? "%04d%02d%02d" : "%04d-%02d-%02d", y ? y : 1604, m, d);
-            put(&w, y || w.version == 40 ? "BDAY" : "BDAY;X-APPLE-OMIT-YEAR=1604", t);
+        put_text(&w, "UID", "", w.version == 40 ? is : bare_uid(is), "");
+        if (card) put_photo(&w, k->photo), put_whole(&w, card, name);
+        else {
+            if (k->is_group) put(&w, w.version == 40 ? "KIND" : "X-ADDRESSBOOKSERVER-KIND", "group");
+            put_text(&w, "FN", "", name, "");
+            put_name(&w, "N", name);
+            put_text(&w, "NICKNAME", "", k->nickname, "");
+            put_text(&w, "ORG", "", k->company, "");
+            put_text(&w, "TITLE", "", k->title, "");
+            put_fields(&w, k->emails.v, k->emails.n, "EMAIL", "", "");
+            put_fields(&w, k->phones.v, k->phones.n, "TEL", "", "");
+            put_fields(&w, k->addresses.v, k->addresses.n, "ADR", ";;", ";;;;"); // the lines as they are: which is the town is not known
+            put_fields(&w, k->links.v, k->links.n, "URL", "", "");
+            int b = k->birthday, y = b / 10000, m = b / 100 % 100, d = b % 100;
+            if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+                char t[32];
+                if (w.version == 40 && !y) snprintf(t, sizeof t, "--%02d%02d", m, d);
+                else snprintf(t, sizeof t, w.version == 40 ? "%04d%02d%02d" : "%04d-%02d-%02d", y ? y : 1604, m, d);
+                put(&w, y || w.version == 40 ? "BDAY" : "BDAY;X-APPLE-OMIT-YEAR=1604", t);
+            }
+            put_text(&w, "NOTE", "", k->notes, "");
+            if (k->favorite) put(&w, "X-FAVORITE", "true");
         }
-        put_text(&w, "NOTE", "", k->notes, "");
-        if (k->favorite) put(&w, "X-FAVORITE", "true");
         for (int g = 0; k->is_group && g < k->members.n; g++) {
             Known want = {(u64)k->members.v[g], 0}, *hit = bsearch(&want, ids.v, (size_t)ids.n, sizeof want, by_hash);
-            if (!hit) continue;
-            uid_of(c[hit->at], uid);
-            put(&w, w.version == 40 ? "MEMBER" : "X-ADDRESSBOOKSERVER-MEMBER", uid);
+            if (hit) put_text(&w, member, "", uid.v[hit->at], "");
         }
-        put_photo(&w, k->photo);
+        for (const Json *x = k->is_group && in && in->type == J_OBJ ? in->child : NULL; x; x = x->next) { // and who is not among these
+            Known want = {hash_str(bare_uid(x->key)), 0};
+            if (!bsearch(&want, uids.v, (size_t)uids.n, sizeof want, by_hash)) put_text(&w, member, "", x->key, "");
+        }
+        if (!card) put_photo(&w, k->photo);
         buf_str(out, "END:VCARD\r\n");
     }
-    vec_free(&ids);
+    for (int i = 0; i < uid.n; i++) free(uid.v[i]);
+    vec_free(&uid), vec_free(&uids), vec_free(&ids);
+    arena_free(&arena);
 }
 void vcard_write_version(const Contact *const *c, int n, int version, Buf *out) { vcard_write_with(c, n, version, NULL, out); }
 void vcard_write(const Contact *const *c, int n, Buf *out) { vcard_write_version(c, n, 30, out); } // the one that everybody reads

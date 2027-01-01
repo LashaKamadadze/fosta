@@ -87,9 +87,8 @@ Hears cal_change_hears(const CalEvent *e, i64 occurrence) {
     return many(e, false) && occurrence ? ask_hears(e, occurrence, false, each, can) : event_save_hears(e, 0, 0);
 }
 static bool same_people(const CalEvent *a, const CalEvent *b) { // who of us answers, and whom: what was written is for him and for nobody else
-    const Guest *me[2] = {event_me(a), event_me(b)}, *to[2] = {0};
-    for (int k = 0; k < 2; k++) for (int i = 0; i < (k ? b : a)->guests.n; i++) if ((k ? b : a)->guests.v[i].organizer) to[k] = &(k ? b : a)->guests.v[i];
-    return me[0] && me[1] && str_ieq(me[0]->email, me[1]->email) && to[0] && to[1] && str_ieq(to[0]->email, to[1]->email);
+    const Guest *me = event_me(a), *now = event_me(b), *to = event_organiser(a), *then = event_organiser(b);
+    return me && now && to && then && str_ieq(me->email, now->email) && str_ieq(to->email, then->email);
 }
 // Guests may be asked to it elsewhere while the question stands open, and they get a letter as well: then it says so (955)
 static void weigh_again(void) {
@@ -178,12 +177,13 @@ void cal_duplicate(const CalEvent *e, i64 occurrence) {
 static void done_asking(int pick) { // -1: it stays as it is
     if (ask.what == ASK_ANSWER) {
         const CalEvent *e = event_get(ask.was->id);
-        const i64 day = pick == 1 ? ask.occurrence : 0;
+        const i64 on = ask.occurrence, day = pick == 1 ? on : 0;
         char *note = ask.note;
         const int status = ask.status;
         ask.note = NULL;
         ask_end();
         if (pick >= 0 && e) cal_answer(e, day, status, note);
+        else if (e && note) cal_answer_anew(e, on, true, note); // what was written to the organiser stays on the card
         free(note);
         return;
     }

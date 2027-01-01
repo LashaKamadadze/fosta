@@ -29,7 +29,7 @@ void demo_fill(void) {}
 void addrs_free(Addrs *a) { for (int i = 0; i < a->n; i++) { free(a->v[i].name); free(a->v[i].email); } vec_free(a); }
 void draft_free(Draft *d) {
     addrs_free(&d->to); addrs_free(&d->cc); addrs_free(&d->bcc); addrs_free(&d->reply_to);
-    for (int i = 0; i < d->files.n; i++) { OutFile *f = &d->files.v[i]; free(f->mark); free(f->name); free(f->type); free(f->cid); free(f->path); free(f->blob); free(f->error); free(f->kept); buf_free(&f->data); }
+    for (int i = 0; i < d->files.n; i++) { OutFile *f = &d->files.v[i]; free(f->mark); free(f->name); free(f->type); free(f->cid); free(f->path); free(f->blob); free(f->error); free(f->kept); free(f->was); free(f->sha); buf_free(&f->data); }
     vec_free(&d->files);
     free(d->identity); free(d->subject); free(d->html); free(d->text); free(d->sealed); free(d->mark); free(d->from);
 }
@@ -108,7 +108,7 @@ Email *model_email(int account, const char *jid, const char *thread) {
 void email_free(Email *e) {
     Addrs *l[] = {&e->from, &e->to, &e->cc, &e->bcc, &e->reply_to};
     for (int i = 0; i < 5; i++) addrs_free(l[i]);
-    char *s[] = {e->jid, e->subject, e->preview, e->message_id, e->in_reply_to, e->references, e->list_unsub, e->list_unsub_post, e->list_id};
+    char *s[] = {e->jid, e->subject, e->preview, e->message_id, e->in_reply_to, e->references, e->list_unsub, e->list_unsub_post, e->list_id, e->written};
     for (int i = 0; i < COUNT(s); i++) free(s[i]);
     email_clear_body(e);
     vec_free(&e->boxes); vec_free(&e->labels);
@@ -216,10 +216,10 @@ void model_answer_name(Draft *d, const char *message) { (void)d; (void)message; 
 bool model_undone(int temp) { if (outbox_kept) { char *is = engine_load_blob("outbox"); const bool yes = str_eq(is, "undone"); free(is); return yes; } here(); return temp == undone_temp; }
 void model_temp_used(int temp) { here(); temp_most = MAX(temp_most, temp); }
 static UNUSED int letters_gone; // of so many removed accounts
-static UNUSED unsigned letters_of; // and which: a bit for each
+static UNUSED unsigned letters_of; // and which: a bit for each below 32
 static UNUSED unsigned traces_of; // a bit for each removed account whose rules, reminders and the like were to go
-void model_account_gone(int id) { here(); traces_of |= 1u << id; }
-void outbox_account_gone(int id) { letters_gone++, letters_of |= 1u << id; }
+void model_account_gone(int id) { here(); traces_of |= id < 32 ? 1u << id : 0; }
+void outbox_account_gone(int id) { letters_gone++, letters_of |= id < 32 ? 1u << id : 0; }
 void model_outgoing(int account, int temp, const Draft *d, i64 made, i64 when, const char *answers, const char *forwards) { here(); if (outbox_kept == temp && model_undone(temp)) { Op *o = op_new(OP_UNSEND, account); o->temp = temp; engine_push(o); } // as the real one: that order was lost
     (void)account; (void)made; (void)when; (void)answers; (void)forwards; outgoing.n++; outgoing.temp = temp; snprintf(outgoing.subject, sizeof outgoing.subject, "%s", d->subject); free(outgoing.whole); outgoing.whole = d->sealed ? xstrdup(d->sealed) : NULL; }
 static struct { int temp, n; char why[256]; } watched; // refusals of one op, and what was said of it last
@@ -236,6 +236,8 @@ char **model_words(const Email *e, Arena *arena, int *n) { char **v = arena_allo
 static struct { int n, account; char jid[60]; bool star; } copied;
 void model_letter_copied(int email, int account, const char *jid, char *const *boxes, int n, char *const *kw, int n_kw) { here(); (void)email; (void)boxes; (void)n; copied.n++, copied.star = false; for (int i = 0; i < n_kw; i++) copied.star |= str_eq(kw[i], "$flagged"); copied.account = account; snprintf(copied.jid, sizeof copied.jid, "%s", jid);
     const Email *of = email_get(email); Email *c = of ? model_email(account, jid, "copied") : NULL; if (c) { free(c->subject); c->subject = xstrdup(of->subject ? of->subject : ""); } } // it stands there, as in the real one
+static int none_older; // so often an account said that there is nothing older
+void model_nothing_older(int account, const char *jid) { here(); (void)account; (void)jid; none_older++; }
 void model_letters_twice(int account, int n, const char *why) { here(); (void)account; (void)n; (void)why; }
 void model_op_failed(const Op *o, const char *why) { here(); if (o->temp && o->temp == watched.temp) watched.n++, snprintf(watched.why, sizeof watched.why, "%s", why); Account *a = account_get(o->account); if (a) { free(a->error); a->error = xstrdup(why); a->told = true; } M.failed++; snprintf(M.why, sizeof M.why, "%s", why); snprintf(M.refused, sizeof M.refused, "%s", why); refused_as = engine_telling(); snprintf(refused_from, sizeof refused_from, "%s", o->from_jid ? o->from_jid : ""); if (no_word) model_heard(o->account); else { window_read(); to_read = o->account; loop_timer(.02, window_shows, (void *)(intptr_t)o->account); } }
 static struct { int temp, n, dropped, lacks; char why[1024]; } refusal; // of a draft

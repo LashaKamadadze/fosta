@@ -1,4 +1,5 @@
 """See spoken.sh. Real keys go in; what is collected is what gets the focus and what is announced."""
+import datetime
 import os
 import subprocess
 import sys
@@ -104,20 +105,23 @@ try:
     # The planner and the contacts: their arrows work without the focus, and say where they are
     chord('ctrl', '2')
     key('c')
-    key('', 'Dentist 12 march 2031 10:00 for 1 hour')
-    hears('says: Wednesday 12 March 2031, 10:00 to 11:00')
+    # A day on which the demo has nothing else before it: what is there every three days from today on falls on one of two days that follow each other at most
+    at = next(x for x in (datetime.date(2031, 3, 12), datetime.date(2031, 3, 11)) if (x - datetime.date.today()).days % 3)
+    day, after = (f'{x:%A} {x.day} March 2031' for x in (at, at + datetime.timedelta(days=1)))
+    key('', f'Dentist {at.day} march 2031 10:00 for 1 hour')
+    hears(f'says: {day}, 10:00 to 11:00')
     key('enter', wait=1)
-    hears('says: Added Dentist to the calendar', 'list item: Dentist (Wednesday 12 March 2031, 10:00 to 11:00)')
+    hears('says: Added Dentist to the calendar', f'list item: Dentist ({day}, 10:00 to 11:00)')
     key('d')
     hears('says: Day')
     key('right')
-    hears('button: Thursday 13 March 2031')
+    hears(f'button: {after}')
     key('left')
-    hears('button: Wednesday 12 March 2031')
+    hears(f'button: {day}')
     key('down')
-    hears('list item: Dentist (Wednesday 12 March 2031, 10:00 to 11:00)')
+    hears(f'list item: Dentist ({day}, 10:00 to 11:00)')
     key('enter', wait=1)
-    hears('says: Dentist. Wednesday 12 March 2031, 10:00 to 11:00. 1 h, in ', '. Reminder 10 min before. Mariam')  # the card of the event, whole
+    hears(f'says: Dentist. {day}, 10:00 to 11:00. 1 h, in ', '. Reminder 10 min before. Mariam')  # the card of the event, whole
     key('esc')
     chord('ctrl', '3')
     key('down')

@@ -233,6 +233,8 @@ float ui_reading(const char *text); // so many seconds it takes to read, 6 at le
 bool ui_toast_fits(UI *ui, const char *text, const char *action); // whole, in the lines a toast has
 // Stays for `seconds` whether or not the pointer rests on it, with a small ring that shows them running out
 void ui_toast_for(UI *ui, const char *text, const char *action, double seconds, void (*fn)(void *), void *user);
+// The same message in other words: the one that stands there with this fn and user. It keeps its button, also for who is just pressing it. seconds <= 0: for as long as it takes to read. false: there is none
+bool ui_toast_reword(UI *ui, const char *text, double seconds, void (*fn)(void *), const void *user);
 void ui_toast_drop(UI *ui, void (*fn)(void *)); // toasts that were given this fn go away now, also those without a button
 void ui_toasts_clear(UI *ui); // all of them, at once and without a farewell
 void ui_toast_drop_one(UI *ui, void (*fn)(void *), const void *user); // only the one that would call fn(user)
