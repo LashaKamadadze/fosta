@@ -1420,7 +1420,7 @@ static bool notes_wait(void) {
     bool wait = false;
     for (int i = 0; fresh.n <= 3 && note_waits < TIMES && mail_online() && i < fresh.n; i++) {
         const Email *e = email_get(fresh.v[i]);
-        if (!e || email_sealed(e) || about_secret(e) != ABOUT_UNKNOWN || about_open_so_far(e) || about_sealed_file(e)) continue;
+        if (!e || email_sealed(e) || about_secret(e) != ABOUT_UNKNOWN || about_open_so_far(e) || about_sealed_near(e)) continue;
         about_learn(e);
         wait |= !about_open_so_far(email_get(fresh.v[i]));
     }
