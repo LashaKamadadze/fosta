@@ -16,17 +16,18 @@ bad=0
 # What it hands over is gone when it ends: what came to the printer is kept here meanwhile
 (while sleep .1; do for f in "$tmp"/run/fosta-open/*/letter.pdf; do cp -f "$f" "$tmp/seen/$(basename "$(dirname "$f")").pdf" 2>/dev/null; done; done) & watcher=$!
 trap 'kill $watcher; rm -rf "$tmp"' EXIT
-for script in "$here"/reader/*.txt; do
+python3 "$here/reader/today.py" "$here/reader/mail" "$tmp/mail" && python3 "$here/reader/today.py" "$here/reader/box" "$tmp/box" || exit 1
+for script in "$here"/reader/${ONLY:-*}.txt; do
     name=reader/$(basename "$script" .txt)
-    mail=("$here/reader/mail/$(basename "$script" .txt)"*.eml); [ -e "${mail[0]}" ] || mail=()
+    mail=("$tmp/mail/$(basename "$script" .txt)"*.eml); [ -e "${mail[0]}" ] || mail=()
     if (cd "$tmp" && timeout "${LIMIT:-180}" "$program" --demo --headless "$script" ${mail[@]+"${mail[@]}"}) >"$tmp/out" 2>&1 && ! grep -q "runtime error" "$tmp/out"; then echo "ok      $name"
     else code=$?; bad=1; echo "FAILED  $name"; how $code; tail -25 "$tmp/out" | sed 's/^/        /'; fi
     cat "$tmp/out" >>"$tmp/log"
 done
 # The boxes in which letters and files are read (docs/sandbox.md) are killed as fast as they start
-for script in "$here"/reader/box/*.txt; do
+for script in "$here"/reader/box/${BOX:-*}.txt; do
     name=reader/box/$(basename "$script" .txt)
-    if (cd "$tmp" && timeout "${LIMIT:-180}" python3 "$here/reader/box/storm.py" "$program" "$script" "$here"/reader/box/*.eml) >"$tmp/out" 2>&1 && ! grep -q "runtime error" "$tmp/out"; then echo "ok      $name"
+    if (cd "$tmp" && timeout "${LIMIT:-180}" python3 "$here/reader/box/storm.py" "$program" "$script" "$tmp"/box/*.eml) >"$tmp/out" 2>&1 && ! grep -q "runtime error" "$tmp/out"; then echo "ok      $name"
     else code=$?; bad=1; echo "FAILED  $name"; how $code; tail -25 "$tmp/out" | sed 's/^/        /'; fi
 done
 # And on a system without room for another process

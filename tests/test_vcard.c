@@ -302,9 +302,7 @@ static void test_photo_file(void) { // a photo whose file is at hand is written 
             memcpy(((Image *)c.photo)->px, px, sizeof px);
             came.n = 0;
             if (!kind) jpeg_encode(px, 24, 24, 24, 90, &came); else if (kind == 1) png_encode(px, 24, 24, 24, &came); else buf_str(&came, "GIF89a and more, which not every program reads");
-            vcard_photo = as_it_came;
-            vcard_write_version(&p, 1, (const int[]){21, 30, 40}[i], &b);
-            vcard_photo = NULL;
+            vcard_write_with(&p, 1, (const int[]){21, 30, 40}[i], as_it_came, &b);
             mime_b64_lines(came.p, came.n, "", &code);
             Buf flat = {0};
             for (const char *s = b.p; *s; s++) if (!strchr("\r\n ", *s)) buf_ch(&flat, *s);
@@ -317,8 +315,30 @@ static void test_photo_file(void) { // a photo whose file is at hand is written 
         }
     buf_free(&came);
 }
+static void test_categories(void) { // as many as there are cards: each is a group, and nobody falls out of one
+    enum { N = 3000 };
+    Buf b = {0};
+    for (int i = 0; i < N; i++) buf_fmt(&b, "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Member %d\r\nCATEGORIES:Kiln %d,ALL,%s\r\nEND:VCARD\r\n", i, i, i % 2 ? "odd" : "Odd");
+    Contact **v;
+    int n = vcard_parse(b.p, b.n, &v), groups = 0, all = 0, odd = 0, one = 0;
+    for (int i = 0; i < n; i++) if (v[i]->is_group) { groups++; if (str_eq(v[i]->name, "ALL")) all = v[i]->members.n; else if (str_ieq(v[i]->name, "odd")) odd += v[i]->members.n; else one += v[i]->members.n == 1; }
+    CHECK(n == N + N + 2 && groups == N + 2 && all == N && odd == N && one == N);
+    for (int i = 0; i < n; i++) vcard_contact_free(v[i]);
+    free(v), b.n = 0;
+    // And in one card, also one with a very long name
+    buf_str(&b, "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:One\r\nCATEGORIES:");
+    for (int i = 0; i < 300; i++) buf_ch(&b, 'x');
+    for (int i = 0; i < 120; i++) buf_fmt(&b, ",C%d", i);
+    buf_str(&b, "\r\nEND:VCARD\r\n");
+    n = vcard_parse(b.p, b.n, &v), groups = 0;
+    for (int i = 0; i < n; i++) groups += v[i]->is_group && v[i]->members.n == 1;
+    CHECK(groups == 121);
+    for (int i = 0; i < n; i++) vcard_contact_free(v[i]);
+    free(v), buf_free(&b);
+}
 int main(void) {
     test_photo_file();
+    test_categories();
     test_lines(); test_preferred();
     test_apple(); test_everything(); test_old(); test_sets(); test_noise(); test_photos();
     printf("vcard: %d checks, %d bad\n", checks, bad);

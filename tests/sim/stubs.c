@@ -12,7 +12,7 @@ void __wrap_box_warm(void); void __wrap_box_warm(void) {}
 Box *__wrap_box_take(BoxKind kind); Box *__wrap_box_take(BoxKind kind) { (void)kind; return NULL; }
 bool __wrap_box_job(BoxJob job, const void *p, size_t n, const bool *stop, double seconds, Buf *out, double *cpu);
 bool __wrap_box_job(BoxJob job, const void *p, size_t n, const bool *stop, double seconds, Buf *out, double *cpu) {
-    static void (*const jobs[JOB_KINDS])(const u8 *, size_t, Buf *) = {box_do_image, box_do_image, box_do_mime, box_do_ics, NULL, box_do_paste, box_do_html_clean, box_do_html_text, box_do_table, box_do_crl};
+    static void (*const jobs[JOB_KINDS])(const u8 *, size_t, Buf *) = {box_do_image, box_do_image, box_do_mime, box_do_ics, NULL, box_do_paste, box_do_html_clean, box_do_html_text, box_do_table, box_do_crl, box_do_outlook};
     (void)stop, (void)seconds;
     if (cpu) *cpu = 0;
     out->n = 0;
@@ -44,5 +44,7 @@ bool __wrap_secret_set(const char *a, const char *k, const char *v) {
     if (ok && P && str_starts(a, "ana@example.org")) P->password = 2;
     return ok;
 }
+bool __real_secret_make(const char *a, const char *k, const char *v, char **stands); bool __wrap_secret_make(const char *a, const char *k, const char *v, char **stands);
+bool __wrap_secret_make(const char *a, const char *k, const char *v, char **stands) { say("keyring: %s of %s is made, if there is none", k, a); keyring(); return __real_secret_make(a, k, v, stands); }
 char *__real_secret_read(const char *a, const char *k, SecretStatus *s); char *__wrap_secret_read(const char *a, const char *k, SecretStatus *s);
 char *__wrap_secret_read(const char *a, const char *k, SecretStatus *s) { say("keyring: %s of %s is asked for", k, a); keyring(); return __real_secret_read(a, k, s); }

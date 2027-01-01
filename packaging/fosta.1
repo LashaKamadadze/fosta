@@ -15,7 +15,8 @@ A
 .B mailto:
 address opens a new letter with the recipients, subject and text it names.
 Files:
-.I .eml
+.IR .eml ,
+.I .msg
 and
 .I .mbox
 go into the inbox,
@@ -77,6 +78,9 @@ The accounts, the lists of your mail and what waits to be sent, encrypted; keys 
 .I ~/.cache/fosta
 Contents of letters and attachments, encrypted.
 Can be deleted at any time; they are fetched again.
+A file that another program opens is given to it unencrypted, in
+.I $XDG_RUNTIME_DIR
+(in memory); only where there is none it lies here, until Fosta ends or starts again.
 .TP
 .I ~/.config/autostart/ge.fosta.Mail.desktop
 Written when you choose to start Fosta at login.

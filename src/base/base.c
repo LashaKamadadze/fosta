@@ -73,7 +73,8 @@ const char *arena_clip(Arena *a, const char *s, size_t n) {
 void arena_reset(Arena *a) {
     if (!a->head) return;
     ArenaBlock *b = a->head->next;
-    while (b) { ArenaBlock *next = b->next; free(b); b = next; }
+    if (a->secret) explicit_bzero(a->head->data, a->head->used), regs_wipe();
+    while (b) { ArenaBlock *next = b->next; if (a->secret) explicit_bzero(b->data, b->used), regs_wipe(); free(b); b = next; }
     a->head->next = NULL;
     a->head->used = 0;
 }
@@ -84,6 +85,27 @@ void arena_free(Arena *a) {
 }
 
 // ── Buffer ──────────────────────────────────────────────────────
+// All that a function may leave behind; of v8 to v15 that is the upper half
+__attribute__((noinline)) void regs_wipe(void) {
+#if defined __aarch64__
+    __asm__ volatile("movi v0.2d, #0\n movi v1.2d, #0\n movi v2.2d, #0\n movi v3.2d, #0\n movi v4.2d, #0\n movi v5.2d, #0\n movi v6.2d, #0\n movi v7.2d, #0\n"
+                     "mov v8.d[1], xzr\n mov v9.d[1], xzr\n mov v10.d[1], xzr\n mov v11.d[1], xzr\n mov v12.d[1], xzr\n mov v13.d[1], xzr\n mov v14.d[1], xzr\n mov v15.d[1], xzr\n"
+                     "movi v16.2d, #0\n movi v17.2d, #0\n movi v18.2d, #0\n movi v19.2d, #0\n movi v20.2d, #0\n movi v21.2d, #0\n movi v22.2d, #0\n movi v23.2d, #0\n"
+                     "movi v24.2d, #0\n movi v25.2d, #0\n movi v26.2d, #0\n movi v27.2d, #0\n movi v28.2d, #0\n movi v29.2d, #0\n movi v30.2d, #0\n movi v31.2d, #0\n"
+                     "mov x0, #0\n mov x1, #0\n mov x2, #0\n mov x3, #0\n mov x4, #0\n mov x5, #0\n mov x6, #0\n mov x7, #0\n mov x8, #0\n"
+                     "mov x9, #0\n mov x10, #0\n mov x11, #0\n mov x12, #0\n mov x13, #0\n mov x14, #0\n mov x15, #0\n mov x16, #0\n mov x17, #0\n mov x18, #0"
+                     : : : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+                       "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x18");
+#elif defined __x86_64__
+    #define XMM "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"
+    if (__builtin_cpu_supports("avx512vl")) // memcpy takes these where it can
+        __asm__ volatile(".irp n,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n vpxorq %%xmm\\n, %%xmm\\n, %%xmm\\n\n .endr" : : : "memory");
+    if (__builtin_cpu_supports("avx")) __asm__ volatile("vzeroall" : : : XMM);
+    else __asm__ volatile(".irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n pxor %%xmm\\n, %%xmm\\n\n .endr" : : : XMM);
+    __asm__ volatile("xorl %%eax, %%eax\n xorl %%ecx, %%ecx\n xorl %%edx, %%edx\n xorl %%esi, %%esi\n xorl %%edi, %%edi\n xorl %%r8d, %%r8d\n xorl %%r9d, %%r9d\n xorl %%r10d, %%r10d\n xorl %%r11d, %%r11d"
+                     : : : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "cc");
+#endif
+}
 static void buf_room(Buf *b, size_t more) {
     if (b->n + more + 1 <= b->cap) return;
     const size_t had = b->cap;
@@ -92,12 +114,14 @@ static void buf_room(Buf *b, size_t more) {
     char *p = xmalloc(b->cap); // realloc would leave the old place as it was
     memcpy(p, b->p, MIN(had, b->n + 1));
     explicit_bzero(b->p, had);
+    regs_wipe();
     free(b->p);
     b->p = p;
 }
 void buf_add(Buf *b, const void *p, size_t n) {
     buf_room(b, n);
     if (n) memcpy(b->p + b->n, p, n);
+    if (b->secret) regs_wipe();
     b->n += n;
     b->p[b->n] = 0;
 }
@@ -127,7 +151,7 @@ void buf_utf8(Buf *b, u32 cp) {
     buf_add(b, t, (size_t)utf8_put(t, cp));
 }
 void buf_free(Buf *b) {
-    if (b->secret && b->p) explicit_bzero(b->p, b->cap);
+    if (b->secret && b->p) explicit_bzero(b->p, b->cap), regs_wipe();
     free(b->p);
     *b = (Buf){.secret = b->secret};
 }
@@ -331,7 +355,7 @@ bool read_file(const char *path, Buf *out) {
     buf_add(out, "", 0); // an empty file is an empty text, not NULL
     while ((r = read(fd, tmp, sizeof tmp)) > 0) buf_add(out, tmp, (size_t)r);
     close(fd);
-    if (out->secret) explicit_bzero(tmp, sizeof tmp);
+    if (out->secret) explicit_bzero(tmp, sizeof tmp), regs_wipe();
     return r == 0;
 }
 static bool write_beside(const char *path, const void *p, size_t n, int mode, bool held) {
@@ -365,6 +389,17 @@ bool sync_path(const char *path) { // a file, or a directory: the names in it. W
     close(fd);
     return ok;
 }
+bool folders_sure(const char *dir, int n) {
+    char at[4096];
+    if (snprintf(at, sizeof at, "%s", dir) >= (int)sizeof at) return false;
+    for (int i = 0; i < n && *at; i++) {
+        if (!sync_path(at) && errno != EINVAL && errno != ENOTSUP && errno != ENOSYS) return false; // some file systems cannot
+        char *slash = strrchr(at, '/');
+        if (!slash) break;
+        *slash = 0;
+    }
+    return true;
+}
 static void just_run(void (*fn)(void *), void *user) { fn(user); }
 void (*run_outside)(void (*fn)(void *user), void *user) = just_run;
 typedef struct { const char *path, *how; const void *p; size_t n; int mode, err; FILE *f; bool ok; } Chosen;
@@ -383,6 +418,26 @@ bool write_linked(const char *path, const void *p, size_t n, int mode) {
     errno = no;
     return ok;
 }
+static void chosen_gone(void *user) { Chosen *c = user; errno = 0; c->ok = !unlink(c->path) || errno == ENOENT; c->err = errno; }
+int file_sure(const char *path, const void *p, size_t n, int mode) {
+    char *real = realpath(path, NULL), dir[1200];
+    const char *at = real ? real : path;
+    snprintf(dir, sizeof dir, "%s", at);
+    char *slash = strrchr(dir, '/');
+    if (slash) *slash = 0;
+    mode &= 0777;
+    Chosen c = {.path = path};
+    struct stat st;
+    if (!p) run_outside(chosen_gone, &c);
+    else if (!real && !lstat(path, &st) && S_ISLNK(st.st_mode)) c.err = ENOENT; // see write_linked
+    else c.ok = make_dirs_chosen(dir) && write_chosen(at, p, n, mode), c.err = errno;
+    if (c.ok && slash && !sync_path(dir) && errno != EINVAL && errno != ENOTSUP && errno != ENOSYS) c.ok = false, c.err = errno; // its name as well
+    free(real);
+    return c.ok ? 0 : c.err ? c.err : EIO;
+}
+static void later_now(const char *path, const void *p, size_t n, int mode, FileDone done, void *user) { const int why = file_sure(path, p, n, mode); if (done) done(user, why); }
+void (*file_later)(const char *path, const void *p, size_t n, int mode, FileDone done, void *user) = later_now;
+bool (*late_read)(const char *path, Buf *out) = read_file;
 FILE *open_chosen(const char *path, const char *mode) { Chosen c = {.path = path, .how = mode}; run_outside(chosen_open, &c); errno = c.err; return c.f; }
 bool make_dirs_chosen(const char *path) { Chosen c = {.path = path}; run_outside(chosen_dirs, &c); errno = c.err; return c.ok; }
 bool make_dirs(const char *path) {

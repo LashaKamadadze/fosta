@@ -13,7 +13,8 @@ static struct {
     bool can[3];           // which of scopes may be chosen
     bool rule_stays;       // it is moved, and its rule cannot go with it: the others would stay where they are, whatever was chosen
     Hears hears, each[3];  // somebody gets a letter: by any choice, by each of scopes
-    enum { ASK_CHANGE, ASK_UNDO, ASK_REDO } what;
+    enum { ASK_CHANGE, ASK_UNDO, ASK_REDO, ASK_ANSWER } what;
+    int status; char *note; // the answer
     const char *name;      // of the action that is to be undone or done again
     u64 seen;              // how things stood when it was weighed who hears of it
 } ask;
@@ -21,7 +22,7 @@ static struct {
 static bool answered = true;
 // ── Carrying it out ─────────────────────────────────────────────
 // What each choice does to a series, its days and its rule, and who hears of it, stands in calmodel.c: event_save, event_save_hears
-static void ask_end(void) { event_free(ask.e); event_free(ask.was); ask = (typeof(ask)){0}; }
+static void ask_end(void) { free(ask.note); event_free(ask.e); event_free(ask.was); ask = (typeof(ask)){0}; }
 static const char *who_hears(Hears who, int scope) { // the last words about it: no question may have come before, only a button
     if (who == HEARS_ORGANISER) return tr("The organiser gets a letter about it.");
     const CalEvent *each[] = {ask.e, event_get(ask.e->id)}; // who is no longer asked hears of it, too
@@ -85,10 +86,23 @@ Hears cal_change_hears(const CalEvent *e, i64 occurrence) {
     bool can[3];
     return many(e, false) && occurrence ? ask_hears(e, occurrence, false, each, can) : event_save_hears(e, 0, 0);
 }
+static bool same_people(const CalEvent *a, const CalEvent *b) { // who of us answers, and whom: what was written is for him and for nobody else
+    const Guest *me[2] = {event_me(a), event_me(b)}, *to[2] = {0};
+    for (int k = 0; k < 2; k++) for (int i = 0; i < (k ? b : a)->guests.n; i++) if ((k ? b : a)->guests.v[i].organizer) to[k] = &(k ? b : a)->guests.v[i];
+    return me[0] && me[1] && str_ieq(me[0]->email, me[1]->email) && to[0] && to[1] && str_ieq(to[0]->email, to[1]->email);
+}
 // Guests may be asked to it elsewhere while the question stands open, and they get a letter as well: then it says so (955)
 static void weigh_again(void) {
     if (!ask.was || ask.seen == mail_version()) return;
     ask.seen = mail_version();
+    if (ask.what == ASK_ANSWER) { // what stands in the question is what is answered
+        CalEvent *is = event_meanwhile(ask.was, ask.was, &ask.occurrence);
+        const CalEvent *e = is ? event_get(is->id) : NULL;
+        if (!e || cal_answer_anew(e, ask.occurrence, !same_people(ask.was, e), ask.note)) ask.open = false;
+        else event_free(ask.was), ask.was = event_copy(e);
+        event_free(is);
+        return;
+    }
     i64 day = ask.occurrence;
     CalEvent *now = event_meanwhile(ask.was, ask.deleting ? ask.was : ask.e, &day);
     if (now && ask.series) ask.hears = ask_hears(now, day, ask.deleting, ask.each, ask.can); // else it is asked only because somebody hears of it
@@ -108,6 +122,12 @@ static void begin(CalEvent *e, i64 occurrence, bool deleting, bool told) {
     if (!ask.series) ask.occurrence = 0;
     if (ask.series || (ask.hears && !told)) ask.open = true; // one question, for both
     else apply(0);
+    if (app.ui) ui_repaint(app.ui);
+}
+void cal_answer_ask(const CalEvent *e, i64 day, int status, const char *note) {
+    ask_end();
+    ask = (typeof(ask)){.e = event_copy(e), .was = event_copy(e), .occurrence = day, .open = true, .series = true, .can = {true, false, true}, .hears = HEARS_ORGANISER, .each = {HEARS_ORGANISER, HEARS_NOBODY, HEARS_ORGANISER},
+                        .what = ASK_ANSWER, .status = status, .note = note ? xstrdup(note) : NULL};
     if (app.ui) ui_repaint(app.ui);
 }
 bool cal_undo_asks(bool back) {
@@ -156,6 +176,17 @@ void cal_duplicate(const CalEvent *e, i64 occurrence) {
 
 // ── The question ────────────────────────────────────────────────
 static void done_asking(int pick) { // -1: it stays as it is
+    if (ask.what == ASK_ANSWER) {
+        const CalEvent *e = event_get(ask.was->id);
+        const i64 day = pick == 1 ? ask.occurrence : 0;
+        char *note = ask.note;
+        const int status = ask.status;
+        ask.note = NULL;
+        ask_end();
+        if (pick >= 0 && e) cal_answer(e, day, status, note);
+        free(note);
+        return;
+    }
     if (ask.what != ASK_CHANGE) {
         const bool back = ask.what == ASK_UNDO;
         const char *name = ask.name, *now;
@@ -203,7 +234,7 @@ void cal_change_dialogs(void) {
     int pick = -1;
     char day[96];
     day_text_long(day, sizeof day, span_of(ask.occurrence, ask.occurrence, ask.e->all_day, NULL).first);
-    const char *title = tr(ask.deleting ? "Delete a repeating event" : "Change a repeating event"), *text = arena_printf(&ui->frame, tr("“%s” on %s belongs to a series."), event_title(ask.e), day);
+    const char *title = tr(ask.what == ASK_ANSWER ? ask.status == 1 ? "Answer yes" : ask.status == 2 ? "Answer no" : "Answer maybe" : ask.deleting ? "Delete a repeating event" : "Change a repeating event"), *text = arena_printf(&ui->frame, tr("“%s” on %s belongs to a series."), event_title(ask.e), day);
     if (ask.hears) { // by some of the choices nobody is told: then it says by which one is
         const char *told = ask.hears == HEARS_ORGANISER ? tr("The organiser gets a letter about it.") : tr("The guests get a letter about it."), *by = "";
         bool all = true;

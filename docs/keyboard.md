@@ -73,15 +73,15 @@ Every view with Tab alone. "Stops" is how many things Tab comes to; a view that 
 <!-- walk -->
 | View | Stops | What is missing |
 |---|---|---|
-| Mail, three columns | 12 | nothing |
+| Mail, three columns | 13 | nothing |
 | Mail, narrow window | 6 | nothing |
-| Menu of a letter | 16 | nothing |
+| Menu of a letter | 23 | nothing |
 | Search | 13 | nothing |
 | All commands | 1 | nothing |
-| Shortcuts | 2 | not with Tab: text “Next conversation”, “Previous conversation”, “Open conversation”, “Back” and 48 more |
-| A letter | 34 | nothing |
-| A letter with a file | 40 | nothing |
-| A newsletter | 35 | nothing |
+| Shortcuts | 2 | nothing |
+| A letter | 35 | nothing |
+| A letter with a file | 45 | nothing |
+| A newsletter | 36 | nothing |
 | Find in the letter | 35 | nothing |
 | Headers and source | 3 | nothing |
 | Print | 4 | nothing |
@@ -89,9 +89,13 @@ Every view with Tab alone. "Stops" is how many things Tab comes to; a view that 
 | Move to | 1 | nothing |
 | Snooze | 1 | nothing |
 | Snooze, pick a date | 6 | nothing |
+| The day beside the mail | 18 | nothing |
+| The day over the letter | 5 | nothing |
+| Its small month | 3 | nothing |
+| Event about a letter | 23 | nothing |
 | Letter in its own window | 21 | nothing |
-| Composer | 30 | nothing |
-| Composer, reply | 30 | nothing |
+| Composer | 31 | nothing |
+| Composer, reply | 31 | nothing |
 | Composer in its own window | 28 | nothing |
 | Emoji | 2 | nothing |
 | Before sending | 2 | nothing |
@@ -103,19 +107,21 @@ Every view with Tab alone. "Stops" is how many things Tab comes to; a view that 
 | Event editor | 18 | nothing |
 | Contacts | 53 | nothing |
 | Contact editor | 15 | nothing |
+| Photo of a contact | 3 | nothing |
+| Names in an unknown character set | 3 | nothing |
 | Settings, General | 16 | nothing |
 | Settings, Look | 17 | nothing |
 | Settings, Accounts | 7 | nothing |
-| Settings, Writing | 8 | nothing |
+| Settings, Writing | 9 | nothing |
 | Settings, Reading | 9 | nothing |
 | Settings, Notifications | 22 | nothing |
 | Settings, Rules | 13 | nothing |
 | Settings, Labels | 19 | nothing |
 | Settings, Templates | 7 | nothing |
 | Settings, Automatic reply | 10 | nothing |
-| Settings, Shortcuts | 30 | nothing |
-| Settings, Privacy | 13 | nothing |
-| Settings, About | 9 | nothing |
+| Settings, Shortcuts | 33 | nothing |
+| Settings, Privacy | 14 | nothing |
+| Settings, About | 8 | nothing |
 | Adding an account | 4 | nothing |
 | Lock screen | 2 | nothing |
 | First welcome | 4 | nothing |

@@ -1,6 +1,13 @@
 // Between jmap_ops.c and jmap_send.c.
 #pragma once
 #include "mail/jmap.h"
+extern atomic_int jmap_busy;        // 15 minutes that a server may say that it is busy, before an order is given up
+bool jmap_once_more(Acc *a, Rec *r); // it said so again: is it to be tried once more?
+void jmap_late_seen(Acc *a, const Mail *m); // so the server has this letter now
+void jmap_late_gone(Acc *a);
+Net jmap_bring_unmark(Acc *a);
+void jmap_over_forget(Acc *a);
+void jmap_step_aside(Rec *r, double seconds); // it waits so long, in this run, and the others go first
 extern atomic_int jmap_settle;      // 15 seconds after a send that got no answer: the server may still be at it, so nobody looks before
 enum { SHORT_HOLD = 120 }; // seconds up to which a letter waits here and not on the server: that is the time to undo
 void jmap_rec_done(Acc *a, Rec *r);                      // frees it
@@ -15,16 +22,23 @@ bool jmap_wire(Acc *a, int temp, i64 at);     // its sending begins. False: it h
 void jmap_unwire_told(Acc *a, int temp);       // the interface has heard what came of it
 void jmap_unwire(Acc *a, int temp);            // it certainly has not gone
 void jmap_litter_add(Acc *a, const char *id);  // to be deleted on the server when it can; all of these on the worker
+void jmap_litter_tried(Acc *a, const char *id, const char *letter); // the same, and it was a try of this letter (Draft.letter)
+bool jmap_litter_of(const Acc *a, const char *id, const char *letter);
 void jmap_litter_whole(Acc *a, const char *id); // the same for one that is no draft any more, as the server has taken it for sent, and that certainly went to nobody
 bool jmap_litter_is_whole(const Acc *a, const char *id);
 void jmap_litter_gone(Acc *a, const char *id);
+Net jmap_sure(Acc *a);                        // the same before anything is changed: over the connection that this will go over (never while an order is under way: it may end them)
 Net jmap_whose(Acc *a);                       // before anything is done after a connection: do the ids here still mean the same letters? If not, they are forgotten (542)
 void jmap_names_forget(Acc *a);               // all that names something on the server by its id: refs, litter, submissions
 void jmap_held_forget(Acc *a);
 void jmap_finished_keep(const Acc *a, const Rec *r); // the finished message of a letter that has just been ordered, and its files that are only in memory: to the disk, by a thread of its own
 void jmap_finished_drop(const char *key);     // not needed any more, written or not
 void jmap_finished_end(void);                 // waits for that thread
+bool jmap_finished_sure(const Acc *a, const Rec *r); // the finished message of this letter, with the parts for all whom it goes to, lies on the disk for certain; or it has none that lies beside it
+bool jmap_finished_there(bool all, int temp); // it has everything of that letter on the disk; or all is kept, by whomever
 void jmap_ops_elsewhere(Acc *a);              // the ops that were made for another store: letters go on as new ones, the rest is not done, and the person is told
+static inline void jmap_file_ours(const Acc *a, OutFile *f) { memcpy(f->store, a->whose_is, sizeof f->store); } // its name has just come from the server
+bool jmap_files_before(Acc *a, Rec *r);       // files that are only with the server of before; true: there were some
 bool jmap_letter_elsewhere(Acc *a, Rec *r);   // for one letter or draft, which is in the queue. False: it is over, and r is gone
 void jmap_litter_adopt(Acc *a);
 bool jmap_digits(const char *name); // Stalwart 0.15 refuses "mailboxIds/7" and "keywords/2024": such a name goes only with the whole property
@@ -38,8 +52,8 @@ void jmap_submitting(Acc *a, bool on);                  // a letter is on the wi
 bool jmap_begun(const Rec *r);                          // one of its parts has gone, or may have: there is no way back
 void jmap_set_error_text(const Json *e, char out[ERR_TEXT]);
 const Json *jmap_stored(Acc *a, Arena *arena, Type t, const char *id); // an object as the server last told it
-bool jmap_is_passing(const char *type);
-bool jmap_others_read(Acc *a, const char *jid);         // does the server give any other letter, when it has nothing but an error for this one? False: it does not, or no other is known
+typedef enum { OTHERS_NONE, OTHERS_NOT, OTHERS_GIVEN } Others;
+Others jmap_others_read(Acc *a, const char *jid);       // where the server has nothing but an error for this letter, or no word: does it give another one, as it should? OTHERS_NONE: no other is known
 Net jmap_box_resolve(Acc *a, const char *ref, char **jid, char why[ERR_TEXT]); // NET_REFUSED: there is none, and why
 Net jmap_run_draft(Acc *a, Rec *r);
 Net jmap_run_withdraw(Acc *a, Rec *r);

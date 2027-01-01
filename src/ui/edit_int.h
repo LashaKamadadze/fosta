@@ -51,7 +51,9 @@ typedef enum { STEP_OTHER, STEP_TYPE, STEP_BACK, STEP_DEL, STEP_SIZE } StepKind;
 typedef struct { Vec(Change) c; Pos a0, c0, a1, c1; StepKind kind; double time; size_t bytes; } Step;
 
 typedef struct { float x, y, w, h; bool guess; } ParaBox; // of the text of a paragraph, from the top left of the editor; guess: h is only an estimate, it has not been laid out
-typedef struct { int first, end, rows, cols; bool mirror; float *x, *y; } Grid; // cols+1 and rows+1 lines, x from left to right
+typedef struct { int first, end, rows, cols; bool mirror; float *x, *y; int *of; } Grid; // cols+1 and rows+1 lines, x from left to right
+// of: for each cell, row by row, the one that is shown there: its own number, or that of the cell that reaches over it
+static inline bool grid_one(const Grid *g, int row, int col, int row2, int col2) { return g->of[row * g->cols + col] == g->of[row2 * g->cols + col2]; }
 static inline int grid_place(const Grid *g, int col) { return g->mirror ? g->cols - 1 - col : col; } // of a column, counted from the left; and back
 // HTML that the box was late with. The words are shown, and what was set is kept: editor_html gives it back until somebody changes the
 // words, and nobody can before it was read or the person has said that the words are enough
@@ -191,6 +193,8 @@ int link_scan(const char *s, int n);               // an address or link that is
 // ── edit_html.c ─────────────────────────────────────────────────
 Paras html_parse(Editor *e, const char *s, int n, bool paste, bool *whole); // in the box only. whole: false when it was too much, and words are missing
 void paras_html(Editor *e, const Paras *v, int from, int to, Buf *out);
+bool turns(const Para *p, bool around); // does it run from right to left, where what is around it does so or not: a number alone goes with that
+int *table_cells(const Paras *v, int from, int end, int rows, int cols); // Grid.of, as the table is written out
 void paras_plain(Editor *e, const Paras *v, int from, int to, Buf *out);
 void list_numbers(const Paras *v, int from, int to, int *out); // of each paragraph, 0 when it has none
 
@@ -221,6 +225,8 @@ int to_shown(const Editor *e, Pos p);
 const Lay *lay_of(Editor *e, int p);               // with its pieces
 TextStyle lay_style(const Editor *e, const Para *p, int sty);
 Rect lay_caret(Editor *e, Pos p, bool eol);
+bool lay_covered(Editor *e, int p);
+Pos lay_shown(Editor *e, Pos p);
 Pos lay_hit(Editor *e, float x, float y, bool *eol);
 Pos lay_vertical(Editor *e, Pos p, bool *eol, float goal, int dir); // a line up or down
 Pos lay_edge(Editor *e, Pos p, bool *eol, bool end); // of the line

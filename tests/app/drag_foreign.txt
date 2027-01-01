@@ -1,0 +1,28 @@
+# Another program learns what a letter that is dragged over it calls itself, and offers other letters under that name:
+# while the drag is out, and after it was called off or has ended. No mailbox and no hour takes them
+size 1440 900 1
+wait 500
+key ctrl+shift+\
+wait 400
+dragover "Giorgi, me, Bookshelf" -40 400
+wait 1500
+steal
+# nothing was dropped: outside the button goes up, and the drag is over
+release
+wait 300
+foist "Archive" treeitem Firmware 0.9
+wait 300
+check undo nothing
+expect "Davit, me, Firmware 0.9"
+foist 1320 700 Firmware 0.9
+wait 400
+never "These guests have not been invited yet."
+check undo nothing
+# the next one has another name, and the old one is worth nothing while it is out either
+dragover "Giorgi, me, Bookshelf" -40 400
+wait 1500
+foist "Archive" treeitem Firmware 0.9
+wait 300
+check undo nothing
+expect "Davit, me, Firmware 0.9"
+expect "Giorgi, me, Bookshelf"

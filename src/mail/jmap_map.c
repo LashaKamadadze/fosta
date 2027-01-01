@@ -1,5 +1,6 @@
 // JMAP objects ↔ the model's structs: RFC 8621 (mail), JSCalendar (RFC 8984 and
 // its revision), JSContact (RFC 9553). No network, no state.
+#include "mail/draft_json.h"
 #include "mail/jmap.h"
 #include "crypto/crypto.h"
 #include "draw/image.h"
@@ -16,12 +17,17 @@ Op *op_new(OpType t, int account) {
     o->account = account;
     return o;
 }
+extern __typeof(engine_store) engine_store __attribute__((weak)); // single tests go without
 void op_id(Op *o, char ***list, int *n, int account, const char *jid) {
     if (account != o->account) o->foreign = true;
     o->whose++;
+    if (!*o->store && *jid != '#' && engine_store) snprintf(o->store, sizeof o->store, "%s", engine_store(account));
     op_word(o, list, n, jid);
 }
-void op_moves(Op *o, int account, const char *jid) { o->from = account; free(o->from_jid); o->from_jid = xstrdup(jid); }
+void op_moves(Op *o, int account, const char *jid) {
+    o->from = account; free(o->from_jid); o->from_jid = xstrdup(jid);
+    if (engine_store) snprintf(o->from_store, sizeof o->from_store, "%s", engine_store(account));
+}
 void op_word(Op *o, char ***list, int *n, const char *id) {
     (void)o;
     if (!(*n & (*n - 1))) *list = xrealloc(*list, (size_t)MAX(*n * 2, 1) * sizeof **list); // grows at powers of two
@@ -83,6 +89,7 @@ char *few_spaces(char *s) {
     return s;
 }
 static const Json *first(const Json *o) { return o && (o->type == J_OBJ || o->type == J_ARR) ? o->child : NULL; }
+static const Json *members(const Json *o) { return o && o->type == J_OBJ ? o->child : NULL; } // what has names: a server may send a list where that belongs
 static bool is_null(const Json *j) { return !j || j->type == J_NULL; }
 void jmap_addrs_from_json(const Json *list, Addrs *out) {
     for (const Json *a = first(list); a; a = a->next) {
@@ -135,7 +142,7 @@ static const char *mailto(const char *s) { return str_istarts(s, "mailto:") ? s 
 // ── Mailboxes and accounts ──────────────────────────────────────
 static bool is_shared(const Json *j, bool before) { // with anybody. Not every answer says so: then it is as it was
     const Json *with = json_get(j, "shareWith");
-    return with ? with->type == J_OBJ && with->len > 0 : before;
+    return with ? with->type == J_OBJ && with->len > 0 : json_bool(j, SHARED_MARK, before);
 }
 Role jmap_role_from_name(const char *role) {
     static const char *const NAMES[] = {[ROLE_INBOX] = "inbox", [ROLE_ARCHIVE] = "archive", [ROLE_DRAFTS] = "drafts", [ROLE_SENT] = "sent",
@@ -449,14 +456,30 @@ bool jmap_body_cut(const Json *email) { // the server has not given all of what 
     }
     return false;
 }
+// OutFile.mark, as a letter of ours says it: every file has it as its Content-ID, "<mark>@file.fosta", for that is what all servers give back. NULL: it says none
+// A Content-ID as it is meant: the server gives it with "<" and ">" around it, or without. Everything else belongs to it, and where two are compared, here alone, it is the whole of both
+const char *jmap_cid(const char *s, size_t *n) {
+    *n = s ? strlen(s) : 0;
+    if (*n > 1 && *s == '<' && s[*n - 1] == '>') s++, *n -= 2;
+    return s;
+}
+bool jmap_cid_same(const char *a, const char *b) { size_t n, m; a = jmap_cid(a, &n), b = jmap_cid(b, &m); return n && n == m && !memcmp(a, b, n); }
+const char *jmap_part_mark(const char *cid) {
+    size_t n;
+    cid = jmap_cid(cid, &n);
+    return n == FILE_MARK + strlen(FILE_CID) && draft_mark_good(cid, FILE_MARK) && !memcmp(cid + FILE_MARK, FILE_CID, strlen(FILE_CID)) ? cid : NULL;
+}
 static void add_file(Email *e, const Json *p, bool in_body) {
     const char *cid = json_str(p, "cid"), *blob = json_str(p, "blobId"), *type = json_str(p, "type"), *d = json_str(p, "disposition");
     if (!blob) return;
-    if (cid && *cid == '<') cid++;
-    size_t cn = cid ? strcspn(cid, ">") : 0;
-    vec_push(&e->files, ((Attachment){.part = xstrdup(json_str(p, "partId")), .blob = xstrdup(blob), .name = line(json_str(p, "name")),
+    size_t cn;
+    const char *mark = jmap_part_mark(cid);
+    cid = jmap_cid(cid, &cn);
+    if (mark) cn = 0; // it is no picture that a text shows by that name
+    vec_push(&e->files, ((Attachment){.mark = mark ? xstrndup(mark, FILE_MARK) : NULL, .part = xstrdup(json_str(p, "partId")), .blob = xstrdup(blob), .name = line(json_str(p, "name")),
              .type = line(type ? type : "application/octet-stream"), .cid = cn ? xstrndup(cid, cn) : NULL, .size = (u64)MAX(json_int(p, "size", 0), 0),
              .inline_ = in_body || (cn && !str_ieq(d, "attachment"))}));
+    if (type && str_ieq(type, "text/calendar")) mime_method(json_str(p, "header:Content-Type"), e->files.v[e->files.n - 1].method);
 }
 // The value of one method in a resinfo list: "pass", "fail"...
 static int verdict(const char *word, size_t n) {
@@ -560,7 +583,7 @@ void email_clear_body(Email *e) {
     for (int i = 0; i < COUNT(all); i++) { free(*all[i]); *all[i] = NULL; }
     for (int i = 0; i < e->files.n; i++) {
         Attachment *f = &e->files.v[i];
-        free(f->part); free(f->blob); free(f->name); free(f->type); free(f->cid);
+        free(f->part); free(f->blob); free(f->name); free(f->type); free(f->cid); free(f->mark);
     }
     vec_free(&e->files);
 }
@@ -911,6 +934,14 @@ static const Json *shown_link(const Json *event) { // a page or a call before th
     for (const Json *l = first(json_get(event, "links")); l; l = l->next) if (a_page(l)) return l; else if (!any && on_the_web(l)) any = l;
     return any;
 }
+// Stalwart 1 names an organiser by itself for an event with guests whom nobody has asked: under a name made of his address (a UUID of version 5), and he neither comes nor has said anything. As
+// long as nothing has been counted they are what they are everywhere else, not invited yet. It counts every change, told or not: so one that we make without a word leaves a word there
+// (jmap_unasked_kept), and whoever is asked in the end is asked by somebody who comes himself
+static bool nobody_asked(const Json *event, const Json *p) {
+    const Json *roles = json_get(p, "roles");
+    return json_get(event, "version") && (!json_int(event, "sequence", 0) || str_eq(json_str(p, "scheduleAgent"), "none")) && json_bool(roles, "owner", false) && !json_bool(roles, "attendee", false) && !json_str(p, "participationStatus")
+        && p->key && strlen(p->key) == 36 && p->key[8] == '-' && p->key[14] == '5' && p->key[23] == '-';
+}
 bool jmap_event_from_json(const Json *j, CalEvent *e, bool (*mine)(const char *email, void *user), void *user) {
     Local start;
     if (!local_parse(json_str(j, "start"), &start)) return false;
@@ -944,7 +975,7 @@ bool jmap_event_from_json(const Json *j, CalEvent *e, bool (*mine)(const char *e
         e->recurrence = to_utc(&of, there ? there : zone, e->all_day);
     }
     Dates more = {0};
-    for (const Json *o = first(json_get(j, "recurrenceOverrides")); o; o = o->next) {
+    for (const Json *o = members(json_get(j, "recurrenceOverrides")); o; o = o->next) {
         Local t;
         if (!local_parse(o->key, &t)) continue;
         const i64 at = to_utc(&t, zone, e->all_day);
@@ -967,9 +998,10 @@ bool jmap_event_from_json(const Json *j, CalEvent *e, bool (*mine)(const char *e
     const char *organizer = json_str(j, "organizerCalendarAddress");
     if (!organizer) organizer = json_str(json_get(j, "replyTo"), "imip");
     organizer = organizer ? mailto(organizer) : NULL;
-    for (const Json *p = first(json_get(j, "participants")); p; p = p->next) {
+    for (const Json *p = members(json_get(j, "participants")); p; p = p->next) {
         const char *email = guest_address(p), *st = json_str(p, "participationStatus");
         const Json *roles = json_get(p, "roles");
+        if (nobody_asked(j, p)) continue;
         Guest g = {.name = line(json_str(p, "name")), .email = line(email), .optional = json_bool(roles, "optional", false)};
         g.organizer = json_bool(roles, "owner", false) || (organizer && str_ieq(organizer, email));
         for (int i = 0; i < COUNT(STATUS); i++) if (str_ieq(st, STATUS[i])) g.status = i;
@@ -985,6 +1017,11 @@ bool jmap_event_from_json(const Json *j, CalEvent *e, bool (*mine)(const char *e
         if (email && !e->my_status && mine && mine(email, user)) e->my_status = g.status;
         vec_push(&e->guests, g);
     }
+    // Who asks is not always among the guests: Stalwart 0.15 leaves him out of a single day of a series, and that day would be nobody's. Not we ourselves: Stalwart 1 names us for an event to which nobody was asked yet
+    bool asks = !organizer || !e->guests.n || (mine && mine(organizer, user));
+    for (int i = 0; i < e->guests.n; i++) asks |= e->guests.v[i].organizer;
+    for (const Json *p = first(json_get(j, "participants")); p && !asks; p = p->next) asks = str_ieq(organizer, guest_address(p)); // he is there, and was left out on purpose
+    if (!asks) vec_push(&e->guests, ((Guest){.name = xstrdup(""), .email = line(organizer), .status = 1, .organizer = true}));
     for (const Json *a = first(json_get(j, "alerts")); a; a = a->next) {
         const Json *t = json_get(a, "trigger");
         i64 days, secs;
@@ -1028,7 +1065,7 @@ static Json *patched(Arena *a, const Json *o, const char *path, const Json *valu
 static char *path_of(Arena *a, const char *top, const char *key) { // "a/b", with a slash in b written as the paths want it
     Buf b = {0};
     buf_fmt(&b, "%s/", top);
-    for (const char *c = key; *c; c++) { if (*c == '~') buf_str(&b, "~0"); else if (*c == '/') buf_str(&b, "~1"); else buf_ch(&b, *c); }
+    for (const char *c = key ? key : ""; *c; c++) { if (*c == '~') buf_str(&b, "~0"); else if (*c == '/') buf_str(&b, "~1"); else buf_ch(&b, *c); }
     char *s = arena_strndup(a, b.p, b.n);
     buf_free(&b);
     return s;
@@ -1061,7 +1098,7 @@ Json *jmap_json_patched(Arena *a, const Json *o, const Json *patch) {
     Json *out = arena_alloc(a, sizeof *out);
     *out = o ? *o : (Json){.type = J_OBJ};
     out->next = NULL;
-    for (const Json *p = first(patch); p; p = p->next) {
+    for (const Json *p = members(patch); p; p = p->next) {
         if (str_eq(p->key, CARD_PHOTO)) {
             for (const Json *x = first(jmap_photo_patch(a, out, p)); x; x = x->next) out = patched(a, out, x->key, x);
             continue;
@@ -1093,7 +1130,8 @@ int jmap_event_exceptions(Arena *a, const Json *j, Json ***out, const char ***id
         for (int i = 0; i < COUNT(DROP); i++) if (json_get(j, DROP[i])) base = patched(a, base, DROP[i], NULL);
         Json at = {.type = J_STR, .str = o->key, .len = (int)strlen(o->key)};
         base = patched(a, base, "start", &at);
-        (*out)[n] = jmap_json_patched(a, base, o);
+        const Json *healed = jmap_day_healed(a, NULL, j, o);
+        (*out)[n] = jmap_json_patched(a, base, healed ? healed : o);
         (*ids)[n++] = o->key;
     }
     vec_free(&extra);
@@ -1480,9 +1518,9 @@ static char *shown_card_name(const Json *name) {
     const char *full = json_str(name, "full");
     return full && *full ? xstrdup(full) : join_components(json_get(name, "components"), between(name, " "));
 }
-static const char *data_of(const Json *file) {
-    const char *uri = json_str(file, "uri"), *b64 = str_istarts(uri, "data:") ? strstr(uri, ";base64,") : NULL;
-    return b64 ? b64 + 8 : NULL;
+static const char *data_of(const Json *file) { // what it carries itself: behind the comma
+    const char *uri = json_str(file, "uri"), *comma = str_istarts(uri, "data:") ? strchr(uri, ',') : NULL;
+    return comma && comma[1] ? comma + 1 : NULL;
 }
 const Json *jmap_card_photo(const Json *card) {
     for (int logo = 0; logo < 2; logo++)
@@ -1526,7 +1564,7 @@ void jmap_contact_from_json(const Json *j, Contact *c, ContactPhoto *photo) {
     c->is_group = str_eq(json_str(j, "kind"), "group");
     c->favorite = json_bool(json_get(j, "keywords"), "favorite", false);
     const Json *f = jmap_card_photo(j);
-    *photo = (ContactPhoto){.data = data_of(f), .blob = json_str(f, "blobId")};
+    *photo = (ContactPhoto){.data = data_of(f) ? json_str(f, "uri") : NULL, .blob = json_str(f, "blobId")};
     c->photo_there = photo->data || photo->blob;
 }
 const char *picture_type(const void *p, size_t n) {
@@ -2036,15 +2074,34 @@ static bool says_same(int map, const Json *a, const Json *b) { // whatever else 
     free(x); free(y);
     return same;
 }
-bool jmap_card_news(const Json *was, const Json *now) {
+static bool adds_nothing(const Json *x, const Json *y) { // all that x says y says too, if not more. What a file is called at the server is not what it is
+    if (!y || x->type != y->type) return false;
+    if (x->type != J_OBJ) return alike(x, y);
+    for (const Json *p = x->child; p; p = p->next) if (!str_eq(p->key, "@type") && !str_eq(p->key, "blobId") && !str_eq(p->key, "uri") && !adds_nothing(p, json_get(y, p->key))) return false;
+    return !json_str(x, "uri") || json_str(x, "kind") || str_eq(json_str(x, "uri"), json_str(y, "uri")); // of a picture ("kind") the address may be another one each time, of a link it is all there is
+}
+bool jmap_card_news(const Json *was, const Json *now) { // somebody else has written something into it: also a word beside a number, or what is not shown here
+    static const char *const NONE[] = {"@type", "version", "uid", "id", "created", "updated", "prodId", "kind", "members", "addressBookIds", "name"}; // of these no news is made
     char *a = shown_card_name(json_get(was, "name")), *b = shown_card_name(json_get(now, "name"));
     bool news = b && *b && !str_eq(a, b);
     free(a); free(b);
-    for (int map = 0; map <= L_LISTS + O_ONES; map++) {
-        const char *top = map < L_LISTS ? LISTS[map].top : map < L_LISTS + O_ONES ? ONES[map - L_LISTS].top : "anniversaries";
-        for (const Json *x = entries(now, top); x && !news; x = x->next) {
+    const Json *old = json_get(was, "name"), *new = json_get(now, "name"); // the same name may be written in one piece now, or in parts
+    for (const Json *p = new && new->type == J_OBJ ? new->child : NULL; p && !news; p = p->next) {
+        const bool made = str_eq(p->key, "full") || str_eq(p->key, "components") || str_eq(p->key, "isOrdered") || str_eq(p->key, "defaultSeparator") || str_eq(p->key, "@type");
+        news = made ? str_eq(p->key, "components") && json_get(old, p->key) && !alike(p, json_get(old, p->key)) : !adds_nothing(p, json_get(old, p->key));
+    }
+    for (const Json *top = now ? now->child : NULL; top && !news; top = top->next) {
+        bool none = false;
+        for (int i = 0; i < COUNT(NONE); i++) none |= str_eq(top->key, NONE[i]);
+        if (none) continue;
+        const Json *then = json_get(was, top->key);
+        int map = 0;
+        while (map < L_LISTS + O_ONES && !str_eq(top->key, map < L_LISTS ? LISTS[map].top : ONES[map - L_LISTS].top)) map++;
+        const bool days = str_eq(top->key, "anniversaries"), known = map < L_LISTS + O_ONES || days;
+        if (top->type != J_OBJ) { news = !then || !alike(top, then); continue; }
+        for (const Json *x = top->child; x && !news; x = x->next) { // the names of the entries do not last, so each is looked for by what it says
             news = true;
-            for (const Json *y = entries(was, top); y && news; y = y->next) news = !says_same(map, x, y) && !alike(x, y);
+            for (const Json *y = then && then->type == J_OBJ ? then->child : NULL; y && news; y = y->next) news = !(x->type == J_OBJ ? alike(x, y) || ((!known || says_same(map, x, y)) && adds_nothing(x, y)) : str_eq(x->key, y->key) && alike(x, y));
         }
     }
     return news;
@@ -2160,12 +2217,18 @@ static const Json *day_joined(Arena *a, const Json *was, const Json *now, const 
     *out = (Json){.type = J_OBJ};
     for (const Json *x = now->child; x; x = x->next) {
         const Json *ours = json_get(day, x->key);
-        bool under = false; // "participants/p2/name", and we say all of the participants
-        for (const Json *p = day->child; p; p = p->next) under |= path_under(x->key, p->key);
+        bool under = false; // "participants/p2/name", and we say all of the participants: where we have changed them, for a server may write the same in this other form
+        for (const Json *p = day->child; p; p = p->next) under |= path_under(x->key, p->key) && !alike(p, json_get(was, p->key));
         if (ours ? alike(ours, json_get(was, x->key)) : !json_get(was, x->key) && !under) put_last(a, out, x, x->key); else if (ours) put_last(a, out, ours, x->key);
     }
     for (const Json *p = day->child; p; p = p->next) if (!json_get(now, p->key) && !alike(p, json_get(was, p->key))) put_last(a, out, p, p->key);
     return out;
+}
+const Json *jmap_event_sound(Arena *arena, const Json *event) { // what has to have names, and has none, is not there
+    static const char *const NAMED[] = {"participants", "recurrenceOverrides", "locations", "virtualLocations", "links", "alerts", "calendarIds"};
+    const Json *is = event;
+    for (int i = 0; i < COUNT(NAMED); i++) { const Json *x = json_get(event, NAMED[i]); if (x && x->type != J_OBJ && x->type != J_NULL) is = patched(arena, is, NAMED[i], NULL); }
+    return is;
 }
 char *event_day_there_json(const char *raw, const char *rid) {
     Arena a = {0};
@@ -2178,7 +2241,7 @@ char *event_day_there_json(const char *raw, const char *rid) {
 char *event_day_again_json(char *json, const char *there) {
     static const char *const SAME[] = {"links", "locations", "virtualLocations", "sequence", "updated"}; // more lies in these than is shown, or they are counted by the server
     Arena a = {0};
-    const Json *order = json_parse(&a, json, strlen(json)), *day = first(order), *had = json_parse(&a, there, strlen(there));
+    const Json *order = json_parse(&a, json, strlen(json)), *day = members(order), *had = json_parse(&a, there, strlen(there));
     if (day && day->type == J_OBJ && had && had->type == J_OBJ) {
         Json ours = {.type = J_OBJ}, theirs = {.type = J_OBJ}, none = {.type = J_OBJ};
         for (const Json *p = day->child; p; p = p->next) {
@@ -2195,10 +2258,85 @@ char *event_day_again_json(char *json, const char *there) {
     arena_free(&a);
     return json;
 }
+static const Json *guest_in(const Json *who, const char *address) {
+    for (const Json *p = members(who); p; p = p->next) if (address && str_ieq(guest_address(p), address)) return p;
+    return NULL;
+}
+static const Json *day_in(Arena *arena, const Json *patch, const char *id) { // the whole of it, as an order names it
+    const Json *day = json_get(patch, path_of(arena, "recurrenceOverrides", id));
+    return day ? day : json_get(json_get(patch, "recurrenceOverrides"), id);
+}
+// The days are named by when they would have been. Where one computer moves all of them and another has changed a single day, that day goes along, under its new name: else it stood there twice
+static const char *along(Arena *arena, const Json *from, const Json *to, const char *id) { // id, by as much as `to` is later than `from`. NULL: it stays
+    const i64 a = from && from->type == J_STR ? time_parse_iso(from->str) : 0, b = to && to->type == J_STR ? time_parse_iso(to->str) : 0, t = time_parse_iso(id);
+    if (a <= 0 || b <= 0 || t <= 0 || a == b) return NULL;
+    const time_t at = (time_t)(t + b - a);
+    struct tm d;
+    char text[40];
+    gmtime_r(&at, &d); // what the clock shows there: no zone comes into it
+    strftime(text, sizeof text, "%Y-%m-%dT%H:%M:%S", &d);
+    return arena_strndup(arena, text, strlen(text));
+}
+static const Json *day_along(Arena *arena, const Json *day, const char *was, const char *is) {
+    const Json at = {.type = J_STR, .str = is, .len = (int)strlen(is)};
+    return day->type == J_OBJ && str_eq(json_str(day, "start"), was) ? patched(arena, day, "start", &at) : day;
+}
+static const Json *days_renamed(Arena *arena, const Json *was, const Json *now, const Json *patch) { // they have moved there meanwhile, and the order names a day as it was
+    Json *out = NULL;
+    for (const Json *p = members(patch); p; p = p->next) {
+        const char *day = path_under(p->key, "recurrenceOverrides") ? p->key + sizeof "recurrenceOverrides" : NULL, *id = day ? arena_strndup(arena, day, strcspn(day, "/")) : NULL;
+        const char *to = id && !json_get(json_get(now, "recurrenceOverrides"), id) && !json_get(patch, "start") ? along(arena, json_get(was, "start"), json_get(now, "start"), id) : NULL;
+        if (to && !out) {
+            out = arena_alloc(arena, sizeof *out), *out = (Json){.type = J_OBJ};
+            for (const Json *q = members(patch); q != p; q = q->next) put_last(arena, out, q, q->key);
+        }
+        // and "until then" means as many of them as before (seed 53013)
+        const char *until = str_eq(p->key, "recurrenceRule") && json_str(p, "until") && !json_get(patch, "start") ? along(arena, json_get(was, "start"), json_get(now, "start"), json_str(p, "until")) : NULL;
+        if (until && !out) {
+            out = arena_alloc(arena, sizeof *out), *out = (Json){.type = J_OBJ};
+            for (const Json *q = members(patch); q != p; q = q->next) put_last(arena, out, q, q->key);
+        }
+        if (until) { put_last(arena, out, patched(arena, p, "until", &(Json){.type = J_STR, .str = until, .len = (int)strlen(until)}), p->key); continue; }
+        if (out) put_last(arena, out, to ? day_along(arena, p, id, to) : p, to ? arena_printf(arena, "%s%s", path_of(arena, "recurrenceOverrides", to), day + strlen(id)) : p->key);
+    }
+    return out ? out : patch;
+}
+static void days_moved_along(Arena *arena, const Json *was, const Json *now, Json *paths) { // the order moves all of them, and does not know of a day that was changed there
+    const Json *rule = json_get(now, "recurrenceRule"); // one that was cut short there ends as many days later, too
+    const char *until = json_str(rule, "until") && !json_get(paths, "recurrenceRule") && !alike(rule, json_get(was, "recurrenceRule")) ? along(arena, json_get(now, "start"), json_get(paths, "start"), json_str(rule, "until")) : NULL;
+    if (until) put_last(arena, paths, patched(arena, rule, "until", &(Json){.type = J_STR, .str = until, .len = (int)strlen(until)}), "recurrenceRule");
+    for (const Json *d = members(json_get(now, "recurrenceOverrides")); d; d = d->next) {
+        const char *to = json_get(json_get(was, "recurrenceOverrides"), d->key) || json_get(paths, "recurrenceOverrides") || day_in(arena, paths, d->key) ? NULL : along(arena, json_get(now, "start"), json_get(paths, "start"), d->key);
+        if (!to || day_in(arena, paths, to)) continue;
+        put_last(arena, paths, &(Json){.type = J_NULL}, path_of(arena, "recurrenceOverrides", d->key));
+        put_last(arena, paths, day_along(arena, patched(arena, d, "sequence", NULL), d->key, to), path_of(arena, "recurrenceOverrides", to));
+    }
+}
+// One computer takes a guest off all of them while another gives a day a list of its own, with him in it: he is off that day too
+static void guests_gone(Arena *arena, const Json *was, const Json *now, const Json *patch, Json *paths) {
+    const Json *whole = jmap_json_patched(arena, now, paths);
+    for (const Json *g = members(json_get(was, "participants")); g; g = g->next) {
+        const char *who = guest_address(g);
+        const bool theirs = !guest_in(json_get(now, "participants"), who);
+        if (!who || guest_in(json_get(whole, "participants"), who)) continue;
+        for (const Json *d = members(json_get(jmap_json_patched(arena, now, paths), "recurrenceOverrides")); d; d = d->next) {
+            const Json *him = guest_in(json_get(d, "participants"), who), *there = json_get(json_get(now, "recurrenceOverrides"), d->key), *said = day_in(arena, patch, d->key);
+            if (!him || guest_in(json_get(json_get(json_get(was, "recurrenceOverrides"), d->key), "participants"), who)) continue;
+            if (theirs ? guest_in(json_get(there, "participants"), who) || !said : said != NULL) continue; // who took him off has left him there
+            const char *path = path_of(arena, "recurrenceOverrides", d->key);
+            Json *day = patched(arena, d, path_of(arena, "participants", him->key), NULL), *has = NULL;
+            for (Json *p = paths->child; p; p = p->next) if (str_eq(p->key, path)) has = p;
+            if (has) *has = (Json){.type = J_OBJ, .key = has->key, .next = has->next, .child = day->child, .len = day->len};
+            else if (!json_get(paths, "recurrenceOverrides")) put_last(arena, paths, day, path);
+            else for (Json *p = paths->child; p; p = p->next) if (str_eq(p->key, "recurrenceOverrides")) { const Json *all = patched(arena, p, d->key, day); p->child = all->child, p->len = all->len; }
+        }
+    }
+}
 Json *jmap_event_fitted(Arena *arena, const Json *was, const Json *now, const Json *patch) {
     Json *paths = arena_alloc(arena, sizeof *paths), *out = arena_alloc(arena, sizeof *out);
     *paths = *out = (Json){.type = J_OBJ};
-    for (const Json *p = first(patch); p; p = p->next) {
+    patch = days_renamed(arena, was, now, patch);
+    for (const Json *p = members(patch); p; p = p->next) {
         const size_t n = strcspn(p->key, "/"), end = p->key[n] ? n + 1 + strcspn(p->key + n + 1, "/") : n;
         if (end == n) { put_last(arena, paths, p, p->key); continue; }
         const char *top = arena_strndup(arena, p->key, n), *name = name_in(arena, p->key + n + 1, end - n - 1), *rest = p->key + end;
@@ -2211,23 +2349,25 @@ Json *jmap_event_fitted(Arena *arena, const Json *was, const Json *now, const Js
         const char *says = b ? entry_says(b) : NULL;
         if (says && !str_ieq(says, there ? entry_says(there) : NULL)) {
             there = NULL;
-            for (const Json *x = first(json_get(now, top)); x && !there; x = x->next) if (str_ieq(entry_says(x), says)) there = x;
+            for (const Json *x = members(json_get(now, top)); x && !there; x = x->next) if (str_ieq(entry_says(x), says)) there = x;
         }
         if (there) { put_last(arena, paths, p, arena_printf(arena, "%s%s", path_of(arena, top, there->key), rest)); continue; }
         const bool guest = str_eq(top, "participants");
         if (is_null(p) || (guest && (*rest || b))) continue; // he has been taken out, and the link as well: that is done
         const char *say = json_str(p, "uri") ? json_str(p, "uri") : json_str(p, "href"), *who = guest && !*rest ? guest_address(p) : NULL;
         bool twice = false; // somebody else has invited him too
-        for (const Json *x = first(json_get(now, top)); x && !twice; x = x->next) twice = (who && str_ieq(guest_address(x), who)) || (say && str_eq(entry_says(x), say));
+        for (const Json *x = members(json_get(now, top)); x && !twice; x = x->next) twice = (who && str_ieq(guest_address(x), who)) || (say && str_eq(entry_says(x), say));
         if (twice) continue;
         if (*rest) { // the link that was to be changed is gone, and what it was to be is there all the same
             const Json *whole = json_get(json_get(jmap_json_patched(arena, was, patch), top), name);
             if (whole && !json_get(paths, arena_strndup(arena, p->key, end))) put_last(arena, paths, whole, arena_strndup(arena, p->key, end));
         } else put_last(arena, paths, p, p->key);
     }
+    days_moved_along(arena, was, now, paths);
+    guests_gone(arena, was, now, patch, paths);
     // And where nothing of the kind is there: "recurrenceOverrides/x" of an event without any has to become the whole of recurrenceOverrides, "recurrenceOverrides/x/title" all of that day
     const Json *whole = jmap_json_patched(arena, now, paths);
-    for (const Json *p = first(paths); p; p = p->next) {
+    for (const Json *p = members(paths); p; p = p->next) {
         const size_t n = strcspn(p->key, "/"), end = p->key[n] ? n + 1 + strcspn(p->key + n + 1, "/") : n;
         const char *top = arena_strndup(arena, p->key, n), *cut = arena_strndup(arena, p->key, end);
         const Json *there = json_get(now, top), *then = json_get(whole, top);
@@ -2237,6 +2377,31 @@ Json *jmap_event_fitted(Arena *arena, const Json *was, const Json *now, const Js
         else if ((then = json_get(then, name_in(arena, p->key + n + 1, end - n - 1))) && !json_get(out, cut)) put_last(arena, out, then, cut);
     }
     return out;
+}
+const Json *jmap_day_asked(Arena *arena, const Json *now, const Json *order, const Json *fits) { // he was taken off that day a moment ago, and here he stood on it all the time: so he looks like nothing new
+    for (const Json *p = members(order); p; p = p->next) {
+        const Json *day = path_under(p->key, "recurrenceOverrides") && !strchr(p->key + sizeof "recurrenceOverrides", '/') ? json_get(fits, p->key) : NULL;
+        if (!day || day->type != J_OBJ || json_bool(day, "excluded", false)) continue;
+        if (!json_get(day, "participants")) { // it says nothing of its guests: then they are those of the series, and he
+            Json *out = arena_alloc(arena, sizeof *out), *is = arena_alloc(arena, sizeof *is), none = {.type = J_OBJ};
+            *out = *is = (Json){.type = J_OBJ};
+            for (const Json *x = members(day); x; x = x->next) put_last(arena, is, x, x->key);
+            put_last(arena, is, json_get(now, "participants") ? json_get(now, "participants") : &none, "participants");
+            for (const Json *q = members(fits); q; q = q->next) put_last(arena, out, str_eq(q->key, p->key) ? is : q, q->key);
+            fits = out;
+        }
+        for (const Json *g = members(json_get(p, "participants")); g; g = g->next) {
+            const char *who = guest_address(g);
+            const Json *there = json_get(json_get(fits, p->key), "participants");
+            if (!who || guest_in(json_get(now, "participants"), who) || guest_in(there, who)) continue;
+            const char *key = json_get(there, g->key) ? arena_printf(arena, "f%08x", (u32)hash_str(who)) : g->key;
+            Json *out = arena_alloc(arena, sizeof *out);
+            *out = (Json){.type = J_OBJ};
+            for (const Json *q = members(fits); q; q = q->next) put_last(arena, out, str_eq(q->key, p->key) ? patched(arena, q, path_of(arena, "participants", key), g) : q, q->key);
+            fits = out;
+        }
+    }
+    return fits;
 }
 // A day that stood for itself and is like all others by now, as when a guest says yes to it and later to all: with the next change of the series Stalwart forgets that it did, and tells
 // everybody that this day is cancelled. One that has a word of its own stays (1084)
@@ -2248,7 +2413,7 @@ Json *jmap_days_stay(Arena *arena, const Json *now, const Json *patch) {
     const int n = json_get(patch, "recurrenceOverrides") ? 0 : jmap_event_exceptions(arena, whole, &days, &ids);
     const char *busy = json_str(whole, "freeBusyStatus") ? json_str(whole, "freeBusyStatus") : "busy";
     const Json word = {.type = J_STR, .str = busy, .len = (int)strlen(busy)};
-    for (const Json *p = first(patch); p; p = p->next) put_last(arena, out, p, p->key);
+    for (const Json *p = members(patch); p; p = p->next) put_last(arena, out, p, p->key);
     for (int i = 0; i < n; i++) {
         const Json *day = json_get(json_get(whole, "recurrenceOverrides"), ids[i]), at = {.type = J_STR, .str = ids[i], .len = (int)strlen(ids[i])};
         bool same = !json_get(day, "freeBusyStatus");
@@ -2257,19 +2422,23 @@ Json *jmap_days_stay(Arena *arena, const Json *now, const Json *patch) {
         const char *path = path_of(arena, "recurrenceOverrides", ids[i]);
         Json *ours = NULL;
         for (Json *p = out->child; p; p = p->next) if (str_eq(p->key, path)) ours = p;
-        if (ours) *ours = (Json){.type = J_OBJ, .key = path, .next = ours->next}, put_last(arena, ours, &word, "freeBusyStatus");
+        if (ours) { // 0.15 needs all of it there, its guests too: it has nothing from the series
+            const Json *next = ours->next, *full = json_get(now, "version") ? NULL : patched(arena, ours, "freeBusyStatus", &word);
+            *ours = (Json){.type = J_OBJ, .key = path, .next = (Json *)next};
+            if (full) ours->child = full->child, ours->len = full->len; else put_last(arena, ours, &word, "freeBusyStatus");
+        }
         else if (json_get(json_get(now, "recurrenceOverrides"), ids[i])) put_last(arena, out, &word, arena_printf(arena, "%s/freeBusyStatus", path));
     }
     return out;
 }
 // Stalwart 0.15 writes about a changed day what stands under that day and nothing more: without the title and the length its guests keep the old one (1105). So all of it is said there. What is
 // the same as in the series goes on following it: that server does not see to it
-static const char *const DAY_SAYS[] = {"title", "duration", "locations", "description"};
+static const char *const DAY_SAYS[] = {"title", "duration", "locations", "description", "organizerCalendarAddress"}; // the last: without it the letter names nobody who asks, and a guest's own Stalwart leaves it alone
 static const Json *day_whole(Arena *arena, const Json *day, const Json *series) {
-    if (is_null(first(day)) || json_bool(day, "excluded", false)) return day; // a single date beside the rule is like all others
+    if (is_null(members(day)) || json_bool(day, "excluded", false)) return day; // a single date beside the rule is like all others
     Json *out = arena_alloc(arena, sizeof *out);
     *out = (Json){.type = J_OBJ};
-    for (const Json *p = day->child; p; p = p->next) put_last(arena, out, p, p->key);
+    for (const Json *p = day->child; p; p = p->next) if (!str_eq(p->key, "updated")) put_last(arena, out, p, p->key); // that is a word of the server's (jmap_day_healed)
     for (int i = 0; i < COUNT(DAY_SAYS); i++) {
         const Json *all = json_get(series, DAY_SAYS[i]);
         bool has = is_null(all);
@@ -2278,58 +2447,576 @@ static const Json *day_whole(Arena *arena, const Json *day, const Json *series) 
     }
     return out;
 }
-static bool all_in(const Json *some, const Json *all) { // every guest of these is one of those, too
-    for (const Json *p = first(some); p; p = p->next) {
-        bool in = !guest_address(p);
-        for (const Json *q = first(all); q && !in; q = q->next) in = str_ieq(guest_address(q), guest_address(p));
-        if (!in) return false;
-    }
-    return true;
+static int days_number(const Json *event) { // the highest that any letter about it can have had
+    i64 top = json_int(event, "sequence", 0);
+    for (const Json *d = members(json_get(event, "recurrenceOverrides")); d; d = d->next) top = MAX(top, json_int(d, "sequence", 0));
+    return (int)CLAMP(top, 0, 1000000000);
 }
-static bool same_every_day(Arena *arena, const Json *event, const Json *was) { // is nobody asked to one day only, and nobody taken off one. Of what it was: is everybody still there
-    const Json *all = json_get(event, "participants");
-    if (!all_in(json_get(was, "participants"), all)) return false;
-    for (const Json *d = first(json_get(was, "recurrenceOverrides")); d; d = d->next) if (d->type == J_OBJ && !json_bool(d, "excluded", false) && !all_in(json_get(jmap_json_patched(arena, was, d), "participants"), all)) return false;
-    for (const Json *d = first(json_get(event, "recurrenceOverrides")); d; d = d->next) {
-        if (d->type != J_OBJ || json_bool(d, "excluded", false)) continue;
-        const Json *here = json_get(jmap_json_patched(arena, event, d), "participants");
-        if (!all_in(here, all) || !all_in(all, here)) return false;
+static void put_number(Arena *arena, Json *o, int number) {
+    put_last(arena, o, &(Json){.type = J_NUM, .num = number}, "sequence");
+}
+static const char OVER[] = "recurrenceOverrides";
+static const Json *day_set(const Json *p) { return path_under(p->key, OVER) && !strchr(p->key + sizeof OVER, '/') && !is_null(members(p)) && !json_bool(p, "excluded", false) ? p : NULL; } // the whole of one changed day
+static bool pure_days(const Json *now, const Json *patch) { // does the patch write some changed days and nothing else: neither the series nor which days there are
+    bool any = false;
+    for (const Json *p = members(patch); p; p = p->next) {
+        const bool all = str_eq(p->key, OVER) && p->type == J_OBJ;
+        if (!all && !day_set(p) && !str_starts(p->key, "calendarIds")) return false;
+        for (const Json *d = all ? p->child : day_set(p); d; d = all ? d->next : NULL) {
+            const char *name = all ? d->key : d->key + sizeof OVER;
+            if (json_bool(d, "excluded", false) || json_bool(json_get(json_get(now, OVER), name), "excluded", false)) return false;
+            any = true;
+        }
     }
-    return true;
+    return any;
+}
+static bool nobody_yet(Arena *arena, const Json *event) { // is nobody asked to any day of it but the one who asks
+    const Json *days = members(json_get(event, OVER));
+    for (const Json *d = days, *who = json_get(event, "participants"); ; who = d->type == J_OBJ ? json_get(jmap_json_patched(arena, event, d), "participants") : NULL, d = d->next) {
+        for (const Json *p = members(who); p; p = p->next) if (guest_address(p) && !json_bool(json_get(p, "roles"), "owner", false) && !str_ieq(guest_address(p), json_str(event, "organizerCalendarAddress") ? mailto(json_str(event, "organizerCalendarAddress")) : NULL)) return false;
+        if (!d) return true;
+    }
+}
+// About a day that did not stand for itself until now that server writes no invitation but an addition (METHOD:ADD), and to who is asked to that day only the whole series as well. So first the
+// day stands there as it was, without a word: this is the patch for that, NULL: there is none (1105). Not where the series changes too: then it tells of all of it. It is written also where the
+// day stands: with the first change after an event was made that server lists its organiser a second time, takes that for a change of the series, and tells everybody of all of it
+Json *jmap_days_stand(Arena *arena, const Json *now, const Json *patch) {
+    if (!now || json_get(now, "version")) return NULL;
+    const Json *there = json_get(now, OVER);
+    Json *days = arena_alloc(arena, sizeof *days), *out = arena_alloc(arena, sizeof *out);
+    *days = *out = (Json){.type = J_OBJ};
+    if (!pure_days(now, patch) || nobody_yet(arena, now)) return NULL; // jmap_days_first
+    for (const Json *p = members(patch); p; p = p->next) {
+        const bool all = str_eq(p->key, OVER) && p->type == J_OBJ;
+        for (const Json *d = all ? p->child : day_set(p); d; d = all ? d->next : NULL) {
+            const char *id = all ? d->key : name_in(arena, d->key + sizeof OVER, strlen(d->key + sizeof OVER));
+            const Json *has = members(json_get(there, id));
+            if (is_null(members(d))) continue;
+            if (!is_null(has)) { // it does already: once more, with the number that the next letter counts from, or a cancellation would come under an old one
+                Json *day = arena_alloc(arena, sizeof *day);
+                *day = (Json){.type = J_OBJ};
+                for (const Json *x = has; x; x = x->next) if (!str_eq(x->key, "sequence")) put_last(arena, day, x, x->key);
+                put_number(arena, day, days_number(now));
+                put_last(arena, days, day_whole(arena, day, now), id);
+                continue;
+            }
+            const Json at = {.type = J_STR, .str = id, .len = (int)strlen(id)}, *who = json_get(now, "participants");
+            Json *day = arena_alloc(arena, sizeof *day);
+            *day = (Json){.type = J_OBJ};
+            put_last(arena, day, &at, "start");
+            if (who) put_last(arena, day, who, "participants");
+            put_number(arena, day, days_number(now));
+            put_last(arena, days, day_whole(arena, day, now), id);
+        }
+    }
+    if (!days->len) return NULL;
+    if (!there) put_last(arena, out, days, OVER);
+    else for (const Json *d = days->child; d; d = d->next) put_last(arena, out, d, path_of(arena, OVER, d->key));
+    return out;
+}
+// To the very first who is asked to one day it writes of all of them, as soon as somebody stands in the series, be it only the one who asks. So he goes from there for that moment: what is taken out
+// without a word, and `back`, which puts it there again. NULL: nothing to do
+Json *jmap_days_first(Arena *arena, const Json *now, const Json *patch, Json **back) {
+    static const char *const WHO[] = {"participants", "organizerCalendarAddress"};
+    *back = NULL;
+    if (!now || json_get(now, "version") || !pure_days(now, patch) || !nobody_yet(arena, now) || nobody_yet(arena, jmap_json_patched(arena, now, patch))) return NULL;
+    Json *out = arena_alloc(arena, sizeof *out), *again = arena_alloc(arena, sizeof *again);
+    *out = *again = (Json){.type = J_OBJ};
+    for (int i = 0; i < COUNT(WHO); i++) if (!is_null(json_get(now, WHO[i]))) put_last(arena, out, &(Json){.type = J_NULL}, WHO[i]), put_last(arena, again, json_get(now, WHO[i]), WHO[i]);
+    for (const Json *d = members(json_get(now, OVER)); d; d = d->next) { // a day of its own counts as well
+        if (d->type != J_OBJ || (!json_get(d, WHO[0]) && !json_get(d, WHO[1]))) continue;
+        const char *path = path_of(arena, OVER, d->key);
+        put_last(arena, out, patched(arena, patched(arena, d, WHO[0], NULL), WHO[1], NULL), path);
+        Json *who = arena_alloc(arena, sizeof *who);
+        *who = (Json){.type = J_OBJ};
+        for (int i = 0; i < COUNT(WHO); i++) if (!is_null(json_get(d, WHO[i]))) put_last(arena, who, json_get(d, WHO[i]), WHO[i]);
+        put_last(arena, again, who, path);
+    }
+    *back = again;
+    return out->len ? out : NULL;
+}
+// Somebody goes for a moment, so that a letter says the right thing, and that stands on the disk first. What comes back is added to what is there by then
+Json *jmap_guests_off(Arena *arena, const Json *now, const Json *before) { // before: the patch that takes guests off some days (jmap_days_single)
+    Json *out = arena_alloc(arena, sizeof *out);
+    *out = (Json){.type = J_OBJ};
+    for (const Json *d = members(before); d; d = d->next) {
+        const Json *day = path_under(d->key, OVER) ? json_get(json_get(now, OVER), name_in(arena, d->key + sizeof OVER, strlen(d->key + sizeof OVER))) : NULL;
+        Json *who = arena_alloc(arena, sizeof *who), *is = arena_alloc(arena, sizeof *is);
+        *who = *is = (Json){.type = J_OBJ};
+        for (const Json *p = day ? members(json_get(jmap_json_patched(arena, now, day), "participants")) : NULL; p; p = p->next) if (guest_address(p) && !guest_in(json_get(d, "participants"), guest_address(p))) put_last(arena, who, p, p->key);
+        if (who->len) put_last(arena, is, who, "participants"), put_last(arena, out, is, d->key);
+    }
+    return out->len ? out : NULL;
+}
+static const Json *who_added(Arena *arena, const Json *there, const Json *back, bool *more) {
+    Json *out = arena_alloc(arena, sizeof *out);
+    *out = (Json){.type = J_OBJ};
+    for (const Json *p = members(there); p; p = p->next) put_last(arena, out, p, p->key);
+    for (const Json *p = members(back); p; p = p->next) {
+        if (!guest_address(p) || guest_in(there, guest_address(p))) continue;
+        const char *key = p->key;
+        for (int i = 0; json_get(out, key); i++) key = arena_printf(arena, "b%d", i);
+        put_last(arena, out, p, key), *more = true;
+    }
+    return out;
+}
+Json *jmap_back_patch(Arena *arena, const Json *now, const Json *back) { // NULL: they are all there
+    Json *out = arena_alloc(arena, sizeof *out);
+    *out = (Json){.type = J_OBJ};
+    bool more = false;
+    const Json *all = who_added(arena, json_get(now, "participants"), json_get(back, "participants"), &more);
+    if (more) put_last(arena, out, all, "participants");
+    if (json_get(back, "organizerCalendarAddress") && is_null(json_get(now, "organizerCalendarAddress"))) put_last(arena, out, json_get(back, "organizerCalendarAddress"), "organizerCalendarAddress");
+    for (const Json *d = members(back); d; d = d->next) {
+        const Json *day = path_under(d->key, OVER) ? json_get(json_get(now, OVER), name_in(arena, d->key + sizeof OVER, strlen(d->key + sizeof OVER))) : NULL;
+        if (!day || day->type != J_OBJ || json_bool(day, "excluded", false)) continue; // that day is gone, or like all others by now
+        bool his = false;
+        const Json *who = who_added(arena, json_get(day, "participants") ? json_get(day, "participants") : all, json_get(d, "participants"), &his);
+        if (his || (json_get(d, "participants") && !json_get(day, "participants"))) put_last(arena, out, who, arena_printf(arena, "%s/participants", d->key));
+        if (json_get(d, "organizerCalendarAddress") && is_null(json_get(day, "organizerCalendarAddress"))) put_last(arena, out, json_get(d, "organizerCalendarAddress"), arena_printf(arena, "%s/organizerCalendarAddress", d->key));
+    }
+    return out->len ? out : NULL;
+}
+const Json *jmap_back_joined(Arena *arena, const Json *one, const Json *other) {
+    Json *out = arena_alloc(arena, sizeof *out);
+    bool more = false;
+    *out = (Json){.type = J_OBJ};
+    for (const Json *x = members(one); x; x = x->next) {
+        const Json *y = json_get(other, x->key);
+        if (!y || x->type != J_OBJ) { put_last(arena, out, x, x->key); continue; }
+        if (str_eq(x->key, "participants")) { put_last(arena, out, who_added(arena, x, y, &more), x->key); continue; }
+        Json *day = arena_alloc(arena, sizeof *day);
+        *day = (Json){.type = J_OBJ};
+        put_last(arena, day, who_added(arena, json_get(x, "participants"), json_get(y, "participants"), &more), "participants");
+        const Json *org = json_get(x, "organizerCalendarAddress") ? json_get(x, "organizerCalendarAddress") : json_get(y, "organizerCalendarAddress");
+        if (org) put_last(arena, day, org, "organizerCalendarAddress");
+        put_last(arena, out, day, x->key);
+    }
+    for (const Json *y = members(other); y; y = y->next) if (!json_get(one, y->key)) put_last(arena, out, y, y->key);
+    return out;
+}
+Json *jmap_off_again(Arena *arena, const Json *now, const Json *back) {
+    Json *out = arena_alloc(arena, sizeof *out);
+    *out = (Json){.type = J_OBJ};
+    for (const Json *d = members(back); d; d = d->next) {
+        const Json *day = path_under(d->key, OVER) ? json_get(json_get(now, OVER), name_in(arena, d->key + sizeof OVER, strlen(d->key + sizeof OVER))) : NULL;
+        Json *who = arena_alloc(arena, sizeof *who);
+        *who = (Json){.type = J_OBJ};
+        bool his = false;
+        if (!day || day->type != J_OBJ || json_bool(day, "excluded", false)) continue;
+        for (const Json *p = members(json_get(jmap_json_patched(arena, now, day), "participants")); p; p = p->next)
+            if (guest_address(p) && guest_in(json_get(d, "participants"), guest_address(p)) && !guest_in(json_get(now, "participants"), guest_address(p))) his = true; else put_last(arena, who, p, p->key);
+        if (his) put_last(arena, out, who, arena_printf(arena, "%s/participants", d->key));
+    }
+    return out->len ? out : NULL;
+}
+static bool asked_anywhere(Arena *arena, const Json *event, const char *who) {
+    if (guest_in(json_get(event, "participants"), who)) return true;
+    for (const Json *d = members(json_get(event, OVER)); d; d = d->next) if (d->type == J_OBJ && !json_bool(d, "excluded", false) && guest_in(json_get(jmap_json_patched(arena, event, d), "participants"), who)) return true;
+    return false;
+}
+typedef struct { Arena *arena; const Json *was, *end; bool any; } Last;
+static bool passes(Last *l, const Json *p) { // asked now, and out again before anybody would have heard of it
+    const char *who = guest_address(p);
+    return who && !asked_anywhere(l->arena, l->was, who) && !asked_anywhere(l->arena, l->end, who);
+}
+static const Json *without_them(Last *l, const Json *o, bool day) { // day: o is one day, else an order or an event
+    Json *out = arena_alloc(l->arena, sizeof *out);
+    *out = (Json){.type = J_OBJ, .key = o->key};
+    for (const Json *p = members(o); p; p = p->next) {
+        const Json *is = p;
+        if (path_under(p->key, "participants") && !strchr(p->key + sizeof "participants", '/') && passes(l, p)) { l->any = true; continue; }
+        if (str_eq(p->key, "participants") && p->type == J_OBJ) {
+            Json *who = arena_alloc(l->arena, sizeof *who);
+            *who = (Json){.type = J_OBJ};
+            for (const Json *q = members(p); q; q = q->next) if (passes(l, q)) l->any = true; else put_last(l->arena, who, q, q->key);
+            is = who;
+        } else if (!day && p->type == J_OBJ && str_eq(p->key, OVER)) {
+            Json *all = arena_alloc(l->arena, sizeof *all);
+            *all = (Json){.type = J_OBJ};
+            for (const Json *q = members(p); q; q = q->next) put_last(l->arena, all, q->type == J_OBJ ? without_them(l, q, true) : q, q->key);
+            is = all;
+        } else if (!day && day_set(p)) is = without_them(l, p, true);
+        put_last(l->arena, out, is, p->key);
+    }
+    return out;
+}
+Json *jmap_guests_last(Arena *arena, const Json *was, const Json *patch, const Json *end) {
+    Last l = {arena, was, end, false};
+    Json *out = (Json *)without_them(&l, patch, false);
+    return l.any ? out : NULL;
 }
 Json *jmap_days_whole(Arena *arena, const Json *now, const Json *patch, bool told) {
-    static const char TOP[] = "recurrenceOverrides";
     if (json_get(now, "version")) return (Json *)patch; // Stalwart 1 says so in each event, and does all this by itself
     const Json *whole = now ? jmap_json_patched(arena, now, patch) : patch;
     Json *out = arena_alloc(arena, sizeof *out);
-    bool day = false, series = false;
+    const int number = days_number(now);
     *out = (Json){.type = J_OBJ};
-    for (const Json *p = first(patch); p; p = p->next) {
-        const bool one = path_under(p->key, TOP) && !strchr(p->key + sizeof TOP, '/') && p->type == J_OBJ;
-        const Json *is = told && one ? day_whole(arena, p, whole) : p;
-        if (told && str_eq(p->key, TOP) && p->type == J_OBJ) {
-            Json *days = arena_alloc(arena, sizeof *days);
-            *days = (Json){.type = J_OBJ};
-            for (const Json *d = p->child; d; d = d->next) put_last(arena, days, day_whole(arena, d, whole), d->key), day |= !json_bool(d, "excluded", false);
-            is = days;
+    for (const Json *p = members(patch); p; p = p->next) {
+        const bool all = told && str_eq(p->key, OVER) && p->type == J_OBJ;
+        if (!all && !(told && day_set(p))) { put_last(arena, out, p, p->key); continue; }
+        Json *days = arena_alloc(arena, sizeof *days);
+        *days = (Json){.type = J_OBJ};
+        for (const Json *d = all ? p->child : p; d; d = all ? d->next : NULL) {
+            const Json *is = day_whole(arena, d, whole), *has = json_get(json_get(now, OVER), all ? d->key : name_in(arena, d->key + sizeof OVER, strlen(d->key + sizeof OVER)));
+            put_last(arena, all ? days : out, is, d->key);
+            if (is == d || !now) continue;
+            Json *last = (all ? days : out)->child;
+            while (last->next) last = last->next;
+            if (has && !json_get(is, "status") && alike(is, json_get(has, "sequence") ? patched(arena, has, "sequence", NULL) : has)) put_last(arena, last, &(Json){.type = J_STR, .str = "confirmed", .len = 9}, "status"); // it stands there as it is to be: something has to change, or nobody hears of it
+            if (!json_get(d, "sequence")) put_number(arena, last, number);
         }
-        day |= one && !json_bool(p, "excluded", false);
-        series |= !str_starts(p->key, TOP) && !str_starts(p->key, "calendarIds");
-        put_last(arena, out, is, p->key);
+        if (all) put_last(arena, out, days, p->key);
     }
-    for (const Json *d = now ? first(json_get(now, TOP)) : NULL; d; d = d->next)
+    const bool all_told = told && now && members(json_get(whole, "participants")) && !pure_days(now, patch);
+    for (const Json *d = now ? members(json_get(now, OVER)) : NULL; d; d = d->next) {
+        const char *day = path_of(arena, OVER, d->key);
+        bool named = json_get(patch, OVER);
+        for (const Json *p = members(patch); p && !named; p = p->next) named = str_eq(p->key, day) || path_under(p->key, day);
+        if (all_told && !named && d->type == J_OBJ && members(d) && !json_bool(d, "excluded", false) && !json_get(d, "participants")) { // changed while nobody was asked: no guest would hear of it (seed 53013)
+            Json *is = arena_alloc(arena, sizeof *is), *full;
+            *is = (Json){.type = J_OBJ};
+            for (const Json *x = d->child; x; x = x->next) {
+                bool follows = str_eq(x->key, "sequence");
+                for (int i = 0; i < COUNT(DAY_SAYS); i++) follows |= str_eq(x->key, DAY_SAYS[i]) && alike(x, json_get(now, x->key));
+                if (!follows) put_last(arena, is, x, x->key);
+            }
+            put_last(arena, is, json_get(whole, "participants"), "participants");
+            full = (Json *)day_whole(arena, is, whole);
+            put_number(arena, full, number);
+            put_last(arena, out, full, day);
+            continue;
+        }
         for (int i = 0; d->type == J_OBJ && i < COUNT(DAY_SAYS); i++) {
-            const char *path = path_of(arena, TOP, d->key), *own = arena_printf(arena, "%s/%s", path, DAY_SAYS[i]);
+            const char *path = day, *own = arena_printf(arena, "%s/%s", path, DAY_SAYS[i]);
             const Json *was = json_get(now, DAY_SAYS[i]), *is = json_get(whole, DAY_SAYS[i]), *here = json_get(d, DAY_SAYS[i]);
-            bool said = json_get(patch, TOP) || json_get(patch, path);
-            for (const Json *p = first(patch); p && !said; p = p->next) said = str_eq(p->key, own) || path_under(p->key, own);
+            bool said = json_get(patch, OVER) || json_get(patch, path);
+            for (const Json *p = members(patch); p && !said; p = p->next) said = str_eq(p->key, own) || path_under(p->key, own);
             if (!said && here && alike(here, was) && !alike(was, is)) put_last(arena, out, is ? is : &(Json){.type = J_NULL}, own);
         }
-    // And its letter about one day alone is no invitation but an addition (METHOD:ADD), under an old number, which most programs leave alone. About all of them together it writes a proper one: so
-    // something changes there that says nothing. Not where somebody is asked to one day only, or was taken off one: he would get all of them.
-    const char *status = json_str(now, "status");
-    if (told && now && day && !series && (!status || str_eq(status, "confirmed")) && same_every_day(arena, whole, now))
-        put_last(arena, out, status ? &(Json){.type = J_NULL} : &(Json){.type = J_STR, .str = "confirmed", .len = 9}, "status");
+    }
+    // Each day is counted by itself there, and a letter about all of them would be older than the last about one. Somebody else's meeting keeps the number that he gave it: that server counts what we
+    // take out of it as well, and leaves the next version alone, as one that is older than ours
+    if (told && now && !json_get(patch, "sequence")) put_number(arena, out, json_bool(now, "isOrigin", true) ? number + 1 : (int)CLAMP(json_int(now, "sequence", 0), 0, 1000000000));
+    return out;
+}
+// Neither kind of Stalwart writes to anybody because of the link or the zone alone. So something changes with it that says nothing: that the event takes place, and it is so without saying (702)
+static bool says_place(const Json *status) { return is_null(status) || (status->type == J_STR && str_eq(status->str, "confirmed")); }
+static void place_said(Arena *arena, Json *o, const Json *was) {
+    put_last(arena, o, is_null(was) ? &(Json){.type = J_STR, .str = "confirmed", .len = 9} : &(Json){.type = J_NULL}, "status");
+}
+static bool of_link(const char *key) { return str_eq(key, "timeZone") || str_starts(key, "links") || str_starts(key, "virtualLocations"); }
+Json *jmap_unasked_kept(Arena *arena, const Json *now, const Json *patch, bool told) {
+    const Json *who = NULL;
+    for (const Json *p = members(json_get(now, "participants")); p && !who; p = p->next) if (nobody_asked(now, p)) who = p;
+    if (!who || json_get(patch, "participants")) return (Json *)patch;
+    Json *out = arena_alloc(arena, sizeof *out), roles = {.type = J_OBJ};
+    *out = (Json){.type = J_OBJ};
+    for (const Json *p = members(patch); p; p = p->next) put_last(arena, out, p, p->key);
+    const char *path = path_of(arena, "participants", who->key);
+    if (!told) { put_last(arena, out, &(Json){.type = J_STR, .str = "none", .len = 4}, arena_printf(arena, "%s/scheduleAgent", path)); return out; }
+    if (json_get(who, "scheduleAgent")) put_last(arena, out, &(Json){.type = J_NULL}, arena_printf(arena, "%s/scheduleAgent", path));
+    put_last(arena, &roles, &(Json){.type = J_BOOL, .b = true}, "owner");
+    put_last(arena, &roles, &(Json){.type = J_BOOL, .b = true}, "attendee");
+    put_last(arena, out, &roles, arena_printf(arena, "%s/roles", path));
+    put_last(arena, out, &(Json){.type = J_STR, .str = "accepted", .len = 8}, arena_printf(arena, "%s/participationStatus", path));
+    return out;
+}
+Json *jmap_link_told(Arena *arena, const Json *now, const Json *patch) {
+    Json *out = arena_alloc(arena, sizeof *out);
+    bool link = false;
+    *out = (Json){.type = J_OBJ};
+    for (const Json *p = members(patch); p; p = p->next) {
+        link |= of_link(p->key);
+        put_last(arena, out, p, p->key);
+        const Json *has = day_set(p) ? json_get(json_get(now, OVER), name_in(arena, p->key + sizeof OVER, strlen(p->key + sizeof OVER))) : NULL;
+        if (!day_set(p) || json_get(p, "status") || !says_place(json_get(has, "status"))) continue;
+        if (alike(json_get(p, "links"), json_get(has, "links")) && alike(json_get(p, "virtualLocations"), json_get(has, "virtualLocations"))) continue;
+        Json *last = out->child, *day = arena_alloc(arena, sizeof *day);
+        while (last->next) last = last->next;
+        *day = (Json){.type = J_OBJ};
+        for (const Json *x = p->child; x; x = x->next) put_last(arena, day, x, x->key);
+        if (is_null(json_get(has, "status"))) place_said(arena, day, NULL); // else it goes with the rest, for the day is written anew
+        last->child = day->child, last->len = day->len;
+    }
+    if (link && !json_get(patch, "status") && says_place(json_get(now, "status"))) place_said(arena, out, json_get(now, "status"));
+    return out;
+}
+// Where a guest answers by letter for one day that was like all others, Stalwart 0.15 writes under that day him and the organiser, and nobody else: the others were no guests of it any more, and
+// heard nothing of what becomes of it. It writes when it did so, and no time of that day; who gives a day guests of its own, we or anybody, writes the time too. So until then the guests of the
+// series were the guests of that day, and they are again (1108). A day that had its own before keeps what stands there, whoever it is: that server does not touch those (plain.py)
+// NULL: nothing is wrong with it, or it is not certain who was asked
+const Json *jmap_day_healed(Arena *arena, const Json *was, const Json *event, const Json *day) {
+    const Json *all = json_get(event, "participants"), *here = json_get(day, "participants");
+    if (json_get(event, "version") || !json_bool(event, "isOrigin", false) || !json_str(day, "updated") || json_get(day, "start") || is_null(members(all)) || is_null(members(here))) return NULL;
+    const Json *own = json_get(json_get(was, "recurrenceOverrides"), day->key);
+    if (json_get(own, "participants") && json_get(own, "start")) return NULL;
+    for (const Json *q = members(here); q; q = q->next) if (guest_address(q) && !guest_in(all, guest_address(q))) return NULL; // he is asked to this day only, so it had a list of its own
+    Json *who = arena_alloc(arena, sizeof *who), *out = arena_alloc(arena, sizeof *out);
+    *who = *out = (Json){.type = J_OBJ};
+    for (const Json *p = members(all); p; p = p->next) {
+        const Json *said = guest_in(here, guest_address(p));
+        put_last(arena, who, said && json_str(said, "participationStatus") ? patched(arena, p, "participationStatus", json_get(said, "participationStatus")) : p, p->key);
+    }
+    for (const Json *p = members(day); p; p = p->next) if (!str_eq(p->key, "updated")) put_last(arena, out, str_eq(p->key, "participants") ? who : p, p->key);
+    return out;
+}
+// All of them move, and with that a day gets another name, under which a guest of that day only does not know it: he is taken off the old one first, by a letter of its own (1087). The order does
+// that when it is made. But another computer may have written the day anew since, with him: so it is looked at once more, right before (seed 3006). NULL: there is nobody
+Json *jmap_day_left(Arena *arena, const Json *now, const Json *patch) {
+    if (!json_get(patch, "start") && !json_get(patch, "timeZone") && !json_get(patch, "showWithoutTime")) return NULL;
+    const Json *whole = jmap_json_patched(arena, now, patch), *all = json_get(now, "participants");
+    for (const Json *d = members(json_get(now, OVER)); d; d = d->next) {
+        if (d->type != J_OBJ || json_bool(d, "excluded", false) || json_get(json_get(whole, OVER), d->key)) continue;
+        Json *who = arena_alloc(arena, sizeof *who), *day = arena_alloc(arena, sizeof *day), *out = arena_alloc(arena, sizeof *out);
+        *who = *day = *out = (Json){.type = J_OBJ};
+        bool alone = false;
+        for (const Json *p = members(json_get(jmap_json_patched(arena, now, d), "participants")); p; p = p->next) {
+            bool his = guest_address(p) != NULL; // this day only
+            for (const Json *q = members(all); q && his; q = q->next) his = !str_ieq(guest_address(q), guest_address(p));
+            if (!his) put_last(arena, who, p, p->key);
+            alone |= his && !str_eq(json_str(p, "participationStatus"), "declined");
+        }
+        if (!alone) continue;
+        for (const Json *p = members(d); p; p = p->next) if (!str_eq(p->key, "participants") && !path_under(p->key, "participants") && !str_eq(p->key, "sequence")) put_last(arena, day, p, p->key);
+        put_last(arena, day, who, "participants");
+        put_last(arena, out, day, path_of(arena, OVER, d->key));
+        return out;
+    }
+    return NULL;
+}
+// To who is asked to one day only Stalwart 0.15 writes of all of them as soon as something changes in the series. So the series goes without him: he is taken off that day without a word
+// (`before`, NULL: he was not there yet), then the series is told, and `after` asks him to his day, by the letter that he is to have. now NULL: the patch is a new event. NULL: nothing to do
+Json *jmap_days_single(Arena *arena, const Json *now, const Json *patch, Json **before, Json **after) {
+    *before = *after = NULL;
+    if (json_get(now, "version") || (now && pure_days(now, patch))) return NULL;
+    const Json *whole = now ? jmap_json_patched(arena, now, patch) : patch, *all = json_get(whole, "participants");
+    Json *out = arena_alloc(arena, sizeof *out), *was = arena_alloc(arena, sizeof *was), *then = arena_alloc(arena, sizeof *then);
+    *out = *was = *then = (Json){.type = J_OBJ};
+    for (const Json *p = members(patch); p; p = p->next) put_last(arena, out, p, p->key);
+    for (const Json *d = members(json_get(whole, OVER)); d; d = d->next) {
+        if (is_null(members(d)) || json_bool(d, "excluded", false)) continue;
+        Json *who = arena_alloc(arena, sizeof *who), *less = arena_alloc(arena, sizeof *less);
+        *who = *less = (Json){.type = J_OBJ};
+        bool alone = false, there = false;
+        const Json *old = json_get(json_get(now, OVER), d->key), *here = old && !json_bool(old, "excluded", false) ? json_get(jmap_json_patched(arena, now, old), "participants") : NULL;
+        for (const Json *p = members(json_get(jmap_json_patched(arena, whole, d), "participants")); p; p = p->next) {
+            bool his = guest_address(p) != NULL;
+            for (const Json *q = members(all); q && his; q = q->next) his = !str_ieq(guest_address(q), guest_address(p));
+            his &= !str_eq(json_str(p, "participationStatus"), "declined");
+            if (!his) { put_last(arena, who, p, p->key); continue; }
+            alone = true;
+            for (const Json *q = members(here); q && !there; q = q->next) there = str_ieq(guest_address(q), guest_address(p));
+        }
+        if (!alone) continue;
+        for (const Json *p = members(d); p; p = p->next) if (!str_eq(p->key, "participants") && !path_under(p->key, "participants")) put_last(arena, less, p, p->key);
+        put_last(arena, less, who, "participants");
+        const char *path = path_of(arena, OVER, d->key);
+        put_last(arena, then, day_whole(arena, patched(arena, d, "sequence", NULL), whole), path); // it gets the number that is the last then
+        if (there) { // as it is now, without him
+            Json *day = arena_alloc(arena, sizeof *day), *others = arena_alloc(arena, sizeof *others);
+            *day = *others = (Json){.type = J_OBJ};
+            for (const Json *p = members(here); p; p = p->next) {
+                bool his = guest_address(p) != NULL;
+                for (const Json *q = members(who); q && his; q = q->next) his = !str_ieq(guest_address(q), guest_address(p));
+                bool stays = false; // who goes with this very change hears so from the server
+                for (const Json *q = members(json_get(jmap_json_patched(arena, whole, d), "participants")); q && his; q = q->next) stays |= str_ieq(guest_address(q), guest_address(p));
+                if (!stays) put_last(arena, others, p, p->key);
+            }
+            for (const Json *p = members(old); p; p = p->next) if (!str_eq(p->key, "participants") && !path_under(p->key, "participants")) put_last(arena, day, p, p->key);
+            put_last(arena, day, others, "participants");
+            put_last(arena, was, day, path);
+        }
+        if (day_set(json_get(patch, path) ? json_get(patch, path) : &(Json){.type = J_NULL, .key = path})) {
+            for (Json **x = &out->child; *x; x = &(*x)->next) if (str_eq((*x)->key, path)) { Json *n = arena_alloc(arena, sizeof *n); *n = *less; n->key = path; n->next = (*x)->next; *x = n; break; }
+        } else if (json_get(json_get(patch, OVER), d->key)) {
+            for (Json **x = &out->child; *x; x = &(*x)->next) if (str_eq((*x)->key, OVER)) { Json *n = arena_alloc(arena, sizeof *n), one = {.type = J_OBJ}; put_last(arena, &one, less, d->key); *n = *jmap_json_patched(arena, *x, &one); n->key = OVER; n->next = (*x)->next; *x = n; break; }
+        }
+    }
+    if (!then->len) return NULL;
+    if (was->len) *before = was;
+    *after = then;
+    return out;
+}
+// Several changes of one meeting that have waited go as one (988). What came of them in the end is what counts: a guest who was taken out and asked again is still asked,
+Json *jmap_guest_again(Arena *arena, const Json *was, const Json *patch) {
+    const Json *all = json_get(was, "participants");
+    Json *out = arena_alloc(arena, sizeof *out);
+    *out = (Json){.type = J_OBJ};
+    for (const Json *p = members(patch); p; p = p->next) {
+        const Json *again = NULL;
+        bool twin = false;
+        if (path_under(p->key, "participants") && !strchr(p->key + sizeof "participants", '/')) {
+            const Json *goes = p->type == J_NULL ? json_get(all, name_in(arena, p->key + sizeof "participants", strlen(p->key + sizeof "participants"))) : NULL;
+            for (const Json *q = members(patch); q; q = q->next) {
+                if (q == p || !path_under(q->key, "participants") || strchr(q->key + sizeof "participants", '/')) continue;
+                if (goes && q->type == J_OBJ && str_ieq(guest_address(q), guest_address(goes))) again = q;
+                const Json *his = p->type == J_OBJ && q->type == J_NULL ? json_get(all, name_in(arena, q->key + sizeof "participants", strlen(q->key + sizeof "participants"))) : NULL;
+                twin |= his && str_ieq(guest_address(his), guest_address(p));
+            }
+            if (again) {
+                put_last(arena, out, &(Json){.type = J_STR, .str = "needs-action", .len = 12}, arena_printf(arena, "%s/participationStatus", p->key));
+                if (json_get(again, "roles") && !alike(json_get(again, "roles"), json_get(goes, "roles")) && json_bool(json_get(again, "roles"), "optional", false) != json_bool(json_get(goes, "roles"), "optional", false)) put_last(arena, out, json_get(again, "roles"), arena_printf(arena, "%s/roles", p->key));
+            }
+        }
+        if (!again && !twin) put_last(arena, out, p, p->key);
+    }
+    return out;
+}
+// and an answer stands where the time is again the one that it was given to: nobody is asked anew by a letter that never went
+static bool same_time(const Json *a, const Json *b) {
+    static const char *const WHEN[] = {"start", "duration", "timeZone", "showWithoutTime", "recurrenceRule"};
+    for (int i = 0; i < COUNT(WHEN); i++) if (!alike(json_get(a, WHEN[i]), json_get(b, WHEN[i]))) return false;
+    return true;
+}
+static const Json *day_of(Arena *arena, const Json *event, const char *id) { // as it is then: without what the server counts, and without the answers. NULL: there is none
+    const Json *own = json_get(json_get(event, OVER), id);
+    if (json_bool(own, "excluded", false)) return NULL;
+    static const char *const DROP[] = {OVER, "recurrenceRule", "sequence", "updated", "created", "id", "status", "freeBusyStatus", "organizerCalendarAddress"};
+    const Json at = {.type = J_STR, .str = id, .len = (int)strlen(id)}, *day = patched(arena, event, "start", &at);
+    if (own) day = jmap_json_patched(arena, day, own);
+    for (int i = 0; i < COUNT(DROP); i++) if (json_get(day, DROP[i])) day = patched(arena, day, DROP[i], NULL);
+    Json *who = arena_alloc(arena, sizeof *who);
+    *who = (Json){.type = J_OBJ};
+    for (const Json *p = members(json_get(day, "participants")); p; p = p->next) if (guest_address(p)) put_last(arena, who, &(Json){.type = J_BOOL, .b = json_bool(json_get(p, "roles"), "optional", false)}, guest_address(p));
+    return patched(arena, day, "participants", who);
+}
+bool jmap_answer_meant(Arena *arena, const Json *event, const char *day, const i64 seen[4]) {
+    if (!seen[0] && !seen[2]) return true;
+    if (day) {
+        const Json at = {.type = J_STR, .str = day, .len = (int)strlen(day)}, *own = json_get(json_get(event, OVER), day);
+        event = patched(arena, event, "start", &at);
+        if (own && own->type == J_OBJ) event = jmap_json_patched(arena, event, own);
+    }
+    CalEvent e = {0};
+    const bool can = jmap_event_from_json(event, &e, NULL, NULL);
+    bool is = false; // one that cannot be read has no time that anybody has seen
+    for (int i = 0; i < 4 && can; i += 2) is |= seen[i] && e.start == seen[i] && e.end == seen[i + 1];
+    event_clear(&e);
+    return is;
+}
+static bool takes_time(const Json *o) { return !str_eq(json_str(o, "freeBusyStatus"), "free"); }
+// Stalwart 0.15 writes one letter to all guests of a series, and names a day in it to him as well who was taken off it: his own server puts it into his calendar again, without him (seed 53010)
+const Json *jmap_days_mine(Arena *arena, const Json *event, bool (*mine)(const char *email, void *user), void *user) {
+    const Json *is = event;
+    if (json_bool(event, "isOrigin", true)) return event;
+    for (const Json *d = members(json_get(event, OVER)), *all = json_get(event, "participants"); d; d = d->next) {
+        bool asked[2] = {false, false};
+        if (d->type != J_OBJ || json_bool(d, "excluded", false)) continue;
+        for (int k = 0; k < 2; k++) for (const Json *p = members(k ? json_get(jmap_json_patched(arena, event, d), "participants") : all); p; p = p->next) asked[k] |= guest_address(p) && mine(guest_address(p), user);
+        if (asked[0] && !asked[1]) is = patched(arena, is, arena_printf(arena, "%s", path_of(arena, OVER, d->key)), json_parse(arena, "{\"excluded\":true}", 17));
+    }
+    if (is == event) return event;
+    Json *out = (Json *)is;
+    out->next = NULL;
+    return out;
+}
+bool jmap_order_there(Arena *arena, const Json *now, const Json *patch) { // an order whose answer was lost, or that came there twice: is it done? Then it was told, too
+    const Json *whole = jmap_json_patched(arena, now, patch), *all[2] = {patched(arena, now, OVER, NULL), patched(arena, whole, OVER, NULL)};
+    for (const Json *p = members(json_get(now, "participants")); p; p = p->next) if (nobody_asked(now, p)) return false; // they are to be asked with this
+    if (!str_ieq(json_str(now, "organizerCalendarAddress"), json_str(whole, "organizerCalendarAddress")) && json_str(whole, "organizerCalendarAddress")) return false;
+    if (!json_str(now, "start") || !json_str(whole, "start") || !same_time(now, whole) || takes_time(now) != takes_time(whole) || !alike(day_of(arena, all[0], json_str(now, "start")), day_of(arena, all[1], json_str(now, "start")))) return false;
+    for (int k = 0; k < 2; k++)
+        for (const Json *d = members(json_get(k ? whole : now, OVER)); d; d = d->next) {
+            const Json *a = day_of(arena, now, d->key), *b = day_of(arena, whole, d->key);
+            if (!a != !b || (a && !alike(a, b)) || takes_time(json_get(json_get(now, OVER), d->key)) != takes_time(json_get(json_get(whole, OVER), d->key))) return false;
+        }
+    return true;
+}
+static bool same_answers(const Json *a, const Json *b) {
+    for (const Json *p = members(b); p; p = p->next) {
+        const Json *q = guest_address(p) ? guest_in(a, guest_address(p)) : NULL;
+        const char *x = json_str(p, "participationStatus"), *y = json_str(q, "participationStatus");
+        if (q && !str_eq(x ? x : "needs-action", y ? y : "needs-action") && !json_bool(json_get(p, "roles"), "owner", false) && !json_bool(json_get(q, "roles"), "owner", false)) return false;
+    }
+    return true;
+}
+bool jmap_nothing_new(Arena *arena, const Json *now, const Json *patch) {
+    if (!jmap_order_there(arena, now, patch)) return false;
+    const Json *whole = jmap_json_patched(arena, now, patch);
+    if (!same_answers(json_get(now, "participants"), json_get(whole, "participants"))) return false;
+    for (const Json *d = members(json_get(whole, OVER)); d; d = d->next) {
+        const Json *own = json_get(json_get(now, OVER), d->key);
+        if (d->type == J_OBJ && !same_answers(json_get(own && own->type == J_OBJ ? jmap_json_patched(arena, now, own) : now, "participants"), json_get(jmap_json_patched(arena, whole, d), "participants"))) return false;
+    }
+    return true;
+}
+Json *jmap_answers_kept(Arena *arena, const Json *now, const Json *patch) {
+    const Json *whole = jmap_json_patched(arena, now, patch), *there = json_get(now, OVER);
+    const bool same = same_time(now, whole);
+    Json *out = arena_alloc(arena, sizeof *out);
+    *out = (Json){.type = J_OBJ};
+    for (const Json *p = members(patch); p; p = p->next) {
+        const size_t n = strlen(p->key), end = sizeof "/participationStatus" - 1;
+        if (same && path_under(p->key, "participants") && n > end && !strcmp(p->key + n - end, "/participationStatus")) continue;
+        if (str_eq(p->key, OVER) && p->type == J_OBJ && same) { // the first days that are changed there
+            Json *days = arena_alloc(arena, sizeof *days);
+            *days = (Json){.type = J_OBJ};
+            for (const Json *d = p->child; d; d = d->next) {
+                const Json *a = day_of(arena, now, d->key), *b = day_of(arena, whole, d->key);
+                if (!a || !b || !alike(a, b)) put_last(arena, days, d, d->key);
+            }
+            if (days->len) put_last(arena, out, days, p->key);
+            continue;
+        }
+        const bool day = path_under(p->key, OVER) && !strchr(p->key + sizeof OVER, '/');
+        const char *id = day ? name_in(arena, p->key + sizeof OVER, strlen(p->key + sizeof OVER)) : NULL;
+        if (day && p->type == J_NULL && !json_get(there, id)) continue;
+        if (day_set(p)) {
+            const Json *a = same ? day_of(arena, now, id) : NULL, *b = a ? day_of(arena, whole, id) : NULL;
+            if (a && b && alike(a, b)) continue;
+        }
+        put_last(arena, out, p, p->key);
+    }
+    return out;
+}
+// That server writes an answer to all of them to the series only, and a day with a list of its own kept the old one. It follows where it said the same as the series did, and its time is the one
+// that he answered for. was: the event before the answer came. NULL: nothing is new
+static const Json *day_followed(Arena *arena, const Json *was, const Json *event, const Json *day) {
+    const Json *who = json_get(day, "participants"), *at = json_get(day, "start"), *is = day;
+    if (json_get(event, "version") || !json_bool(event, "isOrigin", false) || is_null(members(who)) || (at && !str_eq(at->str, day->key))) return NULL;
+    if (json_get(day, "duration") && !alike(json_get(day, "duration"), json_get(event, "duration"))) return NULL;
+    for (const Json *p = members(json_get(event, "participants")); p; p = p->next) {
+        const char *said = json_str(p, "participationStatus"), *before = NULL;
+        for (const Json *q = members(json_get(was, "participants")); q; q = q->next) if (guest_address(p) && str_ieq(guest_address(q), guest_address(p))) before = json_str(q, "participationStatus") ? json_str(q, "participationStatus") : "needs-action";
+        bool asks = nobody_asked(event, p); // the organiser, whom that server lists twice, once without an answer
+        for (const Json *q = members(json_get(event, "participants")); q && !asks; q = q->next) asks = json_bool(json_get(q, "roles"), "owner", false) && str_ieq(guest_address(q), guest_address(p));
+        if (!said || !before || str_eq(said, before) || str_eq(said, "needs-action") || asks) continue;
+        for (const Json *q = members(who); q; q = q->next)
+            if (str_ieq(guest_address(q), guest_address(p)) && str_eq(json_str(q, "participationStatus") ? json_str(q, "participationStatus") : "needs-action", before))
+                is = patched(arena, is, arena_printf(arena, "%s/participationStatus", path_of(arena, "participants", q->key)), json_get(p, "participationStatus"));
+    }
+    return is == day ? NULL : patched(arena, is, "updated", NULL);
+}
+// Stalwart 1 puts a guest who was taken off a day back there when a late answer of his comes, under a name of its own. Who is asked by somebody has a role, and he has none
+static const Json *day_without(Arena *arena, const Json *event, const Json *day) {
+    const Json *is = day;
+    for (const Json *p = json_get(event, "version") && json_bool(event, "isOrigin", false) ? members(day) : NULL; p; p = p->next) {
+        const char *who = path_under(p->key, "participants") && p->type == J_OBJ && !json_get(p, "roles") ? guest_address(p) : NULL;
+        const Json *off = who ? guest_in(json_get(event, "participants"), who) : NULL;
+        const Json *gone = off ? json_get(day, path_of(arena, "participants", off->key)) : NULL;
+        if (!gone || (gone->type != J_NULL && (!guest_address(gone) || str_ieq(guest_address(gone), who)))) continue; // there is nothing under his name, or somebody else
+        Json *less = arena_alloc(arena, sizeof *less);
+        *less = (Json){.type = J_OBJ};
+        for (const Json *q = members(is); q; q = q->next) if (!str_eq(q->key, p->key)) put_last(arena, less, q, q->key);
+        is = less;
+    }
+    return is == day ? NULL : is;
+}
+Json *jmap_days_healed(Arena *arena, const Json *was, const Json *event) { // the patch for all of them, NULL: there is none. was NULL: nothing is known of before
+    Json *out = NULL;
+    for (const Json *d = members(json_get(event, OVER)); d; d = d->next) {
+        const Json *is = d->type == J_OBJ ? jmap_day_healed(arena, was, event, d) : NULL;
+        if (d->type == J_OBJ && !is && was) is = day_followed(arena, was, event, d);
+        const Json *less = d->type == J_OBJ ? day_without(arena, event, d) : NULL;
+        if (!is && !less) continue;
+        if (!out) out = arena_alloc(arena, sizeof *out), *out = (Json){.type = J_OBJ};
+        if (less) { put_last(arena, out, less, path_of(arena, OVER, d->key)); continue; }
+        Json *day = arena_alloc(arena, sizeof *day);
+        *day = *is;
+        if (!json_get(is, "start")) put_last(arena, day, &(Json){.type = J_STR, .str = d->key, .len = (int)strlen(d->key)}, "start");
+        put_last(arena, out, day_whole(arena, day, event), path_of(arena, OVER, d->key)); // all of it, or later letters name that day without a time
+    }
     return out;
 }
 
@@ -2484,7 +3171,27 @@ char *answer_patch_json(const Json *event, const char *day, const Json *say, boo
     for (const Json *p = all && all->type == J_OBJ ? all->child : NULL; p && !who; p = p->next) if (guest_address(p) && me(guest_address(p), user)) who = p;
     JW w = {0};
     jw_obj(&w);
-    for (const Json *x = who ? first(say) : NULL; x; x = x->next) {
+    const bool whole = day && !(own && own->type == J_OBJ); // the day is as the others there, and no path leads into what there is not: Stalwart 1 drops one that has no difference yet
+    if (whole) {
+        const Json *over = json_get(event, "recurrenceOverrides");
+        const bool some = over && over->type == J_OBJ;
+        Buf key = {0};
+        buf_fmt(&key, some ? "recurrenceOverrides/%s" : "recurrenceOverrides", day);
+        jw_key(&w, key.p); jw_obj(&w);
+        if (!some) jw_key(&w, day), jw_obj(&w);
+        for (const Json *x = who ? first(say) : NULL; x; x = x->next) {
+            Buf v = {0};
+            key.n = 0;
+            buf_str(&key, "participants/"), path_word(&key, who->key), buf_fmt(&key, "/%s", x->key);
+            json_write(x, &v);
+            jw_key(&w, key.p); jw_raw(&w, v.p);
+            buf_free(&v);
+        }
+        if (!some) jw_end_obj(&w);
+        jw_end_obj(&w);
+        buf_free(&key);
+    }
+    for (const Json *x = who && !whole ? first(say) : NULL; x; x = x->next) {
         Buf name = {0}, key = {0}, v = {0};
         buf_str(&name, "participants/");
         path_word(&name, who->key);

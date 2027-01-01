@@ -193,7 +193,7 @@ static void recent_load(void) {
     n_recent = tone_now = 0;
     load();
     Buf b = {0};
-    if (read_file(recent_path(), &b)) {
+    if (late_read(recent_path(), &b)) {
         char *save, *line = strtok_r(b.p, "\n", &save);
         if (line) tone_now = CLAMP(atoi(line), 0, 5);
         while ((line = strtok_r(NULL, "\n", &save)) && n_recent < RECENT)
@@ -205,8 +205,7 @@ static void recent_save(void) {
     Buf b = {0};
     buf_fmt(&b, "%d\n", tone_now);
     for (int i = 0; i < n_recent; i++) { buf_add(&b, all[recent[i]].s, all[recent[i]].n); buf_ch(&b, '\n'); }
-    make_dirs(dir_data());
-    write_file(recent_path(), b.p, b.n, 0600);
+    file_later(recent_path(), b.p, b.n, 0600, NULL, NULL);
     buf_free(&b);
 }
 static int recent_rank(int i) {

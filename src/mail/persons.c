@@ -104,6 +104,7 @@ static bool word_fits(const char *a, const char *b) {
     return word_spelt(a, b, true); // ნინო is Nino
 }
 bool names_agree(const char *a, const char *b) { // every word of the shorter one stands in the longer one; no name at all speaks against nobody
+    if (str_eq(a, b)) return true; // mostly, where a file is brought in once more
     Words x, y;
     words_of(a, &x); words_of(b, &y);
     if (text_same(a, b)) return true;

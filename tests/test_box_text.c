@@ -44,8 +44,8 @@ static void lines(void) {
     }
     mime_free(m); mime_free(r); email_drop(got); vec_free(&e.from); vec_free(&e.files);
     b.n = 0;
-    put_str(&b, "REQUEST"); put_i64(&b, 1);
-    for (int i = 0; i < 7; i++) put_str(&b, evil); // uid, title, place, notes, url, zone, rrule
+    put_str(&b, "REQUEST"); put_i64(&b, 0); put_i64(&b, 1);
+    for (int i = 0; i < 8; i++) put_str(&b, evil); // uid, title, place, notes, url, zone, what the file calls it, rrule
     for (int i = 0; i < 3; i++) put_i64(&b, 0);
     for (int i = 0; i < 6; i++) put_i64(&b, 0); // the last: when it was written
     put_i64(&b, 0); put_i64(&b, 0); put_i64(&b, 1);
@@ -128,7 +128,7 @@ static void dates(const char *name, const char *p, size_t n) {
     CHECK(j == k, "%s: %d and %d", name, j, k);
     for (int i = 0; i < MIN(j, k); i++) {
         const CalEvent *a = w[i], *b = v[i];
-        CHECK(a->start == b->start && a->end == b->end && a->recurrence == b->recurrence && str_eq(a->uid, b->uid) && str_eq(a->title, b->title) && str_eq(a->zone, b->zone) && str_eq(a->rrule, b->rrule) &&
+        CHECK(a->start == b->start && a->end == b->end && a->recurrence == b->recurrence && str_eq(a->uid, b->uid) && str_eq(a->title, b->title) && str_eq(a->zone, b->zone) && str_eq(a->zone_odd ? a->zone_odd : "", b->zone_odd ? b->zone_odd : "") && str_eq(a->rrule, b->rrule) &&
               str_eq(a->notes, b->notes) && str_eq(a->place, b->place) && a->exdates.n == b->exdates.n && a->guests.n == b->guests.n && a->alarms.n == b->alarms.n && a->all_day == b->all_day &&
               (!a->exdates.n || !memcmp(a->exdates.v, b->exdates.v, (size_t)a->exdates.n * 8)), "%s, event %d", name, i);
     }
@@ -235,7 +235,7 @@ static void lies(void) {
     buf_add(&ask, letter_, sizeof letter_ - 1);
     box_do_mime((const u8 *)ask.p, ask.n, &good);
     box_do_ics((const u8 *)dates_, sizeof dates_ - 1, &cal);
-    put_i64(&card, 1); put_str(&card, "utf-8"); put_i64(&card, 1); put_str(&card, "Ana"); for (int i = 0; i < 4; i++) put_str(&card, NULL); // one person, as vcard_box writes it
+    put_i64(&card, 1); put_str(&card, "utf-8"); put_i64(&card, 1); put_i64(&card, 0); put_str(&card, "Ana"); for (int i = 0; i < 4; i++) put_str(&card, NULL); // one person, as vcard_box writes it
     Field f[] = {{(char *)"work", (char *)"a@x.ge"}};
     put_fields(&card, f, 1); put_fields(&card, NULL, 0); put_fields(&card, NULL, 0); put_fields(&card, NULL, 0);
     put_i64(&card, 19900524); put_i64(&card, 1); put_i64(&card, 0); put_i64(&card, 1); put_i64(&card, -1);

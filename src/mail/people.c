@@ -3,8 +3,11 @@
 #include "mail/jmap_map.h"
 #include "pim/pim.h"
 #include <errno.h>
+#include <sys/stat.h>
 #include <math.h>
+#include "base/loop.h"
 #include <pthread.h>
+#include <unistd.h>
 
 // ── Addresses ───────────────────────────────────────────────────
 void addrs_free(Addrs *a) {
@@ -242,26 +245,18 @@ void addr_letters(const Addr *a, char out[12]) {
 static Contact **contact; // by id
 static int n_contact, cap_contact;
 static Ints by_name;
-static Dict by_email, by_cjid;
+static Dict by_email, email_more, by_cjid; // email_more: the addresses that more than one has
 static bool contacts_dirty;
 // What all of them are asked again and again, by id: sorting, and finding with every letter typed. Made anew only for those who are different now, for there may be 50,000
-typedef struct { char *name; size_t words; bool turned, unsaid; } Ready; // name: as it is shown, in small letters. words: see words_update; 0: he is not in there
+typedef struct { char *name; size_t words; u64 since; bool turned, unsaid; } Ready; // name: as it is shown, in small letters. since: the contacts_stamp of the last time that he was different. words: see words_update; 0: he is not in there
 static Ready *ready;
 static Ints turned, unsaid; // whose name is no longer right, and whose words
-static void contact_turned(int id) { if (!ready[id].turned) ready[id].turned = true, vec_push(&turned, id); }
+static void contact_turned(int id);
 
 static void fields_free(void *v) {
     struct { Field *v; int n, cap; } *f = v;
     for (int i = 0; i < f->n; i++) { free(f->v[i].label); free(f->v[i].value); }
     vec_free(f);
-}
-static Image *image_copy(const Image *im) {
-    if (!im) return NULL;
-    Image *c = image_new(im->w, im->h);
-    memcpy(c->px, im->px, (size_t)im->w * (size_t)im->h * sizeof *c->px); // photos stand still
-    c->opaque = im->opaque;
-    c->id = im->id; // the same picture: engine_photo knows it by that, and nothing is drawn anew
-    return c;
 }
 static bool photo_same(const Image *a, const Image *b) {
     if (!a || !b || a->id == b->id) return !a == !b;
@@ -274,18 +269,39 @@ static bool photo_like(const Image *a, const Image *b) { // the same one, though
     for (size_t i = 0; i < (size_t)a->w * (size_t)a->h; i += 7, n += 3) for (int s = 0; s < 24; s += 8) off += (u64)abs((int)(a->px[i] >> s & 255) - (int)(b->px[i] >> s & 255));
     return off <= n * 8;
 }
-static void photo_encode(const Image *im, Buf *out) {
-    if (im->opaque) jpeg_encode(im->px, im->w, im->h, im->w, 92, out); else png_encode(im->px, im->w, im->h, im->w, out);
+static bool photo_has(const Image *im) { return __atomic_load_n(&im->file, __ATOMIC_ACQUIRE) != NULL; }
+static void photo_encode(Image *im) { // takes 12 ms for one of 640 px: once, and it stays with the photo, for Redo and for an export
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER; // an export and a Redo may both want it
+    pthread_mutex_lock(&one);
+    if (photo_has(im)) { pthread_mutex_unlock(&one); return; }
+    Buf b = {0};
+    if (im->opaque) jpeg_encode(im->px, im->w, im->h, im->w, 92, &b); else png_encode(im->px, im->w, im->h, im->w, &b);
+    im->file_n = b.n;
+    __atomic_store_n(&im->file, (u8 *)b.p, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&one);
 }
-static void photo_file(const Image *im, Buf *out) { // what goes to the server: the very file that came from there or another one, else ours
-    if (!engine_photo(im->id, out)) photo_encode(im, out);
+extern __typeof(photo_bare) photo_bare __attribute__((weak)); // single tests go without
+static void photo_file(Image *im, int of, int account, int book, Buf *out) { // what goes to the server: the very file that came from there or another one, else ours
+    Buf file = {0}, bare = {0};
+    char own[16];
+    snprintf(own, sizeof own, "%d/", account); // jmap_photo_name begins with it. This very contact had it there, and Undo gives it back as it was: nothing new is given away with that. Another one may lie in a book that others read, and so may this one by now
+    const AddressBook *in = book_get(book);
+    const Account *a = account_get(account);
+    const bool mine = in && !in->shared && a && !a->parent;
+    if (engine_photo(im, &file)) { // one that came with a card from somewhere else may say where it was taken, as any photo
+        if (!photo_bare || (mine && im->of == of && im->kept && str_starts(im->kept, own))) buf_add(out, file.p, file.n); else if (photo_bare(file.p, file.n, &bare) > PHOTO_NONE) buf_add(out, bare.p, bare.n);
+    }
+    buf_free(&file), buf_free(&bare);
+    if (out->n) return;
+    photo_encode(im);
+    buf_add(out, im->file, im->file_n);
 }
 static void contact_free(void *p) {
     Contact *c = p;
     free(c->jid); free(c->name); free(c->company); free(c->title); free(c->nickname); free(c->notes);
     fields_free(&c->emails); fields_free(&c->phones); fields_free(&c->addresses); fields_free(&c->links);
     vec_free(&c->members);
-    free(c->card);
+    free(c->card); free(c->went); free(c->left);
     if (c->photo) image_free(c->photo);
     free(c);
 }
@@ -305,8 +321,8 @@ static void *contact_copy(const void *p) {
     fields_copy(&n->addresses, &c->addresses); fields_copy(&n->links, &c->links);
     memset(&n->members, 0, sizeof n->members);
     for (int i = 0; i < c->members.n; i++) vec_push(&n->members, c->members.v[i]);
-    n->photo = image_copy(c->photo);
-    n->card = c->card ? xstrdup(c->card) : NULL;
+    n->photo = image_hold(c->photo);
+    n->card = c->card ? xstrdup(c->card) : NULL, n->went = n->left = NULL;
     return n;
 }
 static void contacts_changed(void) {
@@ -337,7 +353,20 @@ static void email_note(int id) { // two with one address: the older one
     for (int k = 0; k < contact[id]->emails.n; k++) {
         const u64 h = key_nocase(contact[id]->emails.v[k].value);
         const int is = dict_get(&by_email, h);
+        if (is && is != id) dict_set(&email_more, h, 1);
         if (!is || id < is) dict_set(&by_email, h, id);
+    }
+}
+static bool email_again; // some have gone whose place in by_email may belong to another one now
+static int email_gone;   // so many places in it that nobody has any more
+static void contact_turned(int id) { // before he is different or gone: with him go his addresses
+    if (ready[id].turned) return;
+    ready[id].turned = true;
+    vec_push(&turned, id);
+    for (int k = 0; contact[id] && k < contact[id]->emails.n; k++) {
+        const u64 h = key_nocase(contact[id]->emails.v[k].value);
+        if (dict_get(&by_email, h) != id) continue;
+        if (dict_get(&email_more, h)) email_again = true; else dict_set(&by_email, h, 0), email_gone++;
     }
 }
 static void contacts_sort(void) { // who is as before stays where he is, and the others are put in between
@@ -347,13 +376,12 @@ static void contacts_sort(void) { // who is as before stays where he is, and the
     Buf small = {0};
     int n = 0, k = 0;
     for (int i = 0; i < by_name.n; i++) if (!ready[by_name.v[i]].turned) by_name.v[n++] = by_name.v[i];
-    const bool less = n < by_name.n; // whose addresses may be in the index still
     by_name.n = n;
     for (int i = 0; i < turned.n; i++) {
         const int id = turned.v[i];
         Ready *r = &ready[id];
         free(r->name);
-        r->name = NULL, r->turned = false;
+        r->name = NULL, r->turned = false, r->since = stamp;
         if (!r->unsaid) r->unsaid = true, vec_push(&unsaid, id);
         if (!contact[id]) continue;
         small.n = 0;
@@ -363,8 +391,11 @@ static void contacts_sort(void) { // who is as before stays where he is, and the
     }
     turned.n = 0;
     buf_free(&small);
-    if (less) dict_free(&by_email);
-    for (int i = 0; less && i < n; i++) email_note(by_name.v[i]);
+    if (email_again || email_gone > n + 1000) {
+        email_again = false, email_gone = 0;
+        dict_free(&by_email), dict_free(&email_more);
+        for (int i = 0; i < n; i++) email_note(by_name.v[i]);
+    }
     if (!k) return;
     for (int i = 0; i < k; i++) email_note(turned.v[i]), vec_push(&by_name, 0);
     qsort(turned.v, (size_t)k, sizeof(int), by_name_cmp);
@@ -377,7 +408,9 @@ static void contacts_sort(void) { // who is as before stays where he is, and the
     }
 }
 u64 contacts_stamp(void) { contacts_sort(); return stamp; }
+u64 contact_since(int id) { contacts_sort(); return id > 0 && id < n_contact ? ready[id].since : 0; }
 int contact_count(void) { contacts_sort(); return by_name.n; }
+int contact_id_at(int i) { contacts_sort(); return i >= 0 && i < by_name.n ? by_name.v[i] : 0; }
 Contact *contact_at(int i) { contacts_sort(); return i >= 0 && i < by_name.n ? contact[by_name.v[i]] : NULL; }
 Contact *contact_by_email(const char *email) {
     if (!email || !*email || !n_contact) return NULL;
@@ -463,27 +496,84 @@ static void members_step(Contact *n, const Contact *from, const Contact *old, co
     vec_free(&n->members);
     n->members = now;
 }
-static Dict met; // the addresses of those who are new or changed: an address book brings 20,000 of them, and there may be 100,000 letters, so these are looked through once for all
+static Ints met; // who is new or changed: an address book brings 20,000 of them, and there may be 100,000 letters, so these are looked through once for all
 void people_settled(void) { // somebody known does not write newsletters
-    for (int i = 1; met.used && i < m.n_em; i++) {
-        Email *e = email_get(i);
-        if (!e || !e->from.n || !(e->flags & (F_BULK | F_NOTICE)) || !e->from.v[0].email || !dict_get(&met, key_nocase(e->from.v[0].email))) continue;
-        email_begin(e, false);
-        email_classify(e);
-        email_end(e, false);
+    Dict who = {0}; // who has written some, 1, and is known now, 2: they are fewer than the known
+    #define NEWS(i) (m.hot[i].bits & H_LIVE && m.hot[i].flags & (F_BULK | F_NOTICE) && m.em[i]->from.n && m.em[i]->from.v[0].email)
+    for (int i = 1; met.n && i < m.n_em; i++) if (NEWS(i)) dict_set(&who, key_nocase(m.em[i]->from.v[0].email), 1);
+    bool any = false;
+    for (int i = 0; who.used && i < met.n; i++) {
+        const Contact *c = contact_get(met.v[i]);
+        for (int k = 0; c && k < c->emails.n; k++) {
+            const u64 key = c->emails.v[k].value ? key_nocase(c->emails.v[k].value) : 0;
+            if (key && dict_get(&who, key)) dict_set(&who, key, 2), any = true;
+        }
     }
-    dict_free(&met);
+    for (int i = 1; any && i < m.n_em; i++) {
+        if (!NEWS(i) || dict_get(&who, key_nocase(m.em[i]->from.v[0].email)) != 2) continue;
+        email_begin(m.em[i], false);
+        email_classify(m.em[i]);
+        email_end(m.em[i], false);
+    }
+    #undef NEWS
+    dict_free(&who);
+    vec_free(&met);
 }
-static void contact_met(const Contact *c) { for (int k = 0; k < c->emails.n; k++) if (c->emails.v[k].value) dict_set(&met, key_nocase(c->emails.v[k].value), 1); }
-static void *kc_get(int id) { return contact_get(id); }
+static void contact_met(const Contact *c) { if (c->emails.n) vec_push(&met, c->id); }
+static void contact_comes(int id, int account, ContactMade *made) { // somebody who is not here, all made up. Takes him
+    Op *o = op_new(OP_PUT, account);
+    Contact *n = made->is;
+    o->kind = xstrdup("ContactCard");
+    o->temp = temp_next();
+    o->json = made->json;
+    free(n->jid);
+    n->jid = temp_ref(o->temp), n->id = id, n->account = account, n->book = 0;
+    contact_place(id);
+    contact_turned(id);
+    contact[id] = n;
+    dict_set(&by_cjid, jid_hash(account, n->jid), id);
+    contacts_changed();
+    contact_met(n);
+    send_op(o);
+    made->is = NULL, made->json = NULL;
+}
+// Somebody who was to be deleted once more stayed, for another computer had written into his card (961), and the next sync has brought him under a number of his own. In the steps of Undo and Redo he
+// has the old one still
+static Dict became;
+int contact_as_now(int id) { for (int k; !contact_get(id) && (k = dict_get(&became, (u64)id)) > id;) id = k; return id; }
+static void *kc_get(int id) { return contact_get(contact_as_now(id)); }
+static Contact *by_uid(int account, const char *uid) { // the server may have given him his name a moment ago, and the word of it is still on its way to us
+    Contact *c = NULL;
+    for (int now = 0; uid && !c && now < 2; now++) {
+        char *jid = engine_by_uid(account, uid, now);
+        c = jid ? contact_get(dict_get(&by_cjid, jid_hash(account, jid))) : NULL;
+        free(jid);
+    }
+    return c;
+}
+static Contact *stayed(const Contact *t) { // of one that comes back: he was to be deleted, and is here all the same, by the name that the server has for him. In doubt he is made anew: two can be seen, nobody cannot
+    Contact *is = t->left ? contact_get(dict_get(&by_cjid, jid_hash(t->account, t->left))) : NULL;
+    if (is || !t->left || *t->left != '#') return is;
+    char *now = engine_named(t->account, t->left); // he was deleted before the server had named him
+    is = now ? contact_get(dict_get(&by_cjid, jid_hash(t->account, now))) : NULL;
+    free(now);
+    return is;
+}
 static void kc_put(int id, const void *from_, const void *to) {
+    id = contact_as_now(id);
     Contact *old = contact_get(id), *from = (Contact *)from_;
     const Contact *t = to;
     if (!old && (!t || from)) return; // somebody has deleted them elsewhere: that is not ours to take back
+    const Contact *there = old ? NULL : stayed(t);
+    if (there) { dict_set(&became, (u64)id, there->id); return; } // and somebody who was to be deleted, but stayed since another computer has written into the card (961), is there: made anew he would be there twice
     char *card = old ? card_of(old) : NULL;
-    char *seen = !t ? xstrdup(from && from->card ? from->card : card) : NULL; // what went into the one it was merged with
+    if (!t && from && !from->went && card) from->went = xstrdup(card); // the first time; done again it is still this that lies in the other one, whatever has been written here since
+    char *seen = !t ? xstrdup(from && from->went ? from->went : card) : NULL;
+    // Another photo than the one that went along: by its name at the server nobody can tell, for that is another one each time. So none is said to have gone along, and the one that is there is news
+    if (seen && from && from->went && old->photo && (from->photo ? !photo_like(from->photo, old->photo) : from->photo_there)) { char *bare = object_patched_json(seen, "{\"media\":null}"); if (bare) free(seen), seen = bare; }
     if (from && card && !(t && t->card)) free(from->card), from->card = xstrdup(card); // what it is changed or deleted from: Undo needs all of it
     if (!t) {
+        if (from) free(from->left), from->left = xstrdup(old->jid);
         free(card);
         Op *o = op_new(OP_DEL, old->account);
         o->kind = xstrdup("ContactCard");
@@ -491,9 +581,9 @@ static void kc_put(int id, const void *from_, const void *to) {
         op_id(o, &o->jids, &o->n, old->account, old->jid);
         send_op(o);
         dict_set(&by_cjid, jid_hash(old->account, old->jid), 0);
+        contact_turned(id);
         contact[id] = NULL;
         after_frame(contact_free, old);
-        contact_turned(id);
         contacts_changed();
         return;
     }
@@ -510,12 +600,13 @@ static void kc_put(int id, const void *from_, const void *to) {
     if (pictured && old && from && t->card && ((!t->photo && t->photo_there) || (old->photo || !old->photo_there ? !photo_like(old->photo, from->photo) : false))) pictured = false;
     if (!pictured) {
         if (n->photo) image_free(n->photo);
-        n->photo = image_copy(old->photo);
+        n->photo = image_hold(old->photo);
     }
     n->photo_there = !old ? n->photo || n->photo_there : pictured ? n->photo != NULL : old->photo_there;
     Op *o = op_new(OP_PUT, n->account);
     o->kind = xstrdup("ContactCard");
     bool moves = old && old->account != n->account;
+    const int book = old ? old->book : n->book; // where it lies there: Undo does not change that
     if (!old || moves) n->book = 0; // the server says which one it came to
     if (moves) batch_forget(old->account, old->jid);
     char *was = moves ? engine_move_back(old->account, o->kind, old->jid, n->account) : NULL, *raw = moves && !was ? engine_object(old->account, o->kind, old->jid) : NULL;
@@ -533,7 +624,7 @@ static void kc_put(int id, const void *from_, const void *to) {
     o->json = raw ? object_moved_json(raw, patch, NULL, NULL) : !old ? xstrdup(now) : whole ? object_moved_json(now, "{}", NULL, NULL) : xstrdup(patch);
     if (whole ? n->photo != NULL : pictured) {
         Buf file = {0};
-        if (n->photo) photo_file(n->photo, &file);
+        if (n->photo) photo_file(n->photo, id, n->account, book, &file);
         o->json = contact_photo_json(o->json, whole, n->photo ? &file : NULL);
         buf_free(&file);
     }
@@ -542,22 +633,36 @@ static void kc_put(int id, const void *from_, const void *to) {
     if (old && !moves && !n->is_group) o->group = 1; // see batch_people
     if (str_eq(o->json, "{}") && !o->group) op_free(o); else send_op(o); // nothing that the server would have to know. But whether the one is still there into which others go it has to say
     contact_place(id);
+    contact_turned(id);
     contact[id] = n;
     dict_set(&by_cjid, jid_hash(n->account, n->jid), id);
     after_frame(contact_free, old); // its row, with the photo, may be drawn already
-    contact_turned(id);
     contacts_changed();
     contact_met(n);
 }
 const KindInfo kind_contact = {kc_get, contact_copy, contact_free, kc_put};
+static bool keeps_contacts(const Account *a) { // as far as is known
+    const bool known = a->state == ACC_OK || a->can_send_later || a->can_sieve || a->can_vacation || a->can_calendar;
+    return !a->parent && (a->can_contacts || !known);
+}
 int contacts_account(void) { // where somebody new goes: the first account, unless its server is known to keep no contacts, for it would refuse all of them (968)
     for (int i = 0; i < m.accounts.n; i++) {
-        const Account *a = m.accounts.v[i];
-        const bool known = a->state == ACC_OK || a->can_send_later || a->can_sieve || a->can_vacation || a->can_calendar;
-        if (!a->parent && (a->can_contacts || !known)) return a->id;
+        if (keeps_contacts(m.accounts.v[i])) return m.accounts.v[i]->id;
     }
     return m.accounts.n ? m.accounts.v[0]->id : 0;
 }
+static bool any_keeps(bool calendars) { // one whose server has not said yet what it can counts as one that does
+    bool none = false;
+    for (int i = 0; i < m.accounts.n; i++) {
+        const Account *a = m.accounts.v[i];
+        const bool known = a->state == ACC_OK || a->can_send_later || a->can_sieve || a->can_vacation || a->can_calendar || a->can_contacts;
+        if (a->demo || !known || (calendars ? a->can_calendar : a->can_contacts)) return true;
+        none = true;
+    }
+    return !none;
+}
+bool contacts_kept(void) { return any_keeps(false); }
+bool calendars_kept(void) { return any_keeps(true); }
 int contact_save(const Contact *c) {
     int id = contact_get(c->id) ? c->id : MAX(n_contact, 1);
     bool fresh = id != c->id;
@@ -569,11 +674,12 @@ int contact_save(const Contact *c) {
     act_end(fresh ? tr("Added %s to your contacts") : tr("Changed %s"), shown_name(contact[id]));
     return id;
 }
-void contacts_gone(const int *ids, int n) {
+typedef struct { int *ids, n, at; bool groups, stopping; Action *a; void (*then)(Action *a, int n, bool stopped); } Gone; // groups: they are out of these
+static void gone_groups(const int *ids, int n) { // out of their groups
     Dict who = {0};
+    dict_room(&who, n);
     for (int i = 0; i < n; i++) if (contact_get(ids[i])) dict_set(&who, dict_of(ids[i]), 1);
-    act_begin();
-    for (int i = 1; i < n_contact; i++) { // out of their groups
+    for (int i = 1; i < n_contact; i++) {
         const Contact *g = contact[i];
         bool of_them = false;
         for (int k = 0; g && k < g->members.n && !of_them; k++) of_them = dict_get(&who, dict_of(g->members.v[k])) != 0;
@@ -585,9 +691,36 @@ void contacts_gone(const int *ids, int n) {
         change(K_CONTACT, i, t);
         contact_free(t);
     }
+    dict_free(&who);
+}
+static bool gone_on(void *user, double until) {
+    Gone *g = user;
+    if (g->stopping) return act_revert(g->a, until);
+    act_enter(g->a);
+    if (!g->groups) g->groups = true, gone_groups(g->ids, g->n);
+    else for (int k = 0; g->at < g->n && (!k++ || now_s() < until); g->at++) if (contact_get(g->ids[g->at])) change(K_CONTACT, g->ids[g->at], NULL);
+    act_leave();
+    return g->at >= g->n;
+}
+static void gone_stop(void *user) { ((Gone *)user)->stopping = true; }
+static float gone_part(void *user) { const Gone *g = user; return (float)(g->stopping ? act_size(g->a) : g->at) / (float)MAX(g->n, 1); }
+static void gone_end(void *user, bool stopped) {
+    Gone *g = user;
+    g->then(stopped ? NULL : g->a, g->n, stopped);
+    free(g->ids); free(g);
+}
+bool contacts_many(int n, int photos) { return n + 60 * photos >= 1000; } // a photo takes as long as 60 people, for all of it goes to the server
+void contacts_gone_long(const int *ids, int n, void (*then)(Action *a, int n, bool stopped)) {
+    Gone *g = xcalloc(1, sizeof *g);
+    *g = (Gone){.ids = xmalloc((size_t)MAX(n, 1) * sizeof *ids), .n = n, .a = act_apart(), .then = then};
+    memcpy(g->ids, ids, (size_t)n * sizeof *ids);
+    act_long(&(LongDeed){.some = gone_on, .stop = gone_stop, .part = gone_part, .end = gone_end, .user = g, .kind = LONG_DELETE});
+}
+void contacts_gone(const int *ids, int n) {
+    act_begin();
+    gone_groups(ids, n);
     for (int i = 0; i < n; i++) if (contact_get(ids[i])) change(K_CONTACT, ids[i], NULL);
     act_end(tr("Deleted %d contacts"), n);
-    dict_free(&who);
 }
 void contact_delete(int id) {
     if (!contact_get(id)) return;
@@ -658,9 +791,9 @@ void model_contact_gone(int account, const char *jid) {
     int id = dict_get(&by_cjid, h);
     if (!contact_get(id)) return;
     dict_set(&by_cjid, h, 0);
+    contact_turned(id);
     after_frame(contact_free, contact[id]);
     contact[id] = NULL;
-    contact_turned(id);
     contacts_changed();
 }
 void contact_made(const char *ref, const char *jid) {
@@ -673,7 +806,7 @@ void contact_made(const char *ref, const char *jid) {
     if (!c) return;
     int twin = dict_get(&by_cjid, jid_hash(c->account, jid));
     bool two = twin && twin != i && contact_get(twin);
-    if (two) { after_frame(contact_free, contact[twin]); contact[twin] = NULL; contact_turned(twin); }
+    if (two) { contact_turned(twin); after_frame(contact_free, contact[twin]); contact[twin] = NULL; }
     dict_set(&by_cjid, jid_hash(c->account, ref), 0);
     set_str(&c->jid, jid);
     dict_set(&by_cjid, jid_hash(c->account, jid), i);
@@ -684,9 +817,21 @@ static Contact *contact_with(const Contact *old, const Contact *new) {
     Contact *c = contact_copy(old);
     free(c->card), c->card = NULL;
     contact_join(c, new);
-    if (!c->photo && !c->photo_there) c->photo = image_copy(new->photo);
+    if (!c->photo && !c->photo_there) c->photo = image_hold(new->photo);
     for (int i = 0; i < new->members.n; i++) if (!ints_has(c->members.v, c->members.n, new->members.v[i])) vec_push(&c->members, new->members.v[i]);
     return c;
+}
+// Nothing in new that is not in old to the letter: contact_with would change nothing. In doubt false. Of a file that is brought in once more that is so for each of 50,000
+static bool nothing_new(const Contact *old, const Contact *new) {
+    #define IN(f) (!new->f || !*new->f || str_eq(old->f, new->f))
+    if (!IN(name) || !IN(company) || !IN(title) || !IN(nickname) || !(IN(notes) || (old->notes && strstr(old->notes, new->notes)))) return false;
+    #undef IN
+    if ((new->birthday && new->birthday != old->birthday) || (new->favorite && !old->favorite) || (new->photo && !old->photo && !old->photo_there)) return false;
+    for (int i = 0; i < new->members.n; i++) if (!ints_has(old->members.v, old->members.n, new->members.v[i])) return false;
+    #define ALL(l) for (int i = 0; i < new->l.n; i++) { bool is = false; for (int k = 0; k < old->l.n && !is; k++) is = str_eq(old->l.v[k].value, new->l.v[i].value); if (!is) return false; }
+    ALL(emails) ALL(phones) ALL(addresses) ALL(links)
+    #undef ALL
+    return true;
 }
 static bool gained(const Contact *a, const Contact *b) { // b is what contact_with made of a: fields are only ever added
     #define SAME(f) str_eq(a->f ? a->f : "", b->f ? b->f : "")
@@ -710,23 +855,29 @@ static u64 name_hash(const Contact *c) {
     free(name);
     return key;
 }
-static void here_add(Here *h, int id) {
-    const Contact *c = contact[id];
-    for (int k = 0; k < c->emails.n; k++) here_note(h, &h->emails, key_nocase(c->emails.v[k].value), id);
-    here_note(h, &h->names, name_hash(c), id);
+static u64 *here_keys(const Contact *c) { // of his name, and of each address. Any thread
+    u64 *k = xmalloc((size_t)(c->emails.n + 1) * sizeof *k);
+    k[0] = name_hash(c);
+    for (int i = 0; i < c->emails.n; i++) k[i + 1] = key_nocase(c->emails.v[i].value);
+    return k;
 }
+static void here_add(Here *h, int id, const u64 *keys) {
+    for (int k = 0; k < contact[id]->emails.n; k++) here_note(h, &h->emails, keys[k + 1], id);
+    here_note(h, &h->names, keys[0], id);
+}
+static void here_look(Here *h, int id) { u64 *keys = here_keys(contact[id]); here_add(h, id, keys); free(keys); }
 // Whom the file means, of those who are here; NULL: somebody new. An address alone does not say who it is: a family has one, an office has one
-// for everybody. So the names have to agree too, and when in doubt they stay two. In this account before any other
-static Contact *here_find(const Here *h, const Contact *c, int account) {
-    const int first = dict_get(&h->names, name_hash(c)); // groups among groups
+// for everybody. So the names have to agree too, and when in doubt they stay two. In this account before any other, or in no other (only)
+static Contact *here_find(const Here *h, const Contact *c, const u64 *keys, int account, bool only) { // keys: his here_keys
+    const int first = dict_get(&h->names, keys[0]); // groups among groups
     #define EACH(from, x) (int i = from, at; i && (at = h->same.v[i - 1].id, true); i = h->same.v[i - 1].next) if ((x = contact[at]))
     Contact *x;
     if (c->emails.n && !c->is_group) {
-        for (int own = 1; own >= 0; own--) for EACH(first, x) if ((x->account == account) == own && fields_share(&x->emails, &c->emails, false) && contacts_agree(x, c)) return x;
-        for (int own = 1; own >= 0; own--) {
+        for (int own = 1; own >= only; own--) for EACH(first, x) if ((x->account == account) == own && fields_share(&x->emails, &c->emails, false) && contacts_agree(x, c)) return x;
+        for (int own = 1; own >= only; own--) {
             Contact *one = NULL;
             bool several = false;
-            for (int k = 0; k < c->emails.n; k++) for EACH(dict_get(&h->emails, key_nocase(c->emails.v[k].value)), x) {
+            for (int k = 0; k < c->emails.n; k++) for EACH(dict_get(&h->emails, keys[k + 1]), x) {
                 if (x == one || x->is_group || (x->account == account) != own) continue;
                 Contact ageless = *x; // father and son of one name: then a name that fits both of them says nothing
                 ageless.birthday = 0;
@@ -735,7 +886,7 @@ static Contact *here_find(const Here *h, const Contact *c, int account) {
             if (one) return several ? NULL : one;
         }
     }
-    for (int own = 1; own >= 0; own--) for EACH(first, x) {
+    for (int own = 1; own >= only; own--) for EACH(first, x) {
         if ((x->account == account) != own) continue;
         if (c->is_group) { if (*called(c)) return x; continue; }
         // Without an address: the name, and the number, for an office has one number for many. Who has no number either: the name and the company
@@ -760,128 +911,515 @@ void contacts_read(const char *path, ContactFile *out) {
     unmap(f);
 }
 extern __typeof(vcard_set) vcard_set __attribute__((weak)); // tests without pim
+void contacts_file_of(Contact **v, int n, ContactFile *out) { // the only place where one is made. Takes them
+    *out = (ContactFile){.v = v, .n = n};
+    // Most of them will be new: what that takes is made here, beside the window
+    if (n > 0) out->made = xcalloc((size_t)n, sizeof *out->made);
+    for (int i = 0; i < out->n; i++) {
+        out->made[i].keys = here_keys(out->v[i]);
+        if (out->v[i]->is_group) { // who is in it is known when it comes; its name among the programs already now
+            char *bare = contact_to_json(&(Contact){.is_group = true}, NULL);
+            Arena arena = {0};
+            out->made[i].uid = xstrdup(json_str(json_parse(&arena, bare, strlen(bare)), "uid"));
+            arena_free(&arena), free(bare);
+            continue;
+        }
+        Contact *c = contact_copy(out->v[i]);
+        char *json = contact_to_json(c, NULL);
+        Arena arena = {0};
+        const char *uid = json_str(json_parse(&arena, json, strlen(json)), "uid");
+        out->made[i].uid = uid ? xstrdup(uid) : NULL;
+        arena_free(&arena);
+        card_shown(c, xstrdup(json));
+        c->photo_there |= c->photo != NULL;
+        if (c->photo) {
+            photo_encode(c->photo);
+            json = contact_photo_json(json, true, &(Buf){.p = (char *)((Image *)c->photo)->file, .n = ((Image *)c->photo)->file_n});
+        }
+        out->made[i].is = c, out->made[i].after = contact_copy(c), out->made[i].json = json;
+    }
+}
 void contacts_read_text(const char *p, size_t size, ContactFile *out) {
     *out = (ContactFile){0};
     out->n = vcard_foreign(p, size, &out->v, import_seconds(size));
     if (vcard_set) memcpy(out->set, vcard_set()->set, sizeof out->set), out->unsure = !vcard_set()->sure;
     if (out->n < 0) snprintf(out->err, sizeof out->err, "%s", tr("This file could not be read."));
-    // Most of them will be new: what that takes is made here, beside the window
-    if (out->n > 0) out->made = xcalloc((size_t)out->n, sizeof *out->made);
-    for (int i = 0; i < out->n; i++) {
-        if (out->v[i]->is_group) continue;
-        Contact *c = contact_copy(out->v[i]);
-        char *json = contact_to_json(c, NULL);
-        card_shown(c, xstrdup(json));
-        c->photo_there |= c->photo != NULL;
-        if (c->photo) {
-            Buf file = {0};
-            photo_encode(c->photo, &file);
-            json = contact_photo_json(json, true, &file);
-            buf_free(&file);
-        }
-        out->made[i] = (ContactMade){c, contact_copy(c), json};
+    else if (vcard_set && vcard_set()->cut) {
+        snprintf(out->err, sizeof out->err, tr("There are more than %d contacts in this file. Nothing was imported. Split it into smaller files."), VCARD_MOST);
+        for (int i = 0; i < out->n; i++) contact_free(out->v[i]);
+        free(out->v), out->v = NULL, out->n = -1;
     }
+    ContactFile all;
+    contacts_file_of(out->v, out->n, &all);
+    out->made = all.made;
 }
-void contacts_read_free(ContactFile *f) {
+static void import_free(struct Import *x);
+static void import_drop(struct Import *x);
+static void *file_free(void *user) { // on any thread
+    ContactFile *f = user;
     for (int i = 0; i < f->n; i++) {
         contact_free(f->v[i]);
         if (f->made && f->made[i].is) contact_free(f->made[i].is), contact_free(f->made[i].after), free(f->made[i].json);
+        if (f->made) free(f->made[i].keys), free(f->made[i].uid);
     }
     free(f->v); free(f->made);
-    *f = (ContactFile){0};
+    if (f->in) import_free(f->in);
+    free(f);
+    return NULL;
 }
-bool contacts_import_text(const char *p, size_t size, char err[256]) {
-    ContactFile f;
-    contacts_read_text(p, size, &f);
-    return contacts_import_read(&f, err);
-}
-static void contact_new(int id, int account, ContactMade *made) { // what kc_put does for somebody new. Takes him
-    Op *o = op_new(OP_PUT, account);
-    o->kind = xstrdup("ContactCard");
-    o->temp = temp_next();
-    o->json = made->json;
-    Contact *both[] = {made->is, made->after};
-    for (int i = 0; i < 2; i++) free(both[i]->jid), both[i]->jid = temp_ref(o->temp), both[i]->id = id, both[i]->account = account;
-    contact_place(id);
-    contact[id] = made->is;
-    dict_set(&by_cjid, jid_hash(account, made->is->jid), id);
-    contact_turned(id);
-    contacts_changed();
-    contact_met(made->is);
-    send_op(o);
-    change_made(K_CONTACT, id, made->after);
-    *made = (ContactMade){0};
-}
-static void *file_free(void *user) { contacts_read_free(user); free(user); return NULL; }
-static void file_done(ContactFile *f) { // to throw away 20,000 people takes a while too
+void contacts_read_free(ContactFile *f) { // to throw away 20,000 people takes a while too
+    if (f->in) import_drop(f->in);
     ContactFile *all = xmalloc(sizeof *all);
     pthread_t t;
     *all = *f;
     *f = (ContactFile){0};
     if (all->n > 500 && !pthread_create(&t, NULL, file_free, all)) pthread_detach(t); else file_free(all);
 }
+bool contacts_import_text(const char *p, size_t size, char err[256]) {
+    ContactFile f;
+    contacts_read_text(p, size, &f);
+    return contacts_import_read(&f, err);
+}
+static int contact_new(int id, int account, ContactMade *made) { // as somebody new
+    Contact *after = made->after;
+    contact_comes(id, account, made);
+    free(after->jid), after->jid = xstrdup(contact[id]->jid), after->id = id, after->account = account;
+    change_made(K_CONTACT, id, after);
+    made->after = NULL;
+    return id;
+}
+// It is done a piece at a time where there are very many (contacts_import_long), and else in one go
+enum { NEWS = 2, CAME = 1, OURS = 4 }; // of a contact: it came in the file, it got something from it, it was made of it. One may come twice
+typedef struct Import {
+    ContactFile *f;
+    Action *a;             // NULL: in one go, and what is done now is the action
+    Here here;
+    // only: into this account and no other, and no other server hears of it. out: who of another account each of the file is, all the same; strict: he is needed here as well
+    bool only, strict; int *out;
+    int *ids, account, pass, i, looked; // looked: everybody with a smaller id stands in here, but for whom the server has brought since and nothing can be added to
+    Vec(u8) seen;          // by id
+    int fresh, known, changed;
+    bool counting; int all, there; // nothing is done: of how many entries of the file everything is here already (contacts_left)
+    bool stopping, stopped;
+    void (*then)(void *user, bool stopped); void *user;
+} Import;
+static int import_into;
+void contacts_import_into(int account) { import_into = account; }
+static Import *import_begin(ContactFile *f, int account, bool named) { // 0: where it goes now. named: that one and no other, import_one
+    Import *x = xcalloc(1, sizeof *x);
+    x->f = f;
+    x->ids = xcalloc((size_t)MAX(f->n, 1), sizeof *x->ids);
+    x->account = account ? account : import_into ? import_into : contacts_account(), x->looked = 1;
+    x->only = named || (!account && import_into);
+    if (x->only) x->out = xcalloc((size_t)MAX(f->n, 1), sizeof *x->out);
+    dict_room(&x->here.emails, 2 * f->n), dict_room(&x->here.names, f->n), dict_room(&by_cjid, f->n);
+    return x;
+}
+static void import_drop(struct Import *x) { if (x->a) act_revert(x->a, INFINITY), x->a = NULL; } // nobody has asked for it any more
+static void import_free(struct Import *x) {
+    dict_free(&x->here.emails); dict_free(&x->here.names); vec_free(&x->here.same);
+    free(x->ids); free(x->out); vec_free(&x->seen);
+    free(x);
+}
+static char *uid_turn(const char *uid, int turn) { // a group whose people lie in two accounts is made in each
+    char *s = xstrdup(uid), *last = s + strlen(s) - 1;
+    const char *hex = "0123456789abcdef", *at = *s ? strchr(hex, *last) : NULL;
+    if (at) *last = hex[(at - hex + turn) % 16];
+    return s;
+}
+static void group_named(Contact *c, const char *uid, int turn, int account) { // the card it is to get, under this uid
+    Buf b = {0};
+    char *is = uid_turn(uid, turn), *bare;
+    members_of = account;
+    bare = contact_to_json(c, member_uid);
+    buf_fmt(&b, "{\"uid\":\"%s\"}", is);
+    free(c->card), c->card = object_patched_json(bare, b.p);
+    free(is), free(bare), buf_free(&b);
+}
+static u8 *import_seen(Import *x, int id) { while (x->seen.n <= id) vec_push(&x->seen, 0); return &x->seen.v[id]; }
+static void import_one(Import *x, int i);
+// Who is known in another account, and of whom the file says nothing new, is known: whoever reads in what was written out here does not have everybody twice. But what the file says more than that is
+// told to the server of the account where it goes, and to no other. So with a group: it is known where one of this name has all of them; else it is made here, whole, with those of other accounts
+// once more. True: nothing is left to be done for it
+static bool group_elsewhere(Import *x, int i, bool *whole) {
+    const ContactFile *f = x->f;
+    const Contact *c = f->v[i], *g = NULL;
+    Dict in = {0};
+    bool all = c->members.n > 0, missing = false;
+    for (int k = 0; k < c->members.n && all; k++) {
+        const int at = -1 - c->members.v[k];
+        const Contact *o = at >= 0 && at < f->n ? contact_get(x->out[at]) : NULL;
+        if (o && !g && (g = here_find(&x->here, c, f->made[i].keys, o->account, true))) for (int j = 0; j < g->members.n; j++) dict_set(&in, (u64)g->members.v[j], 1);
+        all = o && g && dict_get(&in, (u64)o->id);
+    }
+    dict_free(&in);
+    if (all) { x->ids[i] = g->id, *import_seen(x, g->id) |= CAME; return true; }
+    for (int k = 0; k < c->members.n; k++) {
+        const int at = -1 - c->members.v[k];
+        const Contact *o = at >= 0 && at < f->n ? contact_get(x->ids[at]) : NULL;
+        if (!o || o->account == x->account) continue;
+        if (x->counting) { missing = true; continue; }
+        *import_seen(x, o->id) &= (u8)~CAME; // he is counted as new
+        x->strict = true, import_one(x, at), x->strict = false;
+    }
+    if (missing) *whole = false;
+    return missing;
+}
+static void import_one(Import *x, int i) {
+    ContactFile *f = x->f;
+    Contact *c = f->v[i];
+    Ints who = {0}; // written as -1 - place in the file
+    int turn = 0;
+    bool whole = true;
+    for (int k = 0; k < c->members.n; k++) { const int at = -1 - c->members.v[k]; if (at >= 0 && at < f->n && contact_get(x->ids[at])) vec_push(&who, x->ids[at]); else whole = false; }
+    if (x->only && c->is_group && who.n) {
+        if (group_elsewhere(x, i, &whole)) { x->all++, x->there += whole, vec_free(&who); return; }
+        for (int k = who.n = 0; k < c->members.n; k++) { const int at = -1 - c->members.v[k]; if (at >= 0 && at < f->n && contact_get(x->ids[at])) vec_push(&who, x->ids[at]); }
+    }
+    do { // a group can name only those of its own account. Where its people lie in two, there is one of this name in each: nobody drops out of it in silence (964)
+        int home = who.n ? contact[who.v[0]]->account : x->account, left = 0;
+        for (int k = 0; k < who.n; k++) if (contact[who.v[k]]->account == x->account) home = x->account;
+        c->members.n = 0;
+        for (int k = 0; k < who.n; k++) if (contact[who.v[k]]->account == home) vec_push(&c->members, who.v[k]); else who.v[left++] = who.v[k];
+        who.n = left;
+        Contact *old = here_find(&x->here, c, f->made[i].keys, home, x->only);
+        if (x->only && !x->strict && !c->is_group) {
+            Contact *o = NULL;
+            for (int a = 0; a < m.accounts.n && !o; a++) if (m.accounts.v[a]->id != x->account) o = here_find(&x->here, c, f->made[i].keys, m.accounts.v[a]->id, true);
+            x->out[i] = o ? o->id : 0;
+            if (!old && o) { // does it say anything that does not stand there?
+                Contact *b = nothing_new(o, c) ? NULL : contact_with(o, c);
+                if (!b || !gained(o, b)) old = o;
+                if (b) contact_free(b);
+            }
+        }
+        if (old && c->members.n && old->account != home) old = NULL;
+        c->account = old ? old->account : home;
+        Contact *both = old && !nothing_new(old, c) ? contact_with(old, c) : NULL;
+        const bool more = !old || (both && gained(old, both));
+        if (x->counting) {
+            x->ids[i] = old ? old->id : 0, whole &= !more;
+            if (old) *import_seen(x, old->id) |= CAME;
+            if (both) contact_free(both);
+            continue;
+        }
+        if (!old && c->is_group && f->made[i].uid) group_named(c, f->made[i].uid, turn++, home);
+        const int id = x->ids[i] = old ? old->id : MAX(n_contact, 1);
+        u8 *seen = import_seen(x, id);
+        *seen |= !old ? OURS : more ? CAME | NEWS : CAME;
+        x->fresh += !old && !c->is_group;
+        if (!old && f->made[i].is) here_add(&x->here, contact_new(id, home, &f->made[i]), f->made[i].keys);
+        else if (more) change(K_CONTACT, id, both ? both : c), here_look(&x->here, id);
+        if (both) contact_free(both);
+    } while (who.n);
+    x->all++, x->there += whole;
+    vec_free(&who);
+}
+static bool import_some(Import *x, double until) { // true: all of it
+    for (int n = 0;; n++) {
+        for (; x->looked < n_contact; x->looked++, n++) {
+            const Contact *c = contact[x->looked];
+            if (n % 32 == 31 && now_s() >= until) return false;
+            if (c && !contact_readonly(c) && !(*import_seen(x, x->looked) & OURS)) here_look(&x->here, x->looked); // where nothing can be added to somebody, they come in beside
+        }
+        if (x->i >= x->f->n) { x->i = 0; if (++x->pass > 1) return true; } // people first, then the groups they are in
+        else if (n % 8 == 7 && now_s() >= until) return false;
+        for (; x->i < x->f->n && x->f->v[x->i]->is_group != (x->pass == 1); x->i++) {}
+        if (x->i < x->f->n) import_one(x, x->i++);
+    }
+}
+static void import_count(Import *x) {
+    for (int i = 1; i < x->seen.n; i++) if (x->seen.v[i] & CAME && !(x->seen.v[i] & OURS) && contact_get(i) && !contact[i]->is_group) x->known++, x->changed += (x->seen.v[i] & NEWS) != 0;
+}
+static bool import_on(void *user, double until) {
+    Import *x = user;
+    if (x->stopping) return act_revert(x->a, until);
+    act_enter(x->a);
+    const bool all = import_some(x, until);
+    act_leave();
+    return all;
+}
+static void import_stop(void *user) { ((Import *)user)->stopping = true; }
+static float import_part(void *user) { const Import *x = user; return x->stopping ? (float)act_size(x->a) / (float)MAX(x->f->n, 1) : x->pass ? 1 : (float)x->i / (float)MAX(x->f->n, 1); } // the groups at the end are few
+static void import_end(void *user, bool stopped) {
+    Import *x = user;
+    x->stopped |= stopped;
+    if (x->stopped) x->a = NULL; else import_count(x);
+    x->f->in = x;
+    if (x->then) x->then(x->user, x->stopped);
+}
+static void import_long(ContactFile *f, int account, bool named, void (*then)(void *user, bool stopped), void *user) {
+    Import *x = import_begin(f, account, named);
+    x->a = act_apart(), x->then = then, x->user = user;
+    act_long(&(LongDeed){.some = import_on, .stop = import_stop, .part = import_part, .end = import_end, .user = x, .kind = LONG_IMPORT, .back = true});
+}
+static void import_back(ContactFile *f, void (*then)(void *user, bool stopped), void *user) {
+    Import *x = f->in;
+    if (!x || !x->a) { then(user, true); return; }
+    x->then = then, x->user = user;
+    act_long(&(LongDeed){.some = import_on, .stop = import_stop, .part = import_part, .end = import_end, .user = x, .kind = LONG_IMPORT, .back = true, .stopping = true});
+    x->stopping = x->stopped = true;
+}
+void contacts_import_long(ContactFile *f, void (*then)(void *user, bool stopped), void *user) { import_long(f, 0, false, then, user); }
+// What is written down before the first of them comes, until the last one is there: whom a run that is killed meanwhile was bringing, people and groups, each under the uid that he gets if he is
+// new. Who was here before has another one, and what he got is found by the file itself, as long as it is the same one
+typedef struct { char *path, *mark, set[16]; } BookFile; // mark: how large it was and when it was written; set: in which character set it was read, where somebody had to say it
+static struct { Vec(BookFile) files; Vec(char *) uids, first; Vec(char *) paths; int account; bool left, on; u32 turn; BookState state; int all, there, before; Ints came; bool known; } bringing; // left: by the run before. on: the rest of it is being brought in now, and first is who came then
+static void bringing_over(void) {
+    bringing.turn++;
+    if (!bringing.uids.n && !bringing.files.n && !bringing.first.n) return;
+    for (int i = 0; i < bringing.files.n; i++) free(bringing.files.v[i].path), free(bringing.files.v[i].mark);
+    for (int i = 0; i < bringing.uids.n; i++) free(bringing.uids.v[i]);
+    for (int i = 0; i < bringing.first.n; i++) free(bringing.first.v[i]);
+    vec_free(&bringing.first), vec_free(&bringing.files), vec_free(&bringing.uids), vec_free(&bringing.came), vec_free(&bringing.paths);
+    bringing.left = bringing.on = bringing.known = false;
+    bringing.state = BOOK_UNREAD;
+    keep(KEEP_BOOK);
+}
+static void book_mark(const char *path, char out[60]) { // "": it is not there
+    struct stat st;
+    *out = 0;
+    if (*path == '/' && !access(path, R_OK) && !stat(path, &st)) snprintf(out, 60, "%lld %lld.%09ld", (long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
+}
+static void bringing_add(const char *path, const char *set, const ContactFile *f) {
+    BookFile b = {.path = xstrdup(path)};
+    char mark[60];
+    book_mark(path, mark);
+    b.mark = xstrdup(mark);
+    snprintf(b.set, sizeof b.set, "%s", set);
+    vec_push(&bringing.files, b);
+    for (int k = 0; f && k < f->n; k++) if (f->made[k].uid) vec_push(&bringing.uids, xstrdup(f->made[k].uid));
+}
+void book_save(JW *w) {
+    if (!bringing.files.n) return;
+    jw_kint(w, "account", bringing.account);
+    jw_key(w, "files"); jw_arr(w);
+    for (int i = 0; i < bringing.files.n; i++) { const BookFile *f = &bringing.files.v[i]; jw_obj(w); jw_kstr(w, "path", f->path); jw_kstr(w, "mark", f->mark); jw_kstr(w, "set", f->set); jw_end_obj(w); }
+    jw_end_arr(w);
+    jw_key(w, "uids"); jw_arr(w); for (int i = 0; i < bringing.uids.n; i++) jw_str(w, bringing.uids.v[i]); for (int i = 0; i < bringing.first.n; i++) jw_str(w, bringing.first.v[i]); jw_end_arr(w);
+}
+void book_load(const Json *j) {
+    const Json *files = json_get(j, "files"), *uids = json_get(j, "uids");
+    if (bringing.files.n || !files || files->type != J_ARR || !uids || uids->type != J_ARR) return;
+    bringing.account = (int)json_int(j, "account", 0);
+    for (const Json *x = files->child; x; x = x->next) {
+        if (!json_str(x, "path")) continue;
+        BookFile f = {.path = xstrdup(json_str(x, "path")), .mark = xstrdup(json_str(x, "mark") ? json_str(x, "mark") : "")};
+        snprintf(f.set, sizeof f.set, "%s", json_str(x, "set") ? json_str(x, "set") : "");
+        vec_push(&bringing.files, f);
+    }
+    for (const Json *x = uids->child; x; x = x->next) if (x->type == J_STR) vec_push(&bringing.uids, xstrdup(x->str));
+    bringing.left = bringing.files.n;
+}
+static bool book_there(void) { // all files, as they were
+    bool there = bringing.files.n > 0;
+    for (int i = 0; there && i < bringing.files.n; i++) { char mark[60]; book_mark(bringing.files.v[i].path, mark); there = *mark && str_eq(mark, bringing.files.v[i].mark); }
+    return there;
+}
+bool contacts_left(BookLeft *out) {
+    if (!bringing.left || !account_of(bringing.account) || !engine_all_shown(bringing.account)) return false;
+    if (!bringing.known) for (int i = 0; i < bringing.uids.n; i++) { // once: there may be 50,000
+        const Contact *c = NULL;
+        int turn = 0;
+        do { // a group may be there in each account
+            char *uid = uid_turn(bringing.uids.v[i], turn++);
+            c = NULL;
+            for (int a = 0; a < m.accounts.n && !c; a++) c = by_uid(m.accounts.v[a]->id, uid);
+            if (c) vec_push(&bringing.came, c->id);
+            free(uid);
+        } while (c && c->is_group && turn < m.accounts.n);
+    }
+    bringing.known = true;
+    const bool there = book_there();
+    if (bringing.state == BOOK_UNREAD && !there) bringing.state = BOOK_GONE;
+    bringing.paths.n = 0;
+    for (int i = 0; i < bringing.files.n; i++) vec_push(&bringing.paths, bringing.files.v[i].path);
+    *out = (BookLeft){.state = bringing.state, .account = bringing.account, .came = bringing.there, .all = bringing.all, .fresh = bringing.came.n, .before = bringing.before, .n = bringing.files.n, .paths = bringing.paths.v, .there = there};
+    if (bringing.state == BOOK_COUNTED && out->came == out->all) { bringing_over(); return false; } // killed between the last of them and this being wiped out: nothing is missing
+    return true;
+}
+const char *contacts_left_set(int i) { return bringing.files.v[i].set; }
+void contacts_left_on(void) { // the rest comes now. Until that has begun, and while it goes on, it stands on the disk who came the first time: it may be cut short once more
+    bringing.turn++;
+    bringing.left = false, bringing.on = true;
+}
+int *contacts_left_over(int *n) {
+    int *ids = xmalloc((size_t)MAX(bringing.came.n, 1) * sizeof *ids);
+    *n = 0;
+    for (int i = 0; i < bringing.came.n; i++) if (contact_get(bringing.came.v[i])) ids[(*n)++] = bringing.came.v[i];
+    bringing_over();
+    return ids;
+}
+// Of everybody in these files: is he here, with all that stands there of him? As it would be found if they were brought in once more, a little at a time
+typedef struct { ContactFile **f; int n, at; u32 turn; Import *x; Dict came, before; int all, there; void (*then)(void *user); void *user; } BookCount;
+static void left_count(void *user) {
+    BookCount *c = user;
+    const double until = now_s() + act_long_piece;
+    while (c->turn == bringing.turn && c->at < c->n) {
+        if (!c->x) c->x = import_begin(c->f[c->at], bringing.account, true), c->x->counting = true;
+        if (!import_some(c->x, until)) { loop_timer(.001, left_count, c); return; }
+        c->all += c->x->all, c->there += c->x->there;
+        for (int i = 1; i < c->x->seen.n; i++) if (c->x->seen.v[i] & CAME && !dict_get(&c->came, (u64)i) && !dict_get(&c->before, (u64)i)) dict_set(&c->before, (u64)i, 1), bringing.before++;
+        import_free(c->x), c->x = NULL, c->at++;
+    }
+    if (c->x) import_free(c->x);
+    if (c->turn == bringing.turn) bringing.all = c->all, bringing.there = c->there, bringing.state = BOOK_COUNTED, touch(CH_CONTACTS);
+    dict_free(&c->came), dict_free(&c->before);
+    c->then(c->user);
+    free(c->f), free(c);
+}
+u32 contacts_left_look(void) { bringing.state = BOOK_COUNTING; return bringing.turn; } // the files are being read. What is given back tells whether it is still the same question then
+void contacts_left_read(u32 turn, ContactFile *const *f, int n, void (*then)(void *user), void *user) {
+    BookCount *c = xcalloc(1, sizeof *c);
+    c->f = xmalloc((size_t)MAX(n, 1) * sizeof *c->f), c->n = n, c->turn = turn, c->then = then, c->user = user;
+    memcpy(c->f, f, (size_t)n * sizeof *c->f);
+    if (turn == bringing.turn) {
+        bringing.before = 0;
+        for (int i = 0; i < bringing.came.n; i++) dict_set(&c->came, (u64)bringing.came.v[i], 1);
+        for (int i = 0; i < n; i++) if (f[i]->n < 0) bringing.state = BOOK_GONE, c->n = 0, c->turn--; // it cannot be read any more
+    }
+    left_count(c);
+}
+// Several at once: one after the other, as they stand, for what the second one adds to somebody of the first is done behind him, and so in Redo too. Stopped, all of them go back
+typedef struct { ContactFile **f; int n, at, account; bool named, back; void (*then)(void *user, bool stopped); void *user; } Files;
+static void files_on(void *user, bool stopped) {
+    Files *s = user;
+    if (stopped && !s->back) s->back = true; // the one that was at it has gone by itself
+    if (!s->back && ++s->at < s->n) { import_long(s->f[s->at], s->account, s->named, files_on, s); return; }
+    while (s->back && s->at-- > 0) if (s->f[s->at]->in) { import_back(s->f[s->at], files_on, s); return; }
+    if (s->back && bringing.first.n) { // stopped: what this one brought goes back, and what came before it was cut short is still here. The next start asks once more
+        for (int i = 0; i < bringing.uids.n; i++) free(bringing.uids.v[i]);
+        bringing.uids.n = 0;
+        for (int i = 0; i < bringing.first.n; i++) vec_push(&bringing.uids, bringing.first.v[i]);
+        vec_free(&bringing.first);
+        bringing.turn++, keep(KEEP_BOOK);
+    } else bringing_over();
+    s->then(s->user, s->back);
+    free(s->f), free(s);
+}
+// The rest of an import that was cut short goes where its first part went, whatever account the reader of the files has in mind, or nowhere
+static struct { int files, account; } rest; // so many of the files that contacts_import_read gets next belong to it
+bool contacts_import_files(ContactFile *const *f, const char *const *paths, int n, void (*then)(void *user, bool stopped), void *user) {
+    int all = 0, photos = 0;
+    bool same = bringing.on;
+    for (int i = 0, k = 0; i < n && same; i++) if (f[i]->n > 0) same = k < bringing.files.n && str_eq(paths[i], bringing.files.v[k++].path);
+    rest = (typeof(rest)){same ? n : 0, same ? bringing.account : 0};
+    const Account *to = account_get(same ? bringing.account : import_into);
+    if ((same || import_into) && (!to || (same && !keeps_contacts(to)))) return false; // contacts_import_read says so
+    Files *s = xcalloc(1, sizeof *s);
+    s->account = to ? to->id : contacts_account(), s->named = to != NULL;
+    s->f = xmalloc((size_t)MAX(n, 1) * sizeof *s->f);
+    for (int i = 0; i < n; i++) if (f[i]->n > 0) { s->f[s->n++] = f[i], all += f[i]->n; for (int k = 0; k < f[i]->n; k++) photos += f[i]->v[k]->photo != NULL; }
+    if (!contacts_many(all, photos)) { free(s->f), free(s); return false; }
+    s->at = -1, s->then = then, s->user = user;
+    typeof(bringing.uids) was = {0};
+    if (same) was.v = bringing.uids.v, was.n = bringing.uids.n, was.cap = bringing.uids.cap, memset(&bringing.uids, 0, sizeof bringing.uids);
+    bringing_over(); // whoever brings in something else has let the other be
+    for (int i = 0; i < was.n; i++) vec_push(&bringing.first, was.v[i]);
+    vec_free(&was);
+    for (int i = 0; i < n; i++) if (f[i]->n > 0) {
+        bringing_add(paths[i], f[i]->unsure ? f[i]->set : "", f[i]);
+    }
+    bringing.account = s->account;
+    keep(KEEP_BOOK), keep_now(); // before the first of them
+    files_on(s, false);
+    return true;
+}
 bool contacts_import_read(ContactFile *f, char err[256]) {
     came_new = came_known = 0;
-    Contact **v = f->v;
+    const bool of_rest = rest.files > 0, last = of_rest && !--rest.files;
+    const int into = of_rest ? rest.account : import_into;
+    const Account *to = account_get(into);
+    if (of_rest && to && !keeps_contacts(to)) { // who came the first time stays noted: the next start asks again
+        snprintf(err, 256, tr("The rest was to go to %.80s, and that account offers no contacts now. Nothing more was imported."), to->name && *to->name ? to->name : to->email ? to->email : "?");
+        if (last) bringing.on = false;
+        contacts_read_free(f);
+        return false;
+    }
+    if (into && !to) {
+        snprintf(err, 256, "%s", into < 0 ? tr("There is no account yet") : tr("This account is no longer here."));
+        contacts_read_free(f);
+        return false;
+    }
     const int n = f->n;
+    if (n >= 0 && !contacts_kept()) { snprintf(err, 256, "%s", tr("Your mail server keeps no contacts.")); contacts_read_free(f); return false; }
     if (n < 0) { snprintf(err, 256, "%s", f->err); contacts_read_free(f); return false; }
-    int *ids = xcalloc((size_t)MAX(n, 1), sizeof *ids), before = MAX(n_contact, 1), changed = 0, account = contacts_account();
-    u8 *seen = xcalloc((size_t)before, 1); // of those who were here: 1 came in the file, 2 and got something from it. One may come twice
-    Here here = {0};
-    for (int i = before - 1; i > 0; i--) if (contact_get(i) && !contact_readonly(contact[i])) here_add(&here, i); // where nothing can be added to somebody, they come in beside
+    Import *x = f->in; // it has been done already
+    if (x && x->stopped) { snprintf(err, 256, "%s", tr("Stopped. Nothing was changed.")); contacts_read_free(f); return false; }
     act_begin();
-    for (int pass = 0; pass < 2; pass++) // people first, then the groups they are in
-        for (int i = 0; i < n; i++) {
-            Contact *c = v[i];
-            if (c->is_group != (pass == 1)) continue;
-            Ints who = {0}; // written as -1 - place in the file
-            for (int k = 0; k < c->members.n; k++) { const int at = -1 - c->members.v[k]; if (at >= 0 && at < n && contact_get(ids[at])) vec_push(&who, ids[at]); }
-            do { // a group can name only those of its own account. Where its people lie in two, there is one of this name in each: nobody drops out of it in silence (964)
-                int home = who.n ? contact[who.v[0]]->account : account, left = 0;
-                for (int k = 0; k < who.n; k++) if (contact[who.v[k]]->account == account) home = account;
-                c->members.n = 0;
-                for (int k = 0; k < who.n; k++) if (contact[who.v[k]]->account == home) vec_push(&c->members, who.v[k]); else who.v[left++] = who.v[k];
-                who.n = left;
-                Contact *old = here_find(&here, c, home);
-                if (old && c->members.n && old->account != home) old = NULL;
-                c->account = old ? old->account : home;
-                Contact *both = old ? contact_with(old, c) : NULL;
-                bool more = !old || gained(old, both);
-                ids[i] = old ? old->id : MAX(n_contact, 1);
-                if (ids[i] < before) seen[ids[i]] |= more ? 3 : 1; else if (!old && !c->is_group) came_new++;
-                if (!old && f->made[i].is) contact_new(ids[i], home, &f->made[i]), here_add(&here, ids[i]);
-                else if (more) change(K_CONTACT, ids[i], both ? both : c), here_add(&here, ids[i]);
-                if (both) contact_free(both);
-            } while (who.n);
-            vec_free(&who);
-        }
-    for (int i = 1; i < before; i++) if (seen[i] && !contact[i]->is_group) came_known++, changed += seen[i] > 1;
+    if (x) act_adopt(x->a), x->a = NULL;
+    else {
+        f->in = x = import_begin(f, into, into != 0);
+        import_some(x, INFINITY);
+        import_count(x);
+    }
+    came_new = x->fresh, came_known = x->known;
+    if (bringing.on && last) bringing_over(); // the rest was so little that it came in one go
+    const int changed = x->changed;
     if (came_new) act_end(came_new == 1 ? tr("Imported 1 contact") : tr("Imported %d contacts"), came_new);
     else if (changed) act_end(changed == 1 ? tr("Updated 1 contact") : tr("Updated %d contacts"), changed);
     else act_end("%s", tr("Imported groups of contacts")); // or nothing at all, and then there is nothing to take back
-    file_done(f);
-    free(ids); free(seen);
-    dict_free(&here.emails); dict_free(&here.names); vec_free(&here.same);
+    contacts_read_free(f);
     if (!n) snprintf(err, 256, "%s", tr("There are no contacts in this file."));
     return n > 0;
 }
-static bool photo_came_as(const void *im, Buf *file) { return engine_photo(((const Image *)im)->id, file); }
-bool contacts_export(const char *path, char err[256]) {
+// The file is written beside the window (loop_aside): of photos that did not come from the server each takes 12 ms, and the disk, or a stick, its own time
+typedef struct { Contact **v; int n, late; char *path; bool ok; char err[256]; ExportFn fn; void *user; } BookOut;
+static BookOut *book_out; // the one that is under way
+static bool photo_came_as(const void *image, Buf *file) {
+    Image *im = (Image *)image;
+    if (engine_photo(im, file)) return true;
+    if (!photo_has(im)) return false;
+    buf_add(file, im->file, im->file_n);
+    return true;
+}
+static BookOut *book_begin(const char *path) { // what it takes from here; the photos are only held
+    BookOut *x = xcalloc(1, sizeof *x);
     contacts_sort();
-    const Contact **v = xmalloc((size_t)MAX(by_name.n, 1) * sizeof *v);
-    for (int i = 0; i < by_name.n; i++) v[i] = contact[by_name.v[i]];
+    x->path = xstrdup(path);
+    x->v = xmalloc((size_t)MAX(by_name.n, 1) * sizeof *x->v);
+    for (int i = 0; i < by_name.n; i++) {
+        Contact *c = contact[by_name.v[i]];
+        char *card = c->card;
+        c->card = NULL; // not asked for
+        x->v[x->n++] = contact_copy(c);
+        c->card = card;
+        x->late += c->photo_there && !c->photo; // a photo that has not come from the server yet
+    }
+    return x;
+}
+static void book_write(BookOut *x) { // any thread
     Buf b = {0};
-    vcard_photo = photo_came_as;
-    vcard_write(v, by_name.n, &b);
-    vcard_photo = NULL;
-    int late = 0; // photos that have not come from the server yet
-    for (int i = 0; i < by_name.n; i++) late += v[i]->photo_there && !v[i]->photo;
-    free(v);
-    bool ok = write_chosen(path, b.p ? b.p : "", b.n, 0600);
-    if (!ok) file_unwritten(err);
-    else if (late == 1) snprintf(err, 256, "%s", tr("Exported, but without 1 photo that has not been loaded."));
-    else if (late) snprintf(err, 256, tr("Exported, but without %d photos that have not been loaded."), late);
+    vcard_write_with((const Contact *const *)x->v, x->n, 30, photo_came_as, &b);
+    x->ok = write_chosen(x->path, b.p ? b.p : "", b.n, 0600);
+    if (!x->ok) file_unwritten(x->err);
+    if (x->ok && x->late == 1) snprintf(x->err, sizeof x->err, "%s", tr("Exported, but without 1 photo that has not been loaded."));
+    else if (x->ok && x->late) snprintf(x->err, sizeof x->err, tr("Exported, but without %d photos that have not been loaded."), x->late);
     buf_free(&b);
+    for (int i = 0; i < x->n; i++) contact_free(x->v[i]);
+    free(x->v), x->v = NULL;
+}
+static void book_done(void *user) {
+    BookOut *x = user;
+    if (book_out == x) book_out = NULL, exports_other(-1);
+    if (x->fn) x->fn(x->ok, x->err, x->user);
+    free(x->path); free(x);
+}
+static void book_run(void *user) { book_write(user); }
+bool contacts_export_then(const char *path, ExportFn fn, void *user) {
+    if (book_out) return false;
+    BookOut *x = book_out = book_begin(path);
+    x->fn = fn, x->user = user;
+    exports_other(1);
+    loop_aside(book_run, book_done, x);
+    return true;
+}
+bool contacts_export(const char *path, char err[256]) { // now, for who can wait
+    BookOut *x = book_begin(path);
+    book_write(x);
+    const bool ok = x->ok;
+    if (x->err[0]) snprintf(err, 256, "%s", x->err);
+    free(x->path); free(x);
     return ok;
 }
 
@@ -1098,9 +1636,9 @@ void people_reset(void) {
     buf_free(&said.b);
     said = (typeof(said)){0};
     n_contact = cap_contact = 0;
-    contacts_dirty = true;
+    contacts_dirty = true, email_again = false, email_gone = 0;
     vec_free(&by_name);
-    dict_free(&by_email); dict_free(&by_cjid); dict_free(&by_person);
+    dict_free(&by_email); dict_free(&email_more); dict_free(&by_cjid); dict_free(&by_person); dict_free(&became);
     for (int i = 0; i < people.n; i++) { after_frame(free, people.v[i].email); after_frame(free, people.v[i].name); }
     vec_free(&people);
 }

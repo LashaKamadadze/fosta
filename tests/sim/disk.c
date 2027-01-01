@@ -95,6 +95,7 @@ void disk_tick(void) { // by itself the kernel brings names with the next commit
     for (int i = 0; i < D.inos.n; i++) if (ino(i)->dirty && ino(i)->dirtied < W->now - 30 * SECOND) keep(ino(i));
 }
 #define DATA "/home/sim/data/fosta/"
+#define RAM "/home/sim/run/"
 i64 disk_sure_to(const char *path) { int i = disk_find(path); return i < 0 ? 0 : ino(i)->dirty ? ino(i)->dirtied : W->now; }
 bool disk_has_copy(i64 since) { // and the store with its key: without that nobody can open it
     const int key = name_at(&D.kept, DATA "secrets/store");
@@ -109,6 +110,8 @@ void disk_power_cut(void) {
     disk_tick();
     const int secrets = disk_find(DATA "secrets/store");
     W->log_sure = disk_sure_to(DATA "local.log");
+    for (int i = D.now.n; i-- > 0;) if (str_starts(D.now.v[i].path, RAM)) name_set(&D.now, D.now.v[i].path, -1);
+    for (int i = 0; i < D.inos.n; i++) if (ino(i)->ram) ino(i)->dirty = false;
     ops_keep(dice(R_DISK, D.ops.n + 1));
     for (int i = 0; i < D.inos.n; i++) {
         Ino *f = ino(i);
@@ -164,11 +167,11 @@ static size_t room_for(size_t n) {
     D.room -= n;
     return n;
 }
-static void takes(double a, double b, bool sure) { // milliseconds, or seconds while it is slow. sure: it is waited for until it has it for certain
+static void takes(double a, double b) { // milliseconds, or seconds while it is slow
     double ms = W->now < D.slow_until ? between(R_DISK, 200, 4000) : between(R_DISK, a, b);
     const i64 from = W->now;
     pass_time((i64)(ms * 1e6));
-    if (sure) still_disk(from);
+    still_disk(from);
 }
 
 // ── With descriptors ────────────────────────────────────────────
@@ -217,11 +220,11 @@ ssize_t disk_pwrite(Fd *f, const void *p, size_t n, off_t at) {
     Ino *i = ino(f->ino);
     size_t want = h.kind ? h.torn : n;
     if (W->mood.short_io && !h.kind && n > 1 && !dice(R_DISK, 12)) want = 1 + (size_t)dice(R_DISK, (int)MIN(n - 1, 1 << 20));
-    size_t old = (size_t)at < i->now.n ? MIN(want, i->now.n - (size_t)at) : 0, got = old + room_for(want - old); // what overwrites needs no room
+    size_t old = (size_t)at < i->now.n ? MIN(want, i->now.n - (size_t)at) : 0, got = i->ram ? want : old + room_for(want - old); // what overwrites needs no room
     watch_bytes("the disk", p, got);
     if (got) put(i, p, got, (size_t)at);
     effect_end(h);
-    takes(.004, .05, false);
+    if (i->ram) turn(); else takes(.004, .05);
     if (!got && n) { step("full", (i64)n, 0); errno = ENOSPC; return -1; }
     return (ssize_t)got;
 }
@@ -231,7 +234,7 @@ int disk_sync(Fd *f) {
     Bytes was = {0};
     bytes_set(&was, ino(f->ino)->now.p, ino(f->ino)->now.n);
     const i64 from = W->now;
-    takes(.2, 6, true);
+    takes(.2, 6);
     Ino *i = ino(f->ino);
     // Two may wait for the same file, and the one that asked first be told last: what the other one was promised meanwhile stays certain
     if (i->dirty && from >= i->synced) bytes_set(&i->kept, was.p, was.n), i->dirty = i->now.n != was.n || memcmp(i->now.p, was.p, was.n), i->dirtied = from;
@@ -288,7 +291,8 @@ int __wrap_open(const char *path, int flags, ...) {
         if (!(flags & O_CREAT) || !parent_there(p)) return none();
         Strike h = effect("create", 0);
         i = ino_new(false, mode & ~022);
-        op_note(p, NULL, i);
+        ino(i)->ram = str_starts(p, RAM);
+        if (ino(i)->ram) name_set(&D.now, p, i); else op_note(p, NULL, i);
         effect_end(h);
     } else if ((flags & O_TRUNC) && ino(i)->now.n) {
         Strike h = effect("empty", 0);
@@ -338,7 +342,7 @@ static int gone(const char *path) {
     Strike h = effect("unlink", 0);
     say("unlink %s", p);
     const int old = disk_find(p);
-    op_note(p, NULL, -1);
+    if (ino(old)->ram) name_set(&D.now, p, -1); else op_note(p, NULL, -1);
     freed(old);
     effect_end(h);
     return 0;

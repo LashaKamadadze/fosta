@@ -2,6 +2,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "pim/mime_code.h"
+bool draft_bytes(const OutFile *f, Buf *out); bool draft_bytes(const OutFile *f, Buf *out) { return read_file(f->path, out); } // the door, which has a test of its own (test_compose.c)
 
 static int bad, checks;
 #define CHECK(x) (checks++, (x) ? 0 : (bad++, printf("%s:%d: %s\n", __FILE__, __LINE__, #x)))

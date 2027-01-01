@@ -39,6 +39,10 @@ void contacts_read_drop(void *read);
 // True: one of them is unsure, so the person is asked, and `then` runs with the answer: another read is in its place, or path is "" and read NULL
 // because it is to be left out. It may have to be asked again about the next one
 bool contacts_set_ask(char **paths, void **read, int n, void (*then)(void *user), void *user);
+const char *contacts_set_said(UI *ui, const char *name); // of a file of this name: that it does not say its set, and what to do
+const char *contacts_set_pick(UI *ui, Id id, Rect r, const char *set); // the choice of it; NULL: none was made
+void contacts_left_question(void);             // the same of an import that was cut short
+void contacts_bring_files(int account, char **paths, int n); // as if they had been chosen, for this account
 void contacts_set_question(void);              // the dialog; once per frame
 // What contacts_bring did since this was asked last: "Imported 2 contacts, 3 were there already. 1 line had no name, address
 // or number." Everything that was left out is in it. out NULL: only begins to count anew

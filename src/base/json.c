@@ -202,7 +202,7 @@ Json *json_parse(Arena *a, const char *text, size_t n) {
 // ── Reading ─────────────────────────────────────────────────────
 Json *json_get(const Json *o, const char *key) {
     if (!o || o->type != J_OBJ) return NULL;
-    for (Json *c = o->child; c; c = c->next) if (!strcmp(c->key, key)) return c;
+    for (Json *c = o->child; c; c = c->next) if (*c->key == *key && !strcmp(c->key, key)) return c; // most are told apart by the first letter
     return NULL;
 }
 Json *json_at(const Json *a, int i) {
@@ -239,6 +239,7 @@ double json_num(const Json *o, const char *key, double fallback) {
 i64 json_int(const Json *o, const char *key, i64 fallback) {
     const Json *j = json_get(o, key);
     if (!j || j->type != J_NUM) return fallback;
+    if (j->num > -9e15 && j->num < 9e15 && (double)(i64)j->num != j->num) return fallback; // 1.5 is no count of anything. What is too large stays the largest: some servers say so that there is no limit
     return j->num >= 9223372036854775807.0 ? INT64_MAX : j->num <= -9223372036854775808.0 ? INT64_MIN : (i64)j->num;
 }
 bool json_bool(const Json *o, const char *key, bool fallback) {

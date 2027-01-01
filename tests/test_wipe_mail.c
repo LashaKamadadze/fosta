@@ -59,9 +59,15 @@ static void p_cbc(void) { // a key, enciphered as in a PKCS #12 file
     Buf b = {.secret = true}, c = {0};
     pgp_cbc_encrypt(&aes, in, key, 32, &c);
     pgp_cbc_decrypt(&aes, in, (u8 *)c.p, c.n, &b);
-    pgp_des3_cbc_decrypt(key, in, in, 64, &b);
     buf_free(&b); buf_free(&c);
 }
+static u8 rest[40]; // with half a block at the end, and nothing after it that could hide that (31arm-4, 1)
+static Buf rest_sealed;
+static void p_cbc_rest(void) { Buf b = {.secret = true}; MUST(pgp_cbc_decrypt(&aes, in, (u8 *)rest_sealed.p, rest_sealed.n, &b)); buf_free(&b); }
+static void p_cbc_torn(void) { Buf b = {.secret = true}; MUST(!pgp_cbc_decrypt(&aes, in, (u8 *)rest_sealed.p, rest_sealed.n - 16, &b)); buf_free(&b); } // the padding is wrong
+static void p_des3(void) { Buf b = {.secret = true}; pgp_des3_cbc_decrypt(key, in, in, 64, &b); buf_free(&b); }
+static u8 des_in[16];
+static void p_des_last(void) { Buf b = {.secret = true}; MUST(pgp_des3_cbc_decrypt(key, in, des_in, 16, &b)); buf_free(&b); }
 static void p_pad(void) {
     pgp_rsa_seal_pkcs1((Bytes){big, 256}, (Bytes){(const u8 *)"\1\0\1", 3}, key, 32, res);
     pgp_rsa_seal_oaep((Bytes){big, 256}, (Bytes){(const u8 *)"\1\0\1", 3}, 256, key, 32, res);
@@ -76,7 +82,9 @@ static Buf locked, plain;
 static Bytes body;
 static int at, ver;
 static void s_put(void) { out.n = 0; MUST(session_put(&keys[at], &session, ver == 6, false, &out)); }
-static void s_open(void) { MUST(session_open(&keys[at], &opened[at], ver, pgp_rd_of(body.p, body.n), &got) && !memcmp(got.key, session.key, 32)); }
+static Session both[2]; // left_case runs it twice
+static int turn;
+static void s_open(void) { MUST(session_open(&keys[at], &opened[at], ver, pgp_rd_of(body.p, body.n), &both[turn++ % 2])); }
 static void s_open_bad(void) { (void)session_open(&keys[at], &opened[at], ver, pgp_rd_of(body.p, body.n), &got); }
 static void s_pass(void) { (void)session_from_pass(body, PASS, &got); }
 static void s_seipd(void) { out.n = 0; if (ver == 1) pgp_seipd1_put(&session, &plain, &out); else pgp_seipd2_put(&session, AEAD_OCB, &plain, &out); }
@@ -109,22 +117,56 @@ static void w_pass(void) { MUST(pgp_set_passphrase(fpr, NULL, PASS, err) && pgp_
 static void w_export(void) { buf_free(&exported); exported.secret = true; MUST(pgp_export(fpr, true, &exported)); }
 static void w_seal(void) { letter.n = 0; MUST(pgp_encrypt("hello", 5, alice, "alice@openpgp.example", NULL, &letter, err)); }
 static void w_open(void) {
-    Mime m = {.type = (char *)"application/octet-stream", .name = (char *)"x.asc", .body = letter};
-    CryptoResult r;
+    static Mime m; // not on the stack that is looked at
+    m = (Mime){.type = (char *)"application/octet-stream", .name = (char *)"x.asc", .body = letter};
+    static CryptoResult r; // not on the stack that is looked at
     pgp_open(&m, PASS, &r);
     MUST(r.decrypted && !r.error[0]);
     buf_free(&r.plain);
 }
 static void w_generate(void) { KeyInfo k; MUST(pgp_generate("New", "new@x.ge", PASS, err) && pgp_find("new@x.ge", &k) && pgp_delete(k.fingerprint)); }
+static void w_generate_only(void) { MUST(pgp_generate("New", "new@x.ge", PASS, err)); }
 static void w_p12(void) { MUST(smime_import((u8 *)text.p, text.n, "bob", err)); }
 static void w_cms_open(void) {
     Mime *m = mime_parse(letter.p, letter.n);
-    CryptoResult r;
+    static CryptoResult r; // not on the stack that is looked at
     smime_open(m, NULL, &r);
     MUST(r.decrypted);
     buf_free(&r.plain);
     mime_free(m);
 }
+static const StoredCert *torn; // what the keyring gives back for it is a key but for its last two letters
+static void w_unlock_damaged(void) { static PrivKey k; MUST(!smime_store_unlock(torn, &k)); }
+static void unlock_damaged(void) {
+    StoredCerts s = {0};
+    smime_store_load(&s);
+    torn = smime_store_find(&s, "bob@smime.example", true, 0);
+    char *tail = NULL, last[2];
+    for (int i = 0; torn && i < n_secrets; i++) if (strstr(secrets[i].name, torn->id)) tail = secrets[i].value + 62;
+    if (!tail) die("no key in the keyring");
+    memcpy(last, tail, 2), memcpy(tail, "??", 2);
+    left_case("a key of the keyring that is damaged", w_unlock_damaged, NULL);
+    memcpy(tail, last, 2);
+    smime_store_free(&s);
+}
+// A PKCS #12 file without locks, with one key in it that is above the order of its curve
+static Buf strange;
+static void strange_file(const u8 scalar_[32]) {
+    Buf *b = &strange;
+    size_t o[16];
+    int n = 0;
+    #define IN(tag) (o[n++] = smime_der_open(b, tag))
+    IN(0x30); smime_der_uint(b, 3);
+    IN(0x30); smime_der_put(b, 0x06, OID_DATA, 9); IN(0xA0); IN(0x04); IN(0x30); // the list of safes
+    IN(0x30); smime_der_put(b, 0x06, OID_DATA, 9); IN(0xA0); IN(0x04); IN(0x30); // one safe
+    IN(0x30); smime_der_put(b, 0x06, "\x2a\x86\x48\x86\xf7\x0d\x01\x0c\x0a\x01\x01", 11); IN(0xA0); // a bag with a bare key
+    IN(0x30); smime_der_uint(b, 0);
+    IN(0x30); smime_der_put(b, 0x06, OID_EC, 7); smime_der_put(b, 0x06, OID_P256, 8); smime_der_close(b, o[--n]);
+    IN(0x04); IN(0x30); smime_der_uint(b, 1); smime_der_put(b, 0x04, scalar_, 32);
+    while (n) smime_der_close(b, o[--n]);
+    #undef IN
+}
+static void w_strange(void) { MUST(!smime_import((u8 *)strange.p, strange.n, "", err) && strstr(err, "kind of key")); }
 static const char *who;
 static void w_cms_sign(void) { out.n = 0; MUST(smime_sign("hello", 5, who, &out, err)); }
 static void w_cms_seal(void) { out.n = 0; MUST(smime_encrypt("hello", 5, (const char *const[]){who, NULL}, &out, err)); }
@@ -136,7 +178,12 @@ static void tell_cms(const char *email) { // the private key of a certificate in
         const StoredCert *c = smime_store_find(&s, email, true, e);
         MUST(c && smime_store_unlock(c, &k));
         left_secret(e ? "opens letters" : "signs", k.d, k.dn);
-        for (int i = 0; i < n_secrets; i++) if (c && strstr(secrets[i].name, c->id)) left_secret("of the keyring", secrets[i].value, 64);
+        for (int i = 0; i < n_secrets; i++) if (c && strstr(secrets[i].name, c->id)) {
+            u8 raw[32];
+            for (int b = 0; b < 32; b++) { unsigned v = 0; sscanf(secrets[i].value + 2 * b, "%2X", &v); raw[b] = (u8)v; }
+            left_secret("of the keyring", secrets[i].value, 64);
+            left_secret("the same, as a key", raw, 32);
+        }
     }
     smime_store_free(&s);
 }
@@ -172,8 +219,23 @@ int main(void) {
     aes_init(&aes, key, 256); left_secret("round keys", aes.rk, 240);
     left_case("key wrap", p_wrap, NULL);
     memset(h, 0, 16); aes_block(&aes, h, h); left_secret("AES of zeros", h, 16);
+    left_secret("last piece of the text", in + 320, 13);
     left_case("eax, ocb, gcm, cfb", p_modes, NULL);
-    left_case("cbc, des3", p_cbc, NULL);
+    random_bytes(des_in, 16);
+    Buf opened_ = {.secret = true};
+    for (int i = 0; i < 256 && !opened_.n; i++) des_in[7] = (u8)i, pgp_des3_cbc_decrypt(key, in, des_in, 16, &opened_); // until the last byte says that one byte is padding
+    MUST(opened_.n >= 8);
+    memcpy(k, opened_.p + 8, opened_.n - 8), memset(k + opened_.n - 8, (int)(16 - opened_.n), 16 - opened_.n);
+    left_secret("last block of 3DES", k, 8);
+    left_case("des3, its last block", p_des_last, NULL);
+    buf_free(&opened_);
+    left_case("cbc", p_cbc, NULL);
+    random_bytes(rest, sizeof rest), rest[31] = 0xFF; // or what is left without the last block would end in a good padding now and then
+    pgp_cbc_encrypt(&aes, in, rest, sizeof rest, &rest_sealed);
+    left_secret("text with a rest", rest, sizeof rest);
+    left_case("cbc, a rest in the last block", p_cbc_rest, NULL);
+    left_case("cbc, wrong padding", p_cbc_torn, NULL);
+    left_case("des3", p_des3, NULL);
     left_secret("unpadded", small + 224, 32);
     left_case("rsa padding", p_pad, NULL);
 
@@ -206,7 +268,9 @@ int main(void) {
             left_secret("shared secret", z, zn);
         }
         snprintf(title, sizeof title, "session_open v%d, %s", ver, names[at]);
+        turn = 0, memset(both, 0, sizeof both);
         left_case(title, s_open, NULL);
+        for (int i = 0; i < turn; i++) MUST(!memcmp(both[i].key, session.key, 32)); // only now: to compare puts it into registers, too
         ((u8 *)body.p)[body.n - 1] ^= 1;
         snprintf(title, sizeof title, "session_open v%d, %s, damaged", ver, names[at]);
         left_case(title, s_open_bad, NULL);
@@ -286,6 +350,11 @@ int main(void) {
     w_p12();
     tell_cms("bob@smime.example");
     left_case("import of PKCS #12", w_p12, NULL);
+    unlock_damaged();
+    random_bytes(k, 32), memset(k, 0xFF, 8);
+    strange_file(k);
+    left_secret("refused scalar", k, 32);
+    left_case("import of a key above the order", w_strange, NULL);
     buf_free(&letter);
     letter = sample(letters, "9788 C.1.4");
     left_case("open S/MIME, RSA", w_cms_open, NULL);
@@ -305,6 +374,15 @@ int main(void) {
     buf_str(&letter, "From: a@b\r\nContent-Type: application/pkcs7-mime\r\nContent-Transfer-Encoding: base64\r\n\r\n");
     base64_encode(out.p, out.n, false, &letter);
     left_case("open S/MIME, X25519", w_cms_open, NULL);
+    left_empty("S/MIME, opened, all of the stack", w_cms_open, BELOW_256K), left_empty("S/MIME, signed, all of the stack", w_cms_sign, BELOW_256K), left_empty("S/MIME, sealed, all of the stack", w_cms_seal, BELOW_256K);
+    buf_free(&text);
+    text = sample(draft, "2.1.2");
+    left_empty("OpenPGP, import, all of the stack", w_import, BELOW_256K), left_empty("OpenPGP, export, all of the stack", w_export, BELOW_256K);
+    letter.n = 0, w_seal();
+    left_empty("OpenPGP, opened, all of the stack", w_open, BELOW_256K), left_empty("OpenPGP, sealed, all of the stack", w_seal, BELOW_256K);
+    left_empty("OpenPGP, a new key, all of the stack", w_generate_only, BELOW_256K);
+    for (KeyInfo k_; pgp_find("new@x.ge", &k_);) MUST(pgp_delete(k_.fingerprint));
+    left_empty("OpenPGP, another passphrase, all of the stack", w_pass, BELOW_256K);
     char cmd[100];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
     if (system(cmd)) wrong++;

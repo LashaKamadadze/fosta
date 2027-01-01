@@ -15,7 +15,7 @@ def there_and_back(what, act, look, after, a=None):
     before = look()
     act()
     if callable(after):
-        done = becomes(lambda: after(look()), f"{what}: the server has it", 8)
+        done = becomes(lambda: (now := look()) is not None and after(now), f"{what}: the server has it", 8) # TMail does not find a letter for a moment after it was changed
         now = look()
     else:
         now = same(look, after, f"{what}: the server has it") and after or look()
@@ -201,7 +201,7 @@ def snooze_mute_block():
     there_and_back("snooze", lambda: a.do(f'do snooze "{s}" 3600'), lambda: view(ana, s), lambda v: v[0] != ["inbox"] and any(k.startswith("fosta-snooze-") for k in v[1]))
     note("snoozed letters lie in " + str([b["name"] + ":" + str(b["role"]) for b in ana.boxes() if "nooz" in b["name"]]))
     a.do(f'do snooze "{s}" 4')
-    becomes(lambda: "inbox" not in ana.where(s), "asleep")
+    becomes(lambda: "inbox" not in (ana.where(s) or ["inbox"]), "asleep")
     becomes(lambda: ana.where(s) == ["inbox"], "it wakes by itself, on the server too", 12)
     check("seen" not in a.email(s)["flags"], "unread again")
     boxes = [b["name"] for b in ana.boxes()]
@@ -211,7 +211,7 @@ def snooze_mute_block():
     pick("Noise")
     there_and_back("mute", lambda: a.do("cmd mute"), lambda: view(ana, "Noise"), lambda v: v[0] == ["archive"])
     a.do("cmd redo")
-    until(lambda: ana.where("Noise") == ["archive"])
+    until(lambda: (v := view(ana, "Noise")) and v[0] == ["archive"] and "$muted" in v[1])  # the letter may be moved before it is marked
     deliver("ana", "Re: Noise", headers={"In-Reply-To": f"<{first}>", "References": f"<{first}>"})
     same(lambda: ana.where("Re: Noise"), ["archive"], "an answer in a muted conversation skips the inbox")
     a.do('do block "pest@example.net"')

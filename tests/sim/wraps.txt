@@ -6,4 +6,5 @@ opendir fdopendir readdir closedir dirfd realpath __realpath_chk flock fcntl mma
 socket connect send recv __recv_chk setsockopt getsockopt getaddrinfo freeaddrinfo
 eventfd pipe timerfd_create timerfd_settime inotify_init1 inotify_add_watch
 getpid gettid getuid geteuid getgid getpwuid gethostname kill signal sigaction exit sysconf
-dl_render box_warm box_take box_job self_lock self_fence sys_no_dumps log_msg secret_set secret_read
+dl_render box_warm box_take box_job self_lock self_fence sys_no_dumps log_msg secret_set secret_read secret_make
+account_say

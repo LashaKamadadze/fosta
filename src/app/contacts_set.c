@@ -3,6 +3,7 @@
 #include "app/contacts.h"
 #include "app/reader.h"
 #include "app/shell.h"
+#include "sys/a11y.h"
 #include "base/loop.h"
 
 enum { SHOWN = 5 };
@@ -21,6 +22,7 @@ static struct {
     char **path; void **read; // the one that is asked about: where they stand in the list of whoever asked
     int at, wanted;           // which set, and which one is being read in just now
     int who[SHOWN], n;        // places in the file
+    double since;             // it stands there
     void (*then)(void *user); void *user;
 } q;
 
@@ -50,7 +52,7 @@ bool contacts_set_ask(char **paths, void **read, int n, void (*then)(void *user)
         q.at = 0;
         for (int k = 0; k < COUNT(sets); k++) if (str_eq(sets[k], f->set)) q.at = k;
         q.path = &paths[i], q.read = &read[i], q.then = then, q.user = user;
-        q.open = true, q.busy = false;
+        q.open = true, q.busy = false, q.since = 0;
         if (app.ui) ui_repaint(app.ui);
         return true;
     }
@@ -69,7 +71,9 @@ static void again_done(void *user) {
         contacts_read_drop(*q.read);
         *q.read = a->read;
         q.at = a->set;
-        if (q.n && q.who[q.n - 1] >= f->n) choose_people(f);
+        bool there = true; // they are in the order of names first, not of the file, and the file may be another one by now
+        for (int i = 0; i < q.n; i++) there &= q.who[i] < f->n;
+        if (!there) choose_people(f);
     } else contacts_read_drop(a->read); // the file has gone meanwhile: what is here stays
     free(a->path), free(a);
     if (app.ui) ui_repaint(app.ui);
@@ -87,12 +91,26 @@ static void answered(bool take) {
     else contacts_read_drop(*q.read), *q.read = NULL, **q.path = 0; // left out
     loop_post(q.then, q.user);
 }
+const char *contacts_set_pick(UI *ui, Id id, Rect r, const char *set) {
+    const char *names[COUNT(sets)];
+    int now = 0;
+    for (int i = 0; i < COUNT(sets); i++) {
+        names[i] = set_kinds[i] ? arena_printf(&ui->frame, "%s (%s)", tr(set_names[i]), set_kinds[i]) : tr(set_names[i]);
+        if (str_eq(sets[i], set)) now = i;
+    }
+    const bool other = ui_select(ui, id, r, names, COUNT(sets), &now);
+    ui_access(ui, id, r, "combobox", tr("Character set"), names[now]);
+    return other ? sets[now] : NULL;
+}
+const char *contacts_set_said(UI *ui, const char *name) {
+    return arena_printf(&ui->frame, tr("“%.80s” does not say in which character set it was written. If the names look wrong, choose another one."), str_line(arena_printf(&ui->frame, "%s", name)));
+}
 void contacts_set_question(void) {
     UI *ui = app.ui;
     if (!q.open) return;
     const Theme *t = ui->t;
     const char *file = strrchr(*q.path, '/') ? strrchr(*q.path, '/') + 1 : *q.path;
-    const char *title = tr("Can you read these names?"), *text = arena_printf(&ui->frame, tr("“%.80s” does not say in which character set it was written. If they look wrong, choose another one."), str_line(arena_printf(&ui->frame, "%s", file)));
+    const char *title = tr("Can you read these names?"), *text = contacts_set_said(ui, file);
     const Choice v[] = {{ID("set-no"), tr("Cancel"), 0}, {ID("set-yes"), tr("Import"), BTN_PRIMARY | (q.busy ? BTN_DISABLED : 0)}};
     const float w = MIN(MAX(460, 48 + ui_answers_width(ui, v, 2)), ui->w - 32), in = w - 48, lh = ui_line(ui, 20), bh = ui_line(ui, 36), row = ui_line(ui, 26);
     const float hh = dl_paragraph(NULL, ui_type(ui, T_TITLE), rect(0, 0, in, 0), ui_line(ui, 28), 0, 0, title, -1), th = dl_paragraph(NULL, ui_type(ui, T_BODY), rect(0, 0, in, 0), lh, 0, 0, text, -1), ah = ui_answers_height(ui, v, 2, in, bh);
@@ -108,13 +126,8 @@ void contacts_set_question(void) {
         dl_paragraph(ui->d, ui_type(ui, T_BODY), at, lh, 0, t->text2, text, -1);
         ui_access(ui, ID("set-text"), at, "label", text, NULL);
         cut_top(&r, 16);
-        const char *names[COUNT(sets)];
-        for (int i = 0; i < COUNT(sets); i++) names[i] = set_kinds[i] ? arena_printf(&ui->frame, "%s (%s)", tr(set_names[i]), set_kinds[i]) : tr(set_names[i]);
-        int now = q.busy ? q.wanted : q.at;
-        at = cut_top(&r, 32);
-        const bool other = ui_select(ui, ID("set"), at, names, COUNT(sets), &now);
-        ui_access(ui, ID("set"), at, "combobox", tr("Character set"), names[now]);
-        if (other && !q.busy) read_again(now);
+        const char *other = contacts_set_pick(ui, ID("set"), cut_top(&r, 32), sets[q.busy ? q.wanted : q.at]);
+        for (int i = 0; i < COUNT(sets) && other && !q.busy; i++) if (sets[i] == other) { read_again(i); break; }
         cut_top(&r, 12);
         Rect box = cut_top(&r, (float)q.n * row + 16);
         dl_rect(ui->d, box, t->hover, 6);
@@ -125,10 +138,99 @@ void contacts_set_question(void) {
             ui_text(ui, at, T_BODY, q.busy ? t->text3 : t->text, -1, s);
             ui_access(ui, ID("set-name%d", i), at, "label", s, NULL);
         }
+        static const void *heard; // the names are the question: read out when it is asked, and again as they look in another set
+        if (q.busy || !q.since) q.since = ui->now;
+        if (q.busy || heard == *q.read) {}
+        else if (ui->now - q.since < .5) ui_repaint_in(ui, .51); // after the question itself
+        else if (ui_access_wanted(ui)) {
+            Buf all = {0};
+            for (int i = 0; i < q.n; i++) buf_fmt(&all, "%s%s", i ? ". " : "", shown(f->v[q.who[i]]));
+            a11y_say(all.n ? all.p : "", false);
+            buf_free(&all);
+            heard = *q.read;
+        }
         said = ui_answers(ui, v, 2, cut_bottom(&r, ah), bh);
         ui_modal_end(ui);
     }
     if (q.busy) { ui_repaint_in(ui, .1); return; } // it is read in a moment; until then nothing is decided
     if (said == 1) answered(true);
     else if (said == 0 || !open) answered(false);
+}
+
+// ── An import that the end of the program has cut short ─────────
+// How much of it is here only the files can say: what they brought to somebody who was here before has no name of its own
+typedef struct { char **paths; char (*sets)[16]; void **read; int n; u32 turn; } Look;
+static void look_run(void *user) { Look *l = user; for (int i = 0; i < l->n; i++) l->read[i] = *l->sets[i] ? contacts_bring_read_as(l->paths[i], l->sets[i]) : contacts_bring_read(l->paths[i]); }
+static void look_over(void *user) {
+    Look *l = user;
+    for (int i = 0; i < l->n; i++) contacts_read_drop(l->read[i]), free(l->paths[i]);
+    free(l->paths), free(l->sets), free(l->read), free(l);
+    if (app.ui) ui_repaint(app.ui);
+}
+static void look_done(void *user) {
+    Look *l = user;
+    ContactFile **f = xmalloc((size_t)l->n * sizeof *f);
+    for (int i = 0; i < l->n; i++) f[i] = contacts_read_in(l->read[i]);
+    contacts_left_read(l->turn, f, l->n, look_over, l);
+    free(f);
+}
+static void look_begin(const BookLeft *left) {
+    Look *l = xcalloc(1, sizeof *l);
+    *l = (Look){.n = left->n, .turn = contacts_left_look(), .paths = xcalloc((size_t)left->n, sizeof *l->paths), .sets = xcalloc((size_t)left->n, sizeof *l->sets), .read = xcalloc((size_t)left->n, sizeof *l->read)};
+    for (int i = 0; i < l->n; i++) l->paths[i] = xstrdup(left->paths[i]), snprintf(l->sets[i], sizeof l->sets[i], "%s", contacts_left_set(i));
+    work_post(look_run, look_done, l);
+}
+void contacts_left_question(void) { // part of a file is here, and nobody would know it
+    UI *ui = app.ui;
+    const Theme *t = ui->t;
+    static bool not_now;
+    BookLeft left;
+    if (not_now || q.n || app.locked || act_long_goes(NULL, NULL, NULL) || !contacts_left(&left)) return;
+    if (left.state == BOOK_UNREAD) look_begin(&left);
+    if (left.state < BOOK_COUNTED) return;
+    const char *name = strrchr(left.paths[0], '/') ? strrchr(left.paths[0], '/') + 1 : left.paths[0];
+    Buf b = {0};
+    if (left.n == 1) buf_fmt(&b, tr("Fosta closed while contacts were being imported from “%.80s”."), name); else buf_fmt(&b, tr("Fosta closed while contacts were being imported from %d files."), left.n);
+    buf_ch(&b, ' ');
+    if (left.state == BOOK_COUNTED) buf_fmt(&b, tr("%d of %d are here."), left.came, left.all); else buf_fmt(&b, tr("New contacts that are here: %d."), left.fresh);
+    if (!left.there) buf_ch(&b, ' '), buf_str(&b, tr("The file is no longer where it was, or has changed, so the rest cannot be read."));
+    // What was added to somebody who was here before is in his card like all the rest, and cannot be taken out of it
+    const bool keeps = left.before || left.state == BOOK_GONE;
+    if (keeps) buf_ch(&b, ' '), buf_str(&b, tr("Contacts that you had before keep what the file has added to them."));
+    const char *title = tr("The import is not finished"), *text = arena_strndup(&ui->frame, b.p, b.n);
+    buf_free(&b);
+    Choice v[3];
+    int n = 0;
+    if (left.fresh) v[n++] = (Choice){ID("left-back"), keeps ? tr("Delete the new ones") : tr("Delete them"), BTN_DANGER};
+    v[n++] = (Choice){ID("left-keep"), tr("Leave it so"), 0};
+    if (left.there) v[n++] = (Choice){ID("left-on"), tr("Import the rest"), BTN_PRIMARY};
+    const float w = MIN(MAX(460, 48 + ui_answers_width(ui, v, n)), ui->w - 32), in = w - 48, bh = ui_line(ui, 36), ah = ui_answers_height(ui, v, n, in, bh);
+    const float hh = dl_paragraph(NULL, ui_type(ui, T_TITLE), rect(0, 0, in, 0), ui_line(ui, 28), 0, 0, title, -1), th = dl_paragraph(NULL, ui_type(ui, T_BODY), rect(0, 0, in, 0), ui_line(ui, 20), 0, 0, text, -1);
+    bool open = true;
+    int said = -1;
+    Rect r;
+    if (ui_modal_begin(ui, ID("contacts-left"), &open, w, 24 + hh + 8 + th + 24 + ah + 24, &r)) {
+        r = inset(r, 24, 24);
+        Rect at = cut_top(&r, hh);
+        dl_paragraph(ui->d, ui_type(ui, T_TITLE), at, ui_line(ui, 28), 0, t->text, title, -1);
+        ui_access(ui, ID("left-title"), at, "heading", title, NULL);
+        cut_top(&r, 8);
+        at = cut_top(&r, th);
+        dl_paragraph(ui->d, ui_type(ui, T_BODY), at, ui_line(ui, 20), 0, t->text2, text, -1);
+        ui_access(ui, ID("left-text"), at, "label", text, NULL);
+        said = ui_answers(ui, v, n, cut_bottom(&r, ah), bh);
+        ui_modal_end(ui);
+    }
+    not_now = !open; // closed without an answer it asks once more at the next start
+    if (said < 0) return;
+    if (v[said].id == ID("left-on")) {
+        char **paths = arena_alloc(&ui->frame, (size_t)left.n * sizeof *paths);
+        for (int i = 0; i < left.n; i++) paths[i] = arena_strndup(&ui->frame, left.paths[i], strlen(left.paths[i]));
+        contacts_left_on();
+        contacts_bring_files(left.account, paths, left.n); // whoever is here is not here twice
+    } else if (v[said].id == ID("left-back")) {
+        int *ids = contacts_left_over(&n);
+        contacts_delete(ids, n);
+        free(ids);
+    } else free(contacts_left_over(&n));
 }

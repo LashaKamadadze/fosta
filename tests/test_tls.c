@@ -1,10 +1,17 @@
-// uses: base/base.c crypto/x509.c crypto/hash.c crypto/curve.c crypto/rsa.c crypto/base64.c crypto/aead.c net/tls.c
+// uses: base/base.c crypto/x509.c crypto/hash.c crypto/curve.c crypto/rsa.c crypto/base64.c crypto/aead.c
 // TLS 1.3 against the server in tests/net/server.h, which can get everything
 // wrong, and against openssl s_server.
 #include "net/net.h"
 #include "net/server.h"
 #include "net/tls.h"
 #include "../src/net/net.c"
+#include <time.h>
+// The clock of src/net/tls.c: the real one, or one that the test moves itself
+static i64 given_ms;
+static int test_clock(clockid_t of, struct timespec *t) { if (!given_ms || of != CLOCK_BOOTTIME) return clock_gettime(of, t); t->tv_sec = given_ms / 1000; t->tv_nsec = given_ms % 1000 * 1000000; return 0; }
+#define clock_gettime test_clock
+#include "../src/net/tls.c"
+#undef clock_gettime
 #include "steady.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -69,8 +76,22 @@ static void test_good(void) {
     run_good(s, "messages in pieces", 1);
     s = good_server(); s.pad = true;
     run_good(s, "padding", 1);
-    s = good_server(); s.update = true;
+    s = good_server(); s.update = 1;
     run_good(s, "new keys all the time", 1);
+    // The version in a record says at the first one whether this is TLS, and nothing after that (5.1): also behind a request for another key share
+    for (int i = 0; i < 4; i++) {
+        s = good_server(); s.odd = true; s.retry_group = i & 1 ? 0x18 : 0; s.dribble = i & 2;
+        run_good(s, "records of version 9.9", 1);
+    }
+    // Whoever is asked several times before he has something to say answers once (RFC 8446, 4.6.3): BoGo's KeyUpdate-Requested
+    s = good_server(); s.update = 3;
+    srv_start(&s);
+    char err[768] = "";
+    Conn *c = net_connect("localhost", s.port, true, STEADY, err);
+    CHECK(c && say(c, "hello", 5) && say(c, "again", 5) && say(c, "more", 4), "%s", err);
+    net_close(c);
+    srv_wait(&s);
+    CHECK(s.updates == 2 && s.alert == 0, "%d times new keys", s.updates);
     for (int i = 0; i < 3; i++) {
         s = good_server(); s.tickets = 1 + i; s.suite = suites[i];
         run_good(s, "resumption", 3);
@@ -108,7 +129,7 @@ typedef struct { const char *what; Bug bug; int alert; const char *text; bool la
 static const Bad BAD[] = {
     {"wrong session id", B_SESSION, 47, "session id"}, {"suite not offered", B_SUITE, 47, "cipher"}, {"compression", B_COMPRESSION, 47, "ServerHello"},
     {"TLS 1.2 only", B_OLD, 70, "TLS 1.3; the server has to be updated"}, {"downgrade", B_DOWNGRADE, 47, "weakening the encryption"},
-    {"version 1.2 in the extension", B_VERSION, 47, "version"}, {"extension twice", B_EXT_TWICE, 47, "repeated"}, {"unknown extension", B_EXT_UNKNOWN, 110, "nobody asked"},
+    {"version 1.2 in the extension", B_VERSION, 47, "version"}, {"another old number", B_OLD_NUMBER, 47, "version"}, {"extension twice", B_EXT_TWICE, 47, "repeated"}, {"unknown extension", B_EXT_UNKNOWN, 110, "nobody asked"},
     {"no key share", B_NO_SHARE, 109, "no key share"}, {"group not offered", B_GROUP, 47, "key share"}, {"all-zero point", B_ZERO_POINT, 47, "key share"},
     {"point off the curve", B_OFF_CURVE, 47, "key share"}, {"hello cut short", B_HELLO_SHORT, 50, "malformed"}, {"hello too long", B_HELLO_LONG, 50, "malformed"},
     {"ticket accepted that was not sent", B_PSK_UNASKED, 110, "nobody asked"}, {"hello and more in one record", B_HELLO_JOINED, 10, "change of keys"},
@@ -161,6 +182,18 @@ static void test_bad(void) {
         if (s.bug == B_OFF_CURVE) s.group = 0x17;
         if (s.bug == B_RETRY_SUITE) s.retry_group = 0x18;
         run_bad(&s, BAD[i].what, BAD[i].alert, BAD[i].text, BAD[i].later);
+    }
+    for (int i = 0; i < 2; i++) { // "I know this name" is right only where one was said, and an address is none
+        Server s = good_server();
+        char err[768] = "";
+        s.bug = B_EE_NAME;
+        srv_start(&s);
+        tls_fault = NULL;
+        Conn *c = net_connect(i ? "127.0.0.1" : "localhost", s.port, true, STEADY, err);
+        CHECK(!!c == !i && (!i || (str_eq(tls_fault, "extension nobody asked for"))), "the name taken note of, %d: %s", i, err);
+        net_close(c);
+        srv_wait(&s);
+        CHECK(s.alert == (i ? 110 : 0), "the name taken note of, %d: alert %d", i, s.alert);
     }
     const struct { const char *what; const Buf *cert; int alert; const char *text; } certs[] = {
         {"expired", &expired, 45, "expired on"}, {"other host", &wrong_host, 42, "not for localhost"}, {"unknown authority", &untrusted, 48, "does not trust"},
@@ -230,6 +263,31 @@ static void test_staple(void) {
     for (int i = 0; i < COUNT(all); i++) buf_free(all[i]);
 }
 
+// How old the ticket is, to the millisecond (RFC 8446, 4.2.11.1), by a clock that this test gives (test_clock): it stands still while the two talk, and goes on by
+// so much in between. BoGo's runner counts in whole seconds of a clock of its own, so it cannot tell this (tests/net/bogo.py)
+static void test_ticket_age(void) {
+    static const u32 LATER[] = {0, 1, 999, 1000, 1001, 1234567, 3599999, 3600000, 3600001, 7654321, 86399999}; // the server's ticket holds for an hour, and not a millisecond more: seven ages, and four that are over
+    for (int i = 0; i < COUNT(LATER); i++) {
+        char err[768] = "";
+        Server s = good_server();
+        const bool over = LATER[i] >= 3600000;
+        s.tickets = 1; s.conns = 2;
+        given_ms = 1000000007;
+        srv_start(&s);
+        Conn *c = net_connect("localhost", s.port, true, STEADY, err);
+        CHECK(c && say(c, "x", 1), "%s", err);
+        net_close(c);
+        given_ms += LATER[i];
+        c = net_connect("localhost", s.port, true, STEADY, err);
+        CHECK(c && say(c, "x", 1) && s.resumed == !over, "%u ms: %s", LATER[i], err);
+        if (!over) CHECK(s.ticket_age == LATER[i], "%u ms, and it is %u", s.ticket_age, LATER[i]);
+        net_close(c);
+        srv_wait(&s);
+        tls_forget_tickets();
+    }
+    given_ms = 0;
+}
+
 // ── Sockets ─────────────────────────────────────────────────────
 static double told; // when it was, by the clock of whoever waits
 static void *abort_soon(void *p) { usleep(100000); told = calm_of(getpid()); net_abort(p); return NULL; }
@@ -274,7 +332,7 @@ static void test_open_net(void) {
         "fc00::1", "fdff:1::1",                                                 // unique-local
         "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:192.168.0.1", "::ffff:169.254.1.1", "64:ff9b::7f00:1", "2002:7f00:1::", // IPv4 inside IPv6
         "224.0.0.1", "255.255.255.255", "ff02::1"};
-    static const char *const OPEN[] = {"9.9.9.9", "172.15.0.1", "172.32.0.1", "192.169.0.1", "100.128.0.1", "2620:fe::fe", "::ffff:9.9.9.9"};
+    static const char *const OPEN_NET[] = {"9.9.9.9", "172.15.0.1", "172.32.0.1", "192.169.0.1", "100.128.0.1", "2620:fe::fe", "::ffff:9.9.9.9"};
     const struct addrinfo *out[MAX_TRIES];
     int port, why, fd = listen_here(&port), won;
     Cancel stop;
@@ -285,9 +343,9 @@ static void test_open_net(void) {
         CHECK(race(a, true, now_s() + STEADY, &stop, &why) < 0 && why == EPERM, "%s", CLOSED[i]);
         freeaddrinfo(a);
     }
-    for (int i = 0; i < COUNT(OPEN); i++) { // only sorted, not connected to
-        struct addrinfo *a = address(OPEN[i], 443, NULL);
-        CHECK(order_addresses(a, true, out) == 1, "%s", OPEN[i]);
+    for (int i = 0; i < COUNT(OPEN_NET); i++) { // only sorted, not connected to
+        struct addrinfo *a = address(OPEN_NET[i], 443, NULL);
+        CHECK(order_addresses(a, true, out) == 1, "%s", OPEN_NET[i]);
         freeaddrinfo(a);
     }
     // A name with a public and a private address: only the public one is ever tried, wherever it stands
@@ -497,6 +555,7 @@ int main(void) {
     setenv("SSL_CERT_FILE", work_file("roots.pem"), 1);
     buf_free(&pem);
     test_good();
+    test_ticket_age();
     test_large();
     test_bad();
     test_staple();

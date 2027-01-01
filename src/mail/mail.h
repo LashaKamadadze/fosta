@@ -19,7 +19,7 @@ typedef enum { SMART_ALL_INBOXES = -1, SMART_UNREAD = -2, SMART_STARRED = -3, SM
 
 typedef struct { char *id, *name, *email, *signature_html; Addrs reply_to, bcc; } Identity;
 typedef enum { ACC_OK, ACC_CONNECTING, ACC_OFFLINE, ACC_AUTH, ACC_ERROR } AccState;
-typedef struct { char *text; bool letter; } Heard; // letter: it names one, so the account need not be named as well
+typedef struct { char *text; bool letter; u64 refusal; } Heard; // letter: it names one, so the account need not be named as well. refusal: engine_telling
 typedef struct {
     int id;             // ours, stable across restarts
     char *name, *email;
@@ -27,8 +27,10 @@ typedef struct {
     bool demo;
     AccState state;
     char *error;        // what is wrong and what to do
+    bool proxy;         // ACC_OFFLINE, and it is by way of a proxy: then error may be about that, and "offline" would not be the whole truth
     bool told, news;    // told: it is not about the connection, but one thing that did not go through; news: and there is something in says that a window may show
     Vec(Heard) says;     // what no window has shown yet, the oldest first (681)
+    Vec(u64) unsaid;     // of too many, the refusals that this run does not show any more: the next one does
     char *unsaved;      // why the password could not be saved: this account works only until the program ends. NULL: it was
     double sync;        // progress of the first sync, 0..1; 1 when done
     Vec(Identity) identities;
@@ -58,7 +60,7 @@ typedef struct {
     i64 read_to; // all of it was marked as read then, and some is still to be fetched: what is older comes as read. 0: no
     i64 read_down; // with it: they come from the newest to the oldest, and it has got as far as this date
 } Mailbox;
-typedef struct { char *part, *blob, *name, *type, *cid; u64 size; bool inline_; } Attachment;
+typedef struct { char *part, *blob, *name, *type, *cid; u64 size; bool inline_; char *mark, method[16]; } Attachment; // mark: OutFile.mark, of a draft that Fosta has saved. method: of a calendar, what its head says that it is for (REQUEST, CANCEL …), or ""
 enum { F_SEEN = 1, F_STAR = 2, F_ANSWERED = 4, F_FORWARDED = 8, F_DRAFT = 16, F_JUNK = 32, F_MUTED = 64, F_PINNED = 128, F_ATTACH = 256,
        F_INVITE = 512, F_IMPORTANT = 1024, F_SIGNED = 2048, F_ENCRYPTED = 4096, F_MDN_ASKED = 8192, F_BULK = 16384, F_NOTICE = 32768,
        F_OPAQUE = 65536, F_INSIDE = 131072 }; // signed as one piece, which only the reader can look into; something encrypted lies inside: ask email_seal
@@ -74,6 +76,7 @@ typedef struct {
     char *subject, *preview;
     i64 date, sent;     // received, sent (unix time)
     u64 size;
+    char *written;      // it shows a draft as it was written here last: then date and size are our own guess, and message_id is that of an earlier version, or missing. The mark that the server's copy bears in its name (Draft.mark), or "". NULL: all as the server gave it
     char *message_id, *in_reply_to, *references;
     i64 snooze_until, send_at;
     // The body, after mail_want_body
@@ -107,6 +110,7 @@ void mail_init(bool demo); // loads accounts and the cache; demo: a made-up mail
 void mail_shutdown(void);
 bool mail_locked(void);      // the keyring does not give the key of our files: nothing is saved; mail_sync_now asks again
 bool mail_key_full(void);    // it is not the keyring: the disk is full, and there is no key yet
+bool mail_key_file(void);    // it is the file with the passwords: the settings say what can be done
 bool mail_key_lost(void);    // and it will not come back: offer mail_start_afresh, behind a question
 void mail_start_afresh(void); // new files; the old ones are set aside, not deleted
 
@@ -114,7 +118,9 @@ void mail_start_afresh(void); // new files; the old ones are set aside, not dele
 int account_count(void);
 Account *account_at(int i);
 Account *account_get(int id);
-char *account_heard(Account *a, bool *letter); // the next thing that no window has shown yet, to be freed; NULL: there is none
+const Heard *account_next(Account *a); // the next thing that nobody has shown yet; NULL: there is none
+void account_shown(Account *a, const char *text); // and now the person can read it: only after that it may be forgotten
+char *account_heard(Account *a, bool *letter); // both, for a window: the next one, to be freed; NULL: there is none
 typedef struct { bool done, ok; char text[768]; char url[256]; int step;
     bool needs_ok; char host[256];
     int ways;           // after account_ways: WAY_*, how people can sign in there
@@ -138,6 +144,13 @@ void account_delete_identity(int account, const char *identity);
 void mail_sync_now(void);
 bool mail_online(void);
 int mail_pending(void); // actions not sent yet
+// The window's small files (file_later in base.h) go the same way as its orders. begin: before anybody reads one: what the last run could not get rid of is written now. end: the last of all, waits so
+// long at most, and leaves the rest to the next start. drop: nothing of it is wanted any more
+void mail_files_begin(void);
+void mail_files_end(double seconds);
+void mail_files_drop(void);
+int mail_sent_as(int outbox);    // the number that the engine has the letter by; 0: it is over
+bool mail_sent_kept(int as); // of this letter all is on the disk, or soon certain (mail_certain): the worker may be busy for a minute until it can say mail_kept
 bool mail_kept(void);   // everything that waits is on the disk; never blocks
 // A letter lies in one place that outlives the program: in its open copy (app/compose_keep.c) or in the outbox. So the copy goes only when what took its
 // place is on the disk, and a start that finds both asks here which of them counts
@@ -179,6 +192,10 @@ bool mail_unread(const Query *q);      // is there anything for mail_mark_read
 void mail_mark_read(const Query *q);   // the letters that this list shows, and no others; of a whole mailbox also those still to be fetched
 Email *email_get(int id);
 int email_find(int account, const char *jid); // by its name on the server, for what was kept over a restart; 0: not here, or not loaded yet
+// Behind the address may be another server by then, and there that name is another letter's. So a file that outlives this run has it with the mark of the server that it is of
+char *mail_name(const Email *e);                  // malloc'd, for such a file
+char *mail_name_read(int account, const char *name);   // malloc'd, out of one, also of an earlier version; NULL: of a server that is not behind this address any more
+Email *mail_named(int account, const char *name); // as model_find
 Thread *thread_get(int id);
 void rows_ahead(const int *rows, int i, int n, bool threads); // the i-th of these threads, or letters, is about to be looked at: what follows is fetched meanwhile
 void email_free(Email *e);             // one that was made outside the model, out of a file or a sealed letter; those of email_get stay
@@ -219,7 +236,8 @@ void mail_want_body(int email);        // loads it; CH_BODY when there
 // seconds, or the letter is gone. Whatever takes the words of a letter along (an answer, a forward, a draft that goes on) waits for this
 void mail_when_here(int email, void (*fn)(int email, bool ok, void *user), void *user);
 typedef void (*BlobFn)(const void *data, size_t n, const char *err, void *user);
-void mail_blob(int email, const char *blob, BlobFn fn, void *user); // attachment data, cached
+void mail_blob(int email, const char *blob, BlobFn fn, void *user); // attachment data, cached: to be seen
+void mail_blob_sent(int email, const char *blob, BlobFn fn, void *user); // the same, for a letter that goes out with it
 bool mail_blob_begin(int email, const char *blob, const void **p, size_t *n); // the first bytes of a picture in a letter, if they are at hand already. Never waits; what p points to lives until the next call into the loop
 void mail_source(int email, BlobFn fn, void *user); // the raw message
 void mail_remote(const char *url, BlobFn fn, void *user); // a remote picture, when allowed; no cookies, no referrer
@@ -277,6 +295,14 @@ void act_block(const char *address, bool on);
 bool is_blocked(const char *address);
 int blocked_count(void);
 const char *blocked_at(int i);
+// What takes long goes on a little at a time (act.c): how far it is, and Stop, after which it goes back and nothing of it stays
+enum { LONG_IMPORT = 1, LONG_DELETE, LONG_UNDO, LONG_REDO };
+bool act_long_goes(float *part, int *kind, bool *stopping); // false: there is none
+void act_long_stop(void);
+extern double act_long_piece;
+void act_long_end(void);                        // now, all of it
+typedef void (*FlipFn)(bool back, bool stopped, const char *name);
+bool act_flip_long(bool back, FlipFn then);     // the last action is very large: it is taken back (done again) so, and then `then` is called. True also while one is at it. False: act_undo and act_redo do it
 bool act_undo(char *what, int max);             // undoes the last action and names it: "Archived 3 conversations"
 bool act_redo(char *what, int max);
 void act_group_begin(void);                     // what is done until the end is undone in one go; nests
@@ -293,12 +319,13 @@ void label_update(int id, const char *name, u32 color);
 void label_delete(int id);
 
 // ── Writing ─────────────────────────────────────────────────────
-typedef struct { char *name, *type, *cid; char *path; Buf data; char *blob; u64 size; float progress; char *error; int blob_in; char *kept; u64 sum; int no; char *was; int spot; } OutFile; // no: the upload or the download that runs for it: another file may have its name and its size (655)
+typedef struct { char *name, *type, *cid; char *path; Buf data; char *blob; u64 size; float progress; char *error; int blob_in; char *kept; u64 sum; int no; char *was; int spot; u64 stamp; char *mark; char store[17]; char *sha; } OutFile; // path: where it lies until the composer has read it; then data has its bytes, as they go, and was says where they came from. sum (draft_sum): the hash of those bytes, 0: nobody has read it yet, or nobody knows. stamp (draft_stamp): the file at path as it was when it was attached, or the one at was when it was read; the second is only in memory. sha: of the same bytes as sum, when they have been read for the copy; store: which one blob is a name of (engine_store); no: the upload or the download that runs for it: another file may have its name and its size (655)
+    // mark: which file it is, for as long as the letter is written (draft_marks). It goes with the file into each saved draft, and comes back from there: names, sizes and places can be alike. A picture in the text has its cid for that
     // blob_in: the account its blob lies in, worthless in another one; 0: nobody has said.
     // kept: the sealed copy that has these bytes; if the next one never reaches a full disk, this one is still there (580).
-    // was, spot: a photo without the place where it was taken, and the file it came from (compose_photos.c). Its bytes are not written down: they are made of that again
-    // sum: of bytes that are not written down with it, so that another copy which has them can be told from one of an exchanged file (589)
-enum { SPOT_NOT_LOOKED, SPOT_LOOK, SPOT_NONE, SPOT_TAKEN, SPOT_STAYS, SPOT_WANTED, SPOT_BUSY }; // OutFile.spot; from BUSY on it is being looked at
+    // was, spot: the file that data was read from, and what was done with it then (compose_photos.c). Those bytes are not written down: they are made of that again
+    // sum: of data, or of bytes that are not written down with it, so that another copy which has them can be told from one of an exchanged file (589)
+enum { SPOT_NOT_LOOKED, SPOT_LOOK, SPOT_NONE, SPOT_TAKEN, SPOT_STAYS, SPOT_WANTED, SPOT_UNSURE, SPOT_OUT, SPOT_AS_IT_IS, SPOT_DETAILS, SPOT_BUSY }; // OutFile.spot. DETAILS: as TAKEN, and no place was found among what was left out. TAKEN: written anew without the place and the rest. STAYS: it says where, and goes so. UNSURE: a kind that is not known. OUT: as TAKEN, because the person said so, which holds whatever is attached later. AS_IT_IS: it is to be read in, and not changed. From BUSY on it is being looked at
 typedef struct {
     int id;                 // of this draft while running
     int account; char *identity;
@@ -319,24 +346,37 @@ typedef struct {
     int rev;
 } Draft;
 void draft_free(Draft *d);
+void draft_file_out(Draft *d, int i);
 void draft_copy(Draft *to, const Draft *from);
-int draft_twins(const Draft *d, int i); // so many files of the same name and size stand before file i
+// The letters of this account that these two lists of Message-IDs name; drafts are none. missing: one that they name is not here.
+int emails_named(int account, const char *list, const char *more, int **out, bool *missing); // out: malloc'd
+int email_last(void);                     // the highest number a letter has: another one says that letters have come
+bool mail_kept_comes(const char *kept); // or it is not yet, and is still on its way from an open draft: that one stays until then
+bool mail_kept_there(const char *kept); // the sealed copy that an OutFile.kept names is on this disk
 void mail_draft_blob(const Draft *d, int i, BlobFn fn, void *user); // what the server has of a file, also where no letter of that account is at hand: of a draft in somebody else's mailbox
 void draft_save(Draft *d);                      // to the drafts mailbox, soon
+void draft_save_now(const Draft *d);           // what draft_save was given last is ordered at once, and not together with what comes in the next second
 bool draft_safe(const Draft *d);                // the server has what draft_save was given last
 const char *draft_trouble(const Draft *d);      // why the server did not take what was saved last, or which file it has not got; NULL: nothing is wrong. Until a save has succeeded, over a restart too
 void draft_discard(Draft *d);
 void draft_name(Draft *d);                      // gives it a mark, if it has none: before anything of it is kept
+char *draft_saved_mark(const char *letter);   // and its mark, malloc'd; NULL: not known
+bool draft_waits_here(int account, const char *mark, Draft *out); // the newest version of it has not left yet: this is the draft in its order. out is empty before
+int draft_saved_rev(const char *letter);       // the version of it (Draft.rev) that was given last to be saved among the drafts on the server, in this run or an earlier one; 0: none, or it was taken from there
 int draft_find(int account, const char *mark);  // the newest version of that draft, as an email; 0: not here, or not loaded yet
 // No open version of it may stay on the server, nor go there: what waits is not sent, what is there is looked for by the
 // mark, and goes. d is a new letter afterwards: without email and id, with another mark. Returns a number for draft_taken
 int draft_take_back(Draft *d);
-int draft_take_back_mark(int account, const char *mark); // the same for a mark that the letter had before
+void mail_letter_kept(const char *letter, int rev); // the copy of an open letter is on the disk, as it was at that rev; INT_MAX: there is none any more, and nobody wants it
+int draft_take_back_mark(Draft *d, int account, const char *mark); // the same for a mark that the letter had before
 bool draft_was_sealed(const char *mark);         // it was taken back because Encrypt was on. Known for 60 days, over a crash and a power cut; false while the keyring is locked after a start
 int draft_taken(int number);                    // 1: the server has been looked at, and nothing of it is left there; 0: not yet; -1: it could not be removed, and the person was told
 void draft_attach(Draft *d, int file);          // starts the upload of files.v[file]
 int mail_send(const Draft *d, double undo_seconds); // returns an outbox id; copies d
 const char *mail_unsend_why(void);              // why it said no just now, a sentence
+u64 mail_certain_when(void);                   // has all of it brought to the disk: what was done until now is there for certain from this on (never 0),
+int mail_certain(u64 when);                    // is it now? -1: the disk took nothing, and it is tried again. Nothing is called sent or not sent before a power cut could no more turn it round. Never waits
+void mail_unsend_unsure(const Draft *d);        // it was taken back, and the disk took nothing: that is said (1125)
 bool mail_unsend(int outbox, Draft *out);       // within the time, before send_at, and as long as it failed or its account has no connection
 int mail_posted_join(Draft *copy);        // the outbox has a later version of it, which lacks the bytes of a file that this copy has: it becomes that version, with them, and is taken back. The number of that (mail_have_again), or 0
 bool mail_posted(const Draft *copy);        // the letter of this copy was sent: it lies in the outbox, or has gone. May take it back from there, when the copy has more than that
@@ -345,20 +385,30 @@ bool mail_outbox_has(const char *letter);
 int mail_unsent(const Draft *copy);         // before mail_posted and mail_posted_join: if it opens now, was it to go, as far as the person knows? 0: taken back, or in doubt, and that is said; -1: nobody knows anything of this version
 void mail_files_back(Draft *copy);          // it is open again: files that are gone where they were have been copied when it was sent
 void mail_back_gone(const char *letter);    // it was closed or thrown away: nobody wants the sealed copies of its files any more. Nothing happens while the outbox has it
-const char *mail_file_aside(Draft *d, int file); // a file that is only in memory, and too large for the composer's own copy, gets a sealed one beside it: under this name it has to be written now (mail_aside_put). NULL: it needs none, or it is there
+bool mail_file_sealed(Draft *d, int file);      // the file is gone or is another one by now, and the letter was about to go when the program ended: a copy may lie there that no order names yet. True: kept names it; its hash says later whether it is the right one
+const char *mail_file_aside(Draft *d, int file); // a file that is only in memory, and too large for the composer's own copy, or that lies only where it was taken from, gets a sealed one beside it: under this name it has to be written now (mail_aside_put). NULL: it needs none, or it is there
+bool mail_file_back(Draft *d, int file);         // the original is gone, and that copy of it takes its place, as a blob of ours. False: it is there, or there is no copy
+bool mail_too_long(const Draft *d);             // no store takes an order with so many words
+bool mail_file_bare(const OutFile *f);           // it lies only where it was taken from: no sealed copy is there, or can be
 bool mail_aside_put(const char *name, const void *p, size_t n); // false: it is not on the disk. Any thread but that of the interface
 int mail_taken_back(void);                     // the number of the last taking back. One letter may be sent and taken back more than once: neither its mark nor its number says which time
 void mail_have_again(int taken_back);          // what came back then is on the disk in the composer's own copy: the outbox need not keep it as well. Until then it does, also over a restart
 // state 0: it can still be taken back for some seconds; 1: on its way, or it waits for the connection (offline); 2: failed, see error; 3: scheduled.
 // email: the letter itself. It is in sight from the first moment, in Sent (or Scheduled) and in its conversation, and is not sent before
 // outbox_for says id 0. While it waits mail_unsend gives it back as a draft, to be changed or thrown away
-typedef struct { int id; const char *subject; const char *to; i64 when; int state; const char *error; int email; bool offline, doubt, begun, again, partly; } OutItem; // partly: it lies in Sent, and this is about some of those it was for: a copy in doubt (again), or somebody who was refused. again: state 2, and it can go as it is (outbox_retry). Not a signed or encrypted one whose finished message is gone: that has to be made anew, so it can only be taken back. doubt: state 2, but it may have arrived: nobody can tell. begun: somebody has it already, so it cannot be taken back, only sent to the rest
+typedef struct { int id; const char *subject; const char *to; i64 when; int state; const char *error; int email; bool offline, doubt, begun, again, partly, rests; } OutItem; // rests: see outbox_copies_wait: nothing can be done with it yet. // partly: it lies in Sent, and this is about some of those it was for: a copy in doubt (again), or somebody who was refused. again: state 2, and it can go as it is (outbox_retry). Not a signed or encrypted one whose finished message is gone: that has to be made anew, so it can only be taken back. doubt: state 2, but it may have arrived: nobody can tell. begun: somebody has it already, so it cannot be taken back, only sent to the rest
 OutItem outbox_for(int email);                  // id 0: this letter does not wait
 OutItem outbox_copies(int email);               // this letter lies in Sent like any other, and may be moved and deleted; but copies of it for Bcc are in doubt (state 2), or on their way once more. id 0: none
 const char *outbox_message(int id);             // the finished message of one that is neither signed nor encrypted: an answer to an invitation, a receipt. NULL: it is a letter like others. Gone with the next change
+// A letter of which only the last version counts (an answer to an invitation): its name is made of what it is about, so that it is found again after a new start
+enum { ANSWER_NAME = 'i' };                     // no other letter's name begins so
+OutItem outbox_last(const char *letter, int before); // the last version of it that waits or has failed; before: the one before that. id 0: none
+int mail_send_instead(const Draft *d, bool *after); // the only way to send such a letter: those before it are called off first. after: one of them may be on its way or has perhaps arrived, and this one goes behind it
+int mail_next_rev(const char *letter);          // for a new version of it: after all that were ever sent
 int outbox_count(void);
 OutItem outbox_at(int i);
 void outbox_retry(int id);
+void outbox_copies_wait(const char *why);       // why: what he is told, in English; NULL: they are read. After a start: the composer has not read its copies yet. What was taken back may open from there in a moment, with later words: until then it is neither sent nor taken back from here, else it goes and lies open as well
 void outbox_let_be(int id);                     // state 2 with doubt, and it has arrived: it leaves the outbox and lies in Sent like any other, on the server too, as soon as there is one. Nothing is sent
 Identity *draft_sender(const Draft *d);         // NULL: nobody was chosen, or he is not there any more (Draft.from)
 bool draft_from_email(int email, Draft *out);   // continue a draft. False while its words are not here: mail_when_here, or they would be replaced by an empty letter
@@ -369,11 +419,15 @@ void draft_writes_as(const Email *e, Draft *d);  // as the address that this let
 void draft_reply_whole(int email, Draft *out); // the same for a letter that goes without having been opened: it waits for the box, and has both forms
 void draft_forward(int email, bool as_attachment, Draft *out);
 void draft_mailto(const char *url, Draft *out);
-bool mail_import(const char *path, int box, char err[256]); // .eml, mbox
+bool mail_import(const char *path, int box, char err[256]); // .eml, mbox; .msg only by files_read
+void *mail_import_read(const char *path); // of a .msg, on a thread; and then, for mail_import. NULL: over
+void mail_import_at_hand(const char *path, void *read);
 int mail_imported(void); // how many letters the last mail_import brings; -1: very many, not counted yet; 0: nothing new
 int mail_import_there(void); // after mail_import: a letter of it that was there already; 0: none that is known here
 const char *mail_imports_over(void); // a sentence about one that is over, where not every letter came anew; NULL: nothing more to say. What the server refused stands with the account. Good until the next call
 bool mbox_begins(const void *p, size_t n); // is this file an mbox?
+typedef void (*ExportDone)(void *user, bool ok, const char *err); // in the loop, when a thread has written it: where the person chose the disk may hang
+void export_save(const char *path, Buf *data, const char *missing, ExportDone done, void *user);
 bool mail_export(const int *emails, int n, const char *path, bool mbox, char err[256]); // goes on after it returns: the file gets its name when it is whole
 int exports_bad(void);                  // so many since the start were not written, or not with every letter; the account says why
 int exports_from(int account);          // so many of them want letters of this account, or of one that hangs on it: they end with it, and nothing is left of what they wrote
@@ -413,10 +467,10 @@ void vacation_set(int account, const Vacation *v);
 
 // ── Calendar ────────────────────────────────────────────────────
 typedef struct { int id, account; char *jid, *name; u32 color; bool visible, readonly, is_default, may_share, shared; } Calendar; // may_share, shared: as in Mailbox
-typedef struct { char *name, *email; int status; bool organizer, optional; } Guest; // 0 waiting, 1 yes, 2 no, 3 maybe
+typedef struct { char *name, *email; int status; bool organizer, optional; u8 said; } Guest; // 0 waiting, 1 yes, 2 no, 3 maybe. said: of a day that has just got a time of its own, 1 + what he had said to all of them, for Undo
 typedef struct {
     int id, calendar;
-    char *jid, *uid, *title, *place, *notes, *url, *zone;
+    char *jid, *uid, *title, *place, *notes, *url, *zone, *zone_odd; // zone_odd: what a file calls its zone, where nobody here knows that
     i64 start, end;
     bool all_day, busy, cancelled;
     char *rrule;            // RFC 5545, NULL if it happens once
@@ -437,6 +491,7 @@ Calendar *cal_get(int id);
 int cal_save(const Calendar *c); // id 0: new
 void cal_delete(int id, bool tell); // tell: guests and organisers of what is still to come get their letters, as if each had been deleted
 void cal_delete_hears(int id, int *guests, int *organisers); // how many of its meetings they are, a series is one
+int cal_range_all(i64 from, i64 to, const Occurrence **out); // the same, whole; until the next call
 int cal_range(i64 from, i64 to, Occurrence *out, int max); // sorted, hidden calendars left out
 typedef struct { int event; i64 start, at; } Due; // a reminder: of which occurrence, and when
 int cal_due(i64 after, i64 until, Due *out, int max); // those between the two, the first ones first, however long before its event one is
@@ -454,16 +509,28 @@ void event_delete(int id, int scope, i64 occurrence);
 // Malloc'd; NULL: it is no longer there, or that day of it. occurrence: as for event_save; it becomes the one that it is now
 CalEvent *event_meanwhile(const CalEvent *was, const CalEvent *is, i64 *occurrence);
 // Answers go to the organiser as a letter, from the address that was invited. true: one goes out
-bool event_answer(int id, int status, const char *comment);
+bool event_answer(int id, int status, const char *comment); // of a series also for the days that were answered by themselves
+bool event_answer_day(int id, i64 day, int status, const char *comment); // of a series this one alone
+int event_day_said(const CalEvent *e, i64 day); // what was answered for it alone where the calendar cannot be written to, and so does not say it. 0: not known any more; -1: it is as the series
+// What became of the last one of these two beside that. after: an earlier answer may be on its way already, so this one goes after it. missed: of days that were answered with it, those for which nothing goes out
+typedef struct { i64 start, end; bool all_day; } AnswerDay;
+typedef struct { bool after, offline; int n, n_told, n_said; AnswerDay missed[61], told[61], said[61]; } AnswerWent; // told: for these one goes out now; said: for these it had been said before
+const AnswerWent *event_answered(void);
 int event_answer_back(int outbox); // the letter of the outbox that is such an answer (outbox_message) is dropped, and the event has none any more. 0: too late (mail_unsend_why), 1: done, 2: dropped, and no event is known by it
 bool event_answer_to(const CalEvent *asked, int status, const char *comment); // as it stands in a letter or a file: goes into the calendar of the account that was invited, or changes what is there
-OutItem event_reply(const CalEvent *e);         // the letter with our last answer, while it waits in the outbox; id 0: it is out, or was given in an earlier run
+// The same for what the calendar has of it (`asked`), while `shown` stands on the card: whoever of us that is for answers, also where the calendar has another one of us
+bool event_answer_as(const CalEvent *asked, const CalEvent *shown, int status, const char *comment);
+OutItem event_reply(const CalEvent *e);         // the letter with our last answer, while it waits in the outbox; id 0: it is out
+bool event_answer_name(const char *letter, char out[17]); // the name of such a letter, by its finished message; false: it is no answer
 void event_called_off(const CalEvent *asked);   // the organiser has cancelled it: out of that calendar, and nobody is told
+bool event_proposed(const CalEvent *e);         // its letter only proposes this (method COUNTER): what holds is in the calendar
+bool event_keep(const CalEvent *asked);         // somebody else is asked to it, or a list that we are on: into the calendar, or the newer version of it, and nobody is told. false: there is no calendar for it
 int event_known(const CalEvent *e);             // that event in the calendar of the account that was invited; 0: not there
 // This one beside that. 0: it says the same (or is that one), 1: newer, -1: older, 2: from another organiser, who has no say
 // over that one, 3: it says something else, and nothing tells which of the two is newer: only the person can. event_answer_to
 // takes 1 and 3 over, event_answer(event_known(e)) answers what is in the calendar
 int event_version(const CalEvent *e);
+int event_my_answer(const CalEvent *saved, const CalEvent *shown); // what the calendar has of the address of ours that `shown` is for. Another one of us may have said something else
 const Guest *event_me(const CalEvent *e);       // which guest we are, in the account of its calendar (without a calendar: in any); NULL: somebody else was invited
 bool event_foreign(const CalEvent *e);          // somebody else is the organiser
 // Guests are invited by the server, and only for an event that has an organiser: whoever asks others to come
@@ -483,8 +550,19 @@ int event_from_email(int email, CalEvent *out, char method[16]); // the invitati
 // time, so what is in the calendar may be another one: the person enters it, or takes it out, and nobody hears of that. false: there is nothing in the letter that could be entered
 typedef struct { int event; const Guest *who; int said, has, more; bool old; } GuestSaid; // event: 0: it is not here. who: in e. has: what the calendar has of him, -1: he is no guest. old: said to another time. more: on so many other days of the same letter the calendar has something else
 bool event_said(const CalEvent *e, GuestSaid *out);
+bool event_late(const CalEvent *e, const Guest *g); // what the calendar has of this guest he said to another time than it is now, by his own letter. Looks for that letter and reads it: true may come later (CH_BODY)
+bool event_day_new(const CalEvent *e);       // of a letter: one more single day of a series of which some are here already. The calendar of a guest holds one of them (Stalwart), the answer adds it
 void event_said_enter(const CalEvent *e, bool in); // false: he has not answered yet
+void event_letter_brings(int email, int at, const void *p, size_t n); // an invitation that stands in none of its files as the server knows them, but within one
 int event_letter_days(const CalEvent *e);       // how many other days of its series the same letter names, each with something of its own; they are answered with it
+CalEvent *event_letter_day(const CalEvent *e, int i); // the i-th of them, to be freed; NULL: there are no more
+bool event_same_guest(const CalEvent *e, const CalEvent *day); // the same address of ours is asked to both. Else the day is not answered with e, but by itself (event_answer_to), or we are not asked to it
+enum { LETTER_DAYS = 60 };                      // as many can be shown with it. Nobody answers for a day that he does not see
+int event_letter_others(const CalEvent *e);     // and how many other events, or days of another organiser: they are neither shown nor answered with it
+// The card of the letter says all that is in this file, as far as is known by now. false: there is more in it, or it is another one. at: which one of those that may hold dates (event_dates_in), for names
+// may be the same; within: those that were in winmail.dat are counted by themselves
+bool event_letter_file(int email, int at, bool within);
+bool event_dates_in(const Attachment *f);
 int event_unread(int email);                    // why there is no event from its file: 0: there is one, or nobody has looked yet; 1: it could not be read, and event_again may help; 2: not now, or not at all
 void event_again(int email);
 int event_find_uid(const char *uid);
@@ -503,23 +581,54 @@ int cal_imported(const int **ids); // the events of the last cal_import, those t
 void cal_brought(int *fresh, int *newer, int *known); // adds how many of them are new, how many were here in an older version, and how many just as they are or newer
 // cal_import reads the file in a box, which may take seconds. Read beforehand on a worker, and put at hand before cal_import asks for this path, it waits for nothing
 void *cal_read(const char *path);
+void *cal_read_text(const char *p, size_t n); // the same of what is no file here
 void cal_at_hand(const char *path, void *read); // takes it. NULL, NULL: what nobody asked for goes
-bool cal_export(int calendar, const char *path, char err[256]);
+void cal_export(int calendar, const char *path, ExportDone done, void *user);
 CalEvent *event_copy(const CalEvent *e);
 void event_free(CalEvent *e);
 
 // ── Letting others see it ───────────────────────────────────────
-// Who else sees a mailbox, a calendar or an address book of ours, as the server has it now. fn is called once, later or at once, with
-// everybody it is shared with after what was asked for, or with the reason why not (s NULL). Nothing of it waits for a connection
+// Who else sees a mailbox, a calendar or an address book of ours, or one that somebody lets us share on, as the server has it now. fn is called once, later or at once, with
+// everybody it is shared with after what was asked for, or with the reason why not. Nothing of it waits for a connection
 typedef enum { SHARE_BOX, SHARE_CALENDAR, SHARE_BOOK } ShareKind;
 // What somebody may do; which rights each of them stands for: RIGHTS in jmap_blob.c. SHARE_BUSY is there for calendars only: when one is busy,
 // and not with what. SHARE_OTHER: rights that another program has given and that are none of these. It is only ever told, never asked for
-enum { SHARE_NONE = -1, SHARE_BUSY, SHARE_READ, SHARE_WRITE, SHARE_ALL, SHARE_OTHER };
-typedef struct { const char *id, *name, *email; int may; } Share; // name and email may be NULL: the server does not say who that is
-typedef void (*ShareFn)(const Share *s, int n, const char *err, void *user);
+enum { SHARE_NONE = -1, SHARE_BUSY, SHARE_READ, SHARE_WRITE, SHARE_ALL, SHARE_OTHER, SHARE_RENAMES = 16, SHARE_THERE = 32 }; // SHARE_THERE: beside any, for somebody who stands on the list: they get nothing if they do not any more. // SHARE_RENAMES: beside SHARE_ALL, where that was promised: see Shares.renames
+typedef struct Principal Principal; // somebody the server names (principal.c). Never changes, and only the server's answer makes one: what was shown to the person is what is sent
+Principal *principal_hold(const Principal *p); // it stays until principal_drop
+void principal_drop(Principal *p);
+const char *principal_address(const Principal *p), *principal_name(const Principal *p); // NULL: the server does not say
+const char *principal_called(const Principal *p); // what the server calls them: only to be shown, to tell two of one name apart
+bool principal_same(const Principal *a, const Principal *b);
+bool principal_now(const Principal *p);      // the server names them so itself, at this moment. Else it was theirs when they shared something with us, and who has the address now it does not say
+typedef struct { const Principal *who; int may; bool me; } Share; // me: it is somebody else's, and one of those who see it are we
+typedef struct {
+    const Share *v; int n;
+    int most;               // the most that we can give, SHARE_READ to SHARE_ALL: of what somebody else shares with us not more than we have
+    bool renames;           // SHARE_ALL of a calendar or an address book means that it can be renamed, too
+    bool stuck;             // we may not share it any more: it only shows who sees it
+    bool unsure;            // something was sent, and it could not be read what there is now: v says nothing, and what was known before is no longer certain
+    bool found;             // the answer to share_find: v are those who may be meant, and nothing was done
+} Shares;
+typedef void (*ShareFn)(const Shares *s, const char *err, void *user); // err: it did not work, and this is why; s, if not NULL, is what the server has all the same
 bool may_share(ShareKind kind, int id);                             // else do not offer it
 void share_list(ShareKind kind, int id, ShareFn fn, void *user);
-void share_set(ShareKind kind, int id, const char *who, int may, ShareFn fn, void *user); // who: an address, or Share.id. SHARE_NONE takes it back
+void share_find(ShareKind kind, int id, const char *address, ShareFn fn, void *user); // who that may be. Nothing is given: the person has to see every one of them, and to say which
+void share_give(ShareKind kind, int id, const Principal *who, int may, ShareFn fn, void *user); // to nobody else. SHARE_NONE takes it back
+// Somebody shares something with us, or no longer does, and nobody has been told yet, in this run or an earlier one
+typedef struct {
+    int account;            // our own, with which it is shared
+    ShareKind kind; bool gone;
+    char *who, *who_email;  // both "": nobody knows any more
+    char *name; Role role;  // name: may be NULL where it is gone
+    int no;                 // of this notice, as long as it waits
+    bool unclear;           // the server has told of something, and it cannot be read what: kind, gone and name say nothing
+    int box;                // a mailbox that has gone: the number it had here; 0: not known any more
+    const char *owner;      // whose it is, as the server names their account: two people may have one name
+} ShareNews;
+int share_news(const ShareNews **out, int max);      // the oldest first; out NULL: only how many; valid until the next turn of the loop
+void share_news_shown(const ShareNews *const *v, int n); // these stand on the screen now: what becomes of the thing from here on has to be told as well
+void share_news_told(const ShareNews *const *v, int n); // these have been shown. Until then they come again, also after a restart
 
 // ── Contacts ────────────────────────────────────────────────────
 typedef struct { int id, account; char *jid, *name; bool readonly, is_default, may_share, shared; } AddressBook; // an address book. All contacts stand in one list: it matters for who may see and change them
@@ -538,14 +647,21 @@ typedef struct {
     int book;               // 0: not known, or none yet
     Vec(int) members;
     char *card;             // the model's own: the whole card as JSON, of one that was changed here, so that Undo brings back also what is not shown. NULL: ask the engine
+    char *went; // only of one that an action keeps: the card as it was when it was deleted first, and so what went into the one it was merged with
+    char *left; // of the same: how the server called the one who was deleted last. Who has that name still has stayed; who has his uid alone may be another one
 } Contact;
 int contact_count(void);
 Contact *contact_at(int i);          // by name
+int contact_id_at(int i);            // the same one's id, 0: nobody
 Contact *contact_get(int id);
 Contact *contact_by_email(const char *email);
 int contact_save(const Contact *c);  // id 0: new
 bool contact_readonly(const Contact *c); // it lies in a book that somebody lets us only read
+void contacts_import_into(int account);   // of the next imports: this account, and no other if it has gone; -1: there was none; 0: as contacts_account says
 int contacts_account(void);          // in which one somebody new goes
+u64 contact_since(int id);           // the contacts_stamp of the last time that this one was different
+bool contacts_kept(void);            // false: no server here keeps any, and what is written would be lost (1119)
+bool calendars_kept(void);
 u64 contacts_stamp(void);            // another number whenever something about somebody is different
 // ── persons.c ──
 bool contacts_agree(const Contact *a, const Contact *b); // nothing speaks against their being one: their names (in either alphabet, a part, an initial) and birthdays. It alone says little
@@ -558,6 +674,9 @@ void contact_join(Contact *c, const Contact *more); // everything more says come
 int contact_merge(const Contact *c, const int *others, int n); // c, what they become together, takes the place of the contact with its id; the others are deleted, and what their cards have that is not shown goes along
 void contact_delete(int id);
 void contacts_gone(const int *ids, int n); // the same for many, in one go
+typedef struct Action Action;
+void act_adopt(Action *a); // between act_group_begin and act_group_end: what was done apart belongs to it
+void contacts_gone_long(const int *ids, int n, void (*then)(Action *a, int n, bool stopped)); // for very many: goes on after it returns. a: to be adopted; stopped: NULL
 bool name_spelt(const char *name, const char *word); // word begins a word of this name, in the Georgian or the Latin alphabet, whichever way round: "ნინ" finds Nino
 void words_folded(const char *text, Buf *out);          // the words of it as they are compared, each with a blank before it: for who asks many, again and again
 int words_begin(const char *words, const char *w);      // does one of these begin with w, folded too? 1: as it is written, 2: in the other alphabet, 0: no
@@ -565,14 +684,29 @@ int contact_complete(const char *prefix, Addr *out, int max); // contacts and pe
 int contact_complete_to(const char *prefix, Addr *out, int max); // and behind them whoever has written: only to choose from. Nothing that tells friends from strangers may ask this
 bool contacts_import(const char *path, char err[256]);
 bool contacts_import_text(const char *vcards, size_t n, char err[256]);
-typedef struct { Contact *is, *after; char *json; } ContactMade;   // one of the file as somebody new, all but his number: how he is kept, the same for Undo, and what the server gets
-typedef struct { Contact **v; ContactMade *made; int n; char err[256], set[16]; bool unsure; } ContactFile; // n -1: it could not be read, err says why. made: beside v; is NULL: a group. unsure: it does not say its character set, and set may be the wrong one (vcard_set)
+typedef struct { Contact *is, *after; char *json, *uid; u64 *keys; } ContactMade;   // one of the file as somebody new, all but his number: how he is kept, the same for Undo, and what the server gets
+typedef struct { Contact **v; ContactMade *made; struct Import *in; int n; char err[256], set[16]; bool unsure; } ContactFile; // n -1: it could not be read, err says why. made: beside v; is NULL: a group. unsure: it does not say its character set, and set may be the wrong one (vcard_set)
+bool contacts_many(int n, int photos);                            // so many that a deed with them has to go a little at a time
 void contacts_read(const char *path, ContactFile *out);           // on any thread
 void contacts_read_text(const char *vcards, size_t n, ContactFile *out);
+void contacts_import_long(ContactFile *f, void (*then)(void *user, bool stopped), void *user); // brings them in so; then contacts_import_read(f) has only to say so, and takes no time
+bool contacts_import_files(ContactFile *const *f, const char *const *paths, int n, void (*then)(void *user, bool stopped), void *user); // the same for all files that are chosen at once, in their order. False: they are few, and contacts_import_read does it all
+// The program was killed while many were brought in. Who of them is here, once that is certain
+typedef enum { BOOK_UNREAD, BOOK_COUNTING, BOOK_COUNTED, BOOK_GONE } BookState; // the files have to be read before it can be said; and GONE: they are not there any more, or not as they were
+typedef struct { BookState state; int account, came, all, fresh, before, n; char *const *paths; bool there; } BookLeft; // account: where they were going, and where the rest goes; came: entries of the files that are here with all that stands there, of `all`, when COUNTED; fresh: who is new, and can be deleted; before: who was here already; paths: n files; there: they can be read still
+bool contacts_left(BookLeft *out);             // true: the person has to say what becomes of them. Asked in each frame
+const char *contacts_left_set(int i);          // the character set that was chosen for the i-th file, or ""
+u32 contacts_left_look(void);                  // UNREAD: they are being read now, and go to
+void contacts_left_read(u32 turn, ContactFile *const *f, int n, void (*then)(void *user), void *user); // which counts a little at a time, and needs them until `then`
+void contacts_left_on(void);                   // it is said: the rest is brought in, by contacts_import_files of the same files
+int *contacts_left_over(int *n);               // it is said. Those that are new here, for free()
+void contacts_file_of(Contact **v, int n, ContactFile *out); // of people who were read already; takes them. On any thread
 bool contacts_import_read(ContactFile *f, char err[256]);         // brings them in, and empties f
 void contacts_read_free(ContactFile *f);
 void contacts_imported(int *fresh, int *known); // people of the last contacts_import or contacts_import_text that said true: who was added, and who was here already, changed or not. Groups in neither
-bool contacts_export(const char *path, char err[256]); // true and an err: it is written, and this is missing
+typedef void (*ExportFn)(bool ok, const char *err, void *user); // ok and an err: it is written, and this is missing
+bool contacts_export_then(const char *path, ExportFn fn, void *user); // goes on after it returns, and counts in exports_busy until fn has been called, once, in the loop. False: the one before is not done yet
+bool contacts_export(const char *path, char err[256]); // now, for a test, which can wait. True and an err: it is written, and this is missing
 const char *person_name(const char *email, const char *given); // the contact's name, the given one, or the address
 void addr_letters(const Addr *a, char out[12]);   // one or two letters for a stamp
 int addrs_parse(const char *s, Addrs *out);       // "Ana <a@x.ge>, b@y.ge", as in a header

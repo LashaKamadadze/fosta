@@ -2,6 +2,7 @@
 // and what lies in a stretch of time.
 #include "mail/model.h"
 #include "mail/jmap_map.h"
+#include "crypto/crypto.h"
 #include "pim/ics_line.h"
 #include "pim/pim.h"
 #include <errno.h>
@@ -15,7 +16,7 @@ static Dict by_uid, by_ejid;
 static u64 cal_version = 1;
 
 static void index_event(const CalEvent *e, bool on);
-typedef struct { int email; char method[16]; CalEvent *event; Vec(CalEvent *) days; bool asked, slow; int lost; } Invite; // days: of the same series, that the letter names beside it. lost: 1: could not be read, 2: there is nothing to be read, or too much
+typedef struct { int email; char method[16], head[16]; CalEvent *event; Vec(CalEvent *) days; int others, file; bool within, asked, slow; int lost; } Invite; // days: of the same series and the same organiser, that the letter names beside it. others: what else stands in that file. file: which one that is of those of the letter that may hold dates; within: of those that were in winmail.dat. head: the method that stands around the file, for one that says none itself. lost: 1: could not be read, 2: there is nothing to be read, or too much
 static Vec(Invite *) invites;
 static Invite *invite_for(int email) { for (int i = 0; i < invites.n; i++) if (invites.v[i]->email == email) return invites.v[i]; return NULL; }
 static void kev_free(void *p) { event_free(p); }
@@ -127,7 +128,7 @@ void model_calendar_gone(int account, const char *jid) {
 static void guests_free(CalEvent *e) { for (int i = 0; i < e->guests.n; i++) { free(e->guests.v[i].name); free(e->guests.v[i].email); } vec_free(&e->guests); }
 void event_free(CalEvent *e) {
     if (!e) return;
-    free(e->jid); free(e->uid); free(e->title); free(e->place); free(e->notes); free(e->url); free(e->zone); free(e->rrule); free(e->raw);
+    free(e->jid); free(e->uid); free(e->title); free(e->place); free(e->notes); free(e->url); free(e->zone); free(e->zone_odd); free(e->rrule); free(e->raw);
     vec_free(&e->exdates); vec_free(&e->alarms);
     guests_free(e);
     free(e);
@@ -137,7 +138,7 @@ CalEvent *event_copy(const CalEvent *e) {
     CalEvent *n = xmalloc(sizeof *n);
     *n = *e;
     n->jid = dup_or(e->jid); n->uid = dup_or(e->uid); n->title = dup_or(e->title); n->place = dup_or(e->place); n->notes = dup_or(e->notes);
-    n->url = dup_or(e->url); n->zone = dup_or(e->zone); n->rrule = dup_or(e->rrule); n->raw = dup_or(e->raw);
+    n->url = dup_or(e->url); n->zone = dup_or(e->zone); n->zone_odd = dup_or(e->zone_odd); n->rrule = dup_or(e->rrule); n->raw = dup_or(e->raw);
     memset(&n->exdates, 0, sizeof n->exdates);
     memset(&n->guests, 0, sizeof n->guests);
     memset(&n->alarms, 0, sizeof n->alarms);
@@ -169,6 +170,10 @@ static bool repeats(const CalEvent *e) { return e->rrule && *e->rrule; }
 static int with_uid(const char *uid, int after);
 static int account_of_event(const CalEvent *e) { Calendar *c = cal_get(e->calendar); return c ? c->account : 0; }
 static const char *cal_jid(const CalEvent *e) { Calendar *c = cal_get(e->calendar); return c ? c->jid : ""; }
+static const Guest *organiser(const CalEvent *e);
+static const Guest *guest_of(const CalEvent *e, const char *email);
+static bool same_mail(const Guest *a, const Guest *b) { return a && b ? str_ieq(a->email, b->email) : a == b; }
+static bool one_answer(const CalEvent *a, const CalEvent *b) { return a->recurrence == b->recurrence && str_eq(a->uid, b->uid) && same_mail(organiser(a), organiser(b)); } // whoever answers one of them has answered the other
 static CalEvent *master_of(const CalEvent *x) { // of an exception
     for (int i = 0; (i = with_uid(x->uid, i));) if (!event[i]->recurrence && event[i]->calendar == x->calendar) return event[i];
     return NULL;
@@ -193,6 +198,11 @@ static void uids_add(int id, const char *uid) {
 static void uids_begin(void) {
     uids.on = true;
     for (int i = 1; i < n_event; i++) if (event[i] && event[i]->uid) uids_add(i, event[i]->uid);
+}
+static bool uids_kept(int n) { // for as long as n of them are only looked at. True: whoever asked ends it
+    if (uids.on || !n) return false;
+    uids_begin();
+    return true;
 }
 static void uids_end(void) { uids.on = false; dict_free(&uids.first); dict_free(&uids.last); vec_free(&uids.next); }
 static void index_event(const CalEvent *e, bool on) {
@@ -224,8 +234,10 @@ static int event_in(int account, const char *uid) { // the same one may lie in t
 }
 
 // ── Who is invited ──────────────────────────────────────────────
+static const char *speaks; // while an answer is given: the address of ours that the card shows. Nobody else of us answers then, whoever else is a guest
 static const Guest *guest_in(const CalEvent *e, int account) { // one of its guests who is us there; who has answered already comes first
     const Guest *first = NULL;
+    if (speaks && me_in_account(account, speaks)) return guest_of(e, speaks);
     for (int i = 0; i < e->guests.n; i++) {
         const Guest *g = &e->guests.v[i];
         if (!me_in_account(account, g->email)) continue;
@@ -244,6 +256,10 @@ static int account_of_guest(const CalEvent *e) {
     const Account *a = account_of(account_of_event(e));
     const Email *l = a ? NULL : email_get(e->letter);
     return a ? a->parent ? a->parent : a->id : invited_account(e, l ? l->account : 0); // in a calendar that somebody shares with us we are still ourselves
+}
+int event_my_answer(const CalEvent *saved, const CalEvent *shown) {
+    const Guest *me = event_me(shown), *there = me ? guest_of(saved, me->email) : NULL;
+    return !me ? saved->my_status : there ? there->status : 0;
 }
 const Guest *event_me(const CalEvent *e) { return guest_in(e, account_of_guest(e)); }
 static const Guest *organiser(const CalEvent *e) {
@@ -297,6 +313,25 @@ static bool has_day(const CalEvent *e, i64 day) { // by its rule, also when it h
     i64 t;
     memset(&whole.exdates, 0, sizeof whole.exdates);
     return rrule_expand(&whole, day, day + 1, &t, 1) == 1;
+}
+// Exchange names a day of a series by its midnight, whenever that begins. With the series in the same file it is known which one is meant (ics.c); of a day that comes alone only the calendar knows it
+static void day_of_series(CalEvent *e, int account) {
+    const CalEvent *is = e->recurrence ? event_get(event_in(account, e->uid)) : NULL;
+    if (!is || !repeats(is) || exception_at(is, e->recurrence) || has_day(is, e->recurrence)) return;
+    const char *const in[] = {e->zone, is->zone};
+    CalEvent whole = *is;
+    whole.exdates.n = 0;
+    for (int i = 0; i < COUNT(in); i++) {
+        int d[6];
+        i64 t[2];
+        zone_from_utc(in[i], e->recurrence, d);
+        if (d[3] || d[4] || d[5]) continue;
+        const char *zone = is->all_day ? "UTC" : in[i];
+        const i64 from = zone_to_utc(zone, d[0], d[1], d[2], 0, 0, 0);
+        if (rrule_expand(&whole, from, zone_to_utc(zone, d[0], d[1], d[2] + 1, 0, 0, 0), t, 2) != 1) continue;
+        e->recurrence = t[0];
+        return;
+    }
 }
 int event_known(const CalEvent *e) {
     if (e->id) return e->id;
@@ -384,11 +419,12 @@ static char *event_again_json(CalEvent *n, bool theirs) {
 static bool same_or_none(const char *a, const char *b) { return str_eq(a ? a : "", b ? b : ""); }
 static bool has_time(const CalEvent *e, i64 t) { for (int i = 0; i < e->exdates.n; i++) if (e->exdates.v[i] == t) return true; return false; }
 static const Guest *guest_of(const CalEvent *e, const char *email) { for (int i = 0; i < e->guests.n; i++) if (str_ieq(e->guests.v[i].email, email)) return &e->guests.v[i]; return NULL; }
-// Nothing that a guest hears of: the servers write about these, and are not asked to for anything else. Not about the link and the zone: neither kind of Stalwart
-// says a word of them, whatever it is asked. A rule and a list come back from the server in other words and another order
+// Nothing that a guest hears of: the servers write about these, and are not asked to for anything else. About the link and the zone they do since something is said along with them (702, see
+// jmap_link_told). A rule and a list come back from the server in other words and another order; and a day has the zone of its series
 static bool same_for_guests(const CalEvent *a, const CalEvent *b) {
     bool same = same_or_none(a->title, b->title) && same_or_none(a->place, b->place) && same_or_none(a->notes, b->notes) && a->start == b->start && a->end == b->end
              && a->all_day == b->all_day && a->cancelled == b->cancelled && a->exdates.n == b->exdates.n && a->guests.n == b->guests.n && rrule_same(a, b);
+    same = same && same_or_none(a->url, b->url) && (a->recurrence || b->recurrence || same_or_none(a->zone, b->zone));
     for (int i = 0; same && i < a->exdates.n; i++) same = has_time(b, a->exdates.v[i]);
     for (int i = 0; same && i < a->guests.n; i++) { const Guest *g = guest_of(b, a->guests.v[i].email); same = g && a->guests.v[i].optional == g->optional && a->guests.v[i].organizer == g->organizer; }
     return same;
@@ -435,6 +471,32 @@ static bool any_told(const CalEvent *e, bool words) {
     for (int i = 0; i < e->guests.n; i++) if (!(words && e->guests.v[i].status == 2) && !me_in_account(account, e->guests.v[i].email)) return true;
     return false;
 }
+// Whether that server writes about a day that goes only to who was asked to it. Stalwart 1 does; 0.15 tells all of them which days there are (1095)
+static bool told_by_day(const CalEvent *e) {
+    static struct { int id; u64 at; bool is; } last; // it is asked in every frame of a form
+    if (e->id && last.id == e->id && last.at == cal_version) return last.is;
+    char *raw = e->jid ? engine_object(account_of_event(e), "CalendarEvent", e->jid) : NULL;
+    if (!raw) return false;
+    Arena a = {0};
+    const bool is = json_get(json_parse(&a, raw, strlen(raw)), "version") != NULL;
+    arena_free(&a);
+    free(raw);
+    last.id = e->id, last.at = cal_version, last.is = is;
+    return is;
+}
+static const CalEvent *in_steps(const Steps *p, const CalEvent *series, i64 day) { // that day, if it is among them itself
+    for (int i = 0; i < p->n; i++) for (int k = 0; k < 2; k++) { const CalEvent *x = k ? p->v[i].is : p->v[i].was; if (x && x->recurrence == day && one_series(x, series)) return x; }
+    return NULL;
+}
+static bool days_of_nobody(const Steps *p, const CalEvent *a, const CalEvent *b) { // is nobody asked to any of the days that go or come back between the two
+    for (int k = 0; k < 2; k++)
+        for (int i = 0; i < (k ? b : a)->exdates.n; i++) {
+            const i64 day = (k ? b : a)->exdates.v[i];
+            const CalEvent *x = has_time(k ? a : b, day) ? NULL : in_steps(p, a, day);
+            if (!has_time(k ? a : b, day) && event_others(x ? x : a)) return false;
+        }
+    return true;
+}
 static Hears heard(const Steps *p, const Ints *days, Whole w, bool words) { // days: all changed days there are
     const CalEvent *a = w.was, *b = w.is, *any = b ? b : a;
     const Account *in = account_of(account_of_event(any));
@@ -454,13 +516,19 @@ static Hears heard(const Steps *p, const Ints *days, Whole w, bool words) { // d
     // Guests whom nobody has asked are told nothing: some servers would write to them all the same. Nor is one that is over anybody's news
     if ((!organiser(any) && !(a && organiser(a))) || event_tells(any) != TELLS || ((!a || !b) && untold_at(w.id) >= 0)) return HEARS_NOBODY;
     const bool whole = !a || !b || !same_for_guests(a, b); // else single days are all there is to tell, and only those hear of it who are asked to them (1086)
-    bool others = whole && (a ? any_told(any, words) || any_told(a, words) : event_others(b)), news = whole;
-    for (int i = 0; i < days->n && whole && !others; i++) { // some may be asked for one day only; who is asked to all of them has said no to them there, or not
+    // Days that go, and nothing else: who has said no to such a day hears nothing of it, whatever he has said to the others, nor who was not asked to it
+    CalEvent but = b ? *b : (CalEvent){0};
+    if (a) but.exdates.v = a->exdates.v, but.exdates.n = a->exdates.n;
+    if (whole && a && b && same_for_guests(a, &but) && days_of_nobody(p, a, b)) return HEARS_NOBODY; // the others are not asked to them, and would get a letter that tells them nothing
+    const bool by_day = !words || !whole || told_by_day(any), only_days = words && whole && by_day && a && b && b->exdates.n > a->exdates.n && same_for_guests(a, &but);
+    bool others = whole && !only_days && (a ? any_told(any, words) || any_told(a, words) : event_others(b)), news = whole;
+    for (int i = 0; only_days && i < b->exdates.n && !others; i++) others = !has_time(a, b->exdates.v[i]) && !in_steps(p, a, b->exdates.v[i]) && any_told(a, words);
+    for (int i = 0; i < days->n && whole && !only_days && !others; i++) { // some may be asked for one day only; who is asked to all of them has said no to them there, or not
         const CalEvent *x = event[days->v[i]];
         if (!one_series(x, a ? a : b)) continue;
         CalEvent alone = *x;
         memset(&alone.guests, 0, sizeof alone.guests);
-        for (int k = 0; k < x->guests.n; k++) if (!guest_of(a ? a : b, x->guests.v[k].email)) vec_push(&alone.guests, x->guests.v[k]);
+        for (int k = 0; k < x->guests.n; k++) if (!by_day || !guest_of(a ? a : b, x->guests.v[k].email)) vec_push(&alone.guests, x->guests.v[k]);
         others = any_told(&alone, words);
         vec_free(&alone.guests);
     }
@@ -468,7 +536,7 @@ static Hears heard(const Steps *p, const Ints *days, Whole w, bool words) { // d
         const Step *s = &p->v[i];
         const CalEvent *x = a && s->was && s->was->recurrence && one_series(s->was, a) ? s->was : NULL, *y = b && s->is && s->is->recurrence && one_series(s->is, b) ? s->is : NULL;
         if (!x && !y) continue;
-        others |= any_told(x ? x : a ? a : y, words) || any_told(y ? y : b ? b : x, words);
+        others |= any_told(x ? x : a ? a : y, words) || (!(only_days && !y) && any_told(y ? y : b ? b : x, words));
         if (news) continue;
         const i64 day = x ? x->recurrence : y->recurrence;
         const CalEvent before = plain_day(a, day), then = plain_day(b, day);
@@ -524,7 +592,7 @@ static void organiser_stays(Steps *p) {
         if (o && !is->guests.n) vec_push(&((CalEvent *)is)->guests, ((Guest){.name = dup_or(o->name), .email = dup_or(o->email), .status = o->status, .organizer = true}));
     }
 }
-static void steps_ready(Steps *p) { steps_weigh(p, false); organiser_stays(p); asked_anew(p); } // the last that is changed on them: what is said is weighed by this very list, too (1092)
+static void steps_ready(Steps *p) { const bool chained = uids_kept(p->n); steps_weigh(p, false); organiser_stays(p); asked_anew(p); if (chained) uids_end(); } // the last that is changed on them: what is said is weighed by this very list, too (1092)
 static Hears steps_heard(Steps *p) {
     steps_ready(p);
     steps_weigh(p, true);
@@ -532,12 +600,19 @@ static Hears steps_heard(Steps *p) {
     for (int i = 0; i < p->n && !who; i++) who = p->v[i].left ? p->v[i].left : p->v[i].hears;
     return who;
 }
+static void days_out_noted(const Steps *p);
+static void delete_steps(Steps *p, int id, int scope, i64 occurrence);
 static void steps_do(Steps *p) { // the series before its days
     steps_ready(p);
+    for (int i = 0; i < p->n; i++) {
+        const CalEvent *day = p->v[i].is, *all = !p->v[i].was && event_day(day) ? head_of(p, day, false) : NULL;
+        for (int k = 0; all && all != day && k < day->guests.n; k++) { const Guest *g = guest_of(all, day->guests.v[k].email); if (g) day->guests.v[k].said = (u8)(1 + g->status); }
+    }
     now_done = p;
     for (int days = 0; days < 2; days++)
         for (int i = 0; i < p->n; i++) if (event_day(p->v[i].is ? p->v[i].is : p->v[i].was) == days) change(K_EVENT, p->v[i].id, p->v[i].is);
     now_done = NULL;
+    days_out_noted(p);
 }
 
 // ── Undo and Redo ───────────────────────────────────────────────
@@ -723,6 +798,7 @@ static int turn_id(const Turn *t) { // one that was deleted here and is there ag
 int events_ready(void) { // how many there are to change; what others have done since is taken in
     steps_free(&undone_now);
     events_gone = 0;
+    const bool chained = uids_kept(turns.n);
     for (int i = 0; i < turns.n; i++) {
         Turn *t = &turns.v[i];
         const int id = t->id;
@@ -747,6 +823,7 @@ int events_ready(void) { // how many there are to change; what others have done 
         }
     }
     vec_free(&days);
+    if (chained) uids_end();
     return undone_now.n;
 }
 int events_lost(void) { return events_gone; }
@@ -765,7 +842,7 @@ static void days_named(Steps *p) { // Undo of the change of one day: with guests
         for (int k = 0; k < turns.n; k++) // who has answered since, has answered to what the day was then
             for (int g = 0; turns.v[k].id == s->id && turns.v[k].from && g < day->guests.n; g++) {
                 const Guest *x = guest_of(turns.v[k].from, day->guests.v[g].email), *y = guest_of(s->was, day->guests.v[g].email);
-                if (x && y && !y->organizer && x->status != y->status) day->guests.v[g].status = 0;
+                if (x && y && !y->organizer && (x->status != y->status || (x->said && x->said != 1 + day->guests.v[g].status))) day->guests.v[g].status = 0; // or to all of them, while this one was elsewhere (seed 3118)
             }
         // Who has said no to all of them has heard of this day since, and would not hear that it is again as it was: as in guests_carried (1097)
         const bool moved = s->was->start != day->start || s->was->end != day->end;
@@ -802,11 +879,130 @@ static void not_coming(Steps *p) {
         }
     }
 }
+static bool uids_begin_for(const Steps *p) { // the same while very many are taken back or done again: those that come back stand in their chain from the start, in the order of their numbers
+    bool plain = p->n && !uids.on; // none gets another uid, for each stands in one chain only
+    for (int i = 0; i < p->n && plain; i++) plain = p->v[i].id < n_event && (!p->v[i].was || !p->v[i].is || str_eq(p->v[i].was->uid, p->v[i].is->uid));
+    if (!plain) return false;
+    const char **comes = xcalloc((size_t)n_event, sizeof *comes);
+    for (int i = 0; i < p->n; i++) if (p->v[i].is) comes[p->v[i].id] = p->v[i].is->uid;
+    uids.on = true;
+    for (int i = 1; i < n_event; i++) { const char *uid = event[i] ? event[i]->uid : comes[i]; if (uid) uids_add(i, uid); }
+    free(comes);
+    return true;
+}
+// ── Days that we have deleted from somebody else's series ───────
+// The next version of the series brings them back: both kinds of Stalwart write it into the calendar as the organiser sends it, and so does an answer to its letter. What was deleted here is noted
+// here, then, and goes again as long as nothing is new about it. A day that has moved is another question, and one that is back without a newer version was brought back by somebody (Undo at
+// another computer)
+typedef struct { char *who, *uid; i64 day, start, end; u64 mark; int sequence; bool later; } DayOut; // who: the address of the account. later: that day and all after it. mark: what the series was
+static Vec(DayOut) days_out;
+static u64 series_mark(const CalEvent *e) {
+    Buf b = {0};
+    buf_fmt(&b, "%s|%s|%s|%s|%s|%lld|%lld", e->title ? e->title : "", e->place ? e->place : "", e->notes ? e->notes : "", e->url ? e->url : "", e->zone ? e->zone : "", (long long)e->start, (long long)e->end);
+    const u64 h = hash_str(b.p);
+    buf_free(&b);
+    return h;
+}
+static void day_out_drop(int i) { free(days_out.v[i].who), free(days_out.v[i].uid); vec_del(&days_out, i); keep(KEEP_DAYS_OUT); }
+static void day_out_forget(const char *who, const char *uid, i64 day, bool later) { // day 0: all of that kind
+    for (int i = days_out.n; i-- > 0;) if (days_out.v[i].later == later && (!day || days_out.v[i].day == day) && str_eq(days_out.v[i].uid, uid) && str_eq(days_out.v[i].who, who)) day_out_drop(i);
+}
+static void day_out_note(const char *who, const CalEvent *e, i64 day, i64 start, i64 end, bool later) {
+    day_out_forget(who, e->uid, day, later); // and none is ever dropped for another: only when it is over (days_out_again)
+    vec_push(&days_out, ((DayOut){xstrdup(who), xstrdup(e->uid), day, start, end, series_mark(e), e->sequence, later}));
+    keep(KEEP_DAYS_OUT);
+}
+static i64 first_cut(const CalEvent *a, const CalEvent *b) { // the first day that the rule of a has and the shorter one of b has not. 0: there is none
+    CalEvent all = *a, less = *b;
+    memset(&all.exdates, 0, sizeof all.exdates);
+    memset(&less.exdates, 0, sizeof less.exdates);
+    enum { LOOK = 1000 };
+    static i64 x[LOOK], y[LOOK];
+    const i64 end = a->start + 200 * 366 * (i64)86400;
+    for (i64 from = a->start;;) {
+        const int n = rrule_expand(&all, from, end, x, LOOK), k = rrule_expand(&less, from, end, y, LOOK);
+        for (int i = 0; i < n; i++) if (i >= k || x[i] != y[i]) return i >= k || y[i] > x[i] ? x[i] : 0;
+        if (n < LOOK) return 0;
+        from = x[n - 1] + 1;
+    }
+}
+static void days_out_noted(const Steps *p) { // what this gesture, its Undo or its Redo has taken out and put back
+    for (int i = 0; i < p->n; i++) {
+        const CalEvent *a = p->v[i].was, *b = p->v[i].is;
+        const Account *in = a ? account_of(account_of_event(a)) : NULL;
+        if (p->v[i].quiet || !b || !in || in->parent || a->recurrence || !event_foreign(a) || !a->uid || !*a->uid || account_of_event(b) != in->id) continue;
+        for (int k = 0; k < b->exdates.n; k++) {
+            const i64 day = b->exdates.v[k];
+            if (has_time(a, day)) continue;
+            const CalEvent plain = plain_day(a, day), *x = &plain;
+            for (int s = 0; s < p->n; s++) if (event_day(p->v[s].was) && p->v[s].was->recurrence == day && one_series(p->v[s].was, a)) x = p->v[s].was;
+            day_out_note(in->email, a, day, x->start, x->end, false);
+        }
+        for (int k = 0; k < a->exdates.n; k++) if (!has_time(b, a->exdates.v[k])) day_out_forget(in->email, a->uid, a->exdates.v[k], false);
+        if (rrule_same(a, b)) continue;
+        day_out_forget(in->email, a->uid, 0, true);
+        if (!has_day(b, a->start)) continue;
+        const i64 first = first_cut(a, b); // this and all later ones: one line, however many there are
+        if (first) day_out_note(in->email, a, first, first, first + a->end - a->start, true);
+    }
+}
+void days_out_again(void) {
+    static bool busy;
+    if (busy) return;
+    busy = true;
+    for (int i = days_out.n; i-- > 0;) {
+        const DayOut *d = &days_out.v[i];
+        int account = 0;
+        for (int k = 0; k < m.accounts.n; k++) if (!m.accounts.v[k]->parent && str_eq(m.accounts.v[k]->email, d->who)) account = m.accounts.v[k]->id;
+        if (!d->later && d->end < clock_now() - 7 * 86400) { day_out_drop(i); continue; }
+        const CalEvent *e = account ? event_get(event_in(account, d->uid)) : NULL, *x = e ? exception_at(e, d->day) : NULL;
+        if (!e || account_of_event(e) != account || !event_foreign(e) || !has_day(e, d->day) || has_time(e, d->day)) continue;
+        const bool newer = e->sequence > d->sequence || series_mark(e) != d->mark, moved = (x ? x->start : d->day) != d->start || (x ? x->end : d->day + e->end - e->start) != d->end;
+        if (!newer || moved) { day_out_drop(i); continue; }
+        const bool later = d->later;
+        const i64 day = d->day;
+        days_out.v[i].sequence = e->sequence, days_out.v[i].mark = series_mark(e);
+        keep(KEEP_DAYS_OUT);
+        Steps p = {0};
+        const bool quiet = act_quiet;
+        act_quiet = true; // the organiser has heard it
+        delete_steps(&p, e->id, later ? 2 : 1, day);
+        act_begin();
+        steps_do(&p);
+        act_end(NULL);
+        act_quiet = quiet;
+        steps_free(&p);
+        log_msg("calendar: a day that was deleted here came back with a newer version, and goes again");
+    }
+    busy = false;
+}
+void days_out_account_gone(const char *email) { for (int i = days_out.n; i-- > 0;) if (str_eq(days_out.v[i].who, email)) day_out_drop(i); }
+void days_out_save(JW *w) {
+    jw_key(w, "days"); jw_arr(w);
+    for (int i = 0; i < days_out.n; i++) {
+        const DayOut *d = &days_out.v[i];
+        char mark[24];
+        snprintf(mark, sizeof mark, "%016llx", (unsigned long long)d->mark);
+        jw_obj(w); jw_kstr(w, "who", d->who); jw_kstr(w, "uid", d->uid); jw_kint(w, "day", d->day); jw_kint(w, "start", d->start); jw_kint(w, "end", d->end); jw_kint(w, "sequence", d->sequence); jw_kstr(w, "mark", mark); jw_kbool(w, "later", d->later); jw_end_obj(w);
+    }
+    jw_end_arr(w);
+}
+void days_out_load(const Json *j) {
+    const Json *all = json_get(j, "days");
+    for (const Json *d = all && all->type == J_ARR ? all->child : NULL; d; d = d->next) {
+        const char *who = json_str(d, "who"), *uid = json_str(d, "uid"), *mark = json_str(d, "mark");
+        const i64 day = json_int(d, "day", 0);
+        bool there = false; // of this run: the keyring opened late
+        for (int i = 0; i < days_out.n; i++) there |= days_out.v[i].day == day && str_eq(days_out.v[i].uid, uid) && str_eq(days_out.v[i].who, who);
+        if (who && uid && day && !there) vec_push(&days_out, ((DayOut){xstrdup(who), xstrdup(uid), day, json_int(d, "start", 0), json_int(d, "end", 0), mark ? strtoull(mark, NULL, 16) : 0, (int)json_int(d, "sequence", 0), json_bool(d, "later", false)}));
+    }
+}
 void events_do(void) {
     steps_ready(&undone_now);
     not_coming(&undone_now);
     days_named(&undone_now);
     now_done = &undone_now;
+    const bool chained = uids_begin_for(&undone_now);
     for (int days = 0; days < 2; days++) // a changed day is told as part of its series, so that goes first, either way
         for (int i = 0; i < undone_now.n; i++) {
             const Step *s = &undone_now.v[i];
@@ -816,9 +1012,11 @@ void events_do(void) {
             const CalEvent *from = at ? turns.v[at - 1].from : NULL;
             kev_put(s->id, from, s->is);
         }
+    if (chained) uids_end();
     act_quiet = false;
     now_done = NULL;
     taking_back = false;
+    days_out_noted(&undone_now);
     turns_end();
 }
 
@@ -1488,20 +1686,48 @@ static void reply_text(const CalEvent *e, const char *who, int status, const cha
     if (comment && *comment) buf_fmt(out, "\n\n%s", comment);
     buf_str(out, "\n");
 }
-// The answers of this run, by the letter that carries them. One that has not left yet is replaced by the next answer: who says
-// yes and then no without a connection sends one letter, not two
-typedef struct { u64 what; int outbox; } Answer;
-static Vec(Answer) answers;
-static u64 answer_key(const CalEvent *e, int account) { return hash_bytes(&e->recurrence, sizeof e->recurrence, jid_hash(account, e->uid ? e->uid : "")); }
-static int answer_waiting(const CalEvent *e, int account) { // its place in the list, or -1
-    for (int i = answers.n; i-- > 0;) if (answers.v[i].what == answer_key(e, account)) return i;
-    return -1;
+// Two answers of one guest to one organiser about the same event or day are the same letter in two versions, and have one name. One that has not left yet is replaced by
+// the next: who says yes and then no without a connection sends one letter, not two. The outbox keeps the name, so that holds after a new start as well (draft.c, outdated)
+static void answer_name(const char *me, const char *to, const CalEvent *e, char out[17]) {
+    u8 sum[32];
+    Buf b = {0};
+    buf_fmt(&b, "%s\n%s\n%lld\n%s", me, to, (long long)e->recurrence, e->uid ? e->uid : "");
+    for (size_t i = 0; b.p[i] && i < strlen(me) + strlen(to) + 1; i++) if (b.p[i] >= 'A' && b.p[i] <= 'Z') b.p[i] |= 32;
+    sha256(b.p, b.n, sum);
+    buf_free(&b);
+    out[0] = ANSWER_NAME;
+    for (int i = 0; i < 7; i++) snprintf(out + 1 + 2 * i, 3, "%02x", sum[i]);
+    snprintf(out + 15, 2, "%x", sum[7] & 15);
 }
 OutItem event_reply(const CalEvent *e) {
-    int i = answer_waiting(e, account_of_guest(e));
-    for (int k = 0; i >= 0 && k < outbox_count(); k++) if (outbox_at(k).id == answers.v[i].outbox) return outbox_at(k);
-    return (OutItem){0};
+    const Guest *me = event_me(e), *to = organiser(e);
+    char name[17];
+    if (!me || !to) return (OutItem){0};
+    answer_name(me->email, to->email, e, name);
+    return outbox_last(name, 0);
 }
+bool event_answer_name(const char *letter, char out[17]) {
+    char *text = xstrdup(letter);
+    Mime *mail = mime_parse(text, strlen(text));
+    CalEvent **v = NULL;
+    char method[16] = "";
+    int n = 0;
+    for (const Mime *p = mail; p && !n; p = p->child ? p->child : p->next) if (str_istarts(p->type, "text/calendar") && p->body.n) n = ics_parse(p->body.p, p->body.n, &v, method);
+    const Guest *to = n > 0 ? organiser(v[0]) : NULL, *me = NULL;
+    for (int i = 0; to && i < v[0]->guests.n; i++) if (!v[0]->guests.v[i].organizer) me = &v[0]->guests.v[i];
+    const bool is = me && str_ieq(method, "REPLY");
+    if (is) answer_name(me->email, to->email, v[0], out);
+    for (int i = 0; i < n; i++) ics_event_free(v[i]);
+    free(v);
+    if (mail) mime_free(mail);
+    free(text);
+    return is;
+}
+static AnswerWent last;
+const AnswerWent *event_answered(void) { return &last; }
+static bool was_said; // the last one had been said before, and nothing went out
+static void answer_day(AnswerDay *days, int *n, const CalEvent *e) { if (*n < COUNT(last.missed)) days[(*n)++] = (AnswerDay){e->start, e->end, e->all_day}; }
+static void answer_became(const CalEvent *e, bool told) { if (!told) answer_day(last.missed, &last.n, e); else if (was_said) answer_day(last.said, &last.n_said, e); else answer_day(last.told, &last.n_told, e); }
 static bool reply_send(const CalEvent *e, int account, const Guest *me, int status, const char *comment) {
     const Guest *to = organiser(e);
     const Account *a = account_of(account);
@@ -1516,7 +1742,7 @@ static bool reply_send(const CalEvent *e, int account, const Guest *me, int stat
     guests_free(r);
     vec_push(&r->guests, ((Guest){.name = dup_or(to->name), .email = xstrdup(to->email), .organizer = true}));
     vec_push(&r->guests, ((Guest){.name = xstrdup(from->name && *from->name ? from->name : me->name ? me->name : ""), .email = xstrdup(me->email), .status = status}));
-    Buf ics = {0}, text = {0}, subject = {0}, whole = {0}, sealed = {0};
+    Buf ics = {0}, text = {0}, subject = {0}, whole = {0};
     ics_write((const CalEvent *const *)&r, 1, "REPLY", &ics);
     char *end = comment && *comment ? strstr(ics.p, "\r\nEND:VEVENT") : NULL;
     if (end) {
@@ -1535,31 +1761,14 @@ static bool reply_send(const CalEvent *e, int account, const Guest *me, int stat
     d.subject = str_line(subject.p);
     reply_text(e, *r->guests.v[1].name ? r->guests.v[1].name : me->email, status, comment, &text);
     d.text = text.p;
-    vec_push(&d.files, ((OutFile){.name = xstrdup("answer.ics"), .type = xstrdup("text/calendar"), .data = ics, .size = ics.n}));
-    mime_build(&d, from, &whole);
-    static const char KIND[] = "Content-Type: text/calendar";
-    char *at = NULL;
-    for (char *s = whole.p; (s = strstr(s, KIND)); s++) at = s; // the last one: after it there is only base64
-    if (at) {
-        at += sizeof KIND - 1;
-        buf_add(&sealed, whole.p, (size_t)(at - whole.p));
-        buf_str(&sealed, "; method=REPLY; charset=utf-8");
-        buf_str(&sealed, at);
-        d.sealed = sealed.p;
-    }
-    buf_free(&whole);
-    while (d.files.n) { OutFile *f = &d.files.v[--d.files.n]; free(f->name); free(f->type); buf_free(&f->data); } // it is inside
-    int box = 0, was = at ? answer_waiting(e, account) : -1;
-    if (at) {
-        Draft old = {0};
-        draft_name(&d); // so that it can be forgotten as well
-        box = mail_send(&d, 0); // first the new one: if it ends here both go, in their order
-        if (box && was >= 0) {
-            if (mail_unsend(answers.v[was].outbox, &old)) { mail_have_again(mail_taken_back()); draft_free(&old); } // it is not wanted back
-            vec_del(&answers, was);
-        }
-        if (box) vec_push(&answers, ((Answer){answer_key(e, account), box}));
-    }
+    mime_build_answer(&d, from, &ics, &whole);
+    d.sealed = whole.p;
+    buf_free(&ics);
+    answer_name(me->email, to->email, e, d.letter);
+    d.rev = mail_next_rev(d.letter);
+    draft_name(&d); // so that it can be forgotten as well
+    const int box = mail_send_instead(&d, &last.after);
+    last.offline |= outbox_last(d.letter, 0).offline;
     draft_free(&d);
     event_free(r);
     return box;
@@ -1570,9 +1779,9 @@ static void status_set(CalEvent *e, const char *email, int status) {
 }
 static bool answered(int id, const CalEvent *asked, int status, const char *comment, bool fresh) {
     CalEvent *e = event_get(id);
-    const Guest *me = e ? event_me(e) : NULL, *to = e ? organiser(e) : NULL;
-    if (!me) return false;
-    if (!fresh && me->status == status && e->my_status == status && !(comment && *comment)) return to && addr_valid(to->email); // it has been said
+    const Guest *shown = asked ? event_me(asked) : NULL, *to = e ? organiser(e) : NULL, *me = !e ? NULL : shown ? guest_of(e, shown->email) : event_me(e); // the one that the card shows, and no other
+    if (!me || e->cancelled) return false; // nobody accepts what is called off
+    if (!fresh && me->status == status && (shown || e->my_status == status) && !(comment && *comment)) { was_said = true; return to && addr_valid(to->email); } // it has been said
     char *email = xstrdup(me->email);
     status_set(e, email, status);
     if (untold_at(id) >= 0) vec_del(&untold, untold_at(id)); // from now on the organiser counts on it
@@ -1581,15 +1790,139 @@ static bool answered(int id, const CalEvent *asked, int status, const char *comm
     o->name = xstrdup(email);
     o->quiet = true;
     o->json = event_answer_json(status, comment);
+    o->seen[0] = e->start, o->seen[1] = e->end;
+    if (asked) o->seen[2] = asked->start, o->seen[3] = asked->end;
     free(email);
     // The letter first: if the end comes in between, the calendar still asks, and it is answered once more. The other way round it would say "accepted", and the
     // organiser would never hear of it
-    const bool told = reply_send(asked ? asked : e, account_of_guest(e), event_me(e), status, comment);
+    const bool told = reply_send(asked ? asked : e, account_of_guest(e), me, status, comment);
     send_op(o);
     changed();
     return told;
 }
-bool event_answer(int id, int status, const char *comment) { return answered(id, NULL, status, comment, false); }
+// Days of a series in a calendar that nobody may write to: what was answered for one of them alone cannot stand there, so it is noted here, all of a series in one list: a line with the day and the
+// answer for each. 0: the letter that said it was taken back, and nobody knows what holds
+static void said_key(const char *me, const char *to, const char *uid, char out[40]) {
+    char name[17];
+    answer_name(me, to, &(CalEvent){.uid = (char *)uid}, name);
+    snprintf(out, 40, "op-said/%s", name);
+}
+static char *said_days(const CalEvent *e, char key[40]) { // malloc'd. NULL: it is none of those
+    const Calendar *in = cal_get(e->calendar);
+    const Guest *me = event_me(e), *to = organiser(e);
+    if (m.demo || !in || !in->readonly || e->recurrence || !event_series(e) || !me || !to) return NULL;
+    said_key(me->email, to->email, e->uid, key);
+    char *s = engine_load_blob(key);
+    return s ? s : xstrdup("");
+}
+static const char *said_next(const char *s, i64 *day, int *said) { // what comes after this line. NULL: there is none
+    long long at;
+    const char *end = s ? strchr(s, '\n') : NULL;
+    if (!end || sscanf(s, "%lld %d", &at, said) != 2) return NULL;
+    *day = at;
+    return end + 1;
+}
+static int said_in(const char *s, i64 day) {
+    i64 at;
+    for (int said; (s = said_next(s, &at, &said));) if (at == day) return said;
+    return -1;
+}
+static void said_keep(const char *key, const char *s, i64 day, int status) {
+    Buf b = {0};
+    i64 at;
+    for (int said; (s = said_next(s, &at, &said));) if (at != day) buf_fmt(&b, "%lld %d\n", (long long)at, said);
+    buf_fmt(&b, "%lld %d\n", (long long)day, status);
+    engine_save_blob(key, b.p);
+    buf_free(&b);
+}
+int event_day_said(const CalEvent *e, i64 day) {
+    char key[40], *s = said_days(e, key);
+    const int is = s && !exception_at(e, day) ? said_in(s, day) : -1;
+    free(s);
+    return is;
+}
+static bool day_answer(const CalEvent *e, i64 day, const Guest *me, int status, const char *comment) { // there
+    const CalEvent plain = plain_day(e, day);
+    CalEvent *d = event_copy(&plain);
+    d->recurrence = day;
+    const bool told = reply_send(d, account_of_guest(e), me, status, comment);
+    char key[40], *s = told ? said_days(e, key) : NULL;
+    if (s) said_keep(key, s, day, status);
+    if (told) changed();
+    free(s);
+    event_free(d);
+    return told;
+}
+// All of a series: also the days that we have answered by themselves, for they say something else here and to the organiser. Not what is over
+static bool days_answered(int id, int status, const char *comment) {
+    const CalEvent *e = event_get(id);
+    const Guest *me = e && !e->recurrence && !e->cancelled ? event_me(e) : NULL;
+    const i64 now = clock_now();
+    bool told = false;
+    if (!me) return false;
+    char *who = xstrdup(me->email);
+    Vec(int) own = {0};
+    for (int i = 0; e->uid && (i = with_uid(e->uid, i));) {
+        const Guest *g = event[i]->recurrence && one_series(event[i], e) && !event[i]->cancelled && event[i]->end > now && same_mail(organiser(event[i]), organiser(e)) ? guest_of(event[i], who) : NULL; // nor is a day that somebody else has asked us to one of these
+        if (g && g->status != status) vec_push(&own, i);
+    }
+    speaks = who; // another one of us who is asked that day answers for himself
+    for (int i = 0; i < own.n; i++) {
+        const bool goes = answered(own.v[i], NULL, status, comment, false);
+        answer_became(event_get(own.v[i]), goes), told |= goes;
+    }
+    char key[40], *notes = said_days(e, key); // as they were: each answer writes them anew
+    i64 day;
+    int said;
+    for (const char *s = notes; (s = said_next(s, &day, &said));) {
+        const CalEvent plain = plain_day(e, day);
+        if (said == status || plain.end <= now || !has_day(e, day) || has_time(e, day) || exception_at(e, day)) continue;
+        const bool goes = day_answer(e, day, guest_of(e, who), status, comment);
+        answer_became(&plain, goes), told |= goes;
+    }
+    speaks = NULL;
+    free(notes), free(who);
+    vec_free(&own);
+    return told;
+}
+bool event_answer(int id, int status, const char *comment) {
+    last = (AnswerWent){0}, was_said = false;
+    const bool told = answered(id, NULL, status, comment, false), said = was_said;
+    was_said = false;
+    const bool days = days_answered(id, status, comment);
+    was_said = said && !days; // of the series it had been said before, and it is news for some of its days: then that is what is told
+    if (told && event_get(id) && !(said && days)) answer_became(event_get(id), true);
+    return told || days;
+}
+bool event_answer_day(int id, i64 day, int status, const char *comment) { // as to a letter that asks for this day alone
+    const CalEvent *e = event_get(id);
+    if (!e || e->recurrence || !has_day(e, day) || has_time(e, day)) return false;
+    const CalEvent *own = exception_at(e, day);
+    if (own) return event_answer(own->id, status, comment);
+    last = (AnswerWent){0}, was_said = false;
+    const CalEvent plain = plain_day(e, day);
+    const Guest *me = event_me(e);
+    const i64 len = e->end - e->start;
+    const bool all_day = e->all_day;
+    if (!me || e->cancelled) return false;
+    bool told;
+    const Calendar *in = cal_get(e->calendar);
+    const int said = event_day_said(e, day);
+    if ((said < 0 ? me->status : said) == status && !(comment && *comment)) was_said = true, told = true;
+    else if (in && !in->readonly) {
+        CalEvent *d = event_copy(&plain);
+        d->recurrence = day;
+        act_begin();
+        act_quiet = true, told_by = BY_LETTER;
+        id = event_save(d, 1, day);
+        event_free(d);
+        act_quiet = false, told_by = BY_HAND;
+        act_end(NULL);
+        told = answered(id, NULL, status, comment, true);
+    } else told = day_answer(e, day, me, status, comment);
+    if (told) answer_day(was_said ? last.said : last.told, was_said ? &last.n_said : &last.n_told, &(CalEvent){.start = day, .end = day + len, .all_day = all_day});
+    return told;
+}
 // Which event it was stands in the letter itself, so it is known after a new start as well (707)
 int event_answer_back(int outbox) {
     const char *whole = outbox_message(outbox);
@@ -1606,6 +1939,10 @@ int event_answer_back(int outbox) {
     int told = 0;
     for (int i = 0; asked && i < asked->guests.n; i++) if (!asked->guests.v[i].organizer) me = asked->guests.v[i].email, told = asked->guests.v[i].status;
     if (me && asked->uid) {
+        char key[40], *notes = NULL;
+        if (!m.demo && organiser(asked)) said_key(me, organiser(asked)->email, asked->uid, key), notes = engine_load_blob(key);
+        if (said_in(notes, asked->recurrence) >= 0) said_keep(key, notes, asked->recurrence, 0);
+        free(notes);
         CalEvent *e = event_get(event_find(old.account, asked->uid, asked->recurrence)); // also a day whose series is not here
         if (e && e->recurrence != asked->recurrence) e = NULL;
         const Guest *is = e ? event_me(e) : NULL;
@@ -1624,7 +1961,6 @@ int event_answer_back(int outbox) {
         changed();
     }
     if (was) mail_have_again(mail_taken_back()); // last of all: until here the outbox says at the next start that it was taken back
-    for (int i = answers.n; was && i-- > 0;) if (answers.v[i].outbox == outbox) vec_del(&answers, i);
     draft_free(&old);
     for (int i = 0; i < n; i++) ics_event_free(v[i]);
     free(v);
@@ -1662,22 +1998,43 @@ static void of_letter(CalEvent *c, const Invite *v, const Email *e) { // what th
     if (!c->stamp || (e->date && c->stamp > e->date + 86400)) c->stamp = e->date;
     if (str_ieq(v->method, "CANCEL")) c->cancelled = true;
 }
-static CalEvent *letter_day(const CalEvent *e, int i) { // the i-th of the other days that came with e, for the same calendar; NULL: there are no more
+static const Invite *brought(const CalEvent *e) { // the letter that says this
     const Invite *v = e->letter ? invite_for(e->letter) : NULL;
+    return v && v->event && one_answer(v->event, e) ? v : NULL;
+}
+CalEvent *event_letter_day(const CalEvent *e, int i) {
+    const Invite *v = brought(e);
     const Email *l = v ? email_get(e->letter) : NULL;
-    if (!l || i >= v->days.n || !v->event || !str_eq(v->event->uid, e->uid) || v->event->recurrence != e->recurrence) return NULL;
+    if (!l || i >= v->days.n) return NULL;
     CalEvent *c = event_copy(v->days.v[i]);
     of_letter(c, v, l);
     c->calendar = e->calendar;
+    const Guest *me = event_me(e);
+    for (int k = 1; me && k < c->guests.n; k++) if (str_ieq(c->guests.v[k].email, me->email)) { Guest g = c->guests.v[k]; c->guests.v[k] = c->guests.v[0], c->guests.v[0] = g; }
+    if (me && !event_same_guest(e, c)) { // for another one of us, or for nobody
+        const int account = invited_account(c, l->account);
+        if (account) c->calendar = calendar_in(account);
+    }
     return c;
+}
+bool event_same_guest(const CalEvent *e, const CalEvent *day) { // one click is the word of one guest
+    const Invite *v = e->letter ? invite_for(e->letter) : NULL;
+    const Guest *a = event_me(e);
+    const char *who = speaks;
+    speaks = NULL; // for whom that day is says the day, as on the card, also while another one of us answers
+    const Guest *b = event_me(day);
+    speaks = who;
+    return (v && str_ieq(v->method, "REPLY")) || (a && b ? str_ieq(a->email, b->email) && account_of_guest(e) == account_of_guest(day) : a == b);
 }
 static bool moved_from(const CalEvent *e, const CalEvent *there) { return there->start != e->start || there->end != e->end || there->all_day != e->all_day || !same_words(there->place, e->place) || there->cancelled != e->cancelled; }
 static bool days_news(const CalEvent *e) { // does the letter tell of its other days what the calendar does not know?
     bool news = false;
     CalEvent *d;
-    for (int i = 0; !news && (d = letter_day(e, i)); i++, event_free(d)) {
+    for (int i = 0; !news && (d = event_letter_day(e, i)); i++, event_free(d)) {
+        if (e->recurrence && !event_same_guest(e, d)) continue;
+        d->calendar = e->calendar; // of a series the calendar wants to know it also when somebody else is asked to that day
         const CalEvent *known = event_get(event_known(d));
-        if (!known) news = true;
+        if (!known) news = !d->cancelled; // one that is off and is not here is no news
         else if (known->recurrence) news = version_order(d, known) > 0 && moved_from(d, known);
         else { const CalEvent plain = plain_day(known, d->recurrence); news = !has_time(known, d->recurrence) && moved_from(d, &plain); }
     }
@@ -1701,21 +2058,29 @@ int event_version(const CalEvent *e) {
     if (!moved && (!order || same_words(there.title, e->title))) return 0; // a title that we have changed ourselves is no question
     return order ? order : 3;
 }
-static void days_follow(const CalEvent *asked, int id, int status) { // the series is in the calendar and answered: so are the days that came in the same letter
+static void days_follow(const CalEvent *asked, int id, int status, CalEvent *const *before, int n) { // before: its days as they were here until now. // the series is in the calendar and answered: so are the days that came in the same letter
     const CalEvent *series = event_get(id);
+    const Guest *we = event_me(asked);
     Steps p = {0};
     CalEvent *d;
     if (!series || series->recurrence) return;
     act_begin();
     act_quiet = true;
-    for (int i = 0; (d = letter_day(asked, i)); i++) {
+    for (int i = 0; (d = event_letter_day(asked, i)); i++) {
         const CalEvent *known = exception_at(series, d->recurrence), *ours = known ? known : series; // the reminders are ours
         if (known && version_order(d, known) < 0) { event_free(d); continue; }
         d->calendar = series->calendar;
         d->alarms.n = 0;
         for (int k = 0; k < ours->alarms.n; k++) vec_push(&d->alarms, ours->alarms.v[k]);
+        for (int b = 0; b < n; b++) { // the same version: what another one of us has answered for that day stands
+            if (before[b]->recurrence != d->recurrence || version_order(d, before[b])) continue;
+            for (int k = 0; k < d->guests.n; k++) {
+                const Guest *there = guest_of(before[b], d->guests.v[k].email);
+                if (there && there->status && me_in_account(account_of_event(before[b]), there->email)) d->guests.v[k].status = there->status, d->my_status = before[b]->my_status;
+            }
+        }
         const Guest *me = event_me(d);
-        if (me) status_set(d, me->email, status);
+        if (me && we && !d->cancelled && str_ieq(me->email, we->email)) status_set(d, me->email, status); // not one that is called off, nor another one of us
         step(&p, known ? known->id : step_new(&p), d);
     }
     steps_do(&p);
@@ -1728,9 +2093,11 @@ static bool answer_to(const CalEvent *asked, int status, const char *comment) {
     const Guest *me = event_me(asked);
     const CalEvent *known = event_get(id);
     int version = event_version(asked);
-    if (!me || version == 2 || version < 0) return false;
+    if (!me || asked->cancelled || version == 2 || version < 0) return false;
     CalEvent *series = asked->recurrence ? event_get(event_in(account, asked->uid)) : NULL;
     bool day = series && id == series->id, fresh = !known || day || version > 0;
+    Vec(CalEvent *) days = {0}; // a day that came alone goes when its series is saved
+    for (int i = 0; !asked->recurrence && asked->uid && (i = with_uid(asked->uid, i));) if (event[i]->recurrence && account_of_event(event[i]) == account) vec_push(&days, event_copy(event[i]));
     if (fresh || version_order(asked, known) > 0) { // the last: sent once more with the same words, which makes what lies between them old
         CalEvent *t = event_copy(asked);
         if (!t->calendar) t->calendar = calendar_in(account);
@@ -1747,22 +2114,59 @@ static bool answer_to(const CalEvent *asked, int status, const char *comment) {
         act_end(NULL); // no Undo: the organiser cannot be told that nothing was said. Another answer takes this one back
         event_free(t);
     }
-    if (id) {
+    else if (known && !guest_of(known, me->email) && cal_get(known->calendar) && !cal_get(known->calendar)->readonly) { // the same version, and another address of ours is asked by it: it comes to the guests that are here
+        CalEvent *t = event_copy(known);
+        vec_push(&t->guests, ((Guest){.name = dup_or(me->name), .email = xstrdup(me->email), .optional = me->optional}));
+        act_begin();
+        act_quiet = true, told_by = BY_LETTER;
+        id = event_save(t, 0, 0);
+        act_quiet = false, told_by = BY_HAND;
+        act_end(NULL);
+        event_free(t);
+        fresh = true;
+    }
+    if (id && guest_of(event_get(id), me->email)) {
         const bool told = answered(id, asked, status, comment, fresh);
-        if (!asked->recurrence) days_follow(asked, id, status);
+        if (!asked->recurrence) days_follow(asked, id, status, days.v, days.n), days_out_again();
+        for (int i = 0; i < days.n; i++) event_free(days.v[i]);
+        vec_free(&days);
         return told;
     }
-    // This account has no calendar. The answer goes out all the same, and is known as long as Fosta runs
-    for (int i = 0; i < invites.n; i++) if (invites.v[i]->event && str_eq(invites.v[i]->event->uid, asked->uid)) status_set(invites.v[i]->event, me->email, status);
+    for (int i = 0; i < days.n; i++) event_free(days.v[i]);
+    vec_free(&days);
+    // This account has no calendar, or only one that cannot be written to. The answer goes out all the same, and is known as long as Fosta runs
+    for (int i = 0; i < invites.n; i++) if (invites.v[i]->event && one_answer(invites.v[i]->event, asked)) status_set(invites.v[i]->event, me->email, status);
     changed();
     return reply_send(asked, account, me, status, comment);
 }
-bool event_answer_to(const CalEvent *asked, int status, const char *comment) {
+static void called_off(const CalEvent *asked);
+static bool answer_all(const CalEvent *asked, int status, const char *comment) {
+    last = (AnswerWent){0}, was_said = false;
     const bool told = answer_to(asked, status, comment);
+    if (told) answer_became(asked, true);
     CalEvent *d;
-    for (int i = 0; asked->recurrence && (d = letter_day(asked, i)); i++, event_free(d)) answer_to(d, status, comment); // several days without their series: each has its own answer
+    for (int i = 0; asked->recurrence && (d = event_letter_day(asked, i)); i++, event_free(d)) { // several days without their series: each has its own answer
+        if (!event_same_guest(asked, d)) continue;
+        was_said = false;
+        if (d->cancelled) called_off(d);
+        else answer_became(d, answer_to(d, status, comment));
+    }
+    if (!told && (last.n || last.n_told || last.n_said)) answer_became(asked, false);
     return told;
 }
+bool event_answer_as(const CalEvent *asked, const CalEvent *shown, int status, const char *comment) {
+    const Guest *me = event_me(shown);
+    char *who = me ? xstrdup(me->email) : NULL;
+    CalEvent *as = event_copy(asked);
+    if (me && !guest_of(as, me->email)) vec_push(&as->guests, ((Guest){.name = dup_or(me->name), .email = xstrdup(me->email), .optional = me->optional}));
+    speaks = who;
+    const bool told = answer_all(as, status, comment);
+    speaks = NULL;
+    event_free(as);
+    free(who);
+    return told;
+}
+bool event_answer_to(const CalEvent *asked, int status, const char *comment) { return event_answer_as(asked, asked, status, comment); }
 static void called_off(const CalEvent *asked) {
     int id = event_known(asked);
     const CalEvent *e = event_get(id);
@@ -1793,9 +2197,45 @@ bool event_said(const CalEvent *e, GuestSaid *out) {
     if (!said_of(e, out)) return false;
     GuestSaid s;
     CalEvent *d;
-    for (int i = 0; (d = letter_day(e, i)); i++, event_free(d)) out->more += said_of(d, &s) && s.has >= 0 && s.has != s.said;
+    for (int i = 0; (d = event_letter_day(e, i)); i++, event_free(d)) out->more += said_of(d, &s) && s.has >= 0 && s.has != s.said;
     return true;
 }
+// The answer that counts is the last letter of this guest that names this event and says what the calendar has. It is known by the event's uid, and so all his letters with an invitation in them are
+// gone through, the last ones first, a few at a time where they have to be fetched
+static struct { u64 at; Ints letters; Vec(struct LateOne { int id; u64 who; bool late; }) v; } lates; // what was found, as long as nothing changes. letters: all that may be an answer
+static int newer_letter(const void *a, const void *b) { const i64 x = email_get(*(const int *)a)->date, y = email_get(*(const int *)b)->date; return (x < y) - (x > y); }
+static bool on_its_way(int letter) { const Invite *v = invite_for(letter); const Email *e = email_get(letter); return v && !v->event && !v->lost && (v->asked || e->body == BODY_NONE || e->body == BODY_LOADING); }
+bool event_late(const CalEvent *e, const Guest *g) {
+    enum { AT_ONCE = 8 };
+    if (!e->id || !g->email || g->organizer || !g->status || event_foreign(e)) return false;
+    const u64 who = hash_str(g->email);
+    if (lates.at != mail_version() || !lates.letters.cap) {
+        lates.at = mail_version(), lates.v.n = lates.letters.n = 0;
+        for (int i = 1; i < m.n_em; i++) { const Email *l = email_get(i); if (l && l->flags & F_INVITE && l->from.n) vec_push(&lates.letters, i); }
+    }
+    for (int i = 0; i < lates.v.n; i++) if (lates.v.v[i].id == e->id && lates.v.v[i].who == who) return lates.v.v[i].late;
+    Ints his = {0};
+    for (int i = 0; i < lates.letters.n; i++) { const Email *l = email_get(lates.letters.v[i]); if (l && str_ieq(l->from.v[0].email, g->email)) vec_push(&his, lates.letters.v[i]); }
+    if (his.n) qsort(his.v, (size_t)his.n, sizeof *his.v, newer_letter);
+    int coming = 0;
+    bool late = false, over = false;
+    for (int i = 0; i < his.n && !over && coming < AT_ONCE; i++) {
+        CalEvent c = {0}, *d;
+        char method[16] = "";
+        if (!event_from_email(his.v[i], &c, method)) { coming += on_its_way(his.v[i]); continue; } // CH_BODY when it is here
+        for (int k = -1; str_ieq(method, "REPLY") && str_eq(c.uid, e->uid) && (d = k < 0 ? event_copy(&c) : event_letter_day(&c, k)); k++) {
+            GuestSaid s;
+            if (!over && d->recurrence == e->recurrence && said_of(d, &s) && s.said == g->status) over = true, late = s.old;
+            event_free(d);
+        }
+        event_clear(&c); free(c.jid);
+    }
+    vec_free(&his);
+    late &= !coming; // a newer one may say otherwise
+    vec_push(&lates.v, ((struct LateOne){e->id, who, late}));
+    return late;
+}
+bool event_day_new(const CalEvent *e) { return e->recurrence && !e->cancelled && !event_known(e) && day_alone(account_of_guest(e), e->uid, 0); }
 static void said_enter(const CalEvent *e, bool in) {
     GuestSaid s;
     if (!said_of(e, &s) || s.has < 0 || s.has == (in ? s.said : 0)) return;
@@ -1817,14 +2257,14 @@ void event_said_enter(const CalEvent *e, bool in) {
     act_begin();
     act_quiet = true;
     said_enter(e, in);
-    for (int i = 0; (d = letter_day(e, i)); i++, event_free(d)) said_enter(d, in);
+    for (int i = 0; (d = event_letter_day(e, i)); i++, event_free(d)) said_enter(d, in);
     act_quiet = false;
     act_end("%s", name);
 }
 void event_called_off(const CalEvent *asked) {
     Vec(CalEvent *) days = {0}; // several of them can be called off in one letter
     CalEvent *d;
-    for (int i = 0; asked->recurrence && (d = letter_day(asked, i)); i++) vec_push(&days, d);
+    for (int i = 0; asked->recurrence && (d = event_letter_day(asked, i)); i++) if (event_same_guest(asked, d)) vec_push(&days, d); else event_free(d);
     char name[400];
     snprintf(name, sizeof name, tr("Deleted %s"), asked->title && *asked->title ? asked->title : tr("the event"));
     if (days.n) act_group_begin();
@@ -1884,7 +2324,7 @@ static void collect(i64 from, i64 to, Occs *out) {
 }
 static struct { i64 from, to; u64 version; Occs occ; } ranges[4]; // views ask for the same in every frame
 static int next_range;
-int cal_range(i64 from, i64 to, Occurrence *out, int max) {
+int cal_range_all(i64 from, i64 to, const Occurrence **out) {
     if (to <= from) return 0;
     typeof(&ranges[0]) r = NULL;
     for (int i = 0; i < COUNT(ranges); i++) if (ranges[i].version == cal_version && ranges[i].from == from && ranges[i].to == to) r = &ranges[i];
@@ -1894,9 +2334,14 @@ int cal_range(i64 from, i64 to, Occurrence *out, int max) {
         r->from = from; r->to = to; r->version = cal_version;
         collect(from, to, &r->occ);
     }
-    int n = MIN(r->occ.n, max);
-    if (n > 0) memcpy(out, r->occ.v, (size_t)n * sizeof *out);
-    return MAX(n, 0);
+    *out = r->occ.v;
+    return r->occ.n;
+}
+int cal_range(i64 from, i64 to, Occurrence *out, int max) {
+    const Occurrence *v;
+    const int n = CLAMP(cal_range_all(from, to, &v), 0, MAX(max, 0));
+    if (n > 0) memcpy(out, v, (size_t)n * sizeof *out);
+    return n;
 }
 static int due_cmp(const void *a, const void *b) { const Due *x = a, *y = b; return x->at != y->at ? (x->at > y->at) - (x->at < y->at) : x->event != y->event ? x->event - y->event : (x->start > y->start) - (x->start < y->start); }
 int cal_due(i64 after, i64 until, Due *out, int max) {
@@ -1937,12 +2382,18 @@ int event_conflicts(i64 from, i64 to, int except) {
 }
 
 // ── Invitations in letters ──────────────────────────────────────
-static void invite_take(Invite *v, CalEvent **all, int n) { // the series, wherever it stands, and the days of it that are not like the others
+static void invite_take(Invite *v, CalEvent **all, int n) { // the series, wherever it stands, and the days of it that are not like the others. A day of somebody else is none of them, whatever it calls itself: one answer goes to one organiser
     int main = 0;
+    if (n > 0 && !v->event && !*v->method) memcpy(v->method, v->head, sizeof v->method);
+    for (int i = n; i-- > 0;) if (!all[i]->cancelled) main = i; // of single days the first that takes place, for the buttons are for that
     for (int i = n; i-- > 0;) if (!all[i]->recurrence) main = i;
     for (int i = 0; i < n; i++) {
         if (v->event || i == main) continue;
-        if (all[i]->recurrence && str_eq(all[i]->uid, all[main]->uid)) vec_push(&v->days, all[i]); else event_free(all[i]);
+        bool ours = all[i]->recurrence && str_eq(all[i]->uid, all[main]->uid) && same_mail(organiser(all[i]), organiser(all[main])) && (!str_ieq(v->method, "REPLY") || same_mail(who_said(all[i]), who_said(all[main])));
+        if (all[i]->recurrence == all[main]->recurrence) ours = false; // the same day once more: one answer is enough
+        for (int k = 0; k < v->days.n; k++) ours &= v->days.v[k]->recurrence != all[i]->recurrence;
+        if (ours) vec_push(&v->days, all[i]);
+        else event_free(all[i]), v->others++;
     }
     if (n > 0 && !v->event) v->event = all[main]; else for (int i = 0; i < n; i++) event_free(all[i]);
     if (n > 0) free(all);
@@ -1957,9 +2408,9 @@ static void invite_done(void *user) {
     InviteJob *j = user;
     Invite *v = invite_for(j->email); // it may be gone by now
     if (v && !v->event && j->n > 0) {
+        memcpy(v->method, j->method, sizeof v->method);
         invite_take(v, j->all, j->n);
         j->n = 0;
-        memcpy(v->method, j->method, sizeof v->method);
         touch(CH_BODY | CH_CALENDAR);
     } else if (v && !v->event) {
         v->lost = j->n < 0 ? 1 : 2;
@@ -1991,14 +2442,24 @@ static void invite_got(const void *p, size_t n, const char *err, void *user) {
     pthread_t t;
     if (pthread_create(&t, NULL, invite_run, j)) j->n = -1, invite_done(j); else pthread_detach(t);
 }
-int event_letter_days(const CalEvent *e) {
-    const Invite *v = e->letter ? invite_for(e->letter) : NULL;
-    return v && v->event && str_eq(v->event->uid, e->uid) && v->event->recurrence == e->recurrence ? v->days.n : 0;
+int event_letter_days(const CalEvent *e) { const Invite *v = brought(e); return v ? v->days.n : 0; }
+int event_letter_others(const CalEvent *e) { const Invite *v = brought(e); return v ? v->others : 0; }
+bool event_dates_in(const Attachment *f) { return f->type && (str_istarts(f->type, "text/calendar") || str_istarts(f->type, "application/ics") || str_ends(f->name ? f->name : "", ".ics")); }
+bool event_letter_file(int email, int at, bool within) {
+    const Invite *v = invite_for(email);
+    return !v || !v->event || (!v->others && v->days.n <= LETTER_DAYS && v->file == at && v->within == within);
 }
 int event_unread(int email) { const Invite *v = invite_for(email); return !v || v->event ? 0 : v->lost ? v->lost : v->slow ? 2 : 0; }
 void event_again(int email) {
     Invite *v = invite_for(email);
     if (v && v->lost && !v->event) v->asked = v->slow = false, v->lost = 0, touch(CH_BODY);
+}
+void event_letter_brings(int email, int at, const void *p, size_t n) {
+    Invite *v = invite_for(email);
+    if (!v) { v = xcalloc(1, sizeof *v); v->email = email; vec_push(&invites, v); }
+    if (v->event || v->asked || n > 4 << 20) return;
+    v->asked = v->within = true, v->file = at;
+    invite_got(p, n, NULL, (void *)(intptr_t)email);
 }
 static bool sent_to(const Addrs *a, const char *email) { for (int i = 0; i < a->n; i++) if (str_ieq(a->v[i].email, email)) return true; return false; }
 int event_from_email(int id, CalEvent *out, char method[16]) {
@@ -2007,16 +2468,32 @@ int event_from_email(int id, CalEvent *out, char method[16]) {
     Invite *v = invite_for(id);
     if (e->body == BODY_NONE && e->flags & F_INVITE) mail_want_body(id); // says CH_BODY when it is here
     if (!v) { v = xcalloc(1, sizeof *v); v->email = id; vec_push(&invites, v); }
-    for (int i = 0; !v->event && !v->asked && i < e->files.n; i++) {
+    for (int i = 0, at = 0; !v->event && !v->asked && i < e->files.n; i++) {
         const Attachment *f = &e->files.v[i];
-        if (!f->type || (!str_istarts(f->type, "text/calendar") && !str_istarts(f->type, "application/ics") && !str_ends(f->name ? f->name : "", ".ics"))) continue;
+        if (!event_dates_in(f)) continue;
+        v->file = at++, v->within = false;
         if (f->size > 4 << 20) { if (!v->lost) v->lost = 2; continue; }
         v->lost = 0;
+        memcpy(v->head, f->method, sizeof v->head);
         const Buf *b = m.demo ? demo_data(f->blob) : NULL;
         if (b) invite_read(v, b->p, b->n);
         else { v->asked = true; mail_blob(id, f->blob, invite_got, (void *)(intptr_t)id); } // CH_BODY when it is here
     }
     if (!v->event) return 0;
+    if (!v->event->uid || !*v->event->uid) { // it has no name of its own: then one out of its letter and of what tells meetings apart, for a program may give many letters one Message-ID. It is the same at each start (a second look finds it in the calendar, and an answer replaces only its own)
+        u8 sum[32];
+        char uid[60];
+        Buf b = {0};
+        buf_fmt(&b, "%s\n%s\n%lld %lld\n%s", e->message_id && *e->message_id ? e->message_id : e->jid ? e->jid : "", organiser(v->event) ? organiser(v->event)->email : "", (long long)v->event->start, (long long)v->event->recurrence, v->event->title ? v->event->title : "");
+        sha256(b.p ? b.p : "", b.n, sum);
+        buf_free(&b);
+        for (int i = 0; i < 16; i++) snprintf(uid + 2 * i, 3, "%02x", sum[i]);
+        snprintf(uid + 32, sizeof uid - 32, "@letter.invalid");
+        set_str(&v->event->uid, uid);
+        for (int i = 0; i < v->days.n; i++) set_str(&v->days.v[i]->uid, uid);
+    }
+    day_of_series(v->event, invited_account(v->event, e->account));
+    for (int i = 0; i < v->days.n; i++) day_of_series(v->days.v[i], invited_account(v->days.v[i], e->account));
     CalEvent *c = event_copy(v->event);
     int account = invited_account(c, e->account);
     for (int i = 1; account && i < c->guests.n; i++) { // two of them are ours: the one that it was sent to
@@ -2034,7 +2511,7 @@ int event_from_email(int id, CalEvent *out, char method[16]) {
         int version = event_version(c);
         c->calendar = known->calendar;
         c->cancelled = (known->cancelled && version <= 0) || (c->cancelled && version != 2 && event_foreign(known)); // version -1 with it: an old one, set up anew since
-        if (version <= 0) c->my_status = known->my_status;
+        if (version <= 0) c->my_status = event_my_answer(known, c);
         c->id = known->id;
     } else if (event_me(c)) c->my_status = event_me(c)->status;
     *out = *c;
@@ -2050,14 +2527,24 @@ static int came_new, came_newer; // of them; the others were there as they are
 int cal_imported(const int **ids) { *ids = imported.v; return imported.n; }
 void cal_brought(int *fresh, int *newer, int *known) { *fresh += came_new; *newer += came_newer; *known += imported.n - came_new - came_newer; }
 double import_seconds(size_t n) { return 2 + (double)n / 4e6; } // a file that somebody chose is waited for, but not for ever
+extern __typeof(ics_cut) ics_cut __attribute__((weak)); // tests without pim
 typedef struct { CalEvent **v; int n; char err[256]; } CalRead; // n -1: err says why
-void *cal_read(const char *path) {
+void *cal_read_text(const char *p, size_t n) {
     CalRead *r = xcalloc(1, sizeof *r);
     char method[16] = "";
-    Map f = map_file(path);
-    if (!f.p) { file_unread(path, r->err); r->n = -1; return r; }
-    r->n = ics_foreign((const char *)f.p, f.n, &r->v, method, import_seconds(f.n));
+    r->n = ics_foreign(p, n, &r->v, method, import_seconds(n));
     if (r->n < 0) snprintf(r->err, sizeof r->err, "%s", tr("This file could not be read."));
+    else if (ics_cut && *ics_cut()) {
+        snprintf(r->err, sizeof r->err, tr("There are more than %d events in this file. Nothing was imported. Split it into smaller files."), ICS_MOST);
+        for (int i = 0; i < r->n; i++) event_free(r->v[i]);
+        free(r->v), r->v = NULL, r->n = -1;
+    }
+    return r;
+}
+void *cal_read(const char *path) {
+    Map f = map_file(path);
+    CalRead *r = f.p ? cal_read_text((const char *)f.p, f.n) : xcalloc(1, sizeof *r);
+    if (!f.p) file_unread(path, r->err), r->n = -1;
     unmap(f);
     return r;
 }
@@ -2083,6 +2570,7 @@ static CalRead *cal_read_of(const char *path) {
     }
     return cal_read(path);
 }
+bool event_proposed(const CalEvent *e) { const Invite *v = e->letter ? invite_for(e->letter) : NULL; return v && str_ieq(v->method, "COUNTER"); }
 static int same_event(const CalEvent *e, int calendar) { // the one with this uid in the account of that calendar, where a server takes only one, in that calendar if it can be; 0: none
     const int account = cal_get(calendar)->account;
     int id = 0;
@@ -2125,6 +2613,7 @@ static void bring(int id, CalEvent *e) { // id: what it is here; 0: it is new
 }
 static void bring_day(CalEvent *e, int calendar) { // one of a series, which has come before it, or is here, or not at all
     const int account = cal_get(calendar)->account, id = same_event(e, calendar);
+    day_of_series(e, account);
     const CalEvent *series = event_get(id), *known = series ? exception_at(series, e->recurrence) : event_get(day_alone(account, e->uid, e->recurrence));
     bool fresh = !series;
     for (int i = 0; i < imported_series.n; i++) fresh |= imported_series.v[i] == id;
@@ -2135,7 +2624,7 @@ static void bring_day(CalEvent *e, int calendar) { // one of a series, which has
 }
 bool cal_take(CalEvent *const *v, int n, int calendar) {
     imported.n = imported_series.n = came_new = came_newer = 0;
-    if (!cal_get(calendar)) calendar = default_calendar();
+    if (!calendar) calendar = default_calendar(); // another one that has gone is not replaced: its events would come to somebody else in silence
     if (!cal_get(calendar)) n = 0;
     act_begin();
     uids_begin();
@@ -2157,26 +2646,38 @@ bool cal_take(CalEvent *const *v, int n, int calendar) {
     else act_end(came_newer == 1 ? tr("Updated 1 event") : tr("Updated %d events"), came_newer); // or nothing at all, and then there is nothing to take back
     return n > 0;
 }
+bool event_keep(const CalEvent *asked) {
+    Vec(CalEvent *) v = {0};
+    vec_push(&v, event_copy(asked));
+    CalEvent *d;
+    for (int i = 0; (d = event_letter_day(asked, i)); i++) vec_push(&v, d);
+    const bool kept = cal_take(v.v, v.n, asked->calendar);
+    for (int i = 0; i < v.n; i++) event_free(v.v[i]);
+    vec_free(&v);
+    return kept;
+}
 bool cal_import(const char *path, int calendar, char err[256]) {
     CalRead *r = cal_read_of(path);
     imported.n = came_new = came_newer = 0;
     if (r->n < 0) { snprintf(err, 256, "%s", r->err); cal_read_free(r); return false; }
+    if (calendar && !cal_get(calendar)) {
+        snprintf(err, 256, "%s", calendar < 0 ? tr("Add a calendar first. The ones you have are read-only.") : tr("The calendar that this file was for is no longer here."));
+        cal_read_free(r);
+        return false;
+    }
     const bool any = cal_take(r->v, r->n, calendar);
     cal_read_free(r);
-    if (!any) snprintf(err, 256, "%s", tr("There are no events in this file."));
+    if (!any) snprintf(err, 256, "%s", calendars_kept() ? tr("There are no events in this file.") : tr("Your mail server keeps no calendars."));
     return any;
 }
-bool cal_export(int calendar, const char *path, char err[256]) {
+void cal_export(int calendar, const char *path, ExportDone done, void *user) {
     const CalEvent **v = xmalloc((size_t)MAX(n_event, 1) * sizeof *v);
     int n = 0;
     for (int i = 1; i < n_event; i++) if (event[i] && event[i]->calendar == calendar) v[n++] = event[i];
     Buf b = {0};
     ics_write(v, n, NULL, &b);
     free(v);
-    bool ok = write_chosen(path, b.p ? b.p : "", b.n, 0600);
-    if (!ok) file_unwritten(err);
-    buf_free(&b);
-    return ok;
+    export_save(path, &b, "", done, user);
 }
 void calendar_reset(void) {
     for (int i = 0; i < cals.n; i++) after_frame(kcal_free, cals.v[i]);
@@ -2190,7 +2691,10 @@ void calendar_reset(void) {
     }
     for (int i = 0; i < COUNT(ranges); i++) { vec_free(&ranges[i].occ); ranges[i].version = 0; }
     turns_end(); vec_free(&turns); vec_free(&coming_cals);
-    vec_free(&cals); vec_free(&invites); vec_free(&answers); vec_free(&untold);
+    for (int i = 0; i < days_out.n; i++) free(days_out.v[i].who), free(days_out.v[i].uid);
+    vec_free(&days_out);
+    vec_free(&lates.letters); vec_free(&lates.v); memset(&lates, 0, sizeof lates);
+    vec_free(&cals); vec_free(&invites); vec_free(&untold);
     free(event);
     event = NULL;
     n_event = cap_event = cal_last = 0;

@@ -181,7 +181,8 @@ int LLVMFuzzerTestOneInput(const u8 *p, size_t n) {
 }
 #elif defined FUZZ_DNS
 #include "../../src/net/dns.c"
-bool http_by_proxy(const char *host) { return !host; }
+bool http_by_proxy(HttpClient *c, const char *host) { return !c && !host; }
+Cancel *http_stop(HttpClient *c) { static Cancel none = {-1, false}; (void)c; return &none; }
 int LLVMFuzzerTestOneInput(const u8 *p, size_t n) {
     SrvList l = {0};
     Buf b = {0};

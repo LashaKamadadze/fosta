@@ -10,6 +10,8 @@ typedef struct { u32 flags; Color color, back; float size; const char *link; } C
 typedef struct { ParaKind kind; int level, align; } ParaStyle; // align -1, 0, 1
 
 Editor *editor_new(bool rich);
+u64 editor_number(const Editor *e);        // its own, which no other ever gets: for what comes later
+Editor *editor_numbered(u64 number);       // NULL: it is gone
 void editor_free(Editor *e);
 void editors_leave(UI *ui); // ui goes: its editors may be shown in another one later
 void editor_set_text(Editor *e, const char *text, int n);
@@ -30,8 +32,7 @@ float editor_late_bar(UI *ui, Id id, Id text, Editor *const *v, int n, Rect r, b
 void editor_late_foot(UI *ui, Id id, Editor *const *v, int n, Rect r); // that, at the lower edge of r, over what is there
 bool editor_part_coming(const Editor *e);
 bool editor_part_lost(Editor *e);
-bool editor_as_set(const Editor *e);       // so nobody has written in it either, and editor_html gives what was set, to the byte
-void editor_only_words(Editor *e);         // where its looks were given up ("Remove them and edit"), what one sees is the text from now on
+bool editor_only_words(Editor *e);         // where its looks were given up ("Remove them and edit"), what one sees is the text from now on
 bool editor_late(const Editor *e);         // its looks have not been read (yet): a line above it says so, and has buttons
 bool editor_empty(Editor *e);
 u64 editor_version(Editor *e);             // changes with every edit

@@ -42,6 +42,7 @@ void size_text(char *out, int n, u64 bytes);
 
 // ── More, for whoever needs it ──────────────────────────────────
 void settings_on_unsaved(bool (*fn)(const char *why)); // the file could not be written: said once in a run, and only when fn could show it (true)
+void settings_now(void);           // write soon what is waiting; the window does not wait for the disk
 void settings_flush(void);         // write now what is waiting; also runs at exit
 void settings_on_change(void (*fn)(void *user), void *user); // the file was edited outside, or a page of the settings changed something
 // Anything that has no field above ("key.archive", "notify.box.12"): kept in the same file. NULL when absent, NULL removes

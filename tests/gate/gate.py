@@ -35,6 +35,7 @@ def environment(home):
              "NIX_CACHE_HOME": os.path.expanduser("~/.cache/nix"), "NIX_CONFIG": "warn-dirty = false",
              "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1", "ASAN_OPTIONS": "detect_leaks=1", "FOSTA_DEBUG": "1",  # a crash may leave a dump, so that coredumpctl can say where it was
              "REVIEW_STRICT": "1",  # what the tests called review_ find is red, and not only printed
+             "GATE_BOX": "1",  # tests/test_box.c: every layer has to be there, and nobody else's around us
              "FOSTA_PATIENCE": "6"}  # seconds a script waits for what it expects, also on a busy machine
     return keep
 
@@ -391,7 +392,7 @@ def step_source():
                 continue  # the page About shows the licence as it lies in the root
             if m and m[1] == '"' and not (os.path.exists(f"{T}/src/{m[2]}") or os.path.exists(os.path.join(os.path.dirname(f), m[2]))):
                 found["includes"].append(f"{rel}:{i}: \"{m[2]}\" is not in src/")
-            if re.search(r"(?i)generated (by|from|with)|do not edit|written by \S+\.py|made by \S+\.py|SPDX-|all rights reserved|permission is hereby granted|licensed under|copyright \(c\)|adapted from|ported from", line) and not any(p.search(rel) for p in own):
+            if re.search(r"(?i)generated (by|from|with)|do not edit|written by \S+\.py|made by \S+\.py|SPDX-|all rights reserved|permission is hereby granted|licensed under|copyright \(c\)|adapted from|\bported from", line) and not any(p.search(rel) for p in own):
                 found["own code"].append(f"{rel}:{i}: {line.strip()[:140]}")
             if re.search(r"\b(TODO|FIXME|XXX|HACK)\b", line) and "XXXXXX" not in line:
                 found["leftovers"].append(f"{rel}:{i}: {line.strip()[:140]}")
@@ -448,7 +449,7 @@ def step_unit(kind="gcc", step="unit", only=None):
                 return row(step, t, BAD, s, "does not build: " + reason(log + "2"), log + "2")
             open(warned, "w")
             row(step, f"{t}.c", BAD, s, "warnings: " + why, log)
-        check(step, t, [exe], 3000)  # jmap takes 25 minutes, nearly all of it real pauses, and more beside others
+        check(step, t, [exe], 3000)  # jmap takes about 8 minutes with four of its parts at once, nearly all of it real pauses; the gate lets eight run side by side
 
     pool([(one, t) for t in names if not only or t in only], min(PAR, 2) if san.startswith("SAN") else PAR)
 
@@ -527,7 +528,8 @@ def app_jobs(kind, shots):
             open(f, "w").write(script.replace("/work/", shots + "/"))
             jobs.append((rel[:-4], [monkey, "--demo", "--headless", f], shots, 180 * slow, shots))
             continue
-        jobs.append((rel[:-4], [p, "--demo", "--headless", f], shots, 180 * slow, shots))
+        zone = re.search(r"^# zone (\S+)", script, re.M)  # it is about another zone than the gate's
+        jobs.append((rel[:-4], (["env", f"TZ={zone[1]}"] if zone else []) + [p, "--demo", "--headless", f], shots, 180 * slow, shots))
     for f in sorted(glob.glob(f"{T}/tests/app/*.sh")):
         name = os.path.basename(f)[:-3]
         if name != "run" and not needs_more(f):
@@ -767,8 +769,11 @@ def step_fuzz(only=None):
 
 
 def step_crypto():
-    """All of Project Wycheproof, and random cases with the answers of OpenSSL"""
+    """All of Project Wycheproof, and random cases with the answers of OpenSSL; then letters locked and signed to and fro with other programs"""
     check("crypto", "Wycheproof and OpenSSL", ["sh", "tests/crypto/check.sh"], 1800, good=lambda t: len(re.findall(r"^\d{5,} vectors, 0 wrong$", t, re.M)) == 2, env={"B": f"{T}/build/crypto-check"})
+    # Large suites that need the network or half an hour are run by hand: tests/net/bogo.py, tests/pgp/interop-suite.py
+    for name, script, n in (("OpenPGP with GnuPG, Sequoia and rPGP", "interop", 194), ("SMIME with OpenSSL, GnuPG, NSS and Bouncy Castle", "interop-smime", 513)): # the scripts have these numbers too
+        check("crypto", name, ["bash", f"tests/pgp/{script}.sh", f"{T}/build/{script}"], 1800, good=lambda t, n=n: f"\n{n} good, 0 bad\n" in "\n" + t)
 
 
 # ── The whole program in a world of ours ─────────────────────────
@@ -783,7 +788,7 @@ def step_sim():
     check("sim", "seeds that found something", [sim, "list", "6"], 600, good=lambda t: "all of them went well" in t)
     print(f"         the seed of the day: {first}", flush=True)
     seconds, least = os.environ.get("SIM_SECONDS", "180"), os.environ.get("SIM_SEEDS", "5000")
-    for what in ("SIM_ENCRYPT", "SIM_FILES", "SIM_MOVES"):  # runs that are led to where open words could stay on the server, to files, and to letters that go into another account: the ordinary ones come there rarely, or never
+    for what in ("SIM_ENCRYPT", "SIM_FILES", "SIM_MOVES", "SIM_BUSY", "SIM_CHOICES"):  # runs that are led to where open words could stay on the server, to files, and to letters that go into another account: the ordinary ones come there rarely, or never
         check("sim", "fresh seeds, " + what, [sim, "for", "40", str(first), "6", "1000"], 1300, good=lambda t: re.search(r"^[1-9]\d* seeds in ", t, re.M), env={what: "1"})
     check("sim", "fresh seeds", [sim, "for", seconds, str(first), "6", least], int(seconds) + int(least), good=lambda t: re.search(r"^[1-9]\d* seeds in ", t, re.M))
 

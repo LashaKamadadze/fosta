@@ -18,7 +18,28 @@ void hkdf_expand(int kind, const u8 *prk, const void *info, size_t in, u8 *out, 
 void pbkdf2_sha256(const char *pass, const u8 *salt, size_t sn, int rounds, u8 *out, size_t n);
 bool ct_equal(const void *a, const void *b, size_t n);
 void wipe(void *p, size_t n);
-void wipe_stack(void); // the 12 KB of stack that the functions just called have used. For what the compiler has put there by itself
+// Wipes x when its scope is left, by whichever way: return, goto, break, continue. For what has a secret in it and more than one way out. Stands right after x
+typedef struct { void *p; size_t n; } Wiped;
+static inline void wipe_wiped(const Wiped *w) { wipe(w->p, w->n); }
+#define WIPE_AFTER(x) const Wiped x##_wiped __attribute__((cleanup(wipe_wiped), unused)) = {&x, sizeof x}
+// The stack below whoever calls: what the compiler has put there by itself, in the frames of the functions that have just returned
+void wipe_below(size_t n);
+// A function that leaves nothing behind. Its body runs one frame further down, and that and all under it is wiped when it comes back, by whichever way. Every function
+// that takes a key, or gives one, and that others call, begins with this; tests/test_wipe_differ.c looks. below: what it may use, with all that it calls, and more is a fault
+enum { BELOW_4K = 4 << 10, BELOW_16K = 16 << 10, BELOW_64K = 64 << 10, BELOW_256K = 256 << 10 };
+#define CLEAN(type, name, below, params, args) \
+    __attribute__((noinline)) static type name##_within params; \
+    type name params { \
+        uintptr_t r_ = (uintptr_t)name##_within args; \
+        __asm__("" : "+r"(r_)); /* all of the register: a bool comes in its lowest byte, and beside it stands whatever was there */ \
+        wipe_below(below); \
+        return (type)r_; \
+    } \
+    __attribute__((noinline)) static type name##_within params
+#define CLEAN_VOID(name, below, params, args) \
+    __attribute__((noinline)) static void name##_within params; \
+    void name params { name##_within args; wipe_below(below); } \
+    __attribute__((noinline)) static void name##_within params
 
 void chacha20(const u8 key[32], u32 counter, const u8 nonce[12], const u8 *in, u8 *out, size_t n);
 void chapoly_seal(const u8 key[32], const u8 nonce[12], const void *aad, size_t an, const u8 *in, size_t n, u8 *out, u8 tag[16]);
@@ -62,4 +83,7 @@ bool rsa_public(const u8 *n, size_t nn, const u8 *e, size_t en, const u8 *in, si
 // url: the alphabet with - and _, and no = at the end. Decoding takes what is there without
 // = too; false at a wrong character or length, with what came before it in out.
 void base64_encode(const void *p, size_t n, bool url, Buf *out);
+void kept_sha(const void *p, size_t n, char out[44]); // the whole SHA-256 of a kept file as 43 characters, for its name: base64url
 bool base64_decode(const char *s, size_t n, Buf *out); // either alphabet, ignores white space
+size_t data_url_end(const char *s, size_t n, char before); // how long the address is that begins here: "data:image/png;base64,…"
+bool data_url(const char *s, size_t n, char type[48], Buf *out); // what it carries. false: it is none, or cannot be read

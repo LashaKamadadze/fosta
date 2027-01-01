@@ -1,4 +1,4 @@
-// uses: base/base.c mail/store.c crypto/aead.c crypto/hash.c crypto/base64.c crypto/curve.c
+// uses: base/base.c base/loop.c mail/store.c crypto/aead.c crypto/hash.c crypto/base64.c crypto/curve.c
 // Made-up histories of the store: a program is started again and again, with the keyring open, closed, or opened on the way; it puts and deletes orders, other
 // things and files, alone or several as one, while the disk is full or fails, and it is closed or killed. A plain table says what must be there.
 //     store_history [first seed] [how many]        with one seed it tells everything

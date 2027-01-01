@@ -45,13 +45,14 @@ static void more_view(UI *ui) {
     Rect body;
     if (!ui_popup_is_open(ui, fixed_id("month-more"))) return;
     Item *it;
-    int n = items_between(more.day, more.day, &it);
+    int n = items_drawn(more.day, more.day, &it);
     if (!ui_popup_begin(ui, fixed_id("month-more"), 264, MIN(52 + (float)n * 26 + 10, 420), &body)) return;
     char title[96];
     day_text_long(title, sizeof title, more.day);
     Rect in = inset(body, 12, 8);
     ui_text(ui, cut_top(&in, 36), T_BODY_MED, ui->t->text, -1, title);
-    Scroll s = ui_scroll_begin(ui, ID("month-more-list"), in, (float)n * 26);
+    const int left = items_left(more.day);
+    Scroll s = ui_scroll_begin(ui, ID("month-more-list"), in, (float)(n + (left > 0)) * 26);
     int chosen = -1;
     Rect at = {0};
     for (int i = 0; i < n; i++) {
@@ -64,6 +65,7 @@ static void more_view(UI *ui) {
         ui_access(ui, ID("more%d-%lld", it[i].e->id, (long long)it[i].start), r, "event", event_title(it[i].e), NULL);
         if (h.clicked) chosen = i, at = r;
     }
+    items_left_say(ui, ID("month-more-left"), rect(in.x + 6, in.y - *s.offset + (float)n * 26, in.w - 12, 24), more.day, -1);
     ui_scroll_end(ui, &s);
     ui_popup_end(ui);
     if (chosen >= 0) {
@@ -80,7 +82,7 @@ static void month_page(UI *ui, const MonthGeo *q, Day month, bool live) {
     day_of(now_t, NULL, &now_minute);
     day_split(month, NULL, &this_month, NULL);
     Item *it;
-    int n = items_between(grid, grid + count - 1, &it);
+    int n = items_drawn(grid, grid + count - 1, &it);
     TextStyle num = ui_type(ui, T_SMALL);
 
     for (int row = 0; row < q->rows; row++) {
@@ -109,9 +111,11 @@ static void month_page(UI *ui, const MonthGeo *q, Day month, bool live) {
             if (d == now) {
                 TextStyle st = num;
                 st.weight = 600;
-                float w = text_width_l(ui->d, st, s, (int)strlen(s));
-                dl_label(ui->d, st, rect(cell.x + 17 - (dom == 1 ? 0 : w / 2), y + 6, 60, 22), -1, t->text, s, (int)strlen(s));
-                today_ring(ui, cell.x + 17, y + 17, 11.5f, q->col > 80);
+                const char *of = dom == 1 ? month_short(m) : NULL; // beside the ring, where the waves are on other days
+                s = arena_printf(&ui->frame, "%d", dom);
+                dl_label(ui->d, st, rect(cell.x + 17 - text_width_l(ui->d, st, s, (int)strlen(s)) / 2, y + 6, 60, 22), -1, t->text, s, (int)strlen(s));
+                if (of && 34 + text_width_l(ui->d, st, of, (int)strlen(of)) < q->col) dl_label(ui->d, st, rect(cell.x + 34, y + 6, q->col - 34, 22), -1, t->text, of, (int)strlen(of));
+                today_ring(ui, cell.x + 17, y + 17, 11.5f, !of && q->col > 80);
             } else {
                 TextStyle st = num;
                 if (dom == 1) st.weight = 500;
@@ -136,6 +140,7 @@ static void month_page(UI *ui, const MonthGeo *q, Day month, bool live) {
             Span s = hold_item(&it[i]) ? hold.now : it[i].span;
             if (!as_bar(&it[i], s) && s.first >= d0 && s.first <= d0 + 6) total[s.first - d0]++;
         }
+        for (int c = 0; c < 7; c++) total[c] += items_left(d0 + c);
         Hit cell_hit[7];
         for (int c = 0; c < 7 && live; c++) {
             Id id = ID("day%d", d0 + c);
@@ -144,10 +149,11 @@ static void month_page(UI *ui, const MonthGeo *q, Day month, bool live) {
             char name[96];
             day_text_long(name, sizeof name, d0 + c);
             ui_access(ui, id, cell, "cell", name, NULL);
+            if (d0 + c == cal.day) cal.day_id = id;
             if (h.dragging && !hold.kind && cal_default()) hold_begin(HOLD_NEW, NULL, (Span){.first = d0 + c, .last = d0 + c, .to = DAY_MIN, .all_day = true}, d0 + c, 0);
             if (h.clicked) {
                 // On the number: the day itself. Elsewhere: only choose it
-                if (ui->my < y + 30 && ui->mx < cell.x + 40) cal_go(d0 + c, CAL_DAY);
+                if (!h.keyed && ui->my < y + 30 && ui->mx < cell.x + 40) cal_go(d0 + c, CAL_DAY);
                 else cal.day = d0 + c, cal_choose(NULL);
             }
             if (h.double_clicked && cal_default()) {
@@ -182,7 +188,7 @@ static void month_page(UI *ui, const MonthGeo *q, Day month, bool live) {
             if (!live) continue;
             if (h.dragging && cal_can_edit(e->e)) hold_begin(HOLD_MOVE, e, e->span, day_under(q, grid, ui->mx - h.drag_dx, ui->my - h.drag_dy), 0);
             else item_hit(e, &h, r);
-            if (cal_is_chosen(e) && ui_focus_visible(ui, id)) ui_focus_ring(ui, r, 5);
+            if (cal_is_chosen(e) && ui_focus_visible(ui, cal.chosen_id = id)) ui_focus_ring(ui, r, 5);
             ui_access(ui, id, r, "event", event_title(e->e), NULL);
         }
         for (int i = 0; i < n; i++) {
@@ -202,7 +208,7 @@ static void month_page(UI *ui, const MonthGeo *q, Day month, bool live) {
             if (!live) continue;
             if (h.dragging && cal_can_edit(e->e)) hold_begin(HOLD_MOVE, e, e->span, day_under(q, grid, ui->mx - h.drag_dx, ui->my - h.drag_dy), 0);
             else item_hit(e, &h, r);
-            if (cal_is_chosen(e) && ui_focus_visible(ui, id)) ui_focus_ring(ui, r, 5);
+            if (cal_is_chosen(e) && ui_focus_visible(ui, cal.chosen_id = id)) ui_focus_ring(ui, r, 5);
             char when[128];
             span_text(when, sizeof when, e->span);
             ui_access(ui, id, r, "event", event_title(e->e), when);
@@ -236,7 +242,7 @@ static void small_page(UI *ui, const MonthGeo *q, Day month, bool live) {
     int this_month, count = q->rows * 7, n;
     day_split(month, NULL, &this_month, NULL);
     Item *it;
-    n = items_between(grid, grid + count - 1, &it);
+    n = items_drawn(grid, grid + count - 1, &it);
     Span made;
     bool making = live && cal_quick_span(&made);
     for (int i = 0; i < count; i++) {
@@ -270,11 +276,13 @@ static void small_page(UI *ui, const MonthGeo *q, Day month, bool live) {
             has++;
         }
         int dots = MIN(has, 3);
+        has += items_left_met(d);
         for (int k = 0; k < dots; k++) dl_circle(ui->d, cx + ((float)k - (float)(dots - 1) / 2) * 7, MIN(cy + 19, cell.y + q->row - 4), 2, ink[k]);
         if (making && d >= made.first && d <= made.last) ui_frame(ui, wash, 8, 1.5f);
         if (!live) continue;
         char name[96];
         day_text_long(name, sizeof name, d);
+        if (d == cal.day) cal.day_id = ID("day%d", d);
         ui_access(ui, ID("day%d", d), cell, "button", name, has == 1 ? tr("1 event") : has ? arena_printf(&ui->frame, tr("%d events"), has) : NULL);
     }
 }

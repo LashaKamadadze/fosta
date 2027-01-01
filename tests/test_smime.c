@@ -27,6 +27,10 @@ static const char ca[] = {
 #embed "pgp/fix/cms-oaep-gcm.eml" suffix(, 0)
 }, ecdh_signed[] = {
 #embed "pgp/fix/cms-ecdh-signed.eml" suffix(, 0)
+}, short_[] = {
+#embed "pgp/fix/cms-short.eml" suffix(, 0)
+}, short_crt[] = {
+#embed "pgp/fix/short.crt" suffix(, 0)
 }, part[] = {
 #embed "pgp/fix/part" suffix(, 0)
 };
@@ -318,6 +322,16 @@ static void listed(void) {
     CHECK(smime_import(lia, sizeof lia, "pw", err) && opens(oaep_gcm, true, SIG_NONE, part, NULL));
     buf_free(&der);
 }
+static void too_short(void) { // 2047 bits are not 2048, also where the person has brought the certificate in himself
+    char err[CRYPT_ERR];
+    Buf b = {0};
+    CHECK(smime_import((const u8 *)short_crt, strlen(short_crt), "", err));
+    CHECK(!smime_has("short@x.ge", false) && !smime_encrypt("x", 1, (const char *const[]){"short@x.ge", NULL}, &b, err) && !b.n && strstr(err, "short@x.ge"));
+    CHECK(opens(short_, false, SIG_UNTRUSTED, part, "too short"));
+    CertInfo k[8];
+    for (int n = smime_certs(k, 8); n--;) if (str_eq(k[n].email, "short@x.ge")) CHECK(smime_delete(k[n].fingerprint, true)); // the others count what is there
+    buf_free(&b);
+}
 int main(void) {
     char dir[] = "/tmp/fosta-smime-XXXXXX", root[100];
     if (!mkdtemp(dir)) return 2;
@@ -330,6 +344,7 @@ int main(void) {
     encodings();
     from_others();
     our_own();
+    too_short();
     StoredCerts s = {0};
     PrivKey k;
     smime_store_load(&s);

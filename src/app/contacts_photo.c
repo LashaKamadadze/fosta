@@ -169,6 +169,7 @@ void photo_view(void) {
         dl_icon(ui->d, IC_MINUS, z.x, z.y + 8, 16, t->text2);
         dl_icon(ui->d, IC_PLUS, z.x + z.w - 16, z.y + 8, 16, t->text2);
         ui_slider(ui, ID("photo-zoom"), rect(z.x + 28, z.y, z.w - 56, 32), &p.zoom, 1, 6);
+        ui_access(ui, ID("photo-zoom"), z, "slider", tr("Size"), NULL);
         keep_inside();
         cut_top(&in, 16);
         Rect f = cut_top(&in, 36);

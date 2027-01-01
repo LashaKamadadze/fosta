@@ -14,11 +14,11 @@ Rect reader_place(void);   // where the open letter stands
 bool reader_has_keys(void); // Tab led into the open letter
 int shell_fingers(void);                 // 0: no touchpad was used yet; 2: the last thing that came was from the fingers on it, else 1
 bool shell_single(void);   // one column: the open letter covers the list
+bool proxy_unsure(void); // nobody can connect, for the desktop does not say whether there is a proxy: offer http_without_proxy
 void shell_error(const char *text); // the banner over the columns; NULL takes it away
 
 // Implemented by the views; commands.c and shell.c call them.
 void reader_keys(void);           // while the letter has the focus; before commands_keys
-bool reader_event(const Event *e); // sideways swipes, zoom; before the widgets see it
 bool reader_has_selection(void);         // words are marked in the open letter: Reply is about these
 bool reader_command(Cmd c);   // CMD_FIND, CMD_SOURCE, CMD_ZOOM_*, CMD_UNSUBSCRIBE; true if handled
 Rect reader_anchor(Cmd c);    // the button that ran c in this frame, or w 0
@@ -33,14 +33,18 @@ void contacts_sidebar(Rect r);   // everybody, favourites, the groups
 // The calendar beside the mail: calendar_beside.c. In each frame of the mail beside_cut takes its place off r, then come the letters, then the rest
 float beside_cut(Rect *r, float need);   // need: as much as the letters keep. How far it is out: 0 not at all, 1 stands
 void beside_edge(Rect r, float need);    // to drag it wider. r as it was before the cut
-void beside_drawer(Rect r);              // over the letters, where there is no room beside them
+void beside_drawer(Rect r);              // over the letters, where there is no room beside them: a layer of its own, with all the keys
+void beside_button(Rect r);              // opens and closes it, at the right end of r
 void beside_view(void);                  // what stands in it, and the cards that hang from it
 void beside_away(void);                  // the mail is not what one looks at
 void beside_toggle(void);                // from anywhere: in the mail the other way round, else it opens there
 bool beside_wanted(void);                // it is open, or on its way
 bool beside_shown(void);
+bool beside_over(void);                  // it lies over the letters
+float beside_seen(void);                 // how wide it stands beside them, 0: it does not
 bool beside_shut(void);                  // when it lies over the letters. False: it did not
 bool beside_has_keys(void);              // Tab led into it: the arrows are its own
+void beside_imported(void);              // goes to what the last import brought
 bool beside_new_event(void);             // in it, if it is there
 
 // ── Inside the window ───────────────────────────────────────────
@@ -96,6 +100,7 @@ bool list_will_say(int row);             // the list has the keyboard, and a scr
 bool list_empty(void);
 bool list_in_sight(int id);                  // its row can be seen
 bool list_has(int id);                   // the list shows this row
+bool list_busy(void);                     // a row is under the fingers, or on its way out
 float list_place(void);                  // how far it is scrolled
 void list_place_set(float y);            // where the next mailbox that is shown begins
 void list_top(void);
@@ -121,6 +126,7 @@ void compose_there(Draft *d, bool beside); // beside: in a window next to the le
 void answers_flush(void);                  // before the end: answers from notifications that still wait for their letter
 bool email_sealed(const Email *e);       // came encrypted: what answers it must not go out in the clear without a question
 Email *row_email(int id);                // the newest one of a row
+const char *role_title(Role role); // NULL: it has none
 const char *box_title(int box);
 Icon box_icon(int box);
 int box_unread(int box);
@@ -133,12 +139,16 @@ void account_dot(float cx, float cy, u32 color);
 // `then` runs, for which contacts_bring and cal_import have everything at hand. One request after the other. Files of other kinds
 // alone are not waited for. `then` is not called any more when the program ends first
 typedef void (*FilesFn)(char **paths, int n, void *user);
+void files_read_into(int people, char **paths, int n, FilesFn then, void *user); // the same, and contacts go to this account
 void files_read(char **paths, int n, FilesFn then, void *user); // copies the paths
+int files_calendar(void);               // in `then`: where events from files without a calendar of their own went when it was asked for, not where they would go by now
 bool files_reading(void);
 void files_dropped(const char *uris, size_t n, int box); // shared.c: from another program onto a mailbox: letters go into it, calendars and contacts to theirs
 bool files_given(int n);                 // what portal_open_files answered: false when there is nothing to do; says so when no dialog could be shown
 bool letter_in_front(void);              // a letter that is being written has the keyboard, not the mail behind it
 void commands_keys(void);                // runs shortcuts pressed in this frame
+void commands_keys_over(void);           // for what lies over the letters: all but those that are about them
+void long_shown(void);                       // something has begun that takes long (act_long_goes): how far it is, with Stop, as a message
 void undo_told(bool back);                   // undoes, or does again, what cal_undo_asks has asked about
 bool cal_undo_asks(bool back);               // calendar_change.c: guests would get a letter by it, so a question is open now, and nothing is done
 Cmd cmd_undo_key(void);                      // Undo or Redo pressed over an open card, for cmd_run after it; 0: neither
@@ -187,6 +197,7 @@ FormBack contact_form_back(const Json *o, bool late, const char **say);
 void event_form_shut(void);              // without a word, and it stays on the disk
 void contact_form_shut(void);
 bool form_asleep(UI *ui, FormKind k, Rect r); // first in its dialog, which is r: it came back by itself, and nobody has turned to it yet. No key gets into it, and nothing in it may act
+void saving_watch(void);                // a file is being written where the person chose (loop_save): should that take long, it is said
 bool forms_unsaved(void);                // one of these, or something in the settings that cannot be saved yet
 void ask_quit(void);                     // "Leave without saving?", once for all of them; yes ends the program
 bool quit_asked(void);                    // it is open and has the keyboard
@@ -211,6 +222,7 @@ Color ink_shown(u32 c);                      // the colour of an account or a ma
 void deed_said(const char *before);      // after an act_* on letters, with act_last() from before it: what was done with Undo, or why nothing was
 bool held_gone(void);                    // the letters that a list was opened for are not here any more
 void letters_trash(int *v, int n);       // as Delete does it, and says what stayed where
+void file_not_in(Buf *all, int files, const char *path, const char *err); // adds what is to be said of one that did not come in
 int whole_targets(int n, int **emails);  // of the n letters to be deleted: whole conversations where no mailbox is meant
 int fuzzy(const char *needle, const char *hay); // 0: no match; higher is better
 

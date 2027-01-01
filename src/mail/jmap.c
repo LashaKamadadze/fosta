@@ -9,7 +9,9 @@
 #include "sys/sys.h"
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
+#include <limits.h>
 #include <unistd.h>
 
 static Vec(Acc *) accs;
@@ -102,6 +104,18 @@ Session *jmap_acc_session(Acc *a) {
     pthread_mutex_unlock(&a->mu);
     return s;
 }
+// Everybody who was made here in the last 60 days has one, and an address book brings 20,000: found by a table, which is made anew after one of them has gone. Under mu. -1: it has none
+static int ref_place(Acc *a, const char *ref) {
+    if (a->ref_known > a->refs.n) a->ref_known = 0; // see refs_less
+    if ((u32)a->refs.n * 2 >= a->ref_cap) a->ref_cap = (u32)a->refs.n * 4 + 64, a->ref_at = xrealloc(a->ref_at, a->ref_cap * sizeof *a->ref_at), a->ref_known = 0;
+    if (!a->ref_known) memset(a->ref_at, 0, a->ref_cap * sizeof *a->ref_at);
+    #define PROBE(what) u32 at = (u32)((hash_str(what) * 0x9E3779B97F4A7C15u >> 32) % a->ref_cap); while (a->ref_at[at] && !str_eq(a->refs.v[a->ref_at[at] - 1].ref, what)) at = (at + 1) % a->ref_cap
+    for (; a->ref_known < a->refs.n; a->ref_known++) { PROBE(a->refs.v[a->ref_known].ref); a->ref_at[at] = a->ref_known + 1; } // of two the newer one
+    PROBE(ref);
+    #undef PROBE
+    return a->ref_at[at] - 1;
+}
+static void refs_less(Acc *a, int i) { free(a->refs.v[i].ref); free(a->refs.v[i].jid); vec_del(&a->refs, i); a->ref_known = INT_MAX; }
 char *jmap_ref_find(Acc *a, const char *ref) {
     if (!ref || *ref != '#') return ref ? xstrdup(ref) : NULL;
     const char *is = ref;
@@ -109,7 +123,8 @@ char *jmap_ref_find(Acc *a, const char *ref) {
     pthread_mutex_lock(&a->mu);
     for (int far = 0; is && *is == '#' && far < 8; far++) { // "#17" may have become "#25": the same draft, saved by a later run
         const char *next = NULL;
-        for (int i = a->refs.n; i-- > 0 && !next;) if (str_eq(a->refs.v[i].ref, is)) next = a->refs.v[i].jid;
+        const int i = ref_place(a, is);
+        if (i >= 0) next = a->refs.v[i].jid;
         is = next;
     }
     if (is && *is != '#') out = xstrdup(is);
@@ -117,14 +132,17 @@ char *jmap_ref_find(Acc *a, const char *ref) {
     return out;
 }
 static void ref_key(int account, const char *ref, char out[80]) { snprintf(out, 80, "op-ref/%d/%.40s", account, ref); }
-static bool ref_lasts(const char *ref) { // "#17", "#draft17", "#there17"; not "#inbox", which every run finds out itself
-    const char *n = ref + (str_starts(ref, "#draft") || str_starts(ref, "#there") ? 6 : 1);
+// "#f" and the mark of a file (OutFile.mark): under which name its bytes lie now, see jmap_file_is
+#define FILE_REF "#f"
+enum { FILE_REF_LEN = 2 + FILE_MARK };
+static bool ref_lasts(const char *ref) { // "#17", "#draft17", "#there17", "#ended17"; not "#inbox", which every run finds out itself
+    if (str_starts(ref, FILE_REF) && strlen(ref) == FILE_REF_LEN) return true;
+    const char *n = ref + (str_starts(ref, "#draft") || str_starts(ref, "#there") || str_starts(ref, "#ended") ? 6 : 1);
     return *n && !n[strspn(n, "0123456789")];
 }
 void jmap_ref_set(Acc *a, const char *ref, const char *jid) { // jid NULL: forget it
     pthread_mutex_lock(&a->mu);
-    for (int i = a->refs.n; i-- > 0;)
-        if (str_eq(a->refs.v[i].ref, ref)) { free(a->refs.v[i].ref); free(a->refs.v[i].jid); vec_del(&a->refs, i); }
+    for (int i; (i = ref_place(a, ref)) >= 0;) refs_less(a, i);
     if (jid) vec_push(&a->refs, ((Ref){xstrdup(ref), xstrdup(jid)}));
     pthread_mutex_unlock(&a->mu);
     if (!ref_lasts(ref)) return;
@@ -137,16 +155,49 @@ void jmap_ref_set(Acc *a, const char *ref, const char *jid) { // jid NULL: forge
     buf_free(&b);
 }
 
+static void refs_none(Acc *a) { // all of them, and on the disk as well
+    pthread_mutex_lock(&a->mu);
+    typeof(a->refs) all = a->refs;
+    a->refs.v = NULL, a->refs.n = a->refs.cap = 0, a->ref_known = INT_MAX;
+    pthread_mutex_unlock(&a->mu);
+    for (int i = 0; i < all.n; i++) {
+        char key[80];
+        if (ref_lasts(all.v[i].ref)) ref_key(a->id, all.v[i].ref, key), jmap_db_del(jmap_ops_db(), key);
+        free(all.v[i].ref); free(all.v[i].jid);
+    }
+    vec_free(&all);
+}
+// A draft that is saved anew has its files under new names, and the old ones go with the version before. Whoever still says an old one (the copy of an open letter on
+// this disk, after a sudden end) finds the bytes by the mark, and by nothing else: another file may have the same name, size and place
+void jmap_file_is(Acc *a, const char *mark, const char *is) { // on the worker's thread
+    enum { MOST = 1000 };
+    char ref[FILE_REF_LEN + 1];
+    Strs over = {0};
+    int n = 0;
+    snprintf(ref, sizeof ref, FILE_REF "%s", mark);
+    pthread_mutex_lock(&a->mu);
+    for (int i = a->refs.n; i-- > 0;) if (str_starts(a->refs.v[i].ref, FILE_REF) && strlen(a->refs.v[i].ref) == FILE_REF_LEN && ++n >= MOST) jmap_strs_add(&over, a->refs.v[i].ref); // the oldest
+    pthread_mutex_unlock(&a->mu);
+    for (int i = 0; i < over.n; i++) jmap_ref_set(a, over.v[i], NULL);
+    jmap_ref_set(a, ref, is);
+    jmap_strs_free(&over);
+}
+char *jmap_file_now(Acc *a, const char *mark) { // malloc'd; NULL: it has no name that we know of
+    char ref[FILE_REF_LEN + 1];
+    snprintf(ref, sizeof ref, FILE_REF "%s", mark ? mark : "");
+    return mark ? jmap_ref_find(a, ref) : NULL;
+}
+
 void jmap_ref_lost(Acc *a, const char *jid) {
     pthread_mutex_lock(&a->mu);
     for (int i = a->refs.n; i-- > 0;)
-        if (!ref_lasts(a->refs.v[i].ref) && str_eq(a->refs.v[i].jid, jid)) { free(a->refs.v[i].ref); free(a->refs.v[i].jid); vec_del(&a->refs, i); }
+        if (!ref_lasts(a->refs.v[i].ref) && str_eq(a->refs.v[i].jid, jid)) refs_less(a, i);
     pthread_mutex_unlock(&a->mu);
 }
 
 // ── Posts ───────────────────────────────────────────────────────
 static bool heirs(void (*run)(Acc *, Post *)) {
-    return run == jmap_run_op_done || run == jmap_run_op_failed || run == jmap_run_made || run == jmap_run_sent || run == jmap_run_begun || run == jmap_run_draft_news || run == jmap_run_draft_files || run == jmap_run_bring || run == jmap_run_brought || run == jmap_run_twice;
+    return run == jmap_run_op_done || run == jmap_run_op_failed || run == jmap_run_made || run == jmap_run_sent || run == jmap_run_begun || run == jmap_run_draft_news || run == jmap_run_draft_files || run == jmap_run_bring || run == jmap_run_brought || run == jmap_run_twice || run == jmap_run_said;
 }
 Post *jmap_post_new(const Acc *a, void (*run)(Acc *, Post *)) {
     Post *p = xcalloc(1, sizeof *p);
@@ -155,10 +206,12 @@ Post *jmap_post_new(const Acc *a, void (*run)(Acc *, Post *)) {
     p->heir = heirs(run);
     return p;
 }
-static void post_free(Post *p) {
+void jmap_post_drop(Post *p) {
     for (int i = 0; i < p->mails.n; i++) jmap_mail_free(&p->mails.v[i]);
     vec_free(&p->mails);
     buf_free(&p->buf);
+    for (int i = 0; i < p->shares.n; i++) principal_drop((Principal *)p->shares.v[i].who);
+    vec_free(&p->shares);
     arena_free(&p->arena);
     free(p);
 }
@@ -166,12 +219,13 @@ static void post_run(void *user) {
     Post *p = user;
     if (started || !p->gen) p->run(!p->gen ? NULL : p->heir ? acc_heir(p->gen) : acc_gen(p->gen), p);
     else if (p->images) p->run(NULL, p);
-    post_free(p);
+    jmap_post_drop(p);
 }
 void jmap_post_send(Post *p) { loop_post(post_run, p); }
 
 static void set_text(char **p, const char *s) { char *n = s ? xstrdup(s) : NULL; free(*p); *p = n; }
 static void bring_awake(const Acc *from);
+static bool copies_late; // some that an earlier run has ordered are not shown yet
 static bool mail_here(Acc *a, const char *jid);
 static bool mail_kept_here(Acc *a, const char *jid);
 static void run_state(Acc *a, Post *p) {
@@ -179,6 +233,7 @@ static void run_state(Acc *a, Post *p) {
     if (!m) return;
     if (p->kind == ACC_OK && m->state != ACC_OK) bring_awake(a);
     m->state = (AccState)p->kind;
+    m->proxy = p->flag;
     if (p->a && m->told) set_text(&a->refusal_said, m->error); // the trouble goes first, and what was refused comes back when it is over
     if (!p->a && !m->told && a->refusal_said) { set_text(&m->error, a->refusal_said); m->told = true; set_text(&a->refusal_said, NULL); }
     if (p->a || !m->told) set_text(&m->error, p->a), m->told = m->news = false; // that it is connected does not take back what was refused a moment ago
@@ -188,7 +243,7 @@ static void run_state(Acc *a, Post *p) {
 void jmap_run_unsaid(Acc *a, Post *p) { // what was told is not so any more
     Account *m = a ? account_get(a->id) : NULL;
     if (a && str_eq(a->refusal_said, p->a)) set_text(&a->refusal_said, NULL);
-    if (m) account_unsay(m, p->a), m->news &= m->says.n > 0;
+    if (m) account_unsay(m, p->a), m->news &= m->says.n > 0, model_heard(a->id);
     if (!m || !m->told || !str_eq(m->error, p->a)) return;
     set_text(&m->error, NULL), m->told = false;
     model_changed(CH_ACCOUNTS);
@@ -196,6 +251,7 @@ void jmap_run_unsaid(Acc *a, Post *p) { // what was told is not so any more
 void jmap_post_state(Acc *a, AccState st, const char *why) {
     Post *p = jmap_post_new(a, run_state);
     p->kind = (int)st;
+    p->flag = st == ACC_OFFLINE && a->http && http_proxied(a->http);
     if (why) p->a = arena_strndup(&p->arena, why, strlen(why));
     jmap_post_send(p);
 }
@@ -251,6 +307,31 @@ static Acc *goes_to(int account, const char *jid, char ref[16]) { // where it is
     }
     return to;
 }
+static u64 shadows_now = 1; // another number whenever one comes or goes, or is about something more
+static u64 named_now = 1;   // the same, but not where one of very many is done
+static void shadow_free(Shadow *s);
+// One is done. Of 20,000 not each may move all the others: then it stays where it is, about nothing and nobody, until half of them are such
+#define SHADOW_OVER ((OpType)99)
+static void shadow_over(Acc *a, int i) {
+    enum { FEW = 256 };
+    const u64 uid = a->shadows.v[i].uid; // stays, for shadow_at
+    shadow_free(&a->shadows.v[i]);
+    a->shadows.v[i] = (Shadow){.type = SHADOW_OVER, .uid = uid};
+    a->over++, shadows_now++;
+    if (a->shadows.n > FEW && a->over * 2 < a->shadows.n) return;
+    int n = 0;
+    for (int k = 0; k < a->shadows.n; k++) if (a->shadows.v[k].type != SHADOW_OVER) a->shadows.v[n++] = a->shadows.v[k];
+    a->shadows.n = n, a->over = 0, named_now++;
+}
+// False: none of them is about this one. Every letter and card that comes asks, and there may be 20,000. True: one is, or was a moment ago, and they have to be asked themselves
+static bool is_named(Acc *a, const char *id) {
+    if (a->named_at != named_now) {
+        jmap_set_free(&a->named);
+        for (int i = 0; i < a->shadows.n; i++) { const Set *s = &a->shadows.v[i].ids; for (u32 k = 0; k < s->cap; k++) if (s->v[k] && jmap_set_at(s, k)) jmap_set_add(&a->named, s->v[k]); }
+        a->named_at = named_now;
+    }
+    return jmap_set_has(&a->named, id);
+}
 static Shadow *bringing(Acc *a, const char *jid) { // the order that brings "#17" here; NULL: none
     for (int i = 0; a && jid && *jid == '#' && i < a->shadows.n; i++) if (a->shadows.v[i].type == OP_BRING && a->shadows.v[i].from && a->shadows.v[i].temp == atoi(jid + 1)) return &a->shadows.v[i];
     return NULL;
@@ -265,12 +346,14 @@ static Acc *lies_at(int account, const char **jid) { // where the server has it 
     }
     return a;
 }
-static void goes_as(const Acc *a, const char *ref, const char *jid) { // "#17" has its id: whoever takes it further on says that one
+static void goes_as(const Acc *a, const char *ref, const char *jid, bool theirs) { // "#17" has its id: whoever takes it further on says that one. theirs: it had been here before, and stays
     for (int i = 0; i < accs.n; i++)
         for (int k = 0; k < accs.v[i]->shadows.n; k++) {
             Shadow *s = &accs.v[i]->shadows.v[k];
             if (s->type != OP_BRING || s->from != a->id || !str_eq(s->from_jid, ref)) continue;
-            if (!s->copy) goes(a->id, ref, NULL, 0), goes(a->id, jid, accs.v[i], s->temp);
+            if (!s->copy) goes(a->id, ref, NULL, 0);
+            if (theirs) s->copy = s->shown = true;
+            if (!s->copy) goes(a->id, jid, accs.v[i], s->temp);
             free(s->from_jid);
             s->from_jid = xstrdup(jid);
             jmap_leaving_named(accs.v[i]->id, s->key, jid);
@@ -282,7 +365,7 @@ static void go_by_name(void) { // what an earlier run has ordered may say "#17" 
             const Shadow *s = &accs.v[i]->shadows.v[k];
             Acc *from = s->type == OP_BRING && s->from && *s->from_jid == '#' ? acc_of(s->from) : NULL;
             char *ref = from ? xstrdup(s->from_jid) : NULL, *is = from ? jmap_ref_find(from, ref) : NULL;
-            if (is) goes_as(from, ref, is);
+            if (is) goes_as(from, ref, is, jmap_ref_marked(from, "there", ref));
             free(ref); free(is);
         }
 }
@@ -323,7 +406,8 @@ static void overlay(char ***list, int *n, Arena *arena, const Strs *add, const S
     }
     *list = v;
 }
-static bool waiting_ops(const Acc *a, Arena *arena, Mail *m) { // false: it is being destroyed, or replaced
+static bool waiting_ops(Acc *a, Arena *arena, Mail *m) { // false: it is being destroyed, or replaced
+    if (!is_named(a, m->jid)) return true;
     for (int i = 0; i < a->shadows.n; i++) {
         const Shadow *s = &a->shadows.v[i];
         if ((s->type != OP_KEYWORDS && s->type != OP_BOXES && s->type != OP_DESTROY && s->type != OP_DRAFT && s->type != OP_WITHDRAW && s->type != OP_FILED) || !jmap_set_has(&s->ids, m->jid)) continue;
@@ -342,11 +426,11 @@ static bool waiting_ops(const Acc *a, Arena *arena, Mail *m) { // false: it is b
 }
 // The numbers beside the mailboxes are the server's, and it does not know yet what waits here: after a start without a network they
 // would contradict the list for as long as that lasts
-static bool waits_for(const Acc *a, const Mail *m) {
-    for (int i = 0; i < a->shadows.n; i++) if (jmap_set_has(&a->shadows.v[i].ids, m->jid)) return true;
+static bool waits_for(Acc *a, const Mail *m) {
+    for (int i = 0; is_named(a, m->jid) && i < a->shadows.n; i++) if (jmap_set_has(&a->shadows.v[i].ids, m->jid)) return true;
     return false;
 }
-static void tally(const Acc *a, const Mail *m, int by) {
+static void tally(Acc *a, const Mail *m, int by) {
     bool unread = true;
     for (int i = 0; i < m->n_kw; i++) if (str_ieq(m->kw[i], "$seen") || str_ieq(m->kw[i], "$draft")) unread = false;
     for (int i = 0; i < m->n_boxes; i++) {
@@ -381,12 +465,21 @@ bool engine_waiting(Email *e) {
     return stays;
 }
 // The server speaks of a letter that is on its way here from another account: it has got there, and the answer was lost or is still to come. It is shown already, as "#17"
-static bool arriving(Acc *a, const Mail *m) {
+static void named_as(Acc *a, const char *ref, const char *jid, bool theirs) { // the server speaks of it by this name from now on. theirs: it had been here before, and stays: what is to go is what was to be made
+    for (int i = 0; i < a->shadows.n; i++) if (jmap_set_has(&a->shadows.v[i].ids, ref) && !(theirs && a->shadows.v[i].type == OP_DESTROY)) jmap_set_add(&a->shadows.v[i].ids, jid), shadows_now++, named_now++;
+}
+static u64 came_by(const Mail *m) { // the order of ours that has made it, as long as that is not over. 0: it says none
+    for (int i = 0; i < m->n_kw; i++) if (str_istarts(m->kw[i], CAME_KEYWORD)) return strtoull(m->kw[i] + strlen(CAME_KEYWORD), NULL, 16);
+    return 0;
+}
+static bool arriving(Acc *a, const Mail *m, bool disk) { // disk: known since an earlier run. An order that was not even tried then has brought nothing
+    const u64 by = came_by(m);
     if (model_find(a->id, m->jid)) return false;
     for (int i = 0; i < a->shadows.n; i++) if (a->shadows.v[i].type == OP_DESTROY && jmap_set_has(&a->shadows.v[i].ids, m->jid)) return false; // one that looks like it, and is about to go
     for (int i = 0; i < a->shadows.n; i++) {
         Shadow *s = &a->shadows.v[i];
-        if (s->type != OP_BRING || !(s->from || s->off) || (s->hid && !str_eq(s->hid, m->jid)) || (u64)s->size != m->e.size || !str_eq(s->subject, m->e.subject ? m->e.subject : "") || !(s->mid && m->e.message_id ? str_eq(s->mid, m->e.message_id) : s->date == m->e.date)) continue;
+        if (by && by == s->key && s->copy && !s->shown && !s->off) return false; // a copy from an earlier run: nothing stands for it yet, and this is it
+        if (s->type != OP_BRING || !(s->from || s->off) || (by && by != s->key) || (disk && s->late && !s->tried) || jmap_strs_has(&s->before, m->jid) || (s->hid && !str_eq(s->hid, m->jid)) || !jmap_as_long((i64)m->e.size, s->size) || !str_eq(s->subject, m->e.subject ? m->e.subject : "") || !(s->mid && m->e.message_id ? str_eq(s->mid, m->e.message_id) : s->date == m->e.date)) continue;
         char ref[16], *box = s->add.n ? jmap_ref_find(a, s->add.v[0]) : NULL;
         snprintf(ref, sizeof ref, "#%d", s->temp);
         bool in = false;
@@ -394,16 +487,62 @@ static bool arriving(Acc *a, const Mail *m) {
         free(box);
         char *is = jmap_ref_find(a, ref);
         Acc *from = acc_of(s->from);
-        const bool stands = s->off || model_find(a->id, ref) || goes_to(a->id, ref, (char[16]){0}) || (!s->copy && !is && from && mail_here(from, s->from_jid)); // or it will in a moment, when that account has told of it (jmap_run_mails). A copy that an earlier run has ordered does not. Or it has gone on from here already
+        const char *lies = s->from_jid;
+        Acc *src = from ? lies_at(s->from, &lies) : NULL;
+        const bool stands = s->off || model_find(a->id, ref) || goes_to(a->id, ref, (char[16]){0}) || (!s->shown && !is && src && mail_here(src, lies)); // or it will in a moment, when that account has told of it (jmap_run_mails, copies_shown). Or it has gone on from here already
         free(is);
-        if (!in || !stands) continue;
+        if ((!in && !by) || !stands) continue; // by its mark it is the one wherever it lies by now
         set_text(&s->hid, m->jid);
         return true;
     }
     return false;
 }
+// A copy that an earlier run has ordered, and that is not made yet: it stands there like one that was ordered just now
+static void copies_shown(void) {
+    copies_late = false;
+    for (int i = 0; i < accs.n; i++) for (int k = 0; k < accs.v[i]->shadows.n; k++) {
+        Shadow *s = &accs.v[i]->shadows.v[k];
+        if (s->type != OP_BRING || !s->copy || s->shown || !s->from) continue;
+        if (s->came) { s->shown = true; continue; }
+        char at[16], ref[16];
+        Acc *b = accs.v[i], *from = acc_of(s->from), *on = goes_to(s->from, s->from_jid, at), *next;
+        const Acc *has = on ? on : from;
+        char *is = has ? jmap_ref_find((Acc *)has, on ? at : s->from_jid) : NULL;
+        const Email *e = has ? model_find(has->id, on ? at : s->from_jid) : NULL;
+        if (!e && is) e = model_find(has->id, is);
+        free(is);
+        if (!e) { copies_late |= from != NULL; continue; } // that account has not told of it yet
+        s->shown = true;
+        snprintf(ref, sizeof ref, "#%d", s->temp);
+        is = jmap_ref_find(b, ref);
+        const bool there = is && (model_find(b->id, is) || mail_kept_here(b, is) || jmap_ref_marked(b, "ended", ref));
+        Arena arena = {0};
+        Mail m = {.jid = is ? is : ref, .boxes = s->add.v, .n_boxes = s->add.n};
+        m.kw = model_words(e, &arena, &m.n_kw);
+        overlay(&m.kw, &m.n_kw, &arena, &s->words, &s->remove);
+        bool stays = !there && !model_find(b->id, ref) && waiting_ops(b, &arena, &m);
+        if (stays && is) m.jid = ref, stays = waiting_ops(b, &arena, &m), m.jid = is;
+        for (char name[16]; stays && (next = goes_once(b->id, m.jid, name)); b = next) { // it was moved on
+            const Shadow *step = bringing(next, name);
+            if (!step) { stays = false; break; }
+            m.jid = arena_strndup(&arena, name, strlen(name)), m.boxes = step->add.v, m.n_boxes = step->add.n;
+            overlay(&m.kw, &m.n_kw, &arena, &step->words, &step->remove);
+            stays = waiting_ops(next, &arena, &m);
+        }
+        if (stays) model_letter_copied(e->id, b->id, m.jid, m.boxes, m.n_boxes, m.kw, m.n_kw);
+        free(is);
+        arena_free(&arena);
+    }
+}
 static void move_str(char **to, char **from) { free(*to); *to = *from; *from = NULL; }
 static void move_addrs(Addrs *to, Addrs *from) { addrs_free(to); *to = *from; *from = (Addrs){0}; }
+static int steps_to(const Acc *a, const char *jid, const char *ref) { // how many orders bring it there
+    char at[600], next[16];
+    int n = 0;
+    snprintf(at, sizeof at, "%.590s", jid);
+    for (Acc *to; n < 100 && (to = goes_once(a->id, at, next)); a = to) { n++; if (str_eq(next, ref)) break; snprintf(at, sizeof at, "%s", next); }
+    return n;
+}
 void jmap_run_mails(Acc *a, Post *p) {
     if (!a) return;
     if (p->flag) go_by_name();
@@ -412,21 +551,42 @@ void jmap_run_mails(Acc *a, Post *p) {
     for (int i = 0; i < p->mails.n; i++) {
         Mail *m = &p->mails.v[i];
         char ref[16];
+        const u64 by = came_by(m);
+        for (int k = 0; by && k < a->shadows.n; k++) if (a->shadows.v[k].type == OP_BRING && a->shadows.v[k].key == by) {
+            char name[16];
+            snprintf(name, sizeof name, "#%d", a->shadows.v[k].temp);
+            char *is = jmap_ref_find(a, name);
+            if (!is) jmap_ref_set(a, name, m->jid); // a power cut has taken that, and the mark says it for certain
+            named_as(a, name, m->jid, false);
+            const Email *e = model_find(a->id, name); // it stands there as the old account knows it. But it has gone on, or is to be deleted: an order says so, and calls it by its own name
+            bool goes_on = false;
+            for (int x = 0; e && x < a->shadows.n; x++) goes_on |= a->shadows.v[x].type == OP_DESTROY && jmap_set_has(&a->shadows.v[x].ids, m->jid);
+            if (goes_on) model_email_gone(a->id, name);
+            free(is);
+            a->shadows.v[k].came = true;
+        }
         Acc *there = goes_to(a->id, m->jid, ref), *in = a;
         const Shadow *goes_so = there ? bringing(there, ref) : NULL;
-        if (m->full && !goes_so && arriving(a, m)) continue;
+        if (m->full && !goes_so && arriving(a, m, p->flag)) continue;
         const bool other = p->flag && (goes_so || waits_for(a, m)); // read from the disk
         if (other) tally(a, m, -1);
-        if (!waiting_ops(a, &p->arena, m)) continue;
+        if (!waiting_ops(a, &p->arena, m)) { // it is to go. It may stand there by the word of the account it came from, which could not know that
+            if (p->flag && model_find(a->id, m->jid)) model_email_gone(a->id, m->jid);
+            continue;
+        }
         if (goes_so) { // into another account: it is shown there, and if that was ordered by an earlier run it is not yet
-            if (!m->full || model_find(there->id, ref)) continue;
+            // Brought by way of more than one account it may stand there already, as the first of them knew it. What was done to it in the last one is only known here
+            const bool stands = model_find(there->id, ref);
+            const int way = steps_to(a, m->jid, ref);
+            if (!m->full || (stands && !(p->flag && way < goes_so->way))) continue;
+            bringing(there, ref)->way = way;
             char *is = jmap_ref_find(there, ref);
             const char *const was = m->jid;
             // It has arrived, and the run ended before the old one was to go: it stands there by its own name, or has gone on from there
             char **boxes = m->boxes;
             const int n_boxes = m->n_boxes;
             m->boxes = goes_so->add.v, m->n_boxes = goes_so->add.n;
-            bool stays = !is || !(model_find(there->id, is) || mail_kept_here(there, is));
+            bool stays = !is || !(model_find(there->id, is) || mail_kept_here(there, is) || jmap_ref_marked(there, "ended", ref));
             if (is && stays) m->jid = is, stays = !goes_to(there->id, is, (char[16]){0}) && waiting_ops(there, &p->arena, m);
             m->jid = arena_strndup(&p->arena, was, strlen(was)), m->boxes = boxes, m->n_boxes = n_boxes;
             free(is);
@@ -440,7 +600,7 @@ void jmap_run_mails(Acc *a, Post *p) {
                 if (!step) break;
                 m->jid = arena_strndup(&p->arena, name, strlen(name));
                 m->boxes = step->add.v, m->n_boxes = step->add.n;
-                overlay(&m->kw, &m->n_kw, &p->arena, &(Strs){0}, &step->remove);
+                overlay(&m->kw, &m->n_kw, &p->arena, &step->words, &step->remove);
                 stays = waiting_ops(next, &p->arena, m);
                 char *own = jmap_ref_find(next, name), *as = m->jid; // orders that call it by its own name already
                 if (own && stays) m->jid = own, stays = waiting_ops(next, &p->arena, m), m->jid = as;
@@ -448,12 +608,12 @@ void jmap_run_mails(Acc *a, Post *p) {
             }
             if (!stays || !str_eq(m->jid, ref)) continue;
             char *made = jmap_ref_find(there, ref); // it has just been told by which name it is known there, and nothing would give it that any more
-            if (made) m->jid = arena_strndup(&p->arena, made, strlen(made));
+            if (made && !stands) m->jid = arena_strndup(&p->arena, made, strlen(made));
             free(made);
             for (int k = 0; k < m->n_boxes; k++) model_box(there->id, m->boxes[k]); // those of that account may come later
             memset(memo, 0, sizeof memo);
         }
-        if (other) tally(in, m, 1);
+        if (other && !(goes_so && model_find(in->id, m->jid))) tally(in, m, 1);
         Email *e = m->full ? model_email(in->id, m->jid, m->thread) : model_find(a->id, m->jid);
         if (!e) continue;
         if (m->full) {
@@ -464,6 +624,7 @@ void jmap_run_mails(Acc *a, Post *p) {
             move_addrs(&e->from, &n->from); move_addrs(&e->to, &n->to); move_addrs(&e->cc, &n->cc);
             move_addrs(&e->bcc, &n->bcc); move_addrs(&e->reply_to, &n->reply_to);
             e->date = n->date; e->sent = n->sent; e->size = n->size;
+            free(e->written), e->written = NULL;
             e->flags = (e->flags & ~(u32)(F_ATTACH | F_INVITE | F_SIGNED | F_ENCRYPTED | F_MDN_ASKED)) | n->flags;
         }
         e->boxes.n = 0;
@@ -480,6 +641,7 @@ void jmap_run_mails(Acc *a, Post *p) {
         model_email_ready(e, m->is_new);
         if (goes_so) memset(memo, 0, sizeof memo);
     }
+    if (copies_late) copies_shown();
     model_changed(CH_EMAILS);
 }
 
@@ -531,16 +693,20 @@ static bool moving_away(const Acc *a, const char *kind, const char *id) { // it 
     return false;
 }
 static bool anything_moves(void) {
-    for (int i = 0; i < accs.n; i++) for (int k = 0; k < accs.v[i]->shadows.n; k++) if (accs.v[i]->shadows.v[k].from) return true;
-    return false;
+    static u64 at;
+    static bool any;
+    if (at == shadows_now) return any;
+    at = shadows_now, any = false;
+    for (int i = 0; i < accs.n; i++) for (int k = 0; k < accs.v[i]->shadows.n; k++) any |= accs.v[i]->shadows.v[k].from != 0;
+    return any;
 }
 // Which of the orders on their way are about something in this list: with an address book on its way there are 20,000, and each page that comes would ask all of them for each of its cards
-static int *orders_for(const Acc *a, Arena *arena, const char *kind, const Json *list, int *n) {
-    int *out = arena_alloc(arena, (size_t)(a->shadows.n + 1) * sizeof *out);
+static int *orders_for(Acc *a, Arena *arena, const char *kind, const Json *list, int *n) {
     Set here = {0};
-    for (const Json *o = list->child; o; o = o->next) if (json_str(o, "id")) jmap_set_add(&here, json_str(o, "id"));
+    for (const Json *o = list->child; o; o = o->next) if (json_str(o, "id") && is_named(a, json_str(o, "id"))) jmap_set_add(&here, json_str(o, "id"));
+    int *out = here.n ? arena_alloc(arena, (size_t)(a->shadows.n + 1) * sizeof *out) : NULL;
     *n = 0;
-    for (int i = 0; i < a->shadows.n; i++) {
+    for (int i = 0; here.n && i < a->shadows.n; i++) {
         const Set *ids = &a->shadows.v[i].ids;
         if (!concerns(&a->shadows.v[i], kind)) continue;
         bool any = false;
@@ -550,6 +716,8 @@ static int *orders_for(const Acc *a, Arena *arena, const char *kind, const Json 
     jmap_set_free(&here);
     return out;
 }
+typedef struct { u64 id; int i; } About; // the i-th of these orders is about this one
+static int about_cmp(const void *x, const void *y) { const About *a = x, *b = y; return a->id != b->id ? (a->id > b->id) - (a->id < b->id) : a->i - b->i; }
 static const Json *under_ops(Acc *a, Arena *arena, int type, const Json *list) {
     const char *kind = kind_of(type);
     const bool moves = anything_moves();
@@ -558,14 +726,20 @@ static const Json *under_ops(Acc *a, Arena *arena, int type, const Json *list) {
     if (!any || !list || list->type != J_ARR) return list;
     int n = 0;
     const int *of = orders_for(a, arena, kind, list, &n);
+    Vec(About) about = {0}; // by id, and then as they were given: thousands of people may come, and an order wait for each of them
+    for (int i = 0; i < n; i++) { const Set *ids = &a->shadows.v[of[i]].ids; for (u32 k = 0; k < ids->cap; k++) if (ids->v[k] && jmap_set_at(ids, k)) vec_push(&about, ((About){hash_str(jmap_set_at(ids, k)), i})); }
+    if (about.n) qsort(about.v, (size_t)about.n, sizeof *about.v, about_cmp);
     Json *out = arena_alloc(arena, sizeof *out), **tail = &out->child;
     out->type = J_ARR;
     for (const Json *o = list->child; o; o = o->next) {
         const char *id = json_str(o, "id");
         const Json *now = moves && moving_away(a, kind, id) ? NULL : o;
-        for (int i = 0; i < n && now; i++) {
-            const Shadow *s = &a->shadows.v[of[i]];
-            if (!id || !jmap_set_has(&s->ids, id)) continue;
+        const u64 its = id ? hash_str(id) : 0;
+        int at = 0;
+        for (int hi = id ? about.n : 0; at < hi;) { const int mid = (at + hi) / 2; if (about.v[mid].id < its) at = mid + 1; else hi = mid; }
+        for (; id && now && at < about.n && about.v[at].id == its; at++) {
+            const Shadow *s = &a->shadows.v[of[about.v[at].i]];
+            if (!jmap_set_has(&s->ids, id)) continue;
             if ((s->type == OP_DEL && !s->json) || s->type == OP_BOX_DEL) { now = NULL; break; }
             const Json *change = s->json ? json_parse(arena, s->json, strlen(s->json)) : NULL;
             if (!change || change->type != J_OBJ) continue;
@@ -577,6 +751,7 @@ static const Json *under_ops(Acc *a, Arena *arena, int type, const Json *list) {
         tail = &(*tail)->next;
         out->len++;
     }
+    vec_free(&about);
     // Identities come as a whole, so the new ones have to be among them
     for (int i = 0; i < a->shadows.n && type == T_IDENTITY; i++) {
         const Json *made = concerns(&a->shadows.v[i], kind) ? waiting_object(arena, &a->shadows.v[i]) : NULL;
@@ -588,6 +763,97 @@ static const Json *under_ops(Acc *a, Arena *arena, int type, const Json *list) {
         out->len++;
     }
     return out;
+}
+static void coming_look(void);
+static void left_note(const Acc *a, ShareKind kind, const char *jid);
+// The server has made somebody, or an event, and his order does not know that yet: the answer was lost, or the run ended before it. What we made ourselves is shown already, or will be in a
+// moment, with all that has been done to it since. So what comes stays back until the order is over (shown_again); else he would stand here twice meanwhile, and be counted twice
+static void uid_seen(Acc *a, const char *uid, const char *id);
+static bool same_calendar(Arena *arena, const Json *o, const char *json) { // an event from a file or an invitation has brought its uid: its original may lie in another calendar
+    const Json *in = json_get(json_parse(arena, json, strlen(json)), "calendarIds");
+    for (const Json *c = in ? in->child : NULL; c; c = c->next) if (json_bool(json_get(o, "calendarIds"), c->key, false)) return true;
+    return false;
+}
+static const Json *held_back(Acc *a, Arena *arena, int type, const Json *list) {
+    if ((type != T_EVENT && type != T_CONTACT) || !list || list->type != J_ARR) return list;
+    Set uids = {0};
+    for (int i = 0; i < a->shadows.n; i++) {
+        Shadow *s = &a->shadows.v[i];
+        if (s->type != OP_PUT || !s->uid_made || !concerns(s, kind_of(type))) continue;
+        if (!uids.cap) for (const Json *o = list->child; o; o = o->next) if (json_str(o, "id") && json_str(o, "uid") && *json_str(o, "id") != '#') jmap_map_put(&uids, json_str(o, "uid"), json_str(o, "id"));
+        if (!uids.n) break;
+        if (!jmap_map_get(&uids, s->uid_made)) continue;
+        Json *o = list->child; // several may have it, and only one of them is what this order has made
+        for (; o; o = o->next) {
+            const char *id = json_str(o, "id");
+            if (!id || *id == '#' || !str_eq(json_str(o, "uid"), s->uid_made) || (s->hid && !str_eq(s->hid, id)) || jmap_strs_has(&s->before, id)) continue;
+            if (type != T_EVENT || s->fresh || same_calendar(arena, o, s->json)) break;
+        }
+        if (!o) continue; // or it stays back for the order before this one: made, taken back and made again under the same uid. When that one is over it comes once more, and then stays back for this
+        set_text(&s->hid, json_str(o, "id"));
+        *o = (Json){.type = J_NULL, .next = o->next};
+    }
+    jmap_set_free(&uids);
+    return list;
+}
+static void uid_seen(Acc *a, const char *uid, const char *id) {
+    const char *was = jmap_map_get(&a->uid_of, uid);
+    if (was && *was != '#' && *id != '#' && !str_eq(was, id)) {
+        const char *more = jmap_map_get(&a->uid_more, uid);
+        Buf b = {0};
+        buf_fmt(&b, "%s%s%s", more ? more : "", more ? " " : "", was);
+        for (const char *s = more; s && *s; s += strcspn(s, " "), s += *s == ' ') if (strcspn(s, " ") == strlen(was) && !strncmp(s, was, strlen(was))) b.n = 0;
+        if (b.n) jmap_map_put(&a->uid_more, uid, b.p);
+        buf_free(&b);
+    }
+    jmap_map_put(&a->uid_of, uid, id);
+}
+static Strs uid_ids(Acc *a, const char *key) { // all that have been seen under this uid, the last one first
+    Strs all = {0};
+    const char *now = jmap_map_get(&a->uid_of, key), *more = now ? jmap_map_get(&a->uid_more, key) : NULL;
+    if (now && *now != '#') jmap_strs_add(&all, now);
+    char *rest = more ? xstrdup(more) : NULL;
+    for (char *save, *id = rest ? strtok_r(rest, " ", &save) : NULL; id; id = strtok_r(NULL, " ", &save)) if (*id != '#') jmap_strs_add(&all, id);
+    free(rest);
+    return all;
+}
+// Who has the uid already of somebody who is to be made: he is another one, whatever becomes of the order. Somebody who was deleted comes back beside the second one who bears his uid, and an
+// answer that was lost does not make the two one. Not so an event: there the same uid in the same calendar, or one that was invented here, is the same event (674), and that is looked at where it
+// is made (same_place)
+static void others_noted(Acc *a, Rec *r) {
+    const Op *o = r->op;
+    const char *uid = o->type == OP_PUT && !o->n && o->json && str_eq(o->kind, "ContactCard") ? strstr(o->json, "\"uid\":\"") : NULL;
+    if (!uid) return;
+    char *key = xstrndup(uid + 7, strcspn(uid + 7, "\""));
+    Strs all = uid_ids(a, key);
+    for (int i = 0; i < all.n; i++) {
+        char *is = engine_object(a->id, o->kind, all.v[i]);
+        if (is) jmap_strs_add(&r->before, all.v[i]);
+        free(is);
+    }
+    jmap_strs_free(&all), free(key);
+}
+static void twins_back(Acc *a) { // orders that came to an account which is shown already
+    for (int i = 0; i < a->shadows.n; i++) {
+        Shadow *s = &a->shadows.v[i];
+        if (!s->late || !s->uid_made || s->hid) continue;
+        const bool person = str_eq(s->kind, "ContactCard");
+        Buf key = {0};
+        buf_fmt(&key, "%s%s", person ? "" : "\1", s->uid_made);
+        Strs all = uid_ids(a, key.p);
+        for (int k = 0; k < all.n && !s->hid; k++) { // several may have it, and only one of them is what this order has made
+            const char *id = all.v[k];
+            char *is = jmap_strs_has(&s->before, id) ? NULL : engine_object(a->id, s->kind, id);
+            Arena arena = {0};
+            const Json *o = is ? json_parse(&arena, is, strlen(is)) : NULL;
+            if (o && (person || s->fresh || same_calendar(&arena, o, s->json))) {
+                set_text(&s->hid, id);
+                if (person) model_contact_gone(a->id, id); else model_event_gone(a->id, id);
+            }
+            arena_free(&arena), free(is);
+        }
+        jmap_strs_free(&all), buf_free(&key);
+    }
 }
 static void take_boxes(Acc *a, const Json *list) {
     static const struct { const char *name; Role role; } NAMED[] = { // where the server knows no such role
@@ -680,8 +946,13 @@ static void event_drop(Acc *a, const char *jid, const char *const *keep, int n) 
         vec_del(&a->exceptions, i);
     }
 }
+static void exception_here(Acc *a, const char *xid) {
+    for (int k = 0; k < a->exceptions.n; k++) if (str_eq(a->exceptions.v[k], xid)) return;
+    jmap_strs_add(&a->exceptions, xid);
+}
 static void take_events(Acc *a, const Json *list, Arena *arena) {
-    for (const Json *j = list->child; j; j = j->next) {
+    for (const Json *l = list->child; l; l = l->next) {
+        const Json *j = jmap_days_mine(arena, l, mine, a);
         const char *id = json_str(j, "id");
         const Json *in = json_get(j, "calendarIds");
         if (!id) continue;
@@ -693,15 +964,14 @@ static void take_events(Acc *a, const Json *list, Arena *arena) {
         const char **when;
         int n = jmap_event_exceptions(arena, j, &x, &when);
         event_drop(a, id, when, n);
+        if (json_str(j, "uid")) uid_seen(a, arena_printf(arena, "\1%s", json_str(j, "uid")), id);
         for (int i = 0; i < n; i++) {
             char *xid = arena_printf(arena, "%s/%s", id, when[i]);
             CalEvent *o = model_event(a->id, xid);
             o->calendar = calendar;
             if (!jmap_event_from_json(x[i], o, mine, a)) { model_event_gone(a->id, xid); continue; }
             o->recurrence = jmap_event_occurrence(j, when[i]);
-            bool known = false;
-            for (int k = 0; k < a->exceptions.n && !known; k++) known = str_eq(a->exceptions.v[k], xid);
-            if (!known) jmap_strs_add(&a->exceptions, xid);
+            exception_here(a, xid);
         }
     }
     model_changed(CH_CALENDAR);
@@ -712,25 +982,21 @@ static Contact *contact_here(int account, const char *jid) { // model_contact wo
 }
 // Which file is behind a picture that came with a contact. The model has it small, and gives it back when a change is undone, or to
 // another contact or account: then the file itself goes, not what we made of it
-typedef struct { u64 image; int account; char *src; } Origin;
-static Vec(Origin) origins; // the newest ones
 static void photo_set(Acc *a, Contact *c, const char *src, Image *im) { // takes im
     if (c->photo) image_free(c->photo);
     c->photo = im;
     if (im) jmap_map_put(&a->shown, c->jid, src); else jmap_set_del(&a->shown, c->jid);
-    if (!im) return;
-    if (origins.n == 20000) { for (int i = 0; i < 10000; i++) free(origins.v[i].src); origins.n -= 10000; memmove(origins.v, origins.v + 10000, (size_t)origins.n * sizeof *origins.v); }
-    vec_push(&origins, ((Origin){im->id, a->id, xstrdup(src)}));
+    if (im) free(im->kept), im->kept = jmap_photo_name(a, src), im->of = c->id;
 }
-bool engine_photo(u64 image, Buf *out) {
-    for (int i = origins.n; i-- > 0;) {
-        if (origins.v[i].image != image) continue;
-        const Acc *a = acc_of(origins.v[i].account);
-        if (!a || !jmap_photo_kept(a, origins.v[i].src, out)) return false;
-        if (out->n <= 4 << 20 && picture_type(out->p, out->n)) return true;
-        buf_free(out);
-        return false;
-    }
+bool engine_photo(const void *image, Buf *out) {
+    const char *name = ((const Image *)image)->kept;
+    const char *second = name ? strchr(name, '\n') : NULL; // see jmap_photo_name
+    char first[300];
+    if (!second) return false;
+    snprintf(first, sizeof first, "%.*s", (int)(second - name), name);
+    if (!jmap_cache_get(first, out) && !jmap_cache_get(second + 1, out)) return false;
+    if (out->n && out->n <= 4 << 20 && picture_type(out->p, out->n)) return true;
+    buf_free(out);
     return false;
 }
 static void take_members(Acc *a, const Set *here, const char *id, const Json *members) {
@@ -774,7 +1040,7 @@ static void take_contacts(Acc *a, Post *p) {
             else if (p->images && p->images[at] && str_eq(p->ids[at], src)) { photo_set(a, c, src, p->images[at]); p->images[at] = NULL; }
             else if (photo.data) jmap_job_photo_here(a, id, src, photo.data); // chosen in an earlier run, and still on its way to the server
         }
-        jmap_map_put(&a->uid_of, uid ? uid : id, id);
+        uid_seen(a, uid ? uid : id, id);
         groups |= json_get(j, "members") != NULL;
     }
     groups |= a->lacking.n > 0;
@@ -801,24 +1067,32 @@ static void take_contacts(Acc *a, Post *p) {
     model_changed(CH_CONTACTS);
 }
 void jmap_run_objects(Acc *a, Post *p) {
-    if (a && p->json) p->json = under_ops(a, &p->arena, p->kind, p->json);
+    if (a && p->json) p->json = under_ops(a, &p->arena, p->kind, held_back(a, &p->arena, p->kind, p->json));
     if (a && p->json) switch (p->kind) {
     case T_BOX: take_boxes(a, p->json); break;
     case T_IDENTITY: take_identities(a, p->json); break;
     case T_QUOTA: take_quota(a, p->json); break;
     case T_CALENDAR:
-        for (const Json *j = p->json->child; j; j = j->next)
-            if (json_str(j, "id")) jmap_calendar_from_json(j, model_calendar(a->id, json_str(j, "id")));
+        for (const Json *j = p->json->child; j; j = j->next) if (json_str(j, "id")) {
+            Calendar *c = model_calendar(a->id, json_str(j, "id"));
+            jmap_calendar_from_json(j, c);
+            c->shared &= !a->parent; // who else sees what is theirs is no sign of ours
+        }
         model_changed(CH_CALENDAR);
         break;
     case T_EVENT: take_events(a, p->json, &p->arena); break;
     case T_BOOK:
-        for (const Json *j = p->json->child; j; j = j->next) if (json_str(j, "id")) jmap_book_from_json(j, model_book(a->id, json_str(j, "id")));
+        for (const Json *j = p->json->child; j; j = j->next) if (json_str(j, "id")) {
+            AddressBook *b = model_book(a->id, json_str(j, "id"));
+            jmap_book_from_json(j, b);
+            b->shared &= !a->parent;
+        }
         model_changed(CH_CONTACTS);
         break;
     case T_CONTACT: take_contacts(a, p); break;
     default: break;
     }
+    if (a && p->json && (p->kind == T_BOX || p->kind == T_CALENDAR || p->kind == T_BOOK)) coming_look();
     for (int i = 0; p->images && i < p->n; i++) image_free(p->images[i]);
 }
 // A draft that was saved in an earlier run and has not reached the server: a letter among the drafts, as if it had
@@ -870,8 +1144,9 @@ static void show_draft(Acc *a, Shadow *s) {
     e->headers = heads.p;
     e->body = BODY_READY;
     e->date = e->sent = r->made;
+    free(e->written), e->written = xstrdup(d->mark ? d->mark : "");
     e->flags = F_DRAFT | F_SEEN;
-    for (int i = 0; i < e->files.n; i++) { Attachment *f = &e->files.v[i]; free(f->part); free(f->blob); free(f->name); free(f->type); free(f->cid); }
+    for (int i = 0; i < e->files.n; i++) { Attachment *f = &e->files.v[i]; free(f->part); free(f->blob); free(f->name); free(f->type); free(f->cid); free(f->mark); }
     e->files.n = 0;
     for (int i = 0; i < d->files.n; i++) {
         OutFile *f = &d->files.v[i];
@@ -880,9 +1155,9 @@ static void show_draft(Acc *a, Shadow *s) {
         buf_fmt(&part, "%d", i + 2);
         buf_str(&blob, f->blob ? f->blob : KEPT_BLOB);
         if (!f->blob) buf_str(&blob, key);
-        vec_push(&e->files, ((Attachment){.part = part.p, .blob = blob.p, .name = f->name, .type = f->type, .cid = f->cid, .size = f->size, .inline_ = f->cid != NULL}));
+        vec_push(&e->files, ((Attachment){.part = part.p, .blob = blob.p, .name = f->name, .type = f->type, .cid = f->cid, .size = f->size, .inline_ = f->cid != NULL, .mark = f->mark}));
         if (!f->cid) e->flags |= F_ATTACH;
-        f->name = f->type = f->cid = NULL;
+        f->name = f->type = f->cid = f->mark = NULL;
         e->size += f->size;
     }
     e->boxes.n = 0;
@@ -891,23 +1166,34 @@ static void show_draft(Acc *a, Shadow *s) {
     model_changed(CH_EMAILS | CH_BODY);
     jmap_rec_free(r);
 }
-static void show_waiting(Acc *a) { // what an earlier run made here, and the server does not know yet
+static void show_made(Acc *a, Shadow *s, int type) {
+    Post p = {.kind = type};
+    const Json *o = waiting_object(&p.arena, s);
+    s->late = false;
+    if (o) {
+        Json list = {.type = J_ARR, .child = (Json *)o, .len = 1};
+        p.json = &list;
+        jmap_run_objects(a, &p);
+    }
+    arena_free(&p.arena);
+}
+static const int MADE_ORDER[] = {T_CALENDAR, T_EVENT, T_CONTACT}; // an event may lie in a new calendar
+static void show_waiting(Acc *a);
+static void show_more(void *account) { Acc *a = acc_of((int)(intptr_t)account); if (a) a->showing = 0; if (a && a->loaded) show_waiting(a); }
+static void show_waiting(Acc *a) { // what an earlier run made here, and the server does not know yet. An address book that was on its way may be 20,000 people: a little at a time
+    const double until = now_s() + 0.012;
+    if (a->showing) return;
     for (int i = 0; i < a->shadows.n; i++) if (a->shadows.v[i].late && a->shadows.v[i].type == OP_DRAFT) show_draft(a, &a->shadows.v[i]);
-    static const int ORDER[] = {T_CALENDAR, T_EVENT, T_CONTACT}; // an event may lie in a new calendar
-    for (int k = 0; k < COUNT(ORDER); k++)
+    for (int k = 0; k < COUNT(MADE_ORDER); k++)
         for (int i = 0; i < a->shadows.n; i++) {
-            Shadow *s = &a->shadows.v[i];
-            if (!s->late || !concerns(s, kind_of(ORDER[k]))) continue;
-            Post p = {.kind = ORDER[k]};
-            const Json *o = waiting_object(&p.arena, s);
-            if (o) {
-                Json list = {.type = J_ARR, .child = (Json *)o, .len = 1};
-                p.json = &list;
-                s->late = false;
-                jmap_run_objects(a, &p);
-            }
-            arena_free(&p.arena);
+            if (!a->shadows.v[i].late || !concerns(&a->shadows.v[i], kind_of(MADE_ORDER[k]))) continue;
+            if (now_s() > until) { a->showing = loop_timer(0.002, show_more, (void *)(intptr_t)a->id); return; }
+            show_made(a, &a->shadows.v[i], MADE_ORDER[k]);
         }
+}
+static void show_now(Acc *a, int temp) { // the server has made it, and it is not even here yet
+    for (int i = 0; a->showing && i < a->shadows.n; i++)
+        for (int k = 0; k < COUNT(MADE_ORDER); k++) if (a->shadows.v[i].late && a->shadows.v[i].temp == temp && concerns(&a->shadows.v[i], kind_of(MADE_ORDER[k]))) show_made(a, &a->shadows.v[i], MADE_ORDER[k]);
 }
 void jmap_run_loaded(Acc *a, Post *p) {
     (void)p;
@@ -931,11 +1217,11 @@ void jmap_run_gone(Acc *a, Post *p) {
     for (int i = 0; a && i < p->n; i++) {
         const char *id = p->ids[i];
         switch (p->kind) {
-        case T_BOX: model_box_gone(a->id, id); break;
+        case T_BOX: left_note(a, SHARE_BOX, id); model_box_gone(a->id, id); break;
         case T_EMAIL: model_email_gone(a->id, id); break;
         case T_EVENT: event_drop(a, id, NULL, 0); model_event_gone(a->id, id); break;
         case T_CONTACT: model_contact_gone(a->id, id); jmap_set_del(&a->photos, id); jmap_set_del(&a->shown, id); break;
-        case T_CALENDAR: model_calendar_gone(a->id, id); break;
+        case T_CALENDAR: left_note(a, SHARE_CALENDAR, id); model_calendar_gone(a->id, id); break;
         case T_BOOK: model_book_gone(a->id, id); break;
         default: break;
         }
@@ -951,21 +1237,29 @@ static void shadow_free(Shadow *s) {
     free(s->json);
     free(s->mark); free(s->name);
     free(s->from_jid);
-    free(s->mid); free(s->subject); free(s->hid);
+    free(s->mid); free(s->subject); free(s->hid); free(s->uid_made);
+    jmap_strs_free(&s->before); jmap_strs_free(&s->words);
 }
 static void shown_again(Acc *a, Shadow *s) {
     if (!s->hid) return;
     Buf b = {0};
-    buf_fmt(&b, "M%s", s->hid);
+    buf_fmt(&b, "%c%s", s->type == OP_BRING ? 'M' : str_eq(s->kind, "ContactCard") ? 'K' : 'V', s->hid);
     pthread_mutex_lock(&a->mu);
     vec_push(&a->again, b.p);
     pthread_cond_signal(&a->wake);
     pthread_mutex_unlock(&a->mu);
 }
+static int shadow_at(const Acc *a, u64 uid) { // they stand as they were ordered, nearly always; -1: it is not there. When an address book is taken back 40,000 are done within a moment
+    int lo = 0, hi = a->shadows.n;
+    while (lo < hi) { const int mid = (lo + hi) / 2; if (a->shadows.v[mid].uid < uid) lo = mid + 1; else hi = mid; }
+    if (lo < a->shadows.n && a->shadows.v[lo].uid == uid) return a->shadows.v[lo].type == SHADOW_OVER ? -1 : lo;
+    for (int i = 0; i < a->shadows.n; i++) if (a->shadows.v[i].uid == uid && a->shadows.v[i].type != SHADOW_OVER) return i;
+    return -1;
+}
 void jmap_run_op_done(Acc *a, Post *p) {
     bool letters = false;
-    for (int i = 0; a && i < a->shadows.n; i++)
-        if (a->shadows.v[i].uid == p->uid) { letters = a->shadows.v[i].type <= OP_DESTROY || a->shadows.v[i].type == OP_BRING; shown_again(a, &a->shadows.v[i]); bring_off(&a->shadows.v[i]); shadow_free(&a->shadows.v[i]); vec_del(&a->shadows, i); break; }
+    const int i = a ? shadow_at(a, p->uid) : -1;
+    if (i >= 0) { letters = a->shadows.v[i].type <= OP_DESTROY || a->shadows.v[i].type == OP_BRING; shown_again(a, &a->shadows.v[i]); bring_off(&a->shadows.v[i]); shadow_over(a, i); }
     if (letters) bring_awake(a);
     if (a) model_changed(CH_OUTBOX);
 }
@@ -983,6 +1277,26 @@ static bool mail_kept_here(Acc *a, const char *jid) { // and not while nothing h
     pthread_mutex_unlock(&a->mu);
     return read && mail_here(a, jid);
 }
+static const Rec *telling;
+static bool told_now; // meanwhile: it is asked for once more after that
+static void untold_over(Acc *a, const u64 *but, int n);
+typedef struct { int account; u64 uid; char *why; } Waiting;
+static void failed_later(void *user) {
+    Waiting *w = user;
+    Acc *a = acc_of(w->account);
+    if (a) {
+        Post *p = jmap_post_new(a, jmap_run_op_failed);
+        p->uid = w->uid, p->a = arena_strndup(&p->arena, w->why, strlen(w->why));
+        jmap_post_send(p);
+    }
+    free(w->why); free(w);
+}
+static bool store_read(Acc *a) {
+    pthread_mutex_lock(&a->mu);
+    const bool read = a->store != NULL || a->worker_done;
+    pthread_mutex_unlock(&a->mu);
+    return read || !jmap_key_known();
+}
 void jmap_run_op_failed(Acc *a, Post *p) {
     jmap_run_op_done(a, p);
     if (!a) return;
@@ -993,12 +1307,27 @@ void jmap_run_op_failed(Acc *a, Post *p) {
     if (!r) return; // told already
     const Op *o = r->op;
     Acc *old = o->from ? acc_of(o->from) : NULL;
+    if (old && o->type == OP_BRING && r->late && !store_read(old)) { // it is asked below what lies there, and nobody knows yet
+        pthread_mutex_lock(&a->mu);
+        vec_push(&a->refused, r);
+        pthread_mutex_unlock(&a->mu);
+        Waiting *w = xcalloc(1, sizeof *w);
+        *w = (Waiting){a->id, r->uid, xstrdup(p->a)};
+        loop_timer(.05, failed_later, w);
+        return;
+    }
     char *is = old && o->type == OP_BRING ? jmap_ref_find(old, o->from_jid) : NULL; // it was only on its way there itself
     if (is) free(r->op->from_jid), r->op->from_jid = is;
-    if (is && !mail_here(old, is)) set_text(&r->op->from_jid, "#"); // and by now it is nowhere
+    bool comes = false; // it has come there, and is not in our own store yet
+    for (int i = 0; is && i < old->shadows.n; i++) { char ref[16]; snprintf(ref, sizeof ref, "#%d", old->shadows.v[i].temp); char *its = old->shadows.v[i].type == OP_BRING ? jmap_ref_find(old, ref) : NULL; comes |= str_eq(its, is); free(its); }
+    if (is && !comes && !mail_here(old, is)) set_text(&r->op->from_jid, "#"); // and by now it is nowhere
     // Opening a letter marks it as read, and nobody has asked for that: where it may not be, it is taken back quietly (442)
     bool seen = a->parent && o->type == OP_KEYWORDS && o->quiet;
+    const bool heard = seen || !r->refusal;
+    if (!heard) vec_push(&a->untold, r);
+    telling = r; // whatever is said, or not worth a word: this order is needed to the end of this
     if (!seen) model_op_failed(o, p->a);
+    if (o->type == OP_BRING) jmap_leaving_end(a->id, r->key); // it is over, whoever has heard of it
     if (old) {
         Buf b = {0};
         buf_fmt(&b, "%c%s", o->type == OP_BRING ? 'M' : str_eq(o->kind, "ContactCard") ? 'K' : 'V', o->from_jid);
@@ -1007,11 +1336,25 @@ void jmap_run_op_failed(Acc *a, Post *p) {
         pthread_cond_signal(&old->wake);
         pthread_mutex_unlock(&old->mu);
     }
-    jmap_rec_forget(a, r);
-    jmap_rec_free(r);
+    if (heard) jmap_rec_forget(a, r), jmap_rec_free(r);
+    telling = NULL;
+    if (told_now) told_now = false, model_heard(a->id);
 }
+static void untold_over(Acc *a, const u64 *but, int n) {
+    for (int i = a->untold.n; i-- > 0;) {
+        Rec *r = a->untold.v[i];
+        bool stays = false;
+        for (int k = 0; k < n; k++) stays |= but[k] == r->uid;
+        if (stays) continue;
+        vec_del(&a->untold, i);
+        jmap_rec_forget(a, r), jmap_rec_free(r);
+    }
+}
+void engine_told(int account, const u64 *but, int n) { Acc *a = engine_is_demo() ? NULL : acc_of(account); if (a && telling) told_now = true; else if (a) untold_over(a, but, n); }
+u64 engine_telling(void) { return telling ? telling->uid : 0; }
 void jmap_sent_key(int account, int temp, char out[60]) { snprintf(out, 60, "op-sent/%d/%d", account, temp); }
 void jmap_doubt_key(int account, int temp, char out[60]) { snprintf(out, 60, "op-doubt/%d/%d", account, temp); }
+void jmap_left_key(int account, int temp, char out[60]) { snprintf(out, 60, "op-left/%d/%d", account, temp); }
 void jmap_finished_name(int account, int temp, char out[80]) { snprintf(out, 80, "doubt/%d/%d", account, temp); }
 static bool same_name(const char *a, const char *b) { // with < > or without
     a += *a == '<', b += *b == '<';
@@ -1035,22 +1378,83 @@ void engine_finished_gone(int account, int temp) {
     jmap_kept_del(key);
     jmap_doubt_key(account, temp, key);
     if (local) jmap_db_del(local, key);
+    jmap_left_key(account, temp, key);
+    if (local) jmap_db_del(local, key);
 }
 bool engine_back_has(const char *letter, int rev, int file) { char key[80]; kept_back_name(letter, rev, file, key); return jmap_kept_has(key); }
-bool engine_back_put(const char *blob, const void *p, size_t n) { return jmap_kept_put(blob + strlen(KEPT_BLOB), p, n); }
+bool engine_back_put(const char *blob, const void *p, size_t n) { 
+    const char *sha = strstr(blob, "/0/s");
+    char is[44];
+    kept_sha(p, n, is);
+    return (!sha || str_eq(sha + 4, is)) && jmap_kept_put(blob + strlen(KEPT_BLOB), p, n) && jmap_kept_sure(); // never under the name of another
+} // its name as well
 // Which sealed copies there are of a letter's files, whatever version they were made for: "since rev/file rev/file ...", written down before they are made. Each file knows
 // by OutFile.kept which one has its bytes, and so an older one stays until a newer one is certain (573, 580). What an end in the wrong moment leaves goes when nobody
 // has asked for the letter for 60 days (notes_over)
-typedef struct { int rev, file; } Copy;
+typedef struct { int rev, file; char of[48]; } Copy; // of: "x" and the mark of a file that lay in a draft only, or "s" and the SHA-256 of one that lies beside an open letter, with rev and file 0; else ""
 typedef Vec(Copy) Copies;
+static bool same_copy(const Copy *a, const Copy *b) { return a->rev == b->rev && a->file == b->file && !strcmp(a->of, b->of); }
+static bool copy_read(const char *s, Copy *c, int *n) { // "3/1" or "0/x..."
+    *c = (Copy){0}, *n = 0;
+    if (sscanf(s, " 0/%44[xs0-9A-Za-z_-]%n", c->of, n) == 1 && strlen(c->of) == (*c->of == 'x' ? 1 + FILE_MARK : *c->of == 's' ? 44 : 0)) return true;
+    *c = (Copy){0};
+    return sscanf(s, "%d/%d%n", &c->rev, &c->file, n) == 2;
+}
+static void copy_word(const Copy *c, char out[60]) { if (*c->of) snprintf(out, 60, "0/%s", c->of); else snprintf(out, 60, "%d/%d", c->rev, c->file); }
+static void copy_name(const char *letter, const Copy *c, char out[80]) { char word[60]; copy_word(c, word); snprintf(out, 80, KEPT_BACK "%.16s/%.50s", letter, word); }
+// Letters whose copy is on this disk, with everything up to that rev: only then may what the server has of them go (jmap_letter_kept). One that is over is written down, for a
+// later run: nobody has it any more, or it was sent, and what was ordered for it is still to be done
+typedef struct { char letter[17]; int rev; } HereNow;
+static Vec(HereNow) here_now;
+static pthread_mutex_t here_lock = PTHREAD_MUTEX_INITIALIZER;
+void engine_letter_kept(const char *letter, int rev) {
+    char key[40];
+    int i = 0;
+    pthread_mutex_lock(&here_lock);
+    while (i < here_now.n && !str_eq(here_now.v[i].letter, letter)) i++;
+    if (i == here_now.n) { HereNow x = {.rev = 0}; snprintf(x.letter, sizeof x.letter, "%s", letter); vec_push(&here_now, x); }
+    here_now.v[i].rev = MAX(here_now.v[i].rev, rev);
+    pthread_mutex_unlock(&here_lock);
+    snprintf(key, sizeof key, "op-over/%.16s", letter);
+    char now[24];
+    snprintf(now, sizeof now, "%lld", (long long)time(NULL));
+    if (rev == INT_MAX) engine_save_blob(key, now); // for 60 days, as the others (notes_over)
+}
+void engine_letter_open(const char *letter) { // it was over, and lies open again
+    char key[40];
+    if (jmap_letter_kept(letter) != INT_MAX) return;
+    pthread_mutex_lock(&here_lock);
+    for (int i = 0; i < here_now.n; i++) if (str_eq(here_now.v[i].letter, letter)) here_now.v[i].rev = 0;
+    pthread_mutex_unlock(&here_lock);
+    snprintf(key, sizeof key, "op-over/%.16s", letter);
+    engine_save_blob(key, NULL);
+}
+int jmap_letter_kept(const char *letter) { // the rev; INT_MAX: it is over; 0: nobody has said it in this run
+    char key[40];
+    int rev = 0;
+    Buf b = {0};
+    pthread_mutex_lock(&here_lock);
+    for (int i = 0; i < here_now.n; i++) if (str_eq(here_now.v[i].letter, letter)) rev = here_now.v[i].rev;
+    pthread_mutex_unlock(&here_lock);
+    snprintf(key, sizeof key, "op-over/%.16s", letter);
+    if (!rev && jmap_db_get(jmap_ops_db(), key, &b)) rev = INT_MAX;
+    buf_free(&b);
+    return rev;
+}
+void engine_back_name(const char *letter, const char *mark, char out[80]) {
+    Copy c = {0};
+    snprintf(c.of, sizeof c.of, "x%s", mark);
+    copy_name(letter, &c, out);
+}
+bool engine_back_there(const char *kept) { return kept && str_starts(kept, KEPT_BLOB KEPT_BACK) && jmap_kept_has(kept + strlen(KEPT_BLOB)); }
 static void copies_add(Copies *all, Copy c) {
-    for (int i = 0; i < all->n; i++) if (all->v[i].rev == c.rev && all->v[i].file == c.file) return;
+    for (int i = 0; i < all->n; i++) if (same_copy(&all->v[i], &c)) return;
     vec_push(all, c);
 }
 static void copies_read(const char *s, Copies *all) {
     Copy c;
     int n;
-    for (s = s ? strchr(s, ' ') : NULL; s && sscanf(s, "%d/%d%n", &c.rev, &c.file, &n) == 2; s += n) copies_add(all, c);
+    for (s = s ? strchr(s, ' ') : NULL; s && copy_read(s, &c, &n); s += n) copies_add(all, c);
 }
 static void copies_of(const char *letter, char key[40], Copies *all) {
     snprintf(key, 40, "op-back/%.16s", letter);
@@ -1058,12 +1462,12 @@ static void copies_of(const char *letter, char key[40], Copies *all) {
     copies_read(s, all);
     free(s);
 }
-static void copy_gone(const char *letter, Copy c) { char key[80]; kept_back_name(letter, c.rev, c.file, key), jmap_finished_drop(key), jmap_kept_del(key); }
+static void copy_gone(const char *letter, Copy c) { char key[80]; copy_name(letter, &c, key), jmap_finished_drop(key), jmap_kept_del(key); }
 void engine_back_gone(const char *letter, int rev, int files) { // the list stays: a worker may be writing one just now
     char key[40];
     Copies all = {0};
     copies_of(letter, key, &all);
-    for (int i = 0; i < files; i++) copies_add(&all, (Copy){rev, i});
+    for (int i = 0; i < files; i++) copies_add(&all, (Copy){.rev = rev, .file = i});
     for (int i = 0; i < all.n; i++) copy_gone(letter, all.v[i]);
     vec_free(&all);
 }
@@ -1075,7 +1479,8 @@ void engine_back_list(const Draft *d, bool sent) {
     for (int i = 0; i < d->files.n; i++) {
         const char *names[] = {d->files.v[i].kept, d->files.v[i].blob};
         Copy c;
-        for (int k = 0; k < 2; k++) if (names[k] && !strncmp(names[k], ours, (size_t)len) && sscanf(names[k] + len, "%d/%d", &c.rev, &c.file) == 2) copies_add(&stay, c);
+        int n;
+        for (int k = 0; k < 2; k++) if (names[k] && !strncmp(names[k], ours, (size_t)len) && copy_read(names[k] + len, &c, &n)) copies_add(&stay, c);
     }
     // An earlier one goes only when nothing waits for the disk, and never one of the version before: what lies there may still be of that time
     const bool certain = sent && had && mail_kept();
@@ -1084,13 +1489,13 @@ void engine_back_list(const Draft *d, bool sent) {
     for (int i = 0; i < had; i++) last = MAX(last, all.v[i].rev);
     for (int i = 0; i < had; i++) {
         bool stays = !certain || all.v[i].rev == last;
-        for (int k = 0; k < named; k++) stays |= stay.v[k].rev == all.v[i].rev && stay.v[k].file == all.v[i].file;
+        for (int k = 0; k < named; k++) stays |= same_copy(&stay.v[k], &all.v[i]);
         if (stays) copies_add(&stay, all.v[i]); else copy_gone(d->letter, all.v[i]);
     }
-    for (int i = 0; sent && i < d->files.n; i++) copies_add(&stay, (Copy){d->rev, i});
+    for (int i = 0; sent && i < d->files.n; i++) copies_add(&stay, (Copy){.rev = d->rev, .file = i});
     Buf b = {0};
     buf_fmt(&b, "%lld", (long long)time(NULL));
-    for (int i = 0; i < stay.n; i++) buf_fmt(&b, " %d/%d", stay.v[i].rev, stay.v[i].file);
+    for (int i = 0; i < stay.n; i++) { char word[60]; copy_word(&stay.v[i], word); buf_fmt(&b, " %s", word); }
     if (*d->letter && (had || stay.n)) engine_save_blob(key, b.p);
     buf_free(&b);
     vec_free(&all), vec_free(&stay);
@@ -1099,7 +1504,7 @@ static void find_copies(const char *key, const char *v, size_t n, void *user) {
     char *s = xstrndup(v, n), name[80];
     Copies all = {0};
     copies_read(s, &all);
-    for (int i = 0; i < all.n; i++) kept_back_name(strrchr(key, '/') + 1, all.v[i].rev, all.v[i].file, name), jmap_strs_add(user, name);
+    for (int i = 0; i < all.n; i++) copy_name(strrchr(key, '/') + 1, &all.v[i], name), jmap_strs_add(user, name);
     vec_free(&all);
     free(s);
 }
@@ -1123,10 +1528,12 @@ static void tell_sent(const char *key, int temp, Sent how, const char *why) { //
     if (*heard) jmap_db_del(local, heard); // nothing in the outbox has changed
     *heard = 0;
 }
+static Set went_told; // what the run before had noted of letters that went, and was told at the start of this one. Killed between that note and the end of the order the order is there as well, and finds out the same once more (1305). "told"; "new": a letter of this run has that number, for after a power cut the numbers may be behind, and it has to hear of itself
 void jmap_run_sent(Acc *a, Post *p) {
     if (!a) return;
     char key[60];
     jmap_sent_key(a->id, p->num, key);
+    if (p->kind == SENT_YES && str_eq(jmap_map_get(&went_told, key), "told")) jmap_set_del(&went_told, key), jmap_db_del(local, key);
     if (!jmap_db_has(local, key)) { jmap_unwire_told(a, p->num); return; } // told already, when the files were opened
     if (p->flag) model_partly(p->num, p->b);
     tell_sent(key, p->num, (Sent)p->kind, p->a);
@@ -1141,10 +1548,9 @@ void jmap_run_made(Acc *a, Post *p) {
     char ref[16];
     snprintf(ref, sizeof ref, "#%d", p->num);
     const bool letter = str_starts(p->a, "Letter");
-    for (int i = 0; (letter || str_eq(p->a, "Email")) && i < a->shadows.n; i++) // the server speaks of it by this name from now on
-        if (jmap_set_has(&a->shadows.v[i].ids, ref)) jmap_set_add(&a->shadows.v[i].ids, p->b);
-    if (letter) goes_as(a, ref, p->b);
-    if (*p->a) model_put_made(p->a, p->num, p->b);
+    named_as(a, ref, p->b, str_eq(p->a, "LetterThere")); // an event too: else old news goes over a change that waits, and Undo finds nothing to undo (1129)
+    if (letter) goes_as(a, ref, p->b, str_eq(p->a, "LetterThere"));
+    if (*p->a) show_now(a, p->num), model_put_made(p->a, p->num, p->b);
     else model_box_made(p->num, p->b);
 }
 void jmap_run_search(Acc *a, Post *p) { if (a) model_search_result(p->num, a->id, (const char *const *)p->ids, p->n, (SearchEnd)p->kind); }
@@ -1226,13 +1632,11 @@ static const char *plain_id(const char *s) { return s && *s == '<' ? s + 1 : s; 
 static const Email *of_account(const Email *e, int account) { return e && e->account == account ? e : NULL; }
 void jmap_own_name(Rec *r) {
     if (r->op->type == OP_DRAFT || !r->op->json) return;
-    Piece p;
-    if (!part_at(r->op->json, 0, &p)) return;
-    const char *end = memmem(p.msg, p.n, "\r\n\r\n", 4), *own = memmem(p.msg, p.n, "\r\nMessage-ID: <", 15);
-    size_t n = own ? strcspn(own + 15, ">\r\n") : 0;
-    if (!n || !end || own > end) return;
+    size_t n;
+    const char *own = sealed_name(r->op->json, &n);
+    if (!own) return;
     free(r->message_id);
-    r->message_id = xstrndup(own + 15, n);
+    r->message_id = xstrndup(own, n);
 }
 static void note_mail(Rec *r, const Draft *d) {
     const Email *re = d->reply_to_email ? email_get(d->reply_to_email) : NULL, *fw = d->forward_email ? email_get(d->forward_email) : NULL;
@@ -1241,7 +1645,7 @@ static void note_mail(Rec *r, const Draft *d) {
     u8 rnd[16];
     Buf b = {0};
     random_bytes(rnd, sizeof rnd);
-    for (int i = 0; i < 16; i++) buf_fmt(&b, "%02x", rnd[i]);
+    if (*r->op->own) buf_str(&b, r->op->own); else for (int i = 0; i < 16; i++) buf_fmt(&b, "%02x", rnd[i]);
     const Account *m = account_get(r->op->account);
     const Identity *who = draft_sender(d); // as another address of theirs somebody may not want to show the first one: its domain stands in no Message-ID (661)
     const char *mail = who ? who->email : d->from ? d->from : m ? m->email : NULL, *at = strrchr(mail ? mail : "", '@');
@@ -1284,17 +1688,22 @@ static void shadow_add(Acc *a, const Rec *r) {
     s.late = r->late;
     s.temp = o->temp;
     if (o->from) s.from = o->from, s.from_jid = xstrdup(o->from_jid);
-    s.copy = o->copy;
+    s.copy = o->copy, s.shown = !r->late;
+    for (int i = 0; o->type == OP_WITHDRAW && i < o->n_remove && !*s.back; i++) if (str_starts(o->remove[i], KEPT_BACK)) snprintf(s.back, sizeof s.back, "%.16s", o->remove[i] + strlen(KEPT_BACK));
+    copies_late |= o->copy && r->late;
     s.off = o->type == OP_BRING && o->back;
     if (s.off) s.from = 0;
     if (o->type == OP_BRING && !o->copy && !s.off) goes(o->from, o->from_jid, a, o->temp);
     if (o->type == OP_BRING) {
         Arena arena = {0};
-        const Json *how = json_parse(&arena, o->json, strlen(o->json)), *off = json_get(how, "off");
+        const Json *how = json_parse(&arena, o->json, strlen(o->json)), *off = json_get(how, "off"), *on = json_get(how, "on");
+        for (const Json *x = on && on->type == J_ARR ? on->child : NULL; x; x = x->next) if (x->type == J_STR) jmap_strs_add(&s.words, x->str);
         s.size = json_int(how, "size", 0), s.date = json_int(how, "date", 0), s.mid = json_str(how, "mid") ? xstrdup(json_str(how, "mid")) : NULL, s.subject = xstrdup(json_str(how, "subject") ? json_str(how, "subject") : "");
         for (const Json *x = off && off->type == J_ARR ? off->child : NULL; x; x = x->next) if (x->type == J_STR) jmap_strs_add(&s.remove, x->str);
         arena_free(&arena);
         jmap_leaving_add(a, r);
+        s.tried = r->tried;
+        for (int i = 0; r->late && i < r->before.n; i++) jmap_strs_add(&s.before, r->before.v[i]);
     }
     for (int i = 0; o->type == OP_DESTROY && o->back && i < a->shadows.n; i++) if (a->shadows.v[i].type == OP_BRING && a->shadows.v[i].temp == o->temp) bring_off(&a->shadows.v[i]), a->shadows.v[i].off = true;
     for (int i = 0; o->type == OP_DESTROY && !o->back && i < o->n; i++) { Shadow *was = bringing(a, o->jids[i]); if (was && was->copy) bring_off(was), was->off = true; } // nor a copy that is taken back
@@ -1306,6 +1715,9 @@ static void shadow_add(Acc *a, const Rec *r) {
     s.counts &= !s.looked;
     if (r->late && o->type == OP_DRAFT) { Buf b = {0}; jmap_rec_write(r, &b); s.json = b.p; } // to show it
     if (o->json && (o->type == OP_BOX_SET || o->type == OP_PUT || o->type == OP_ANSWER)) s.json = xstrdup(o->json);
+    const char *uid = s.json && o->type == OP_PUT && !o->n && (str_eq(o->kind, "ContactCard") || str_eq(o->kind, "CalendarEvent")) ? strstr(s.json, "\"uid\":\"") : NULL; // it stands once in them, near the beginning
+    if (uid) s.uid_made = xstrndup(uid + 7, strcspn(uid + 7, "\"")), s.fresh = o->fresh;
+    for (int i = 0; uid && i < r->before.n; i++) jmap_strs_add(&s.before, r->before.v[i]);
     for (int i = 0; i < o->n; i++) {
         const char *slash = str_eq(o->kind, "CalendarEvent") || o->type == OP_ANSWER ? strchr(o->jids[i], '/') : NULL;
         if (!slash) { jmap_set_add(&s.ids, o->jids[i]); continue; }
@@ -1323,6 +1735,16 @@ static void shadow_add(Acc *a, const Rec *r) {
     for (int i = 0; i < o->n_add; i++) jmap_strs_add(&s.add, o->add[i]);
     for (int i = 0; i < o->n_remove; i++) jmap_strs_add(&s.remove, o->remove[i]);
     vec_push(&a->shadows, s);
+    shadows_now++, named_now++;
+    if (o->type == OP_PUT && str_eq(o->kind, "CalendarEvent") && o->n && o->json && strstr(o->json, "recurrenceOverrides")) { // the model shows these days from now on: they go with the event, also when it is gone before the order is carried out (53012)
+        Arena arena = {0};
+        const Json *j = json_parse(&arena, o->json, strlen(o->json));
+        for (const Json *p = j ? j->child : NULL; p; p = p->next) {
+            const bool all = str_eq(p->key, "recurrenceOverrides"), one = str_starts(p->key, "recurrenceOverrides/") && !strchr(p->key + 20, '/');
+            for (const Json *d = all ? p->child : one ? p : NULL; d; d = all ? d->next : NULL) if (d->type == J_OBJ && !json_bool(d, "excluded", false)) exception_here(a, arena_printf(&arena, "%s/%s", o->jids[0], all ? d->key : d->key + 20));
+        }
+        arena_free(&arena);
+    }
     if (!r->late && o->type == OP_PUT && str_eq(o->kind, "ContactCard") && strstr(o->json ? o->json : "", "\"data:")) { // the model has this picture already
         Arena arena = {0};
         char src[JMAP_SRC], ref[16];
@@ -1351,9 +1773,28 @@ u64 jmap_key_now(void) {
 // Every op that the interface makes gets its mark here: that of the account in whose queue it is put, and of the one from which something comes
 static void mark_ours(const Acc *a, Rec *r) {
     const Acc *from = r->op->from ? acc_of(r->op->from) : NULL;
-    snprintf(r->whose, sizeof r->whose, "%s", *a->whose_seen ? a->whose_seen : "-");
-    if (r->op->from) snprintf(r->from_whose, sizeof r->from_whose, "%s", from && *from->whose_seen ? from->whose_seen : "-");
+    snprintf(r->whose, sizeof r->whose, "%s", *r->op->store ? r->op->store : *a->whose_seen ? a->whose_seen : "-");
+    if (r->op->from) snprintf(r->from_whose, sizeof r->from_whose, "%s", *r->op->from_store ? r->op->from_store : from && *from->whose_seen ? from->whose_seen : "-");
     if (!a->parent) free(r->by), r->by = xstrdup(a->email);
+}
+// Which letters these are stands with the order, in one record: our own store may be behind it after a sudden end or on a full disk, and then nobody could say any more that the server still means
+// the same ones. The order would not be carried out, though nobody has changed anything
+static void letters_known(Acc *a, Rec *r) {
+    enum { MOST = 200 }; // the record has to stay small
+    JW w = {0};
+    int n = 0;
+    for (int i = 0; r->op->type <= OP_DESTROY && i < r->op->n && n < MOST; i++) {
+        const Email *e = *r->op->jids[i] == '#' ? NULL : model_find(a->id, r->op->jids[i]);
+        const size_t mark = e && e->written ? strcspn(e->written, "-") : 0; // without the line that it goes on with
+        if (!e || (e->written ? mark < 16 : (!e->message_id || !*e->message_id) && (!e->size || !e->date))) continue;
+        if (!n++) jw_arr(&w);
+        jw_obj(&w); jw_kstr(&w, "id", r->op->jids[i]);
+        if (e->written) { char own[80]; snprintf(own, sizeof own, "%.*s", (int)MIN(mark, sizeof own - 1), e->written); jw_kstr(&w, "mark", own); jw_end_obj(&w); continue; } // its length, its time and its name are ours so far, and the server has others: compared with those it would be another letter, and its mailbox another one
+        if (e->message_id && *e->message_id) jw_kstr(&w, "mid", e->message_id);
+        if (e->size && e->date) jw_kint(&w, "size", (i64)e->size), jw_kint(&w, "date", e->date);
+        jw_end_obj(&w);
+    }
+    if (n) jw_end_arr(&w), r->known = w.b.p;
 }
 static Rec *rec_of(Op *o, Acc **of) { // NULL: it is over already
     Acc *a = *of = o ? acc_of(o->account) : NULL;
@@ -1374,6 +1815,14 @@ static Rec *rec_of(Op *o, Acc **of) { // NULL: it is over already
     r->own = true;
     if (o->draft) note_mail(r, o->draft);
     if (o->type == OP_WITHDRAW) r->draft_id = o->draft_id;
+    others_noted(a, r);
+    letters_known(a, r);
+    if (o->type == OP_PUT && o->n == 1 && str_eq(o->kind, "CalendarEvent")) { // before this one counts
+        char *id = xstrndup(o->jids[0], strcspn(o->jids[0], "/"));
+        r->was = engine_object(a->id, "CalendarEvent", id);
+        if (r->was && strlen(r->was) > 256 << 10) free(r->was), r->was = NULL; // the record has to stay small
+        free(id);
+    }
     shadow_add(a, r);
     if (o->type == OP_FILED) { // under the name it went by: what answers it says that one
         char key[60];
@@ -1383,8 +1832,8 @@ static Rec *rec_of(Op *o, Acc **of) { // NULL: it is over already
         buf_free(&was);
     }
     bool files = (o->type == OP_SEND || o->type == OP_FILED) && o->json;
-    for (int i = 0; o->draft && i < o->draft->files.n; i++) files |= !o->draft->files.v[i].blob || *o->draft->files.v[i].blob == '#';
-    jmap_rec_due(r, files); // the worker copies them
+    for (int i = 0; o->draft && i < o->draft->files.n; i++) files |= !o->draft->files.v[i].blob || *o->draft->files.v[i].blob == '#' || jmap_file_only_there(a, &o->draft->files.v[i]);
+    jmap_rec_due(r, files || jmap_too_large(r)); // the worker copies them
     return r;
 }
 static void rec_note(Acc *a, const Rec *r, bool last) { // at once: whatever happens now, it is not lost. last: of those that are noted together
@@ -1394,6 +1843,7 @@ static void rec_note(Acc *a, const Rec *r, bool last) { // at once: whatever hap
     jmap_rec_save(a, r);
 }
 static void rec_queue(Acc *a, Rec *r) {
+    if (r->op->type == OP_SEND) { char key[60]; jmap_sent_key(a->id, r->op->temp, key); jmap_map_put(&went_told, key, "new"); }
     if (r->op->type == OP_SEND || r->op->type == OP_FILED) jmap_finished_keep(a, r);
     pthread_mutex_lock(&a->mu);
     vec_push(&a->incoming, r);
@@ -1443,6 +1893,8 @@ bool mail_kept(void) { // the writing is for the workers: a disk may hang
     }
     return false;
 }
+// A worker may have put a record about something else there, and wait for the server with it: that says nothing about this letter, and on a slow line it would not count as saved for seconds
+bool mail_sent_kept(int temp) { jmap_db_hand_on(local); return jmap_finished_there(mail_kept(), temp) && (engine_is_demo() || jmap_db_kept(local)); }
 // ── From one account to another ─────────────────────────────────
 static void hand_on(Acc *a) { // the new account has made it: the old one is told to delete it
     Vec(Moved) all = {0};
@@ -1463,21 +1915,30 @@ static void hand_on(Acc *a) { // the new account has made it: the old one is tol
             pthread_cond_signal(&old->wake);
             pthread_mutex_unlock(&old->mu);
         }
+        // From this moment on the old one is hidden because it is to be deleted, and not for going there: its account may find at once that it lies elsewhere now and stays, and says so only once.
+        // That the order is over is told by another worker, and may come after that
+        int at = 0;
+        while (all.v[i].brought && at < a->shadows.n && !(a->shadows.v[at].type == OP_BRING && a->shadows.v[at].key == all.v[i].brought)) at++;
+        if (all.v[i].brought && at < a->shadows.n) bring_off(&a->shadows.v[at]);
         if (all.v[i].brought) jmap_leaving_handed(a->id, all.v[i].brought), jmap_leaving_end(a->id, all.v[i].brought);
         free(all.v[i].json);
     }
     vec_free(&all);
 }
 // The files of what moves: only the old account can read them, so its own threads fetch them
-typedef struct { u64 gen, uid; int from; char *blob; } Fetch;
+typedef struct { u64 gen, uid; int from; char *blob; int no; } Fetch; // no: by that the answer finds it. One may still be on its way to the window when all of this has ended
 static Vec(Fetch *) fetches;
+static int fetch_no;
+int jmap_fetching(void) { return fetches.n; }
 static void fetch_free(Fetch *f) {
     for (int i = 0; i < fetches.n; i++) if (fetches.v[i] == f) { vec_del(&fetches, i); break; }
     free(f->blob);
     free(f);
 }
 static void fetched(const void *data, size_t n, const char *err, void *user) {
-    Fetch *f = user;
+    Fetch *f = NULL;
+    for (int i = 0; i < fetches.n && !f; i++) if (fetches.v[i]->no == (int)(intptr_t)user) f = fetches.v[i];
+    if (!f) return;
     Acc *a = acc_heir(f->gen);
     const Account *old = account_get(f->from);
     if (a && (!err || !old || old->state == ACC_OK)) { // without a connection there it is asked again later
@@ -1494,10 +1955,10 @@ void jmap_run_fetch(Acc *a, Post *p) {
     Acc *old = a ? acc_of(p->num) : NULL;
     for (int i = 0; a && i + 2 < p->n; i += 3) {
         Fetch *f = xcalloc(1, sizeof *f);
-        *f = (Fetch){a->gen, p->uid, p->num, xstrdup(p->ids[i])};
+        *f = (Fetch){a->gen, p->uid, p->num, xstrdup(p->ids[i]), ++fetch_no};
         vec_push(&fetches, f);
-        if (old) jmap_job_blob(old, p->ids[i], p->ids[i + 1], p->ids[i + 2], fetched, f);
-        else fetched(NULL, 0, tr("This account is no longer here."), f);
+        if (old) jmap_job_blob(old, p->ids[i], p->ids[i + 1], p->ids[i + 2], false, fetched, (void *)(intptr_t)f->no);
+        else fetched(NULL, 0, tr("This account is no longer here."), (void *)(intptr_t)f->no);
     }
 }
 void jmap_run_moved(Acc *a, Post *p) { (void)p; if (a) hand_on(a); }
@@ -1505,6 +1966,14 @@ static bool same_session(const Acc *a, int other) { // is that one reached by th
     const Acc *b = acc_of(other);
     return b && (a->parent ? a->parent : a->id) == (b->parent ? b->parent : b->id);
 }
+void jmap_run_late(Acc *a, Post *p) {
+    const Email *e = a ? model_find(a->id, p->a) : NULL;
+    if (!e) return;
+    char text[ERR_TEXT];
+    snprintf(text, sizeof text, tr("“%.200s” has changed back: the server may have carried out an earlier change of yours late. Look at it, and change it again if it is wrong."), CLIP(e->subject && *e->subject ? e->subject : tr("(no subject)"), 200));
+    model_says(a->id, text);
+}
+void jmap_run_said(Acc *a, Post *p) { if (a) model_says(a->id, p->a); }
 void jmap_run_twice(Acc *a, Post *p) { if (a) model_letters_twice(a->id, 1, p->a); }
 // ── A letter from one account to another ────────────────────────
 // Its order lies with the new account. Only the old one can read it, and what was done to it there comes first
@@ -1524,6 +1993,7 @@ void jmap_run_bring(Acc *a, Post *p) {
     Session *s = jmap_acc_session(old);
     if (other) jmap_bring_say(a->gen, p->uid, BRING_NOT, tr("This address is with another mail server now, or another mailbox there."));
     else if (!is && !busy) jmap_bring_say(a->gen, p->uid, BRING_GONE, tr("This letter is no longer on the server."));
+    else if (*p->a == '#' && jmap_ref_marked(old, "there", p->a) && !p->x) jmap_bring_say(a->gen, p->uid, BRING_KEEP, NULL);
     else if (busy || !s || !s->account[CAP_MAIL]) jmap_bring_say(a->gen, p->uid, BRING_WAIT, NULL);
     else if (p->flag || !same_session(a, p->num)) jmap_job_bring(old, a->gen, p->uid, is, p->ids[0]);
     else {
@@ -1545,6 +2015,12 @@ void jmap_run_brought(Acc *a, Post *p) {
     pthread_cond_signal(&a->wake);
     pthread_mutex_unlock(&a->mu);
 }
+char *engine_by_uid(int account, const char *uid, bool by_now) {
+    Acc *a = engine_is_demo() ? NULL : acc_of(account);
+    const char *is = a ? jmap_map_get(&a->uid_of, uid) : NULL;
+    return is && by_now ? jmap_ref_find(a, is) : is ? xstrdup(is) : NULL;
+}
+char *engine_named(int account, const char *ref) { Acc *a = engine_is_demo() ? NULL : acc_of(account); return a ? jmap_ref_find(a, ref) : NULL; }
 char *engine_object(int account, const char *kind, const char *jid) {
     Acc *a = engine_is_demo() ? NULL : acc_of(account);
     int t = str_eq(kind, "ContactCard") ? T_CONTACT : T_EVENT;
@@ -1556,6 +2032,7 @@ char *engine_object(int account, const char *kind, const char *jid) {
     bool there = a->store && jmap_db_get(a->store, key, &b);
     pthread_mutex_unlock(&a->mu);
     if (!there) { buf_free(&b); return NULL; }
+    if (!is_named(a, jid) && !anything_moves()) return b.p; // as the server gave it
     Arena arena = {0}; // with what was done here and is still on its way
     Json *o = json_parse(&arena, b.p, b.n), list = {.type = J_ARR, .child = o, .len = 1};
     const Json *now = o ? under_ops(a, &arena, t, &list)->child : NULL;
@@ -1577,6 +2054,13 @@ char *engine_move_back(int account, const char *kind, const char *jid, int to) {
         const Shadow *s = &a->shadows.v[i];
         for (int k = 0; (i == at || (s->type == OP_BOXES && jmap_set_has(&s->ids, jid))) && k < s->add.n; k++) op_id(o, &o->remove, &o->n_remove, account, s->add.v[k]);
     }
+    const Email *e = letter ? model_find(account, jid) : NULL; // and where the person has put it since: that order may be done by now, and nobody else knows of it
+    for (int i = 0; e && i < e->boxes.n; i++) {
+        const Mailbox *b = box_get(e->boxes.v[i]);
+        bool has = !b;
+        for (int k = 0; k < o->n_remove && b; k++) has |= str_eq(o->remove[k], b->jid);
+        if (!has) op_id(o, &o->remove, &o->n_remove, account, b->jid);
+    }
     char *was = xstrdup(a->shadows.v[at].from_jid);
     o->back = o->quiet = true;
     op_id(o, &o->jids, &o->n, account, jid);
@@ -1593,7 +2077,7 @@ char *engine_move_back(int account, const char *kind, const char *jid, int to) {
     pthread_mutex_unlock(&a->mu);
     if (late) {
         shadow_free(&a->shadows.v[a->shadows.n - 1]);
-        a->shadows.n--;
+        a->shadows.n--, shadows_now++, named_now++;
         jmap_rec_free(r);
         hand_on(a); // before what comes now
         free(was);
@@ -1605,11 +2089,28 @@ char *engine_move_back(int account, const char *kind, const char *jid, int to) {
     return was;
 }
 static int wired_at(const Acc *a, int temp) { for (int i = 0; i < a->wired.n; i++) if (a->wired.v[i].temp == temp) return i; return -1; }
-static TakenBack too_late(const Acc *a, int temp) { // under mu
+static TakenBack too_late(Acc *a, int temp) { // under mu
     enum { SURE = 30 }; // seconds: as long as it may take to call it off
     int i = wired_at(a, temp);
+    if (i < 0 && a->prev) { // until this one has taken over, that one knows: also of the letter that it has on the wire just now
+        pthread_mutex_lock(&a->prev->mu);
+        const TakenBack how = too_late(a->prev, temp);
+        const bool there = wired_at(a->prev, temp) >= 0;
+        pthread_mutex_unlock(&a->prev->mu);
+        return how == TAKEN && there ? TAKEN_NO_LINE : how;
+    }
     if (i < 0) return TAKEN;
-    return !a->wired.v[i].at || a->wired.v[i].at < time(NULL) + SURE ? TAKEN_TOO_LATE : a->ses ? TAKEN : TAKEN_NO_LINE;
+    // The address may lead to another server by now, which knows nothing of it: that is seen first
+    return !a->wired.v[i].at || a->wired.v[i].at < time(NULL) + SURE ? TAKEN_TOO_LATE : a->ses && a->here && !a->prev ? TAKEN : TAKEN_NO_LINE;
+}
+const char *engine_store(int account) { const Acc *a = acc_of(account); return a ? a->whose_seen : ""; }
+bool engine_store_was(int account, const char *mark) {
+    Acc *a = acc_of(account);
+    if (!a) return false;
+    pthread_mutex_lock(&a->mu);
+    const bool was = *mark ? !str_eq(mark, a->whose_seen) && strstr(a->whose_were, mark) : *a->whose_were;
+    pthread_mutex_unlock(&a->mu);
+    return was;
 }
 bool jmap_taken(Acc *a, int temp) {
     pthread_mutex_lock(&a->mu);
@@ -1648,14 +2149,32 @@ bool engine_on_the_way(int account, int temp) {
     pthread_mutex_unlock(&a->mu);
     return yes;
 }
+static TakenBack taken_before(Acc *old, int temp) { // decided under its lock, against its thread that sends
+    pthread_mutex_lock(&old->mu);
+    TakenBack how = old->prev ? taken_before(old->prev, temp) : TAKEN;
+    if (how == TAKEN && wired_at(old, temp) >= 0) how = too_late(old, temp) == TAKEN_TOO_LATE ? TAKEN_TOO_LATE : TAKEN_NO_LINE; // it is on its way out, and calls nothing off any more
+    if (how == TAKEN) vec_push(&old->taken, temp);
+    pthread_mutex_unlock(&old->mu);
+    return how;
+}
 TakenBack engine_take_back(int account, int temp) {
     Acc *a = acc_of(account);
     if (!a) return TAKEN;
     pthread_mutex_lock(&a->mu);
-    TakenBack how = too_late(a, temp);
+    TakenBack how = a->prev ? taken_before(a->prev, temp) : TAKEN;
+    if (how == TAKEN) how = too_late(a, temp);
     if (how == TAKEN) vec_push(&a->taken, temp);
     pthread_mutex_unlock(&a->mu);
     return how;
+}
+bool engine_back_comes(const char *kept) {
+    const char *letter = kept && str_starts(kept, KEPT_BLOB KEPT_BACK) ? kept + strlen(KEPT_BLOB KEPT_BACK) : NULL;
+    for (int i = 0; letter && i < accs.n; i++)
+        for (int k = 0; k < accs.v[i]->shadows.n; k++) {
+            const char *back = accs.v[i]->shadows.v[k].back;
+            if (*back && str_starts(letter, back) && letter[strlen(back)] == '/') return true;
+        }
+    return false;
 }
 bool engine_withdrawing(int temp) {
     for (int i = 0; i < accs.n; i++)
@@ -1673,7 +2192,7 @@ int engine_pending(void) {
 int engine_account_pending(int id) {
     int n = 0;
     for (int i = 0; i < accs.n; i++) if (accs.v[i]->id == id || accs.v[i]->parent == id)
-        for (int k = 0; k < accs.v[i]->shadows.n; k++) n += accs.v[i]->shadows.v[k].type != OP_SEND && accs.v[i]->shadows.v[k].type != OP_DRAFT;
+        for (int k = 0; k < accs.v[i]->shadows.n; k++) n += accs.v[i]->shadows.v[k].type != OP_SEND && accs.v[i]->shadows.v[k].type != OP_DRAFT && accs.v[i]->shadows.v[k].type != SHADOW_OVER;
     for (int i = 0; i < accs.n; i++) for (int k = 0; k < accs.v[i]->shadows.n; k++) { // letters that leave it, and could not be read there any more
         const Shadow *s = &accs.v[i]->shadows.v[k];
         const Acc *from = s->type == OP_BRING && s->from ? acc_of(s->from) : NULL;
@@ -1686,6 +2205,7 @@ bool engine_online(void) {
     return false;
 }
 bool engine_key_full(void) { return engine_locked() && jmap_key_full(); }
+bool engine_key_file(void) { return engine_locked() && jmap_key_file(); }
 bool engine_key_lost(void) { return engine_locked() && jmap_key_lost(); }
 bool engine_locked(void) { return jmap_key_answered() && jmap_db_in_memory(local) && !jmap_key_known(); }
 void engine_sync(void) {
@@ -1705,12 +2225,17 @@ void engine_want_body(const Email *e) {
 }
 void engine_blob(int account, const char *jid, const char *blob, const char *name, const char *type, BlobFn fn, void *user) {
     Acc *a = jid ? lies_at(account, &jid) : acc_of(account);
-    if (a && blob) jmap_job_blob(a, blob, name, type, fn, user);
+    if (a && blob) jmap_job_blob(a, blob, name, type, false, fn, user);
     else fn(NULL, 0, tr("This letter is gone."), user);
 }
-void engine_draft_blob(int account, const char *jid, const char *blob, const Draft *d, int i, BlobFn fn, void *user) {
-    Acc *a = acc_of(account);
-    if (a && blob) jmap_job_draft_blob(a, jid, blob, d, i, fn, user);
+void engine_blob_shown(int account, const char *jid, const char *blob, const char *name, const char *type, BlobFn fn, void *user) {
+    Acc *a = jid ? lies_at(account, &jid) : acc_of(account);
+    if (a && blob) jmap_job_blob(a, blob, name, type, true, fn, user);
+    else fn(NULL, 0, tr("This letter is gone."), user);
+}
+void engine_file_blob(int account, const char *jid, const Draft *d, int file, BlobFn fn, void *user) {
+    Acc *a = jid ? lies_at(account, &jid) : acc_of(account);
+    if (a && d->files.v[file].blob) jmap_job_file(a, d, file, fn, user);
     else fn(NULL, 0, tr("This letter is gone."), user);
 }
 // The beginnings of the pictures in the last letters that were read, one after the other
@@ -1718,7 +2243,7 @@ static struct { u64 key; Buf b; } begins[64];
 static int begins_at;
 static size_t begins_size; // all of them together: never more than a few letters full of pictures need
 static void begin_drop(int i) { begins_size -= begins[i].b.n; buf_free(&begins[i].b); begins[i].b = (Buf){0}, begins[i].key = 0; }
-static u64 begin_key(int account, const char *blob, size_t n) { return hash_bytes(blob, n, (u64)account + 1); }
+static u64 begin_key(int account, const char *blob, size_t n) { return hash_bytes(blob, n, (u64)account + 1 + hash_str(engine_store(account))); }
 void jmap_begins_add(int account, const char *p, size_t n) {
     enum { HEAD = 2 * sizeof(u32) }; // how long its name is, and how long it is
     for (u32 h[2]; n >= HEAD;) {
@@ -1769,18 +2294,24 @@ void engine_probe(const char *email, const char *server, const char *user, const
     jmap_strs_free(&hosts);
 }
 // ── When others are busy ────────────────────────────────────────
-static bool names(const char *owner, const char *email) { // a shared account is called "ana" or "ana@x.ge"
-    size_t n = strlen(owner);
-    return str_ieq(owner, email) || (!strchr(owner, '@') && !strncasecmp(owner, email, n) && email[n] == '@');
+static bool names(const Account *theirs, const Account *home, const char *email) { // what home's server shares with us is called "ana" or "ana@x.ge". The first is ana only where home's own addresses are
+    const char *owner = theirs->email;
+    const size_t n = strlen(owner);
+    if (strchr(owner, '@')) return str_ieq(owner, email);
+    if (strncasecmp(owner, email, n) || email[n] != '@') return false;
+    const char *at = strrchr(home->email, '@');
+    bool there = at && str_ieq(at, email + n);
+    for (int i = 0; i < home->identities.n && !there; i++) there = (at = strrchr(home->identities.v[i].email, '@')) && str_ieq(at, email + n);
+    return there;
 }
 void jmap_busy_here(int account, const char *email, i64 from, i64 to, BusyFn fn, void *user) {
     enum { MOST = 2000 };
     Vec(Busy) all = {0};
     bool known = false;
+    const Account *asks = account_get(account), *home = asks && asks->parent ? account_get(asks->parent) : asks; // account may be one that is shared with us, too
     for (int i = 0; i < account_count(); i++) {
-        const Account *m = account_at(i), *up = m->parent ? account_get(m->parent) : NULL;
-        if (up ? !names(m->email, email) : !belongs(m->id, email)) continue;
-        if (up && account && m->parent != account && account_get(account) && !account_get(account)->parent) continue; // another server's "ana"
+        const Account *m = account_at(i);
+        if (m->parent ? !home || m->parent != home->id || !names(m, home, email) : !belongs(m->id, email)) continue; // never another server's "ana"
         for (int c = 0; c < cal_count(); c++) known |= cal_at(c)->account == m->id;
         if (!known) continue;
         Occurrence *o = xmalloc(MOST * sizeof *o);
@@ -1808,7 +2339,7 @@ void mail_busy(int account, const char *email, i64 from, i64 to, BusyFn fn, void
     else jmap_busy_here(account, email, from, to, fn, user);
 }
 
-// Where it lies on the server, if it is ours to share
+// Where it lies on the server, if we may share it: our own, or what somebody lets us share on
 static bool sharable(ShareKind kind, int id, int *account, const char **jid) {
     const Mailbox *b = kind == SHARE_BOX ? box_get(id) : NULL;
     const Calendar *c = kind == SHARE_CALENDAR ? cal_get(id) : NULL;
@@ -1817,23 +2348,308 @@ static bool sharable(ShareKind kind, int id, int *account, const char **jid) {
     *account = b ? b->account : c ? c->account : k ? k->account : 0;
     *jid = b ? b->jid : c ? c->jid : k ? k->jid : NULL;
     const Account *m = account_get(*account);
-    return m && !m->parent && m->can_share && may && *jid && **jid && **jid != '#';
+    return m && m->can_share && may && *jid && **jid && **jid != '#';
 }
 bool may_share(ShareKind kind, int id) {
     int account;
     const char *jid;
     return sharable(kind, id, &account, &jid);
 }
-void share_set(ShareKind kind, int id, const char *who, int may, ShareFn fn, void *user) {
+static void share_job(ShareKind kind, int id, const char *address, const Principal *who, int may, ShareFn fn, void *user) {
     int account;
     const char *jid;
     const bool ok = sharable(kind, id, &account, &jid);
     Acc *a = ok ? acc_of(account) : NULL;
-    if (!a) fn(NULL, 0, tr("This cannot be shared."), user);
-    else if (account_get(account)->state != ACC_OK) fn(NULL, 0, tr("There is no connection to the server right now."), user);
-    else jmap_job_share(a, kind, jid, who, may, fn, user);
+    if (!a) fn(NULL, tr("This cannot be shared."), user);
+    else if (account_get(account)->state != ACC_OK) fn(NULL, tr("There is no connection to the server right now."), user);
+    else jmap_job_share(a, kind, jid, address, who, may, fn, user);
 }
-void share_list(ShareKind kind, int id, ShareFn fn, void *user) { share_set(kind, id, NULL, 0, fn, user); }
+void share_list(ShareKind kind, int id, ShareFn fn, void *user) { share_job(kind, id, NULL, NULL, 0, fn, user); }
+void share_find(ShareKind kind, int id, const char *address, ShareFn fn, void *user) { share_job(kind, id, address, NULL, 0, fn, user); }
+void share_give(ShareKind kind, int id, const Principal *who, int may, ShareFn fn, void *user) { share_job(kind, id, NULL, who, may, fn, user); }
+
+// What others share with us, or take back. The server says at once that something is different (ShareNotification), and of which mailbox,
+// calendar or address book. It is told when it is here to be seen: the account may still have to come. Until it has been told it stands in our
+// store, with the names, for by then the mailbox may have gone; and the state of the notes goes to the disk only after that
+#define SHARES_BLOB "share-news"
+typedef struct { ShareNews n; char *owner, *jid; int no; bool kept, ready, shown; } Word; // no: of its record; kept: as it is now. shown: somebody may have seen it, though not for long enough. ready: the thing is here, and has a name. Until then it waits, for as long as that takes
+static Vec(Word) shares;
+static int shares_timer;
+static int word_no;           // the last one's
+static Vec(int) shares_over;  // told, or true no more: they go from the disk a moment later
+static Db *local_db(void);
+// Each has a record of its own, so that none is ever larger than the store takes, however many there are
+static void word_key(char out[40], int no) { snprintf(out, 40, SHARES_BLOB "/%010d", no); }
+static void word_free(Word *w) { free(w->owner); free(w->jid); free(w->n.who); free(w->n.who_email); free(w->n.name); }
+static void word_over(const Word *w) { if (w->no) vec_push(&shares_over, w->no); }
+static void word_drop(int i) { word_over(&shares.v[i]); word_free(&shares.v[i]); vec_del(&shares, i); }
+static const char *short_(Arena *a, const char *s) {
+    char c[300];
+    if (!s || strlen(s) < sizeof c) return s;
+    jmap_clip(c, sizeof c, s);
+    return arena_strndup(a, c, strlen(c));
+}
+static void shares_keep(void) { // what is new among them, and what is over
+    if (engine_is_demo()) return;
+    Db *s = local_db();
+    char key[40];
+    int n = 0;
+    for (int i = 0; i < shares_over.n; i++) word_key(key, shares_over.v[i]), jmap_db_del(s, key);
+    n += shares_over.n;
+    shares_over.n = 0;
+    for (int i = 0; i < shares.n; i++) {
+        Word *x = &shares.v[i];
+        if (x->kept) continue;
+        JW w = {0};
+        Arena arena = {0};
+        if (!x->no) x->no = ++word_no;
+        jw_obj(&w);
+        jw_kint(&w, "account", x->n.account); jw_kstr(&w, "owner", x->owner); jw_kstr(&w, "id", x->jid); jw_kint(&w, "kind", x->n.kind); jw_kbool(&w, "gone", x->n.gone); jw_kbool(&w, "ready", x->ready); jw_kbool(&w, "shown", x->shown);
+        jw_kstr(&w, "who", short_(&arena, x->n.who)); jw_kstr(&w, "email", short_(&arena, x->n.who_email)); jw_kstr(&w, "name", short_(&arena, x->n.name)); jw_kint(&w, "role", x->n.role); jw_kbool(&w, "unclear", x->n.unclear);
+        jw_end_obj(&w);
+        word_key(key, x->no);
+        jmap_db_put(s, key, w.b.p, w.b.n);
+        x->kept = true;
+        buf_free(&w.b);
+        arena_free(&arena);
+        if (!(++n % 200)) jmap_db_commit(s, false);
+    }
+    if (n) jmap_db_commit(s, false);
+}
+static int word_find(int account, const char *owner, ShareKind kind, const char *jid) {
+    for (int i = 0; i < shares.n; i++) if (shares.v[i].n.account == account && shares.v[i].n.kind == kind && str_eq(shares.v[i].owner, owner) && str_eq(shares.v[i].jid, jid)) return i;
+    return -1;
+}
+static Strs shares_old; // their keys, as the store was opened
+static void word_again(const char *key) {
+    Buf v = {0};
+    if (!jmap_db_get(local_db(), key, &v)) { buf_free(&v); return; }
+    Arena arena = {0};
+    const Json *x = json_parse(&arena, v.p, v.n);
+    const int account = (int)json_int(x, "account", 0), kind = (int)json_int(x, "kind", 0), no = atoi(key + strlen(SHARES_BLOB) + 1);
+    const char *owner = json_str(x, "owner"), *jid = json_str(x, "id"), *who = json_str(x, "who"), *email = json_str(x, "email"), *name = json_str(x, "name");
+    word_no = MAX(word_no, no);
+    if (!acc_of(account) || !owner || !jid || kind < SHARE_BOX || kind > SHARE_BOOK || word_find(account, owner, (ShareKind)kind, jid) >= 0) vec_push(&shares_over, no); // or heard again meanwhile
+    else {
+        const ShareNews is = {account, (ShareKind)kind, json_bool(x, "gone", false), xstrdup(who ? who : ""), xstrdup(email ? email : ""), name ? xstrdup(name) : NULL, (Role)CLAMP(json_int(x, "role", 0), 0, ROLE_TEMPLATES), no, json_bool(x, "unclear", false), 0, NULL};
+        vec_push(&shares, ((Word){is, xstrdup(owner), xstrdup(jid), no, true, json_bool(x, "ready", false), json_bool(x, "shown", false)}));
+    }
+    arena_free(&arena);
+    buf_free(&v);
+}
+static int by_no(const void *x, const void *y) { const int p = ((const Word *)x)->no, q = ((const Word *)y)->no; return !p != !q ? !p - !q : (p > q) - (p < q); }
+static void shares_again(void) { // of an earlier run, once the store is open
+    if (engine_is_demo()) return;
+    for (int i = 0; i < shares_old.n; i++) word_again(shares_old.v[i]);
+    jmap_strs_free(&shares_old);
+    if (shares.n) qsort(shares.v, (size_t)shares.n, sizeof *shares.v, by_no), model_changed(CH_ACCOUNTS);
+}
+static Acc *acc_of_owner(int parent, const char *jid) { for (int i = 0; i < accs.n; i++) if (accs.v[i]->parent == parent && str_eq(accs.v[i]->jid, jid)) return accs.v[i]; return NULL; }
+static const char *shared_name(int account, ShareKind kind, const char *jid, Role *role) { // NULL: it is not here
+    const Mailbox *b = kind == SHARE_BOX ? box_get(model_box_id(account, jid)) : NULL;
+    *role = b ? b->role : ROLE_NONE;
+    if (b) return b->name;
+    for (int i = 0; i < cal_count() && kind == SHARE_CALENDAR; i++) if (cal_at(i)->account == account && str_eq(cal_at(i)->jid, jid)) return cal_at(i)->name;
+    for (int i = 0; i < book_count() && kind == SHARE_BOOK; i++) if (book_at(i)->account == account && str_eq(book_at(i)->jid, jid)) return book_at(i)->name;
+    return NULL;
+}
+// Its account may find out first that it has gone, and the word about that comes a moment later: what it was called is kept for so long
+static struct { int up, box; ShareKind kind; char *owner, *jid, *name; Role role; } parted[40]; // up: our account; box: the number that the mailbox had here
+static int parted_n;
+static void left_note(const Acc *a, ShareKind kind, const char *jid) {
+    Role role;
+    const char *name = a->parent ? shared_name(a->id, kind, jid, &role) : NULL;
+    if (!name || !*name) return;
+    typeof(parted[0]) *x = &parted[parted_n++ % COUNT(parted)];
+    free(x->owner); free(x->jid); free(x->name);
+    *x = (typeof(*x)){a->parent, kind == SHARE_BOX ? model_box_id(a->id, jid) : 0, kind, xstrdup(a->jid), xstrdup(jid), xstrdup(name), role};
+}
+static void left_all(const Acc *a) { // the whole account goes, and all that lay in it
+    for (int i = 0; i < box_count(); i++) if (box_at(i)->account == a->id) left_note(a, SHARE_BOX, box_at(i)->jid);
+    for (int i = 0; i < cal_count(); i++) if (cal_at(i)->account == a->id) left_note(a, SHARE_CALENDAR, cal_at(i)->jid);
+    for (int i = 0; i < book_count(); i++) if (book_at(i)->account == a->id) left_note(a, SHARE_BOOK, book_at(i)->jid);
+}
+static const char *left_name(int up, const char *owner, ShareKind kind, const char *jid, Role *role, int *box) {
+    for (int k = 1; k <= COUNT(parted) && k <= parted_n; k++) { // the last one first
+        const typeof(parted[0]) *x = &parted[(parted_n - k) % COUNT(parted)];
+        if (x->jid && x->up == up && x->kind == kind && str_eq(x->owner, owner) && str_eq(x->jid, jid)) { *role = x->role, *box = x->box; return x->name; }
+    }
+    return NULL;
+}
+static void word_whose(Word *w, const Acc *c) {
+    const Account *m = c ? account_get(c->id) : NULL;
+    if (m) set_text(&w->n.who, m->name ? m->name : ""), set_text(&w->n.who_email, m->email ? m->email : "");
+}
+static void coming_look(void) {
+    bool any = false;
+    for (int i = shares.n; i-- > 0;) {
+        Word *x = &shares.v[i];
+        if (x->ready) continue;
+        const Acc *c = acc_of_owner(x->n.account, x->owner);
+        const char *name = c ? shared_name(c->id, x->n.kind, x->jid, &x->n.role) : NULL;
+        if (name && *name) set_text(&x->n.name, name), word_whose(x, c), x->ready = any = true, x->kept = false;
+    }
+    if (any) shares_keep(), model_changed(CH_ACCOUNTS);
+}
+static bool all_read; // see jmap_run_unlocked
+static void shares_sure(void) { // what is to be told is certain on the disk: only then may the state behind it go there. Else it comes again after a restart
+    bool any = false;
+    for (int i = 0; i < accs.n; i++) any |= accs.v[i]->notes_at != NULL;
+    if (!any || !local || !all_read || !jmap_db_commit(local, true)) return;
+    for (int i = 0; i < accs.n; i++) {
+        Acc *a = accs.v[i];
+        if (!a->notes_at) continue;
+        pthread_mutex_lock(&a->mu);
+        free(a->share_said);
+        a->share_said = a->notes_at;
+        pthread_cond_signal(&a->wake);
+        pthread_mutex_unlock(&a->mu);
+        a->notes_at = NULL;
+    }
+}
+static void shares_told(void *user) { // a moment after it was shown: ended in between, it is rather said twice than not at all
+    (void)user;
+    shares_timer = 0;
+    shares_keep();
+    shares_sure();
+    for (int i = 0; i < accs.n && !shares_timer; i++) if (accs.v[i]->notes_at) shares_timer = loop_timer(30, shares_told, NULL); // a full disk, perhaps
+}
+int share_news(const ShareNews **out, int max) {
+    int n = 0;
+    for (int i = shares.n; i-- > 0;) if (!acc_of(shares.v[i].n.account)) word_drop(i);
+    for (int i = 0; i < shares.n && (!out || n < max); i++) if (shares.v[i].ready) { if (!shares.v[i].no) shares.v[i].no = ++word_no; shares.v[i].n.owner = shares.v[i].owner, shares.v[i].n.no = shares.v[i].no; if (out) out[n] = &shares.v[i].n; n++; }
+    return n;
+}
+void share_news_shown(const ShareNews *const *v, int n) {
+    for (int k = 0; k < n; k++) { Word *w = (Word *)((char *)(uintptr_t)v[k] - offsetof(Word, n)); w->kept &= w->shown, w->shown = true; }
+    shares_keep();
+}
+void share_news_told(const ShareNews *const *v, int n) {
+    for (int k = 0; k < n; k++) ((Word *)((char *)(uintptr_t)v[k] - offsetof(Word, n)))->jid[0] = 0; // first which, for they move
+    int left = 0;
+    for (int i = 0; i < shares.n; i++) if (shares.v[i].jid[0]) shares.v[left++] = shares.v[i]; else word_over(&shares.v[i]), word_free(&shares.v[i]);
+    shares.n = left;
+    if (shares_timer) loop_cancel(shares_timer);
+    shares_timer = loop_timer(1, shares_told, NULL);
+}
+static int by_time(const void *x, const void *y) {
+    const Json *a = *(const Json *const *)x, *b = *(const Json *const *)y;
+    const char *at = json_str(a, "created"), *bt = json_str(b, "created"), *ai = json_str(a, "id"), *bi = json_str(b, "id");
+    const int d = strcmp(at ? at : "", bt ? bt : "");
+    return d ? d : strcmp(ai ? ai : "", bi ? bi : ""); // several in one second: Stalwart counts its names up
+}
+static bool sees(const Json *rights) { return json_bool(rights, "mayReadItems", false) || json_bool(rights, "mayRead", false); } // of who may only see when one is busy nothing stands here
+static bool rights_say(const Json *rights, const char *type) { // null: none. Else the one that counts has to stand there, and nothing but yes and no
+    if (!rights || rights->type == J_NULL) return rights != NULL;
+    if (rights->type != J_OBJ) return false;
+    int times = 0;
+    for (const Json *x = rights->child; x; x = x->next) { if (x->type != J_BOOL) return false; times += str_eq(x->key, str_eq(type, "AddressBook") ? "mayRead" : "mayReadItems"); }
+    return times == 1;
+}
+bool jmap_note_reads(const Json *x) {
+    const char *type = json_str(x, "objectType");
+    if (type && !str_eq(type, "Mailbox") && !str_eq(type, "Calendar") && !str_eq(type, "AddressBook")) return true; // of files, say: nothing of that is here
+    const char *owner = json_str(x, "objectAccountId"), *id = json_str(x, "objectId");
+    return type && owner && strlen(owner) < 256 && id && strlen(id) < 256 && json_str(x, "created") && json_str(x, "objectAccountId") && *json_str(x, "objectAccountId") && json_str(x, "objectId") && *json_str(x, "objectId") && rights_say(json_get(x, "oldRights"), type) && rights_say(json_get(x, "newRights"), type);
+}
+static void word_add(Acc *a, const char *owner, ShareKind kind, const char *jid, bool gone, const Json *note) {
+    const int was = word_find(a->id, owner, kind, jid);
+    if (was >= 0) { // not told yet. What came and went, or went and came, is as it was before; and what is heard a second time is one word
+        if (shares.v[was].n.gone == gone) return;
+        const bool seen = shares.v[was].shown;
+        word_drop(was);
+        if (!seen) return;
+    }
+    for (int i = 0; i < a->without.n; i++) if (str_eq(a->without.v[i], owner)) return; // the person does not want to see what that one shares
+    const Acc *c = acc_of_owner(a->id, owner);
+    Word w = {.n = {.account = a->id, .kind = kind, .gone = gone, .who = xstrdup(""), .who_email = xstrdup("")}, .owner = xstrdup(owner), .jid = xstrdup(jid), .ready = gone};
+    word_whose(&w, c);
+    if (gone) {
+        const char *name = c ? shared_name(c->id, kind, jid, &w.n.role) : NULL;
+        if (name && kind == SHARE_BOX) w.n.box = model_box_id(c->id, jid);
+        if (!name) name = left_name(a->id, owner, kind, jid, &w.n.role, &w.n.box);
+        if (!name || !*name) name = json_str(note, "name");
+        if (name && *name) w.n.name = xstrdup(name);
+        const Json *by = json_get(note, "changedBy"); // its account went before the word came: whoever took it back, if that is the owner
+        if (!c && str_eq(json_str(by, "principalId"), owner)) set_text(&w.n.who, json_str(by, "name") ? json_str(by, "name") : ""), set_text(&w.n.who_email, json_str(by, "email") ? json_str(by, "email") : "");
+    }
+    vec_push(&shares, w);
+}
+static void word_unclear(Acc *a, const Json *note) { // it was asked for twice, and cannot be read: that there was something is said, with what is known. That something was taken back is not made out of it
+    const char *owner = json_str(note, "objectAccountId") ? json_str(note, "objectAccountId") : "", *jid = json_str(note, "id");
+    const Json *by = json_get(note, "changedBy");
+    if (strlen(owner) > 255) owner = "";
+    if (!jid || strlen(jid) > 255 || word_find(a->id, owner, SHARE_BOX, jid) >= 0) return;
+    for (int i = 0; i < a->without.n; i++) if (str_eq(a->without.v[i], owner)) return;
+    Word w = {.n = {.account = a->id, .kind = SHARE_BOX, .unclear = true, .who = xstrdup(""), .who_email = xstrdup("")}, .owner = xstrdup(owner), .jid = xstrdup(jid), .ready = true};
+    const Acc *c = acc_of_owner(a->id, owner);
+    if (c) word_whose(&w, c); else if (json_str(by, "name") || json_str(by, "email")) set_text(&w.n.who, json_str(by, "name") ? json_str(by, "name") : ""), set_text(&w.n.who_email, json_str(by, "email") ? json_str(by, "email") : "");
+    vec_push(&shares, w);
+}
+static const char *note_thing(const Json *x, char out[600]) { snprintf(out, 600, "%s/%s/%s", json_str(x, "objectType"), json_str(x, "objectAccountId"), json_str(x, "objectId")); return out; }
+static const char *note_when(const Json *x, char out[400]) { snprintf(out, 400, "%.60s %.300s", json_str(x, "created"), json_str(x, "id") ? json_str(x, "id") : ""); return out; } // ordered as by_time
+void jmap_run_share_notes(Acc *a, Post *p) {
+    static const char *const TYPES[] = {[SHARE_BOX] = "Mailbox", [SHARE_CALENDAR] = "Calendar", [SHARE_BOOK] = "AddressBook"};
+    if (!a) return;
+    Vec(const Json *) v = {0};
+    // Where an answer has left one out, it may come behind a newer one about the same thing: that is no news any more, whatever it says. Kept until all have come, also over a restart
+    const bool whole = p->a && *p->a;
+    char at_key[40], thing[600], when[400];
+    snprintf(at_key, sizeof at_key, "share-at/%d", a->id);
+    if (!a->note_at.n) {
+        char *was = engine_load_blob(at_key);
+        Arena arena = {0};
+        for (const Json *x = was ? json_parse(&arena, was, strlen(was)) : NULL, *y = x ? x->child : NULL; y; y = y->next) if (y->type == J_STR) jmap_map_put(&a->note_at, y->key, y->str);
+        arena_free(&arena);
+        free(was);
+    }
+    for (const Json *x = p->json ? p->json->child : NULL; x; x = x->next) {
+        if (!jmap_note_reads(x)) { word_unclear(a, x); continue; }
+        const char *newest = jmap_map_get(&a->note_at, note_thing(x, thing));
+        if (!newest || strcmp(note_when(x, when), newest) > 0) vec_push(&v, x);
+    }
+    if (v.n) qsort(v.v, (size_t)v.n, sizeof *v.v, by_time);
+    #define SAME(x, y, what) str_eq(json_str(x, what), json_str(y, what))
+    for (int i = 0; i < v.n; i++) { // each thing once: what there was before the first of them, and after the last
+        const Json *first = v.v[i], *last = first;
+        const char *owner = json_str(first, "objectAccountId"), *jid = json_str(first, "objectId");
+        int kind = 0;
+        bool before = false;
+        for (int k = 0; k < i && !before; k++) before = SAME(v.v[k], first, "objectAccountId") && SAME(v.v[k], first, "objectType") && SAME(v.v[k], first, "objectId");
+        while (kind < COUNT(TYPES) && !str_eq(json_str(first, "objectType"), TYPES[kind])) kind++;
+        if (before || kind == COUNT(TYPES)) continue;
+        for (int k = i + 1; k < v.n; k++) if (SAME(v.v[k], first, "objectAccountId") && SAME(v.v[k], first, "objectType") && SAME(v.v[k], first, "objectId")) last = v.v[k];
+        Acc *c = acc_of_owner(a->id, owner);
+        if (c) { // and what is there now, without waiting until it is asked again by itself
+            pthread_mutex_lock(&c->mu);
+            c->sync_now = true;
+            pthread_cond_signal(&c->wake);
+            pthread_mutex_unlock(&c->mu);
+        }
+        const bool had = sees(json_get(first, "oldRights")), has = sees(json_get(last, "newRights"));
+        log_msg("shares: %s %.40s of %.40s: seen before %d, now %d", TYPES[kind], jid, owner, had, has);
+        const int waits = word_find(a->id, owner, (ShareKind)kind, jid);
+        if (had != has) word_add(a, owner, (ShareKind)kind, jid, had, last);
+        else if (waits >= 0 && shares.v[waits].n.gone == has) word_drop(waits); // more has happened than these tell, and it is not true any more
+    }
+    #undef SAME
+    if (!whole && v.n) {
+        for (int i = 0; i < v.n; i++) jmap_map_put(&a->note_at, note_thing(v.v[i], thing), note_when(v.v[i], when)); // in their order: the last one stays
+        JW w = {0};
+        jw_obj(&w);
+        for (u32 i = 0; i < a->note_at.cap; i++) if (jmap_set_at(&a->note_at, i)) jw_kstr(&w, jmap_set_at(&a->note_at, i), jmap_map_get(&a->note_at, jmap_set_at(&a->note_at, i)));
+        jw_end_obj(&w);
+        engine_save_blob(at_key, w.b.p);
+        buf_free(&w.b);
+    } else if (whole && a->note_at.n) jmap_set_free(&a->note_at), engine_save_blob(at_key, NULL);
+    vec_free(&v);
+    coming_look();
+    shares_keep();
+    if (p->a && *p->a) set_text(&a->notes_at, p->a);
+    shares_sure();
+    if (a->notes_at && !shares_timer) shares_timer = loop_timer(30, shares_told, NULL);
+    model_changed(CH_ACCOUNTS);
+}
 
 // ── The cache ───────────────────────────────────────────────────
 void mail_cache_limit(u64 bytes) {
@@ -1892,11 +2708,50 @@ typedef struct { int account; u64 key; Rec *rec; } Found;
 static Vec(Found) found; // ops of the last run, until their account is there
 static void find_op(const char *key, const char *json, size_t n, void *user) {
     (void)user;
-    int account;
-    unsigned long long k;
-    if (sscanf(key, "op/%d/%llu", &account, &k) != 2) return;
+    char *end; // not by sscanf: there may be 20,000
+    const int account = (int)strtol(key + 3, &end, 10);
+    if (end == key + 3 || *end != '/' || end[1] < '0' || end[1] > '9') return;
+    const unsigned long long k = strtoull(end + 1, NULL, 10);
     Rec *r = jmap_rec_read(json, n);
     if (r) vec_push(&found, ((Found){account, k, r}));
+}
+// Drafts that the last run did not get rid of, as they stood in its orders: for the composer, whose own copy may be older (bring_back). Window only
+typedef struct { int account; unsigned long long key; Draft d; } DraftWaits;
+static Vec(DraftWaits) draft_waits;
+static void draft_like(Draft *to, const Draft *from) { // all that an order says of it
+    JW w = {0};
+    jw_obj(&w); draft_put(&w, from, false); jw_end_obj(&w);
+    Arena arena = {0};
+    draft_take(json_parse(&arena, w.b.p, w.b.n), to);
+    arena_free(&arena);
+    buf_free(&w.b);
+}
+static void draft_waits_find(void) {
+    for (int i = 0; i < draft_waits.n; i++) draft_free(&draft_waits.v[i].d);
+    draft_waits.n = 0;
+    for (int i = 0; i < found.n; i++) {
+        const Rec *r = found.v[i].rec;
+        if (r->op->type != OP_DRAFT || !r->op->draft || !r->op->draft->mark || r->refusal) continue;
+        DraftWaits w = {.account = found.v[i].account, .key = found.v[i].key};
+        draft_like(&w.d, r->op->draft);
+        for (int k = 0; k < w.d.files.n; k++) { // what was only in memory lies sealed beside the order, as show_draft has it
+            OutFile *f = &w.d.files.v[k];
+            if (f->blob || f->path || f->was || f->data.n || !f->size) continue;
+            char name[120];
+            snprintf(name, sizeof name, KEPT_BLOB "%d/%llu/%d", w.account, w.key, k);
+            f->blob = xstrdup(name), f->blob_in = w.account;
+        }
+        vec_push(&draft_waits, w);
+    }
+}
+bool engine_draft_waits(int account, const char *mark, Draft *out) {
+    const DraftWaits *is = NULL;
+    for (int i = 0; i < draft_waits.n; i++) if (draft_waits.v[i].account == account && str_eq(draft_waits.v[i].d.mark, mark) && (!is || draft_waits.v[i].key > is->key)) is = &draft_waits.v[i];
+    char key[60];
+    if (is) snprintf(key, sizeof key, "op/%d/%llu", account, is->key);
+    if (!is || !jmap_db_has(local, key)) return false; // the server has it by now
+    draft_like(out, &is->d);
+    return true;
 }
 typedef struct { int account; i64 at; char *ref, *jid; } Name;
 static void find_with(const char *key, const char *v, size_t n, void *user) { // of a merge whose first half is over: what became of it, for as long as something waits behind it
@@ -1910,11 +2765,12 @@ static void find_name(const char *key, const char *v, size_t n, void *user) {
     int account;
     const char *ref = strchr(key, '#');
     char *line = xstrndup(v, n), *jid = strchr(line, ' ');
-    if (ref && jid && sscanf(key, "op-ref/%d/", &account) == 1) vec_push(&called, ((Name){account, atoll(line), xstrdup(ref), xstrdup(jid + 1)}));
+    if (ref && jid && (account = atoi(key + strlen("op-ref/")))) vec_push(&called, ((Name){account, atoll(line), xstrdup(ref), xstrdup(jid + 1)}));
     free(line);
 }
 typedef struct { int account; char *id; bool letter; } Sub;
 static Vec(Sub) subs; // submissions of the runs before that are still to be deleted on the server, and letters
+static Vec(Sub) overs; // letters that still bear the mark of an order that is over: "mark jid"
 static void sub_key(int account, const char *id, char out[600]) { snprintf(out, 600, "op-sub/%d/%.500s", account, id); }
 typedef struct { int account; Held h; } Hold;
 static Vec(Hold) holds; // letters for later that the server holds, and their numbers in the outbox (held_note)
@@ -1924,7 +2780,7 @@ static void find_hold(const char *key, const char *v, size_t n, void *user) {
     Arena arena = {0};
     const Json *j = json_parse(&arena, v, n);
     if (sscanf(key, "op-held/%d/%n", &account, &at) == 1 && at && key[at] && json_str(j, "id"))
-        vec_push(&holds, ((Hold){account, {.email = xstrdup(key + at), .id = xstrdup(json_str(j, "id")), .temp = (int)json_int(j, "temp", 0), .at = json_int(j, "at", 0), .mid = json_str(j, "mid") ? xstrdup(json_str(j, "mid")) : NULL}}));
+        vec_push(&holds, ((Hold){account, {.email = xstrdup(key + at), .id = xstrdup(json_str(j, "id")), .temp = (int)json_int(j, "temp", 0), .at = json_int(j, "at", 0), .mid = json_str(j, "mid") ? xstrdup(json_str(j, "mid")) : NULL, .to = json_str(j, "to") ? xstrdup(json_str(j, "to")) : NULL, .doubt = json_bool(j, "doubt", false)}}));
     arena_free(&arena);
 }
 static void find_sub(const char *key, const char *v, size_t n, void *user) {
@@ -1934,6 +2790,14 @@ static void find_sub(const char *key, const char *v, size_t n, void *user) {
 }
 // Letters of our own making that have to go from the server: older versions, copies for Bcc. The server could not do it when it was
 // asked to ("serverUnavailable"), and the op that made them is over
+static void find_over(const char *key, const char *v, size_t n, void *user) { // see jmap_bring_unmark
+    (void)user;
+    int account, at = 0;
+    char both[700];
+    if (sscanf(key, "op-over/%d/%n", &account, &at) != 1 || !at || !key[at] || !n || n > 47) return;
+    snprintf(both, sizeof both, "%.*s %.600s", (int)n, v, key + at);
+    vec_push(&overs, ((Sub){account, xstrdup(both), true}));
+}
 static void litter_key(int account, const char *id, char out[600]) { snprintf(out, 600, "op-gone/%d/%.500s", account, id); }
 void jmap_litter_add(Acc *a, const char *id) {
     char key[600];
@@ -1942,6 +2806,63 @@ void jmap_litter_add(Acc *a, const char *id) {
     a->litter_at = MAX(a->litter_at, now_s() + 3);
     litter_key(a->id, id, key);
     jmap_db_put(local, key, "1", 1);
+}
+void jmap_litter_tried(Acc *a, const char *id, const char *letter) { // "1" and the letter
+    char key[600], is[20];
+    if (!id || !*id || *id == '#') return;
+    jmap_litter_add(a, id);
+    litter_key(a->id, id, key);
+    snprintf(is, sizeof is, "1%.16s", letter);
+    jmap_db_put(local, key, is, strlen(is));
+}
+bool jmap_litter_of(const Acc *a, const char *id, const char *letter) {
+    char key[600];
+    Buf b = {0};
+    litter_key(a->id, id, key);
+    const bool is = *letter && jmap_db_get(local, key, &b) && b.n == strlen(letter) + 1 && !memcmp(b.p + 1, letter, b.n - 1);
+    buf_free(&b);
+    return is;
+}
+// ── A letter that may be there twice ────────────────────────────
+// A server that finds things by an index of its own may not find what came a moment ago (TMail: some seconds). When the answer to a new letter was lost and it is not found, it is made
+// again, and the first one shows up later: so it is looked for some more times (1143)
+static void twin_key(int account, const char *mid, char out[600]) { snprintf(out, 600, "op-twin/%d/%.500s", account, mid); }
+static void twin_put(Acc *a, Twin t) {
+    char key[600];
+    twin_key(a->id, t.mid, key);
+    Buf v = {0};
+    buf_fmt(&v, "%s %lld", t.kept, (long long)t.since);
+    jmap_db_put(local, key, v.p, v.n);
+    buf_free(&v);
+    vec_push(&a->twins, t);
+}
+void jmap_twin_gone(Acc *a, int i) {
+    char key[600];
+    twin_key(a->id, a->twins.v[i].mid, key);
+    jmap_db_del(local, key);
+    free(a->twins.v[i].mid); free(a->twins.v[i].kept);
+    vec_del(&a->twins, i);
+}
+extern atomic_int jmap_twin_in; // jmap_send.c
+void jmap_twin_add(Acc *a, const char *mid, const char *kept) {
+    for (int i = a->twins.n; i-- > 0;) if (str_eq(a->twins.v[i].mid, mid)) jmap_twin_gone(a, i);
+    twin_put(a, (Twin){xstrdup(mid), xstrdup(kept), now_s() + jmap_twin_in / 1000., 0, time(NULL), false});
+}
+void jmap_twins_adopt(Acc *a) { // on the worker, whose list it is
+    pthread_mutex_lock(&a->mu);
+    for (int i = 0; i < a->twins_late.n; i++) vec_push(&a->twins, a->twins_late.v[i]);
+    a->twins_late.n = 0;
+    pthread_mutex_unlock(&a->mu);
+}
+typedef struct { int account; Twin t; } TwinOf;
+static Vec(TwinOf) twins_found; // for the accounts, once they are there
+static void find_twin(const char *key, const char *v, size_t n, void *user) {
+    (void)user;
+    int account, at = 0;
+    if (sscanf(key, "op-twin/%d/%n", &account, &at) != 1 || !at || !key[at]) return;
+    char *kept = xstrndup(v, n), *since = strchr(kept, ' '); // since: not in those of earlier versions of the program
+    if (since) *since++ = 0;
+    vec_push(&twins_found, ((TwinOf){account, {xstrdup(key + at), kept, 0, 0, since ? atoll(since) : time(NULL), false}}));
 }
 void jmap_litter_whole(Acc *a, const char *id) { // "2": it goes by its id alone. Looked at as the others are, it would stay for good: it is no draft (900)
     char key[600];
@@ -1966,14 +2887,17 @@ void jmap_litter_gone(Acc *a, const char *id) {
 }
 void jmap_names_forget(Acc *a) {
     char key[600];
+    jmap_over_forget(a);
     jmap_litter_adopt(a);
     while (a->litter.n) { char *id = xstrdup(a->litter.v[0]); jmap_litter_gone(a, id); free(id); }
+    jmap_twins_adopt(a);
+    while (a->twins.n) jmap_twin_gone(a, 0);
     pthread_mutex_lock(&a->mu);
     Strs mine = {0};
     Vec(Ref) refs = {0};
     for (int i = 0; i < a->mine.n; i++) vec_push(&mine, a->mine.v[i]);
     a->mine.n = 0;
-    for (int i = a->refs.n; i-- > 0;) if (*a->refs.v[i].jid != '#') { vec_push(&refs, a->refs.v[i]); vec_del(&a->refs, i); } // "#17" for "#25" says only that both are the same draft
+    for (int i = a->refs.n; i-- > 0;) if (*a->refs.v[i].jid != '#') { vec_push(&refs, a->refs.v[i]); vec_del(&a->refs, i); a->ref_known = INT_MAX; } // "#17" for "#25" says only that both are the same draft
     pthread_mutex_unlock(&a->mu);
     for (int i = 0; i < mine.n; i++) sub_key(a->id, mine.v[i], key), jmap_db_del(local, key);
     for (int i = 0; i < refs.n; i++) {
@@ -1983,7 +2907,17 @@ void jmap_names_forget(Acc *a) {
     jmap_strs_free(&mine);
     vec_free(&refs);
 }
-void jmap_run_whose(Acc *a, Post *p) { if (a) snprintf(a->whose_seen, sizeof a->whose_seen, "%s", p->a); }
+static void seen_set(Acc *a, const char *mark) { // read by others under mu, and here without
+    pthread_mutex_lock(&a->mu);
+    snprintf(a->whose_seen, sizeof a->whose_seen, "%.16s", mark);
+    pthread_mutex_unlock(&a->mu);
+}
+void jmap_run_whose(Acc *a, Post *p) { if (a) seen_set(a, p->a); }
+void jmap_store_now(const Acc *a, char out[17]) { // before the first look of this run it is as the disk says
+    pthread_mutex_lock(&((Acc *)a)->mu);
+    memcpy(out, *a->whose_is ? a->whose_is : a->whose_seen, 17);
+    pthread_mutex_unlock(&((Acc *)a)->mu);
+}
 void jmap_litter_adopt(Acc *a) { // on the worker, whose list it is
     Strs late = {0};
     pthread_mutex_lock(&a->mu);
@@ -2019,21 +2953,24 @@ static void names_adopt(Acc *a, bool idle) {
         vec_push(&a->held_late, holds.v[i].h);
         vec_del(&holds, i);
     }
+    for (int i = overs.n; i-- > 0;) if (overs.v[i].account == a->id) vec_push(&a->over_late, overs.v[i].id), vec_del(&overs, i);
+    for (int i = twins_found.n; i-- > 0;) if (twins_found.v[i].account == a->id) { vec_push(&a->twins_late, twins_found.v[i].t); vec_del(&twins_found, i); }
     for (int i = subs.n; i-- > 0;) if (subs.v[i].account == a->id) { if (subs.v[i].letter) vec_push(&a->litter_late, subs.v[i].id); else if (jmap_strs_has(&a->mine, subs.v[i].id)) free(subs.v[i].id); else vec_push(&a->mine, subs.v[i].id); vec_del(&subs, i); }
     pthread_mutex_unlock(&a->mu);
     enum { KEEP_DAYS = 60 };
-    for (int i = 0; i < called.n;) {
+    int rest = 0;
+    for (int i = 0; i < called.n; i++) {
         Name *x = &called.v[i];
-        if (x->account != a->id) { i++; continue; }
+        if (x->account != a->id) { called.v[rest++] = *x; continue; }
         bool known = idle && x->at < time(NULL) - (i64)KEEP_DAYS * 86400; // nothing waits that could say it
         if (known) { char key[80]; ref_key(a->id, x->ref, key); jmap_db_del(local, key); }
         pthread_mutex_lock(&a->mu);
-        for (int k = 0; k < a->refs.n; k++) known |= str_eq(a->refs.v[k].ref, x->ref);
+        known |= ref_place(a, x->ref) >= 0;
         if (!known) vec_push(&a->refs, ((Ref){x->ref, x->jid}));
         pthread_mutex_unlock(&a->mu);
         if (known) { free(x->ref); free(x->jid); }
-        vec_del(&called, i);
     }
+    called.n = rest;
 }
 static int by_key(const void *x, const void *y) { return (((const Found *)x)->key > ((const Found *)y)->key) - (((const Found *)x)->key < ((const Found *)y)->key); }
 // The keyring may take its time, and may want its password first. So everything
@@ -2072,6 +3009,7 @@ static void removed_drop(int i) { free(removed.v[i].slot); vec_del(&removed, i);
 int mail_removing(void) { int n = 0; for (int i = 0; i < removed.n; i++) n += removed.v[i].busy; return n; }
 bool mail_removed_left(void) { return removed.n; }
 static bool all_read; // what the last run left has been read (jmap_run_unlocked)
+bool engine_all_shown(int account) { const Acc *a = engine_is_demo() ? NULL : acc_of(account); return a && a->loaded && !a->showing && all_read; }
 static void removed_again(void);
 static void look_open(void);
 static void keys_look(void);
@@ -2144,11 +3082,23 @@ static bool peers_sure(void) {
     pthread_mutex_unlock(&peers_mu);
     return ok;
 }
+extern __typeof(mail_certain_when) mail_certain_when __attribute__((weak)); // draft.c; single tests go without
+static bool peers_noted(void) { // written down, in this order: a thread of the store sees to it, the window waits for this lock (890)
+    const bool was = jmap_db_hurry(true);
+    pthread_mutex_lock(&peers_mu);
+    const bool ok = peers_there;
+    if (ok) jmap_db_commit(local, false);
+    pthread_mutex_unlock(&peers_mu);
+    jmap_db_hurry(was);
+    if (ok && mail_certain_when) mail_certain_when(); // and on the disk for certain as soon as that can be: a power cut must not bring back a key that is not trusted any more
+    return ok;
+}
 // Each run has an entry of its own for him: what an earlier one has noted cannot be read as long as the store is closed, and must not be written over (800)
 static u32 peers_run_no;
 static bool peer_late(const char *addr, const void *p, size_t n) {
     char key[400];
     const size_t len = (size_t)snprintf(key, sizeof key, PEER_LATE "%.320s", addr);
+    const bool was = jmap_db_hurry(true); // the window takes that lock as well: a thread of the store sees to it (890)
     pthread_mutex_lock(&peers_mu);
     const bool ok = peers_local;
     for (int i = peers_late.n; ok && !p && i-- > 0;) { // done with: those of all runs. Out of the list as well, it is gone through whenever somebody is asked about
@@ -2162,6 +3112,7 @@ static bool peer_late(const char *addr, const void *p, size_t n) {
     if (ok && p) jmap_db_put(local, key, p, n); else if (ok) jmap_db_del(local, key);
     if (ok) jmap_db_commit(local, false);
     pthread_mutex_unlock(&peers_mu);
+    jmap_db_hurry(was);
     if (!p && str_eq(addr, "*") && atomic_exchange(&keys_go, 0)) { // everybody: done
         Post *done = jmap_post_new(NULL, run_keys_gone);
         done->num = atomic_load(&run_no);
@@ -2179,7 +3130,7 @@ static bool peer_waits(int i, Buf *out) {
     pthread_mutex_unlock(&peers_mu);
     return ok;
 }
-static const PeerStore PEERS = {peers_open, peer_get, peer_put, peers_clear, peers_sure, peer_late, peer_waits};
+static const PeerStore PEERS = {peers_open, peer_get, peer_put, peers_clear, peers_sure, peers_noted, peer_late, peer_waits};
 static void find_peer(const char *key, const char *v, size_t n, void *user) { (void)v, (void)n; jmap_strs_add(user, key); }
 static void *peers_main(void *user) {
     (void)user;
@@ -2232,6 +3183,7 @@ static Db *local_db(void) {
         atomic_store(&answered, false);
         local = jmap_db_memory("local");
         jmap_db_early(local, "op"); // what waits to be sent survives a crash even before the keyring answers
+        jmap_db_hurry(true);
         pthread_mutex_lock(&peers_mu);
         peers_local = true;
         random_bytes(&peers_run_no, sizeof peers_run_no);
@@ -2260,7 +3212,9 @@ static void close_files(void) {
     for (int i = 0; i < called.n; i++) { free(called.v[i].ref); free(called.v[i].jid); }
     vec_free(&called);
     for (int i = 0; i < subs.n; i++) free(subs.v[i].id);
-    for (int i = 0; i < holds.n; i++) { free(holds.v[i].h.email); free(holds.v[i].h.id); free(holds.v[i].h.mid); }
+    for (int i = 0; i < overs.n; i++) free(overs.v[i].id);
+    vec_free(&overs);
+    for (int i = 0; i < holds.n; i++) { free(holds.v[i].h.email); free(holds.v[i].h.id); free(holds.v[i].h.mid); free(holds.v[i].h.to); }
     vec_free(&holds);
     vec_free(&subs);
 }
@@ -2334,9 +3288,13 @@ static const char *accounts_path(void) {
     snprintf(p, sizeof p, "%s/accounts.json", dir_data());
     return p;
 }
+#define KEPT_LEFT "kept-left" // an account was removed: sealed copies that nothing names may be of that one
+static bool no_accounts; // the list was read, and there is none in it: they were removed, not lost
 static bool accounts_unread; // the list is there and could not be read: it is not written over, the accounts in it are nowhere else
 double jmap_accounts_wait = 10; // seconds, until it is tried again
-static bool accounts_due; // what is in memory is not on the disk
+static bool accounts_due, accounts_said; // what is in memory is not on the disk yet; and that is known
+static int accounts_no; // the last one that was given to be written
+static void accounts_saved(void *user, int why);
 static int accounts_timer;
 static void accounts_later(void *user);
 static void accounts_save(void) {
@@ -2378,12 +3336,17 @@ static void accounts_save(void) {
     if (keys_go) jw_kint(&w, "forget", keys_go);
     jw_end_obj(&w);
     errno = 0;
-    const bool ok = write_file(accounts_path(), w.b.p, w.b.n, 0600), full = !ok && (errno == ENOSPC || errno == EDQUOT);
-    if (!ok) log_msg("engine: cannot write %s", accounts_path());
-    if (full && !accounts_due && accs.n) model_op_failed(&(Op){.type = OP_KEYWORDS, .account = accs.v[accs.n - 1]->id}, tr("The disk is full. Nothing is kept on this computer until there is room on it."));
-    accounts_due = !ok; // said once, and written as soon as it goes
-    if (!ok && !accounts_timer) accounts_timer = loop_timer(jmap_accounts_wait, accounts_later, NULL);
+    accounts_due = true;
+    file_later(accounts_path(), w.b.p, w.b.n, 0600 | FILE_KEEP, accounts_saved, (void *)(intptr_t)++accounts_no);
     buf_free(&w.b);
+}
+static void accounts_saved(void *user, int why) {
+    if ((intptr_t)user != accounts_no) return; // a later one is on its way
+    const bool ok = !why, full = why == ENOSPC || why == EDQUOT;
+    if (!ok) log_msg("engine: cannot write %s", accounts_path());
+    if (full && !accounts_said && accs.n) model_op_failed(&(Op){.type = OP_KEYWORDS, .account = accs.v[accs.n - 1]->id}, tr("The disk is full. Nothing is kept on this computer until there is room on it."));
+    accounts_due = accounts_said = !ok; // said once, and written as soon as it goes
+    if (!ok && !accounts_timer) accounts_timer = loop_timer(jmap_accounts_wait, accounts_later, NULL);
 }
 static void accounts_later(void *user) {
     (void)user;
@@ -2426,20 +3389,27 @@ static int rec_by_key(const void *x, const void *y) {
 }
 static bool strange(const Acc *a, const Rec *r) { return r->by && *a->email && (a->parent || !str_ieq(r->by, a->email)); } // made in another account, which had this number before the list was lost. No address: one that is removed (removed_again)
 static int shadow_by_key(const void *x, const void *y) { return (((const Shadow *)x)->key > ((const Shadow *)y)->key) - (((const Shadow *)x)->key < ((const Shadow *)y)->key); }
+static int found_by_key(const void *x, const void *y) { const u64 a = ((const Found *)x)->key, b = ((const Found *)y)->key; return (a > b) - (a < b); }
 static void adopt(Acc *a) { // what the last run did not get done
     bool any = false;
+    // The older ones first, here as well: an order that calls another one off has to find it (shadow_add), or a letter that was taken back is shown in neither account until there is a line
+    if (found.n) qsort(found.v, (size_t)found.n, sizeof *found.v, found_by_key);
     for (int i = 0; i < found.n; i++) any |= found.v[i].account == a->id && !strange(a, found.v[i].rec);
     names_adopt(a, !any);
     for (int i = 0; i < found.n; i++) if (found.v[i].account == a->id && !strange(a, found.v[i].rec)) jmap_refs_in(a, found.v[i].rec); // before anybody sees them
     pthread_mutex_lock(&a->mu);
-    for (int i = 0; i < found.n;) {
-        if (found.v[i].account != a->id || strange(a, found.v[i].rec)) { i++; continue; }
+    int rest = 0;
+    for (int i = 0; i < found.n; i++) {
+        if (found.v[i].account != a->id || strange(a, found.v[i].rec)) { found.v[rest++] = found.v[i]; continue; }
         Rec *r = found.v[i].rec;
         r->key = found.v[i].key;
         r->uid = ++last_uid;
         r->op->account = a->id;
         r->late = true;
-        jmap_rec_due(r, jmap_rec_files(r));
+        // When a letter was tried the last time is not certain: the order is written before it goes, a slow disk may take half a minute for that, and a power cut the note that it went only then.
+        // But not after that run had ended: so the server is given its time to finish with it from now on, or a second one would be made beside the one that it makes late
+        if (((r->op->type == OP_BRING || r->op->type == OP_SEND) && r->tried) || (r->op->type == OP_FILED && r->tried_at > 0)) r->tried_at = time(NULL);
+        jmap_rec_due(r, jmap_rec_files(a, r));
         // Early builds put ids of other accounts into some ops (an older draft, what a letter answers).
         // Where there never was more than one account they are ours. Else no letter is deleted on their word: an older
         // version of a draft may stay. The rest is looked at before it is used (jmap_ops_take, jmap_run_send)
@@ -2449,13 +3419,13 @@ static void adopt(Acc *a) { // what the last run did not get done
         if (r->op->type == OP_SEND && !r->refusal && (r->tried || r->submission || r->some || jmap_begun(r))) vec_push(&a->wired, ((Wired){r->op->temp, 0}));
         else if (r->op->type == OP_SEND && model_undone(r->op->temp)) vec_push(&a->taken, r->op->temp); // the run ended between the word and the order: that comes from model_outgoing
         vec_push(&a->incoming, r);
-        vec_del(&found, i);
     }
+    found.n = rest;
     if (a->incoming.n) qsort(a->incoming.v, (size_t)a->incoming.n, sizeof *a->incoming.v, rec_by_key); // the older ones first
     pthread_cond_signal(&a->wake);
     pthread_mutex_unlock(&a->mu);
     if (a->shadows.n) qsort(a->shadows.v, (size_t)a->shadows.n, sizeof *a->shadows.v, shadow_by_key); // the last word is laid on top
-    if (a->loaded) show_waiting(a);
+    if (a->loaded) twins_back(a), show_waiting(a);
 }
 // What has been sent, or refused, while nobody was there any more to hear it
 typedef struct { int temp; Sent how; char *key, *why; bool partly; char *jid; } News;
@@ -2559,16 +3529,23 @@ void jmap_run_unlocked(Acc *none, Post *p) {
     jmap_db_each(local, "op-ref/", find_name, NULL);
     jmap_db_each(local, "op-sub/", find_sub, NULL);
     jmap_db_each(local, "op-gone/", find_sub, &subs);
+    jmap_db_each(local, "op-over/", find_over, NULL);
     jmap_db_each(local, "op-held/", find_hold, NULL);
+    jmap_db_each(local, "op-twin/", find_twin, NULL);
     jmap_db_each(local, SEALED_KEY, find_sealed, &old_notes);
     jmap_db_each(local, "op-posted/", find_sealed, &old_notes);
+    jmap_db_each(local, "op-saved/", find_sealed, &old_notes);
     jmap_db_each(local, "op-back/", find_sealed, &old_notes);
+    jmap_db_each(local, "op-over/", find_sealed, &old_notes);
     if (old_notes.n) loop_timer(jmap_notes_wait, notes_over, (void *)(intptr_t)p->num);
     jmap_db_each(local, "op-sent/", find_news, &news);
+    for (int i = 0; i < news.n; i++) if (news.v[i].how == SENT_YES && !jmap_set_has(&went_told, news.v[i].key)) jmap_map_put(&went_told, news.v[i].key, "told");
     Backs backs = {0};
     jmap_db_each(local, "op-posted/", find_back, &backs);
     Strs doubts = {0};
     jmap_db_each(local, "op-doubt/", find_doubt, &doubts);
+    jmap_strs_free(&shares_old);
+    jmap_db_each(local, SHARES_BLOB "/", find_doubt, &shares_old);
     pthread_mutex_lock(&peers_mu); // a letter that is read just now may be noting something
     jmap_db_each(local, PEER_KEY, find_peer, &peers);
     jmap_db_each(local, PEER_LATE, find_peer, &peers_late);
@@ -2584,6 +3561,7 @@ void jmap_run_unlocked(Acc *none, Post *p) {
             pthread_mutex_lock(&a->mu);
             for (int x = 0; x < a->refused.n; x++) known |= a->refused.v[x]->key == found.v[i].key;
             pthread_mutex_unlock(&a->mu);
+            for (int x = 0; x < a->untold.n; x++) known |= a->untold.v[x]->key == found.v[i].key;
         }
         if (known) { jmap_rec_free(found.v[i].rec); vec_del(&found, i); } else i++;
     }
@@ -2621,6 +3599,12 @@ void jmap_run_unlocked(Acc *none, Post *p) {
     for (int i = 0; i < news.n; i++) model_temp_used(news.v[i].temp);
     letters_part();
     typedef struct { int account, temp; i64 made, when; Draft d; char *answers, *forwards; bool begun; } Going;
+    for (int i = 0; i < found.n; i++) { // before anybody compares them (jmap_ops.c, waits)
+        const Rec *r = found.v[i].rec;
+        char *message = r->op->type == OP_SEND && r->op->draft && !r->op->draft->sign && !r->op->draft->encrypt ? open_message(found.v[i].account, found.v[i].key, r) : NULL;
+        if (message) model_answer_name(r->op->draft, message);
+        free(message);
+    }
     Vec(Going) going = {0}; // copies: the workers have the ops from the next line on
     Vec(int) off = {0};
     for (int i = 0; i < found.n; i++) {
@@ -2638,6 +3622,7 @@ void jmap_run_unlocked(Acc *none, Post *p) {
         buf_free(&w.b);
         vec_push(&going, g);
     }
+    draft_waits_find();
     Strs kept = {0}; // the kept files that something names: see jmap_kept_name and jmap_finished_name
     for (int i = 0; i < found.n; i++) {
         const Draft *d = found.v[i].rec->op->draft;
@@ -2672,7 +3657,13 @@ void jmap_run_unlocked(Acc *none, Post *p) {
         char key[40];
         Buf b = {0};
         snprintf(key, sizeof key, "op-whose/%d", a->id);
-        if (!*a->whose_seen && jmap_db_get(local, key, &b) && b.n > 17) snprintf(a->whose_seen, sizeof a->whose_seen, "%.16s", b.p);
+        if (!*a->whose_seen && jmap_db_get(local, key, &b) && b.n > 17) seen_set(a, b.p);
+        buf_free(&b);
+        snprintf(key, sizeof key, "op-were/%d", a->id);
+        const bool were = jmap_db_get(local, key, &b);
+        pthread_mutex_lock(&a->mu);
+        if (were && !*a->whose_were) snprintf(a->whose_were, sizeof a->whose_were, "%s", b.p ? b.p : "");
+        pthread_mutex_unlock(&a->mu);
         buf_free(&b);
     }
     model_kept_again();
@@ -2704,6 +3695,8 @@ void jmap_run_unlocked(Acc *none, Post *p) {
     if (news.n) jmap_db_commit(local, false);
     vec_free(&news);
     all_read = true;
+    shares_again();
+    shares_sure();
     peers_begin();
     removed_again();
     for (int i = 0; i < backs.n; i++) for (int k = 0; k < backs.v[i].files && (backs.v[i].back || mail_outbox_has(backs.v[i].letter)); k++) { // it is open again, or can still be taken back
@@ -2712,7 +3705,12 @@ void jmap_run_unlocked(Acc *none, Post *p) {
     }
     vec_free(&backs);
     jmap_db_each(local, "op-back/", find_copies, &kept);
-    jmap_kept_sweep(local, (const char *const *)kept.v, kept.n); // last of all: the ops and the outbox have been read
+    // Last of all: the ops and the outbox have been read
+    const bool nobody = no_accounts && !accs.n && !found.n && !outbox_count(), left = removed.n || jmap_db_has(local, KEPT_LEFT);
+    bool certain = false;
+    if ((nobody || left) && !orphans.n) jmap_kept_sweep_all(local, (const char *const *)kept.v, kept.n, &certain);
+    else jmap_kept_sweep(local, (const char *const *)kept.v, kept.n);
+    if (left && certain && !removed.n) jmap_db_del(local, KEPT_LEFT), jmap_db_commit(local, false); // while anything is uncertain the next start tries again
     jmap_strs_free(&kept);
     model_changed(CH_SETTINGS | CH_OUTBOX);
 }
@@ -2788,30 +3786,41 @@ static void acc_end(Acc *a, bool tell) { // tell: the program goes on
     vec_free(&a->arrived);
     char *all[] = {a->email, a->name, a->url, a->user, a->login, a->jid, a->why, a->query, a->ignored_state, a->my_url, a->my_user, a->whose, a->refusal_said};
     for (int i = 0; i < COUNT(all); i++) free(all[i]);
-    for (int i = 0; i < T_COUNT; i++) { free(a->pushed[i]); free(a->state[i]); jmap_set_free(&a->known[i]); }
+    for (int i = 0; i < T_COUNT; i++) { free(a->pushed[i]); free(a->state[i]); free(a->bound[i]); jmap_set_free(&a->known[i]); }
     for (int i = 0; i < a->incoming.n; i++) jmap_rec_free(a->incoming.v[i]);
     for (int i = 0; i < a->refused.n; i++) jmap_rec_free(a->refused.v[i]);
+    for (int i = 0; i < a->untold.n; i++) jmap_rec_free(a->untold.v[i]);
     for (int i = 0; i < a->ops.n; i++) jmap_rec_free(a->ops.v[i]);
     for (int i = 0; i < a->boxes.n; i++) { Box *b = &a->boxes.v[i]; free(b->jid); free(b->name); free(b->role); free(b->parent); }
-    for (int i = 0; i < a->held.n; i++) { free(a->held.v[i].email); free(a->held.v[i].id); free(a->held.v[i].mid); }
-    for (int i = 0; i < a->held_late.n; i++) { free(a->held_late.v[i].email); free(a->held_late.v[i].id); free(a->held_late.v[i].mid); }
+    for (int i = 0; i < a->held.n; i++) { free(a->held.v[i].email); free(a->held.v[i].id); free(a->held.v[i].mid); free(a->held.v[i].to); }
+    for (int i = 0; i < a->held_late.n; i++) { free(a->held_late.v[i].email); free(a->held_late.v[i].id); free(a->held_late.v[i].mid); free(a->held_late.v[i].to); }
     vec_free(&a->held_late);
     for (int i = 0; i < a->ages.n; i++) free(a->ages.v[i].id);
     vec_free(&a->ages);
     for (int i = 0; i < a->refs.n; i++) { free(a->refs.v[i].ref); free(a->refs.v[i].jid); }
-    jmap_set_free(&a->made); jmap_set_free(&a->uids); jmap_set_free(&a->uid_of); jmap_strs_free(&a->lacking); jmap_set_free(&a->photos); jmap_set_free(&a->shown); jmap_set_free(&a->looked); jmap_set_free(&a->nothing); jmap_set_free(&a->buried); jmap_set_free(&a->broken); jmap_strs_free(&a->reread); jmap_strs_free(&a->unsure); jmap_strs_free(&a->gone_boxes); jmap_strs_free(&a->mine); jmap_strs_free(&a->litter); jmap_strs_free(&a->litter_late); vec_free(&a->taken); vec_free(&a->wired); jmap_uploads_forget(a); vec_free(&a->ups);
+    free(a->share_said); free(a->notes_at);
+    vec_free(&a->share_asked); jmap_set_free(&a->note_at);
+    jmap_set_free(&a->made); jmap_set_free(&a->shared); jmap_set_free(&a->unsaid); jmap_set_free(&a->notes_had); jmap_set_free(&a->notes_odd); jmap_set_free(&a->uids); jmap_set_free(&a->uid_of); jmap_set_free(&a->uid_more); jmap_strs_free(&a->lacking); jmap_set_free(&a->photos); jmap_set_free(&a->shown); jmap_set_free(&a->looked); jmap_set_free(&a->nothing); jmap_set_free(&a->buried); jmap_set_free(&a->broken); jmap_strs_free(&a->reread); jmap_strs_free(&a->unsure); jmap_strs_free(&a->gone_boxes); jmap_strs_free(&a->mine); jmap_strs_free(&a->litter); jmap_strs_free(&a->litter_late); for (int i = 0; i < a->twins.n; i++) free(a->twins.v[i].mid), free(a->twins.v[i].kept); for (int i = 0; i < a->twins_late.n; i++) free(a->twins_late.v[i].mid), free(a->twins_late.v[i].kept); vec_free(&a->twins); vec_free(&a->twins_late); vec_free(&a->taken); vec_free(&a->wired); jmap_uploads_forget(a); vec_free(&a->ups);
     for (int i = 0; i < a->shadows.n; i++) shadow_free(&a->shadows.v[i]);
-    vec_free(&a->gens); vec_free(&a->incoming); vec_free(&a->refused); vec_free(&a->ops); vec_free(&a->boxes); vec_free(&a->held); vec_free(&a->refs);
+    vec_free(&a->gens); vec_free(&a->incoming); vec_free(&a->refused); vec_free(&a->untold); jmap_late_gone(a); jmap_strs_free(&a->over_ids); jmap_strs_free(&a->over_marks); jmap_strs_free(&a->over_late); vec_free(&a->ops); vec_free(&a->boxes); vec_free(&a->held); vec_free(&a->refs); free(a->ref_at);
+    jmap_set_free(&a->named);
     vec_free(&a->shadows); vec_free(&a->clients); vec_free(&a->jobs); vec_free(&a->uploading); vec_free(&a->unwanted);
-    for (int i = 0; i < a->principals.n; i++) { free(a->principals.v[i].ref); free(a->principals.v[i].jid); }
+    for (int i = 0; i < a->principals.n; i++) principal_drop(a->principals.v[i]);
     vec_free(&a->principals);
-    jmap_strs_free(&a->hosts); jmap_strs_free(&a->older); jmap_strs_free(&a->fill.todo); jmap_strs_free(&a->fill.recheck); jmap_strs_free(&a->prefetch); jmap_strs_free(&a->exceptions);
+    jmap_strs_free(&a->hosts); jmap_strs_free(&a->older); jmap_strs_free(&a->fill.todo); jmap_strs_free(&a->fill.recheck); jmap_strs_free(&a->prefetch); jmap_strs_free(&a->exceptions); jmap_strs_free(&a->healed); jmap_strs_free(&a->healed_was);
+    free(a->event_state); free(a->only_in);
     jmap_set_free(&a->fill.seen);
     pthread_cond_destroy(&a->wake); pthread_cond_destroy(&a->slot); pthread_cond_destroy(&a->job);
     pthread_mutex_destroy(&a->mu);
     free(a);
 }
-void jmap_acc_end_prev(Acc *a) { if (a->prev) { acc_end(a->prev, true); a->prev = NULL; } }
+void jmap_acc_end_prev(Acc *a) {
+    pthread_mutex_lock(&a->mu); // the interface looks into it (too_late)
+    Acc *old = a->prev;
+    a->prev = NULL;
+    pthread_mutex_unlock(&a->mu);
+    if (old) acc_end(old, true);
+}
 
 static char *secret_name(const char *email, int id) {
     Buf b = {0};
@@ -2847,9 +3856,11 @@ void engine_start(void) {
     accounts_due = false;
     accounts_unread = !access(accounts_path(), F_OK);
     keys_go = 0;
-    if (read_file(accounts_path(), &b)) {
+    no_accounts = false;
+    if (late_read(accounts_path(), &b)) {
         const Json *j = json_parse(&arena, b.p, b.n), *list = json_get(j, "accounts");
         accounts_unread = !list;
+        no_accounts = list && list->type == J_ARR && !list->child;
         if (list) keys_go = json_int(j, "forget", 0);
         next_id = (int)CLAMP(json_int(j, "next", 1), 1, 1 << 30);
         for (const Json *x = list ? list->child : NULL; x; x = x->next) {
@@ -2928,25 +3939,63 @@ static bool cache_emptied(void) {
     if (d) closedir(d);
     return ok;
 }
+static bool removed_there(int id) { // does the list on the disk say so?
+    Buf b = {0};
+    Arena arena = {0};
+    bool is = false;
+    if (read_file(accounts_path(), &b)) {
+        const Json *gone = json_get(json_parse(&arena, b.p, b.n), "removed");
+        for (const Json *x = gone && gone->type == J_ARR ? gone->child : NULL; x; x = x->next) is |= json_int(x, "id", 0) == id;
+    }
+    arena_free(&arena);
+    buf_free(&b);
+    return is && sync_path(accounts_path()) && folders_sure(dir_data(), 1); // after a power cut too: the list from before, and nothing of the account, would be worse than both
+}
+static void reaped(void) {
+    pthread_mutex_lock(&reap_mu);
+    reaping--;
+    pthread_cond_broadcast(&reap_cv);
+    pthread_mutex_unlock(&reap_mu);
+}
 static void *reap(void *user) {
     dirs_stay(NULL); // the demo may begin before this is over
     Acc *a = user;
     char file[40];
     snprintf(file, sizeof file, "mail-%d", a->id);
+    const int gone = a->id;
     Cred *cred = a->parent ? NULL : jmap_cred_ref(a->cred); // that of a shared account is somebody else's to forget
     jmap_acc_quiet(a);
+    // A list that still names it, and nothing left of it, would be an account that is empty after the next start. On a full disk the cache goes first: that makes room
+    bool listed = true, room = false;
+    while (listed && !atomic_load(&quitting)) {
+        jmap_late_through();
+        if ((listed = !removed_there(gone))) { if (!room) room = cache_emptied(); nanosleep(&(struct timespec){0, 100000000}, NULL); }
+    }
+    if (listed) { // the program ends, and that was never said for certain: it is as it was
+        acc_end(a, true);
+        jmap_cred_drop(cred);
+        reaped();
+        return NULL;
+    }
+    if (local) jmap_db_put(local, KEPT_LEFT, "1", 1), jmap_db_commit(local, false); // what an end in the wrong moment may leave now, the next start clears up
+    blobs_gone(gone);
     for (int i = 0; i < a->ops.n; i++) jmap_rec_forget(a, a->ops.v[i]);
     for (int i = 0; i < a->incoming.n; i++) jmap_rec_forget(a, a->incoming.v[i]);
     for (int i = 0; i < a->refused.n; i++) jmap_rec_forget(a, a->refused.v[i]);
+    untold_over(a, NULL, 0);
+    jmap_over_forget(a);
     jmap_litter_adopt(a);
     while (a->litter.n) { char *id = xstrdup(a->litter.v[a->litter.n - 1]); jmap_litter_gone(a, id); free(id); }
+    jmap_twins_adopt(a);
+    while (a->twins.n) jmap_twin_gone(a, 0);
     while (a->mine.n) { char *id = xstrdup(a->mine.v[a->mine.n - 1]); jmap_sub_forget(a, id); free(id); }
-    while (a->refs.n) { char *ref = xstrdup(a->refs.v[a->refs.n - 1].ref); jmap_ref_set(a, ref, NULL); free(ref); }
+    refs_none(a);
     jmap_held_known(a);
     jmap_held_forget(a);
     char key[40];
     snprintf(key, sizeof key, "op-whose/%d", a->id); jmap_db_del(local, key);
     snprintf(key, sizeof key, "op-were/%d", a->id); jmap_db_del(local, key);
+    snprintf(key, sizeof key, "op-known/%d", a->id); jmap_db_del(local, key);
     Post *p = jmap_post_new(NULL, jmap_run_removed);
     p->uid = (u64)a->id;
     p->num = atomic_load(&run_no);
@@ -2959,25 +4008,21 @@ static void *reap(void *user) {
     jmap_cred_drop(cred);
     p->flag = all;
     jmap_post_send(p);
-    pthread_mutex_lock(&reap_mu);
-    reaping--;
-    pthread_cond_broadcast(&reap_cv);
-    pthread_mutex_unlock(&reap_mu);
+    reaped();
     return NULL;
 }
 static void reap_start(Acc *a) {
     pthread_mutex_lock(&reap_mu);
     reaping++;
     pthread_mutex_unlock(&reap_mu);
-    pthread_t t;
-    if (pthread_create(&t, NULL, reap, a)) reap(a);
-    else pthread_detach(t);
+    loop_thread(reap, a);
 }
 void jmap_run_removed(Acc *none, Post *p) {
     (void)none;
     if (!started || p->num != atomic_load(&run_no)) return; // the next run does it once more
     for (int i = removed.n; i-- > 0;) {
         if ((u64)removed.v[i].id != p->uid) continue;
+        jmap_kept_forgotten_gone(); // sealed copies that nothing names may be of that one
         removed.v[i].busy = false; // something stays, as a password in a closed keyring: when that opens, or at the next start
         if (p->flag) removed_drop(i), accounts_save();
     }
@@ -2991,7 +4036,6 @@ static void removed_again(void) { // the way of engine_remove_account, for an ac
         if (*x->slot || x->parent) outbox_account_gone(x->id); // said for each: whose the shared ones were the model does not know in this run
         if (!*x->slot) a->parent = -1; // it has no password of its own
         model_account_gone(x->id);
-        blobs_gone(x->id);
         adopt(a);
         reap_start(a);
     }
@@ -3036,12 +4080,15 @@ static void *end_all(void *none) {
     return NULL;
 }
 void engine_stop(void) {
+    pthread_mutex_lock(&here_lock); vec_free(&here_now); pthread_mutex_unlock(&here_lock); // the next run hears it anew
     if (!ended(0)) return;
+    jmap_set_free(&went_told);
     jmap_flows_end();
     while (granted.n) granted_drop(0);
     vec_free(&granted);
     if (!started) { close_files(); return; }
     if (accounts_due) accounts_save(); // the last chance
+    if (shares_timer) loop_cancel(shares_timer), shares_told(NULL);
     for (int i = 0; i < accs.n; i++) {
         pthread_mutex_lock(&accs.v[i]->mu);
         accs.v[i]->leaving = true;
@@ -3067,6 +4114,10 @@ void engine_stop(void) {
     if (!ended(jmap_end_wait)) log_msg("engine: the disk does not answer, we leave without it");
     for (int i = 0; i < accepted.n; i++) { free(accepted.v[i].email); free(accepted.v[i].host); }
     vec_free(&accepted);
+    for (int i = 0; i < shares.n; i++) word_free(&shares.v[i]); // what was told has gone from the disk above; the others stay there
+    shares.n = shares_over.n = word_no = 0;
+    vec_free(&shares);
+    for (int i = 0; i < COUNT(parted); i++) free(parted[i].jid), free(parted[i].name), parted[i].jid = parted[i].name = NULL;
     jmap_set_free(&moving);
     bursts = burst_all = 0;
     started = false;
@@ -3078,7 +4129,8 @@ static void take_over(Acc *a, Acc *old) { // the same mail with another way in: 
     for (int i = 0; i < old->gens.n; i++) vec_push(&a->gens, old->gens.v[i]);
     vec_push(&a->gens, old->gen);
     a->shadows.v = old->shadows.v; a->shadows.n = old->shadows.n; a->shadows.cap = old->shadows.cap;
-    old->shadows.v = NULL; old->shadows.n = old->shadows.cap = 0;
+    a->over = old->over, shadows_now++, named_now++;
+    old->shadows.v = NULL; old->shadows.n = old->shadows.cap = old->over = 0;
     a->exceptions.v = old->exceptions.v; a->exceptions.n = old->exceptions.n; a->exceptions.cap = old->exceptions.cap;
     old->exceptions.v = NULL; old->exceptions.n = old->exceptions.cap = 0;
 }
@@ -3153,9 +4205,7 @@ void engine_remove_account(int id) {
     jmap_leaving_end(id, 0);
     vec_push(&removed, ((Removed){id, a->parent ? xstrdup("") : secret_name(a->email, id), true, with_parent}));
     if (!accs.n && !by_server && pgp_autocrypt_store) keys_go = time(NULL);
-    accounts_save();
-    sync_path(dir_data()); // its name too, before anything is deleted
-    blobs_gone(id);
+    accounts_save(); // nothing is deleted before that is certain: see reap
     acc_interrupt(a);
     reap_start(a);
 }
@@ -3172,8 +4222,11 @@ void jmap_run_pushed(Acc *a, Post *p) { // one stream serves the account and all
 }
 // What others share with the person, as the session lists it: accounts of their own
 // here, which come and go with it
+atomic_int jmap_people = 200;
 void jmap_run_shared(Acc *a, Post *p) {
     if (!a || a->parent) return;
+    // jmap_people are shown, as each has its own workers and store. Whoever is shown stays, wherever he stands in the session: only one that it does not name at all has gone
+    int shown = 0, beyond = 0;
     bool changed = false;
     for (int i = accs.n; i-- > 0;) {
         if (i >= accs.n || accs.v[i]->parent != a->id) continue;
@@ -3187,23 +4240,27 @@ void jmap_run_shared(Acc *a, Post *p) {
             pthread_mutex_unlock(&a->mu);
             continue;
         }
-        if (accs.v[i]->shadows.n) {
+        if (accs.v[i]->shadows.n > accs.v[i]->over) {
             char why[ERR_TEXT];
             snprintf(why, sizeof why, tr("What you did last in what %.150s shares with you was not done: it is no longer shared."), accs.v[i]->name && *accs.v[i]->name ? accs.v[i]->name : accs.v[i]->email);
             model_op_failed(&(Op){.type = OP_KEYWORDS, .account = a->id}, why);
         }
+        left_all(accs.v[i]);
         by_server = true;
         account_remove(accs.v[i]->id);
         by_server = false;
         changed = true;
     }
+    for (int i = 0; i < accs.n; i++) shown += accs.v[i]->parent == a->id;
     for (int k = 0; k + 2 < p->n; k += 3) {
         Acc *c = NULL;
         bool unwanted = false;
         for (int i = 0; i < accs.n; i++) if (accs.v[i]->parent == a->id && str_eq(accs.v[i]->jid, p->ids[k])) c = accs.v[i];
         for (int i = 0; i < a->without.n; i++) unwanted |= str_eq(a->without.v[i], p->ids[k]);
         if (unwanted) continue;
+        if (!c && shown >= jmap_people) { beyond++; continue; }
         if (!c) {
+            shown++;
             c = acc_beside(a, next_id++, p->ids[k], p->ids[k + 1], 0);
             acc_start(c);
             changed = true;
@@ -3211,6 +4268,12 @@ void jmap_run_shared(Acc *a, Post *p) {
         Account *m = account_get(c->id);
         if (m) m->readonly = *p->ids[k + 2];
     }
+    if (beyond > a->beyond) {
+        char why[ERR_TEXT];
+        snprintf(why, sizeof why, tr("More people share something with you than Fosta can show: %d of them are left out."), beyond);
+        model_op_failed(&(Op){.type = OP_KEYWORDS, .account = a->id}, why);
+    }
+    a->beyond = beyond;
     if (changed) accounts_save();
     model_changed(CH_ACCOUNTS);
 }

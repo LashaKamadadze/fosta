@@ -10,6 +10,7 @@ void net_cancel_init(Cancel *c);
 void net_cancel_fire(Cancel *c);
 void net_cancel_reset(Cancel *c);
 void net_cancel_free(Cancel *c);
+Cancel *http_stop(HttpClient *c); // what http_abort fires, for others that work for the same request
 
 // The connection alone; stop may be NULL. TLS can then be put on top, twice if a proxy speaks it too.
 Conn *net_open(const char *host, int port, double timeout, Cancel *stop, char err[ERR_TEXT]);

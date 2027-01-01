@@ -5,6 +5,7 @@
 #include "app/compose.h" // uri_list_paths
 #include "app/shell.h"
 #include "pim/pim.h"
+#include "sys/a11y.h"
 #include "sys/sys.h"
 #include <math.h>
 #include <time.h>
@@ -93,10 +94,10 @@ int cal_pages(float size, Page out[2]) {
     return 1;
 }
 // The fingers let go of a page: on to the next, or back
-static void pan_end(void) {
+static void pan_end(bool turns) { // turns: it was the fingers that let go
     float size = MAX(page_size, 1);
     float far = MIN(size * .18f, 96); // as far as in the letters
-    int dir = cal.pan < -far ? 1 : cal.pan > far ? -1 : 0;
+    int dir = !turns ? 0 : cal.pan < -far ? 1 : cal.pan > far ? -1 : 0;
     float at = cal.pan / size;
     if (dir) {
         cal_go(cal_next_period(cal.day, cal.mode, dir), cal.mode);
@@ -126,13 +127,14 @@ static void turn_view(UI *ui, Rect r) {
     if (cal.mode == CAL_AGENDA || hold.kind) return;
     // The wheel is asked for first: of two over the same place the later one gets the sideways movement
     float wx = 0, wy = 0;
-    bool wheel = cal.mode == CAL_MONTH && ui_wheel(ui, rect(r.x, r.y, r.w, month_height(r)), &wx, &wy), end = false;
+    bool wheel = cal.mode == CAL_MONTH && ui_wheel(ui, rect(r.x, r.y, r.w, month_height(r)), &wx, &wy);
+    PanEnd end;
     float dx = ui_pan_x(ui, ID("cal-pan"), r, &end); // over 0: towards what lies at the right
     if (dx != 0 && cal.turned == 0) {
         if (wheel_step(ui)) cal_go(cal_next_period(cal.day, cal.mode, dx > 0 ? 1 : -1), cal.mode);
         else cal.pan = CLAMP(cal.pan - dx, -r.w * .9f, r.w * .9f), cal.across = true;
     }
-    if (end && cal.pan != 0) pan_end();
+    if (end && cal.pan != 0) pan_end(end == PAN_LIFTED);
     if (wheel) {
         static float sum;
         static double last;
@@ -190,11 +192,18 @@ void label_struck(UI *ui, TextStyle st, Rect r, Color c, const char *s, bool str
 }
 
 // ── Events, ready to draw ───────────────────────────────────────
+static int item_cmp(const void *x, const void *y) { // a whole day begins with the day here, not with that of Greenwich
+    const Item *a = x, *b = y;
+    if (a->span.first != b->span.first) return a->span.first < b->span.first ? -1 : 1;
+    if (a->span.all_day != b->span.all_day) return a->span.all_day ? -1 : 1;
+    if (a->start != b->start) return a->start < b->start ? -1 : 1;
+    if (a->end != b->end) return a->end > b->end ? -1 : 1; // the longer one first
+    return (a->e->id > b->e->id) - (a->e->id < b->e->id);
+}
 int items_between(Day first, Day last, Item **out) {
-    enum { MAX_OCC = 4096 };
     Arena *a = &app.ui->frame;
-    Occurrence *occ = arena_alloc(a, MAX_OCC * sizeof *occ);
-    int n = cal_range(((i64)first - 1) * 86400, ((i64)last + 2) * 86400, occ, MAX_OCC), k = 0;
+    const Occurrence *occ;
+    int n = cal_range_all(((i64)first - 1) * 86400, ((i64)last + 2) * 86400, &occ), k = 0;
     Item *v = arena_alloc(a, (size_t)(n + 2) * sizeof *v);
     for (int i = 0; i < n; i++) {
         CalEvent *e = event_get(occ[i].event);
@@ -205,12 +214,32 @@ int items_between(Day first, Day last, Item **out) {
     }
     const CalEvent *p = cal.asked_only ? cal.asked : NULL;
     const Span ps = p ? span_of(p->start, p->end, p->all_day, NULL) : (Span){0};
-    if (p && ps.first <= last && ps.last >= first) {
-        int at = k++;
-        for (; at > 0 && v[at - 1].start > p->start; at--) v[at] = v[at - 1];
-        v[at] = (Item){(CalEvent *)p, p->start, p->end, ps, cal_tint(calendar_color(p))};
-    }
+    if (p && ps.first <= last && ps.last >= first) v[k++] = (Item){(CalEvent *)p, p->start, p->end, ps, cal_tint(calendar_color(p))};
+    if (k > 1) qsort(v, (size_t)k, sizeof *v, item_cmp);
     *out = v;
+    return k;
+}
+static struct { Day day; int n, met; } left_out[512]; // by day
+int items_left(Day d) { const int i = (int)((u32)d % COUNT(left_out)); return left_out[i].day == d ? left_out[i].n : 0; }
+void items_left_say(UI *ui, Id id, Rect r, Day d, int align) {
+    if (!items_left(d)) return;
+    const char *more = arena_printf(&ui->frame, tr("%d more"), items_left(d));
+    ui_text(ui, r, T_SMALL, ui->t->text2, align, more);
+    ui_access(ui, id, r, "label", more, NULL);
+}
+int items_left_met(Day d) { return items_left(d) ? left_out[(u32)d % COUNT(left_out)].met : 0; }
+int items_drawn(Day first, Day last, Item **out) {
+    enum { MOST = 600 }; // of one day, whatever page it stands on: the arrows go to the same ones that are drawn
+    const int all = items_between(first, last, out);
+    Item *v = *out;
+    int k = 0, of_day = 0;
+    for (Day d = first; d <= last && d < first + COUNT(left_out); d++) left_out[(u32)d % COUNT(left_out)] = (typeof(*left_out)){d, 0, 0};
+    for (int i = 0; i < all; i++) {
+        of_day = i && v[i].span.first == v[i - 1].span.first ? of_day + 1 : 0;
+        const Day d = MAX(v[i].span.first, first);
+        if (of_day < MOST || v[i].e == cal.asked || cal_is_chosen(&v[i])) v[k++] = v[i];
+        else if (d < first + COUNT(left_out)) left_out[(u32)d % COUNT(left_out)].n++, left_out[(u32)d % COUNT(left_out)].met += event_look(v[i].e) != LOOK_DECLINED;
+    }
     return k;
 }
 bool cal_in_strip(const Item *it) { return it->span.all_day || it->end - it->start >= 86400; }
@@ -291,6 +320,11 @@ void today_ring(UI *ui, float cx, float cy, float radius, bool waves) {
     }
 }
 
+void mini_month_focus(UI *ui, Id id, Day d) {
+    ui_push_id(ui, id);
+    ui_focus(ui, ID("d%d", d));
+    ui_pop_id(ui);
+}
 // ── The small month ─────────────────────────────────────────────
 Day mini_month(UI *ui, Id id, float x, float y, Day *shows, Day picked, Day band_first, Day band_last, bool marks) {
     const Theme *t = ui->t;
@@ -299,6 +333,16 @@ Day mini_month(UI *ui, Id id, float x, float y, Day *shows, Day picked, Day band
     float cw = (float)MINI_W / 7, rh = 26;
     day_split(first, &year, &month, NULL);
     ui_push_id(ui, id);
+    // Alone it is one stop for Tab, too, and there the arrows go from day to day
+    Day at = INT32_MIN;
+    for (Day d = grid; d < grid + 42 && !marks; d++) if (ui_has_focus(ui, ID("d%d", d))) at = d;
+    if (at != INT32_MIN) {
+        const int by = ui_key(ui, KEY_LEFT, 0) ? -1 : ui_key(ui, KEY_RIGHT, 0) ? 1 : ui_key(ui, KEY_UP, 0) ? -7 : ui_key(ui, KEY_DOWN, 0) ? 7 : 0;
+        if (by) {
+            ui_focus(ui, ID("d%d", at += by));
+            if (at < grid || at >= grid + 42) *shows = at, first = month_first(at), grid = week_first(first, cfg.week_monday), day_split(first, &year, &month, NULL);
+        }
+    } else at = picked >= grid && picked < grid + 42 ? picked : first;
     ui_textf(ui, rect(x + 10, y, MINI_W - 72, 28), T_BODY_MED, t->text, -1, "%s %d", month_name(month), year);
     if (ui_icon_button(ui, ID("prev"), rect(x + MINI_W - 56, y, 28, 28), IC_CHEVRON_LEFT, tr("Previous month"), BTN_SMALL)) *shows = day_add_months(first, -1);
     if (ui_icon_button(ui, ID("next"), rect(x + MINI_W - 28, y, 28, 28), IC_CHEVRON_RIGHT, tr("Next month"), BTN_SMALL)) *shows = day_add_months(first, 1);
@@ -313,7 +357,7 @@ Day mini_month(UI *ui, Id id, float x, float y, Day *shows, Day picked, Day band
     bool busy[42] = {0};
     if (marks) {
         Item *it;
-        int n = items_between(grid, grid + 41, &it);
+        int n = items_drawn(grid, grid + 41, &it);
         for (int i = 0; i < n; i++)
             for (Day d = MAX(it[i].span.first, grid); d <= MIN(it[i].span.last, grid + 41); d++) busy[d - grid] |= event_look(it[i].e) != LOOK_DECLINED;
     }
@@ -332,8 +376,8 @@ Day mini_month(UI *ui, Id id, float x, float y, Day *shows, Day picked, Day band
             if (h.clicked) out = d;
             if (d == picked && !(a <= d && d <= b)) dl_rect(ui->d, c, t->select, 6);
             else if (h.hover) dl_rect(ui->d, c, t->hover, 6);
-            // Beside the planner the arrow keys go from day to day already: one stop for Tab, not 42
-            if ((!marks || d == picked) && ui_focus_visible(ui, ID("d%d", d))) ui_focus_ring(ui, c, 6);
+            // One stop for Tab, not 42: beside the planner its arrow keys go from day to day already
+            if (d == (marks ? picked : at) && ui_focus_visible(ui, ID("d%d", d))) ui_focus_ring(ui, c, 6);
             Color ink = m != month ? t->text3 : d == now ? t->text : busy[row * 7 + i] || !marks ? t->text : t->text2;
             TextStyle st = d == now || d == picked ? medium(ui, T_SMALL) : ui_type(ui, T_SMALL);
             dl_label(ui->d, st, c, 0, ink, arena_printf(&ui->frame, "%d", dom), dom > 9 ? 2 : 1);
@@ -369,26 +413,34 @@ static void calendar_store(int id, const char *name, u32 color, int visible) {
     n.id = MAX(id, 0);
     cal_save(&n);
 }
-static void export_to(const char *path, void *user) {
-    char err[256] = "";
-    if (!path) return;
-    if (cal_export((int)(intptr_t)user, path, err)) ui_toast(app.ui, tr("Calendar exported"), NULL, NULL, NULL);
+static void exported(void *user, bool ok, const char *err) {
+    (void)user;
+    if (!app.ui) return;
+    if (ok) ui_toast(app.ui, tr("Calendar exported"), NULL, NULL, NULL);
     else ui_toast(app.ui, err[0] ? err : tr("The file could not be written. Choose another folder."), NULL, NULL, NULL);
 }
+static void export_to(const char *path, void *user) { if (path) cal_export((int)(intptr_t)user, path, exported, NULL), saving_watch(); }
 static void import_read(char **paths, int n, void *user) {
     char err[256] = "";
     int good = 0, fresh = 0, newer = 0, known = 0;
     if (user && !cal_get((int)(intptr_t)user)) { shell_error(tr("The calendar that this file was for is no longer here.")); return; }
     const char *before = act_last();
     act_group_begin();
-    for (int i = 0; i < n; i++) if (cal_import(paths[i], (int)(intptr_t)user ? (int)(intptr_t)user : cal_default(), err)) good++, cal_brought(&fresh, &newer, &known);
+    Buf bad = {0};
+    for (int i = 0; i < n; i++) {
+        *err = 0;
+        if (cal_import(paths[i], (int)(intptr_t)user ? (int)(intptr_t)user : files_calendar(), err)) good++, cal_brought(&fresh, &newer, &known);
+        else file_not_in(&bad, n, paths[i], err[0] ? err : tr("This is not a calendar file. Choose one that ends in .ics."));
+    }
     char said[300];
     events_said(fresh, newer, known, said, sizeof said);
     act_group_end(said);
-    if (!app.ui) return;
-    if (good) calendar_imported();
+    if (!app.ui) { buf_free(&bad); return; }
+    if (good && app.view == VIEW_MAIL && beside_shown()) beside_imported(); // dropped there, and there it is seen
+    else if (good) calendar_imported();
     if (act_last() != before) toast_undo(); else if (good) ui_toast(app.ui, said, NULL, NULL, NULL); // all of them were here, and there is nothing to take back
-    if (good < n) ui_toast(app.ui, err[0] ? err : tr("This is not a calendar file. Choose one that ends in .ics."), NULL, NULL, NULL);
+    if (bad.n) { if (good) shell_error(bad.p); else ui_toast(app.ui, bad.p, NULL, NULL, NULL); }
+    buf_free(&bad);
 }
 
 static void import_from(char **paths, int n, void *user) { if (files_given(n)) files_read(paths, n, import_read, user); }
@@ -442,6 +494,7 @@ static void calendar_menu(UI *ui) {
     }
 }
 // The calendars have come in whatever order the accounts were loaded in, so they are gone through by account: else the second account would write the next event, and invite, after one start and not after another
+const char *cal_nowhere(void) { return calendars_kept() ? tr("Add a calendar first. The ones you have are read-only.") : tr("Your mail server keeps no calendars."); }
 int cal_default(void) {
     const char *want = setting_get("calendar.default");
     int first = 0, own = 0, named = 0;
@@ -536,6 +589,12 @@ void calendar_sidebar(Rect r) {
         else calendar_row(ui, c, rect(x, y, w, 32)), y += 32;
     }
     if (side.naming < 0) y += name_field(ui, x, y, w);
+    else if (!calendars_kept()) {
+        const char *none = tr("Your mail server keeps no calendars.");
+        const Rect at = rect(x + 12, y + 6, w - 24, 60);
+        dl_paragraph(ui->d, ui_type(ui, T_SMALL), at, roundf(18 * ui->text_scale), 0, ui->t->text2, none, -1);
+        ui_access(ui, ID("cal-none"), at, "label", none, NULL);
+    }
     else if (ui_button(ui, ID("cal-add"), rect(x, y + 2, w, 32), IC_PLUS, tr("Add calendar"), BTN_QUIET | BTN_LEFT_ALIGN)) {
         side.naming = -1;
         side.naming_started = false;
@@ -585,7 +644,8 @@ static void bar_view(UI *ui, Rect r) {
 
     // From the right: the one action, unless the sidebar shows it, then the ways of looking
     const char *label = tr("New event");
-    if (app.sidebar_shown && shell_lead() == 0) {
+    if (!calendars_kept()) cal.new_at = rect(r.x + 16, r.y, 32, BAR_H);
+    else if (app.sidebar_shown && shell_lead() == 0) {
         if (!ui_access_find(ui, label, "button", &cal.new_at)) cal.new_at = rect(r.x + 16, r.y, 32, BAR_H);
     } else if (roomy) {
         Rect b = cut_right(&c, ui_button_width(ui, IC_PLUS, label, BTN_PRIMARY));
@@ -660,7 +720,7 @@ static void bar_view(UI *ui, Rect r) {
 static bool find_chosen(Item *out) {
     Item *it;
     Day d = day_of(cal.occurrence, NULL, NULL);
-    int n = cal.event ? items_between(d - 1, d + 1, &it) : 0;
+    int n = cal.event ? items_drawn(d - 1, d + 1, &it) : 0;
     for (int i = 0; i < n; i++) if (cal_is_chosen(&it[i])) { *out = it[i]; return true; }
     return false;
 }
@@ -668,7 +728,7 @@ static bool find_chosen(Item *out) {
 static bool step_event(int dir) {
     if (cal.mode == CAL_AGENDA) return agenda_step(dir);
     Item *it;
-    int all = items_between(cal.day, cal.day, &it), n = 0, at = -1;
+    int all = items_drawn(cal.day, cal.day, &it), n = 0, at = -1;
     for (int i = 0; i < all; i++) if (!cal.asked_only || it[i].e != cal.asked) it[n++] = it[i];
     for (int i = 0; i < n; i++) if (cal_is_chosen(&it[i])) at = i;
     if (!n) return false;
@@ -680,6 +740,7 @@ static bool step_event(int dir) {
 void cal_keys(UI *ui) {
     if (ui_typing(ui) || letter_in_front() || app.settings_open || app.palette_open || hold.kind) return;
     const bool alone = !cal.beside; // C, J, K and the rest belong to the letters where there are any
+    const CalView was = cal;
     static const char *const modes[] = {"d", "w", "m", "a"};
     for (int i = 0; i < 4 && alone; i++) if (ui_shortcut(ui, modes[i])) cal_go(cal.day, (CalMode)i);
     if (ui_shortcut(ui, "t")) cal_go(today(), cal.mode), grid_scroll_to(-1);
@@ -697,8 +758,11 @@ void cal_keys(UI *ui) {
     if (ui_key(ui, KEY_DOWN, 0)) step = 1;
     if (step && cal.mode == CAL_MONTH) cal_go(cal.day + 7 * step, CAL_MONTH);
     else if (step) step_event(step);
+    static const char *const ways[] = {"Day", "Week", "Month", "Agenda"};
+    if (cal.mode != was.mode) a11y_say(tr(ways[cal.mode]), false);
+    if (alone && (cal.day != was.day || cal.mode != was.mode || cal.event != was.event || cal.occurrence != was.occurrence)) ui_focus(ui, 0); // the keys are about the planner now, whatever Tab had come to
     // Esc lets go of the chosen event and stops there; the way to the letters is ctrl+1
-    if (!shell_drawer() && (alone || cal.event) && ui_key(ui, KEY_ESC, 0)) cal_choose(NULL);
+    if ((alone || cal.event) && ui_key(ui, KEY_ESC, 0)) cal_choose(NULL);
     Item it;
     if (!find_chosen(&it)) {
         if (!alone) { // these mean an event, be it gone by now, and never the letter beside it
@@ -753,7 +817,7 @@ void events_said(int fresh, int newer, int known, char *out, int n) {
     buf_free(&b);
 }
 // The first event of the file that is still to come, or else its last one
-void calendar_imported(void) {
+int imported_first(i64 *at) {
     const int *ids;
     int n = cal_imported(&ids), found = 0;
     i64 now = time(NULL), best = 0;
@@ -763,15 +827,19 @@ void calendar_imported(void) {
     for (int i = 0; i < n; i++) {
         const CalEvent *c = event_get(ids[i]);
         if (!c) continue;
-        i64 at = c->start;
-        for (int o = 0; o < k; o++) if (occ[o].event == ids[i]) { at = occ[o].start; break; }
-        bool ahead = at + (c->end - c->start) > now;
-        if (!best || (ahead ? best < now || at < best : best < now && at > best)) best = at, found = ids[i];
+        i64 first = c->start;
+        for (int o = 0; o < k; o++) if (occ[o].event == ids[i]) { first = occ[o].start; break; }
+        bool ahead = first + (c->end - c->start) > now;
+        if (!best || (ahead ? best < now || first < best : best < now && first > best)) best = first, found = ids[i];
     }
     free(occ);
-    if (!best) return;
-    CalEvent *e = event_get(found);
-    calendar_show_event(found, best, e && e->all_day);
+    *at = best;
+    return best ? found : 0;
+}
+void calendar_imported(void) {
+    i64 at;
+    const CalEvent *e = event_get(imported_first(&at));
+    if (e) calendar_show_event(e->id, at, e->all_day);
 }
 // The card of an event that was brought up opens once the page has come to rest
 static void reveal(UI *ui) {
@@ -827,6 +895,18 @@ static void delete_view(UI *ui) {
 }
 
 // ── The view ────────────────────────────────────────────────────
+void cal_take_files(UI *ui, Rect over, Rect frame, float radius) { // a calendar file dropped onto the planner
+    size_t n;
+    if (ui_dragging(ui, "emails")) return;
+    if (ui_drag_over(ui, over, "text/uri-list")) ui_frame(ui, frame, radius, 2);
+    const char *uris = ui_drop(ui, over, "text/uri-list", &n);
+    if (!uris) return;
+    char **paths;
+    const int k = uri_list_paths(uris, n, &paths);
+    import_from(paths, k, NULL);
+    for (int i = 0; i < k; i++) free(paths[i]);
+    free(paths);
+}
 void cal_planner(UI *ui, Rect r, float radius) {
     hold_new_press(ui);
     if (cal.day >= today() - 1 && cal.day <= today() + 40) ui_repaint_in(ui, 60 - fmod((double)time(NULL), 60) + .05); // the line of now moves on
@@ -857,21 +937,12 @@ void view_calendar(Rect r) {
     float radius = edge > 0 ? 10 : 0;
     dl_rect(ui->d, r, t->sheet, radius);
     dl_border(ui->d, r, t->line, radius, 1);
+    cal.chosen_id = cal.day_id = 0;
     cal_planner(ui, r, radius);
+    ui_access_active(ui, 0, cal.event && cal.chosen_id ? cal.chosen_id : cal.day_id);
     reveal(ui);
 
-    // A calendar file dropped onto the planner
-    size_t dn;
-    const bool open = !compose_lies_here(ui);
-    if (open && ui_drag_over(ui, whole, "text/uri-list")) ui_frame(ui, inset(r, 1, 1), radius, 2);
-    const char *uris = open ? ui_drop(ui, whole, "text/uri-list", &dn) : NULL;
-    if (uris) {
-        char **paths;
-        int k = uri_list_paths(uris, dn, &paths);
-        import_from(paths, k, NULL);
-        for (int i = 0; i < k; i++) free(paths[i]);
-        free(paths);
-    }
+    cal_take_files(ui, whole, inset(r, 1, 1), radius);
     delete_view(ui);
     cal_card_view();
     cal_quick_view();

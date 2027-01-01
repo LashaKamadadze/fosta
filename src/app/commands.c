@@ -229,7 +229,10 @@ static void run_key(Cmd c) {
     if (!repeating || walk) cmd_run(c);
 }
 static void chosen_anew(void);
-void commands_keys(void) {
+static bool of_letters(int c) { // it is about the list, or the letter that is open
+    return table[c].flags & NEEDS_MAIL || (c >= CMD_NEXT && c <= CMD_SELECT_ALL) || (c >= CMD_FIND && c <= CMD_ZOOM_RESET) || c == CMD_MARK_ALL_READ;
+}
+static void run_keys(bool over) { // over: the letters lie under something, and hear nothing
     UI *ui = app.ui;
     chosen_anew();
     if (app.locked || app.setup_open || app.settings_open || app.shortcuts_open) return;
@@ -237,13 +240,16 @@ void commands_keys(void) {
     keys_load();
     bool writing = letter_in_front();
     for (int c = 1; c < CMD_COUNT; c++) {
-        if (writing && plain(keys[c])) continue;
+        if ((writing && plain(keys[c])) || (over && of_letters(c))) continue;
         if (c == CMD_BACK) continue; // Esc comes last: overlays and fields have the first claim
         if (keys[c][0] && ui_shortcut(ui, keys[c])) { run_key((Cmd)c); return; }
     }
-    for (int i = 0; i < COUNT(also); i++) if (!(writing && (also[i].cmd == CMD_TRASH || plain(also[i].key))) && ui_shortcut(ui, also[i].key)) { run_key(also[i].cmd); return; }
-    if (keys[CMD_BACK][0] && !writing && !ui_typing(ui) && ui_shortcut(ui, keys[CMD_BACK])) cmd_run(CMD_BACK);
+    for (int i = 0; i < COUNT(also); i++) if (!(over && of_letters(also[i].cmd)) && !(writing && (also[i].cmd == CMD_TRASH || plain(also[i].key))) && ui_shortcut(ui, also[i].key)) { run_key(also[i].cmd); return; }
+    if (keys[CMD_BACK][0] && !over && !writing && !ui_typing(ui) && ui_shortcut(ui, keys[CMD_BACK])) cmd_run(CMD_BACK);
 }
+
+void commands_keys(void) { run_keys(false); }
+void commands_keys_over(void) { run_keys(true); }
 
 Cmd cmd_undo_key(void) { // for a card that lies over everything, where commands_keys gets nothing: 0, or what was pressed
     static const Cmd both[] = {CMD_UNDO, CMD_REDO};
@@ -327,17 +333,19 @@ int whole_targets(int n, int **emails) {
     if (!n || !by_thread() || mailbox_meant()) return n;
     Vec(int) threads = {0};
     int max = 0, k = 0, last = 0;
-    for (int i = 0; i < n; i++) { const Email *e = email_get((*emails)[i]); last = MAX(last, e ? e->thread : 0); }
-    bool *seen = xcalloc((size_t)last + 1, sizeof *seen); // there may be 100,000
+    int *of = xmalloc((size_t)n * sizeof *of); // there may be 100,000
+    for (int i = 0; i < n; i++) { rows_ahead(*emails, i, n, false); const Email *e = email_get((*emails)[i]); of[i] = e ? e->thread : 0; last = MAX(last, of[i]); }
+    bool *seen = xcalloc((size_t)last + 1, sizeof *seen);
     for (int i = 0; i < n; i++) {
-        const Email *e = email_get((*emails)[i]);
-        if (!e || seen[e->thread]) continue;
-        seen[e->thread] = true;
-        vec_push(&threads, e->thread), max += thread_get(e->thread) ? thread_get(e->thread)->emails.n : 0;
+        if (!of[i] || seen[of[i]]) continue;
+        seen[of[i]] = true;
+        const Thread *t = thread_get(of[i]);
+        vec_push(&threads, of[i]), max += t ? t->emails.n : 0;
     }
-    free(seen);
+    free(seen), free(of);
     int *all = arena_alloc(&app.ui->frame, (size_t)(max + 1) * sizeof(int));
     for (int i = 0; i < threads.n; i++) {
+        rows_ahead(threads.v, i, threads.n, true);
         const Thread *t = thread_get(threads.v[i]);
         for (int j = 0; t && j < t->emails.n && k < max; j++) {
             const Email *e = email_get(t->emails.v[j]);
@@ -415,6 +423,7 @@ static Email *target_email(void) {
 }
 static bool all_have(const int *v, int n, u32 flag) {
     for (int i = 0; i < n; i++) {
+        rows_ahead(v, i, n, false);
         Email *e = email_get(v[i]);
         if (e && !(e->flags & flag)) return false;
     }
@@ -422,6 +431,7 @@ static bool all_have(const int *v, int n, u32 flag) {
 }
 static bool any_has(const int *v, int n, u32 flag) {
     for (int i = 0; i < n; i++) {
+        rows_ahead(v, i, n, false);
         Email *e = email_get(v[i]);
         if (e && e->flags & flag) return true;
     }
@@ -452,6 +462,7 @@ static Parting parting(const int *v, int n) {
     const int meant = mailbox_meant();
     Parting p = {0};
     for (int i = 0, last = 0, lost = 0; i < n; i++) {
+        rows_ahead(v, i, n, false);
         const Email *e = email_get(v[i]);
         if (!e || outbox_for(e->id).id) continue; // what waits to be sent stays
         const int row = by_thread() ? e->thread : e->id;
@@ -645,6 +656,7 @@ static bool enabled_now(Cmd c) {
         if (app.view != VIEW_MAIL || !targets(&v)) return false;
         Email *e = target_email();
         if (table[c].flags & ONE && too_many()) return false;
+        if (c == CMD_LETTER_EVENT && !calendars_kept()) return false;
         if (c == CMD_UNSUBSCRIBE) return e && e->list_unsub;
         if (c == CMD_BLOCK) return e && e->from.n && !email_is_mine(e->from.v[0].email); // act_block would not, and "Blocked" would be said
         if (c == CMD_ARCHIVE && here_is(ROLE_ARCHIVE)) return false;
@@ -653,6 +665,8 @@ static bool enabled_now(Cmd c) {
     }
     switch (c) {
     case CMD_UNDO: return act_last() != NULL;
+    case CMD_NEW_CONTACT: return contacts_kept();
+    case CMD_NEW_EVENT: return calendars_kept();
     case CMD_OPEN: case CMD_SELECT: return app.view == VIEW_MAIL && app.cursor;
     case CMD_FIND: case CMD_ZOOM_IN: case CMD_ZOOM_OUT: case CMD_ZOOM_RESET: return app.view == VIEW_MAIL && app.thread;
     case CMD_SHARE: return share_here(&(ShareKind){0}) != 0;
@@ -948,7 +962,7 @@ static Rect picker_place(Cmd c) { // under the button or the pointer, or in the 
     const Rect in = reader_place();
     for (int i = 0; i < n; i++) // by key it opens where the button would have opened it
         if (str_eq(v[i].role, "button") && str_eq(v[i].name, cmd_label(c)) && v[i].r.x >= in.x && v[i].r.y < in.y + BAR_H && v[i].r.x < in.x + in.w) return v[i].r;
-    if (only_row) return rect(ui->mx, ui->my, 1, 1);
+    if (only_row) return ui_here(ui);
     return rect(MAX(16, ui->w * .5f - 150), BAR_H, 1, 1);
 }
 
@@ -962,7 +976,7 @@ static void saved_to(const char *path, void *user) {
     char err[256] = "";
     if (!path || !held.n || !app.ui) return;
     save_bad = exports_bad();
-    if (mail_export(held.v, held.n, path, held.n > 1, err)) save_look(NULL);
+    if (mail_export(held.v, held.n, path, held.n > 1, err)) save_look(NULL), saving_watch();
     else shell_error(err[0] ? err : tr("The file could not be written. Choose another folder."));
 }
 static void save_file(void) {
@@ -998,7 +1012,7 @@ static void answer_here(int email, bool ok, int what, bool beside) {
     switch (c) {
     case CMD_REPLY: draft_reply(e->id, false, NULL, &d); break;
     case CMD_REPLY_ALL: draft_reply(e->id, true, NULL, &d); break;
-    case CMD_FORWARD: draft_forward(e->id, false, &d); break;
+    case CMD_FORWARD: draft_forward(e->id, false, &d); letter_unpacked_along(e->id, &d); break;
     case CMD_FORWARD_FILE: draft_forward(e->id, true, &d); break; // the server puts the letter itself in
     default: // redirect: the letter as it is, to somebody else, answers go to the sender
         draft_forward(e->id, false, &d);
@@ -1272,7 +1286,7 @@ static void run_mail(Cmd c) {
     if (rows > 1) { // what went is what is said (380)
         const int went = act_changed(w, may);
         rows = by_thread() ? 0 : went;
-        for (int i = 0, last = 0; by_thread() && i < went; i++) if (email_get(w[i])->thread != last) last = email_get(w[i])->thread, rows++;
+        for (int i = 0, last = 0; by_thread() && i < went; i++) { rows_ahead(w, i, went, false); const int t = email_get(w[i])->thread; rows += t != last, last = t; }
         if (went) first = email_get(w[0]);
     }
     if (c == CMD_TRASH) parting_said(&parts);
@@ -1293,6 +1307,27 @@ static void run_mail(Cmd c) {
 
 // ── Back and forth ──────────────────────────────────────────────
 static bool time_sure;
+enum { LONG_KEY = 0x9a1 };
+static void long_stop(void *user) { (void)user; act_long_stop(); }
+static void long_tell(void *user) {
+    (void)user;
+    static const char *const WORDS[] = {"", "Importing contacts", "Deleting contacts", "Taking it back", "Doing it again"};
+    float part = 0;
+    int kind = 0;
+    bool stopping = false, goes = act_long_goes(&part, &kind, &stopping);
+    if (!app.ui) return;
+    if (!goes) { ui_toast_progress(app.ui, LONG_KEY, NULL, 2); return; }
+    ui_toast_progress_stop(app.ui, LONG_KEY, stopping ? tr("Stopping") : tr(WORDS[CLAMP(kind, 0, COUNT(WORDS) - 1)]), MIN(part, .99f), stopping ? NULL : tr("Stop"), long_stop);
+    loop_timer(.1, long_tell, NULL);
+}
+void long_shown(void) { loop_timer(.25, long_tell, NULL); }
+static void time_flipped(bool back, bool stopped, const char *name) {
+    if (!app.ui) return;
+    long_tell(NULL);
+    if (stopped) { ui_toast(app.ui, tr("Stopped. Nothing was changed."), NULL, undone_shown, NULL); return; }
+    toasts_drop();
+    ui_toast(app.ui, and_lost(arena_printf(&app.ui->frame, back ? tr("Undone: %s") : tr("Redone: %s"), name)), NULL, undone_shown, NULL);
+}
 static void go_through_time(bool back) {
     const char *name = act_last();
     if (!time_sure && cal_undo_asks(back)) return;
@@ -1316,6 +1351,7 @@ static void go_through_time(bool back) {
         act_forget(back);
         return;
     }
+    if (act_flip_long(back, time_flipped)) { run_of.names.n = 0, long_shown(); return; } // very much: it goes on, and is said at the end
     if (!(back ? act_undo(what, sizeof what) : act_redo(what, sizeof what))) return;
     came++;
     toasts_drop();

@@ -62,3 +62,25 @@ type calendar
 wait 300
 key enter
 check view calendar
+# Where it lies over the letter it has the keys at once: the arrows walk through the day, and not through the list behind it
+cmd go-mail
+size 1000 900 1
+wait 300
+key ctrl+shift+\
+wait 400
+check beside over
+key t
+wait 300
+key up
+key up
+key enter
+wait 200
+check letter Bookshelf
+expect "Edit" button
+key esc
+wait 200
+key esc
+key esc
+wait 400
+check beside shut
+check letter Bookshelf

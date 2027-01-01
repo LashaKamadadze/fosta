@@ -127,6 +127,36 @@ static bool addrs_text(const Addrs *a, int field, TextFn fn, void *user) {
     }
     return false;
 }
+// The words of a very long text, folded, a blank before each: to find some that stand in a row it is read with every letter typed, and a letter of 1 MB is slow to take apart.
+// Made when the letter comes into the index, and kept as long as its text: with it that takes twice the room
+enum { LONG_TEXT = 1 << 15 };
+typedef struct { int id; u64 key; char *words; size_t n; } Folded;
+static struct { Vec(Folded) v; Dict at; } folded; // at: place + 1, by letter
+static void folded_drop(int i) {
+    dict_set(&folded.at, dict_of(folded.v.v[i].id), 0);
+    free(folded.v.v[i].words);
+    folded.v.v[i] = folded.v.v[--folded.v.n];
+    if (i < folded.v.n) dict_set(&folded.at, dict_of(folded.v.v[i].id), i + 1);
+}
+static const Folded *folded_of(const Email *e) { // NULL: it is not that long
+    const char *text = e->text ? e->text : e->html;
+    const bool html = !e->text;
+    const size_t n = text ? strlen(text) : 0;
+    const int at = dict_get(&folded.at, dict_of(e->id));
+    const u64 key = n < LONG_TEXT ? 0 : hash_bytes(text, n, 11 + html);
+    if (at && folded.v.v[at - 1].key == key) return &folded.v.v[at - 1];
+    if (at) folded_drop(at - 1);
+    if (n < LONG_TEXT) return NULL;
+    for (int i = folded.v.n; i-- > 0;) if (!email_live(folded.v.v[i].id)) folded_drop(i);
+    Buf plain = {0}, b = {0};
+    if (html) strip_html(text, &plain);
+    words_folded(html ? plain.p ? plain.p : "" : text, &b);
+    buf_ch(&b, ' '); // behind the last one, too
+    buf_free(&plain);
+    vec_push(&folded.v, ((Folded){e->id, key, xrealloc(b.p, b.n + 1), b.n}));
+    dict_set(&folded.at, dict_of(e->id), folded.v.n);
+    return &folded.v.v[folded.v.n - 1];
+}
 static bool email_text(const Email *e, int mask, TextFn fn, void *user) {
     if (mask & IN_FROM && addrs_text(&e->from, IN_FROM, fn, user)) return true;
     if (mask & IN_TO && addrs_text(&e->to, IN_TO, fn, user)) return true;
@@ -146,18 +176,25 @@ static bool email_text(const Email *e, int mask, TextFn fn, void *user) {
 }
 
 // ── The index ───────────────────────────────────────────────────
-typedef struct { const char *s; int len; u32 *v; int n, cap; } Term; // postings: email id << 6 | fields
+// A letter whose text is another one now gets a new number in here, and the old one means nobody: its postings are passed over, and swept out when they are many. So the index is always right,
+// and no letter has to be read again to find out
+typedef struct { const char *s; int len; u32 *v; int n, cap; } Term; // postings: number << 6 | fields
+typedef struct { int id, posts; } Numbered;
 static struct {
     Arena names;
     Vec(Term) terms;
     Dict by_word;
     int *sorted; int n_sorted;  // term ids by text; those from n_sorted on are not in it yet
-    struct { u64 head, body; u8 state; } *done; int cap_done;
+    struct { u64 head, body; int number; } *done; int cap_done; // by email; number 0: not in it yet
+    Vec(Numbered) of;                   // by number
+    i64 posts, dead;                    // all postings, and those of numbers that mean nobody
+    int sweep;                          // the next term to be swept, 0: none
     Ints wait; int next, timer;
+    size_t read;                        // so many bytes of letters were gone through since search_some began, whatever came of them
+    bool asked;                         // a search waits for the rest
 } ix;
-enum { DONE = 1, STALE = 2 };   // stale: postings may name words that are gone
 
-static void post(const char *w, int len, int id, int field) {
+static void post(const char *w, int len, int number, int field) {
     u64 h = hash_bytes(w, (size_t)len, 7);
     if (!h) h = 1;
     int t = dict_get(&ix.by_word, h);
@@ -169,9 +206,10 @@ static void post(const char *w, int len, int id, int field) {
         dict_set(&ix.by_word, h, t);
     }
     Term *T = &ix.terms.v[t];
-    if (T->n && T->v[T->n - 1] >> 6 == (u32)id) { T->v[T->n - 1] |= (u32)field; return; }
+    if (T->n && T->v[T->n - 1] >> 6 == (u32)number) { T->v[T->n - 1] |= (u32)field; return; }
     if (T->n == T->cap) { T->cap = T->cap ? T->cap * 2 : 2; T->v = xrealloc(T->v, (size_t)T->cap * sizeof *T->v); }
-    T->v[T->n++] = (u32)id << 6 | (u32)field;
+    T->v[T->n++] = (u32)number << 6 | (u32)field;
+    ix.posts++, ix.of.v[number].posts++;
 }
 static bool index_text(int field, const char *s, size_t n, void *user) {
     char w[64];
@@ -184,9 +222,33 @@ static u64 hash_addrs(const Addrs *a, u64 h) {
     for (int i = 0; i < a->n; i++) h = h * 31 + hash_str(a->v[i].name) + 7 * hash_str(a->v[i].email);
     return h;
 }
+int search_numbers = (1 << 26) - 1; // so many letters, or versions of one, have a number in the postings. A test sets fewer
+static void index_empty(void) {
+    for (int i = 0; i < ix.terms.n; i++) free(ix.terms.v[i].v);
+    vec_free(&ix.terms); vec_free(&ix.wait); vec_free(&ix.of);
+    arena_free(&ix.names); dict_free(&ix.by_word);
+    free(ix.sorted); free(ix.done);
+    ix.sorted = NULL, ix.n_sorted = 0, ix.done = NULL, ix.cap_done = 0, ix.posts = ix.dead = 0, ix.sweep = ix.next = 0;
+}
+static size_t addrs_size(const Addrs *a) { // as addrs_text reads them, and so with the name that stands in the contacts
+    size_t n = 0;
+    for (int i = 0; i < a->n; i++) {
+        const char *name = a->v[i].name, *email = a->v[i].email, *known = email ? person_name(email, name) : NULL;
+        n += (name ? strlen(name) : 0) + (email ? strlen(email) : 0) + (known && known != name && known != email ? strlen(known) : 0);
+    }
+    return n;
+}
+static size_t letter_size(const Email *e) { // all that is read of it for the index
+    #define LEN(s) ((s) ? strlen(s) : 0)
+    size_t n = addrs_size(&e->from) + addrs_size(&e->to) + addrs_size(&e->cc) + addrs_size(&e->bcc) + LEN(e->subject) + LEN(e->preview) + (e->text ? strlen(e->text) : LEN(e->html));
+    for (int i = 0; i < e->files.n; i++) n += LEN(e->files.v[i].name);
+    #undef LEN
+    return n;
+}
 static void index_one(int id) {
     Email *e = m.em[id];
     if (!e || !email_live(id)) return;
+    ix.read += letter_size(e);
     if (id >= ix.cap_done) {
         int cap = MAX(ix.cap_done * 2, m.cap_em);
         ix.done = xrealloc(ix.done, (size_t)cap * sizeof *ix.done);
@@ -197,29 +259,72 @@ static void index_one(int id) {
     head = head * 31 + hash_str(e->preview);
     u64 body = e->text ? hash_str(e->text) : e->html ? hash_str(e->html) : 0;
     for (int i = 0; i < e->files.n; i++) body = body * 31 + hash_str(e->files.v[i].name);
-    if (ix.done[id].state & DONE) {
-        if (ix.done[id].head == head && ix.done[id].body == body) return;
-        if (ix.done[id].head != head || ix.done[id].body) ix.done[id].state |= STALE;
+    int number = ix.done[id].number;
+    if (number && ix.done[id].head == head && ix.done[id].body == body) return;
+    if (number && (ix.done[id].head != head || ix.done[id].body)) { // some of its words may be gone. Else its text has only come now
+        ix.dead += ix.of.v[number].posts;
+        ix.of.v[number].id = 0;
+        number = 0;
+        if (!ix.sweep && ix.dead > 1 << 16 && ix.dead > ix.posts / 2) ix.sweep = 1;
     }
-    ix.done[id].head = head;
-    ix.done[id].body = body;
-    ix.done[id].state |= DONE;
-    email_text(e, IN_ALL, index_text, &id);
+    if (!number) {
+        if (ix.of.n >= search_numbers) { // no number is left, after 67 million changes: all are read anew, as after the start
+            index_empty();
+            for (int i = 1; i < m.n_em; i++) if (email_live(i)) vec_push(&ix.wait, i);
+            return;
+        }
+        if (!ix.of.n) vec_push(&ix.of, ((Numbered){0}));
+        number = ix.of.n;
+        vec_push(&ix.of, ((Numbered){id, 0}));
+    }
+    ix.done[id] = (typeof(*ix.done)){head, body, number};
+    const Folded *f = folded_of(e);
+    email_text(e, f ? IN_ALL & ~IN_BODY : IN_ALL, index_text, &number);
+    if (f && e->preview) index_text(IN_BODY, e->preview, strlen(e->preview), &number);
+    for (const char *s = f ? f->words : NULL, *end = f ? s + f->n - 1 : NULL; s < end;) { // its words stand there already
+        const char *next = memchr(s + 1, ' ', (size_t)(end + 1 - s - 1));
+        post(s + 1, (int)(next - s - 1), number, IN_BODY);
+        s = next;
+    }
     lists_text(id, false);
+}
+static void sweep_some(double until) { // the postings of nobody go, term by term
+    while (ix.sweep && now_s() < until)
+        for (int k = 0; k < 64 && ix.sweep; k++) {
+            Term *T = &ix.terms.v[ix.sweep];
+            int n = 0;
+            for (int i = 0; i < T->n; i++) if (ix.of.v[T->v[i] >> 6].id) T->v[n++] = T->v[i]; else ix.of.v[T->v[i] >> 6].posts--, ix.dead--, ix.posts--;
+            T->n = n;
+            if (++ix.sweep >= ix.terms.n) ix.sweep = 0;
+        }
 }
 void search_finish(void) {
     while (ix.next < ix.wait.n) index_one(ix.wait.v[ix.next++]);
     vec_free(&ix.wait);
     ix.next = 0;
+    if (ix.asked) ix.asked = false, touch(CH_SEARCH | CH_EMAILS);
+}
+bool search_behind(void) { return ix.next < ix.wait.n; }
+static void index_some(void *user);
+// Somebody types while very many letters have only just come, or the program with 100,000 of them has only just started: a piece now, and the rest quickly beside the window.
+// By bytes and not by the clock, so that the same letters are found the same way everywhere. False: not all are in it yet
+static bool search_some(void) {
+    enum { AT_ONCE = 1 << 20, EACH = 256 };
+    size_t each = 0;
+    for (ix.read = 0; ix.next < ix.wait.n && ix.read + each < AT_ONCE; each += EACH) index_one(ix.wait.v[ix.next++]);
+    if (!search_behind()) { search_finish(); return true; }
+    ix.asked = true;
+    if (ix.timer) loop_cancel(ix.timer);
+    ix.timer = loop_timer(0.001, index_some, NULL);
+    return false;
 }
 static void index_some(void *user) { // a few milliseconds at a time
     (void)user;
     ix.timer = 0;
-    double until = now_s() + 0.004;
-    while (ix.next < ix.wait.n && now_s() < until)
-        for (int k = 0; k < 16 && ix.next < ix.wait.n; k++) index_one(ix.wait.v[ix.next++]);
-    if (ix.next < ix.wait.n) ix.timer = loop_timer(0.01, index_some, NULL);
-    else search_finish();
+    double until = now_s() + (ix.asked ? 0.012 : 0.004);
+    while (ix.next < ix.wait.n && now_s() < until) index_one(ix.wait.v[ix.next++]);
+    if (ix.next >= ix.wait.n) search_finish(), sweep_some(until);
+    if (ix.next < ix.wait.n || ix.sweep) ix.timer = loop_timer(ix.asked ? 0.001 : 0.01, index_some, NULL);
 }
 void search_index(Email *e) {
     lists_text(e->id, true);
@@ -228,10 +333,9 @@ void search_index(Email *e) {
 }
 void search_reset(void) {
     if (ix.timer) loop_cancel(ix.timer);
-    for (int i = 0; i < ix.terms.n; i++) free(ix.terms.v[i].v);
-    vec_free(&ix.terms); vec_free(&ix.wait);
-    arena_free(&ix.names); dict_free(&ix.by_word);
-    free(ix.sorted); free(ix.done);
+    index_empty();
+    while (folded.v.n) folded_drop(folded.v.n - 1);
+    vec_free(&folded.v), dict_free(&folded.at);
     memset(&ix, 0, sizeof ix);
 }
 static int term_cmp(const void *a, const void *b) { return strcmp(ix.terms.v[*(const int *)a].s, ix.terms.v[*(const int *)b].s); }
@@ -460,6 +564,20 @@ bool search_hidden_too(const SNode *s) { return s && s->hidden; }
 
 // ── One email against the query ─────────────────────────────────
 typedef struct { const SNode *s; } Look;
+static bool look_long(const SNode *q, const Folded *t) { // in the body only the alphabet that was typed counts
+    Buf b = {0};
+    for (int k = 0; k < q->n_word; k++) buf_ch(&b, ' '), buf_str(&b, q->word[k]);
+    if (q->last_whole) buf_ch(&b, ' ');
+    const bool is = memmem(t->words, t->n, b.p, b.n) != NULL;
+    buf_free(&b);
+    return is;
+}
+static bool look_text(int field, const char *s, size_t n, void *user);
+static bool email_says(const Email *e, const SNode *s, int fields) { // these words stand in it, in a row, in one of these fields
+    const Folded *t = fields & IN_BODY ? folded_of(e) : NULL;
+    if (!t) return email_text(e, fields, look_text, &(Look){s});
+    return email_text(e, fields & ~IN_BODY, look_text, &(Look){s}) || (e->preview && look_text(IN_BODY, e->preview, strlen(e->preview), &(Look){s})) || look_long(s, t);
+}
 enum { IN_NAMES = IN_FROM | IN_TO | IN_CC }; // people are found in either alphabet, see word_spelt
 static bool same_word(const char *w, const char *want, bool whole, int field) {
     if (whole ? !strcmp(w, want) : !strncmp(w, want, strlen(want))) return true;
@@ -524,7 +642,7 @@ bool search_one(const SNode *s, int id) {
     case S_AND: for (int i = 0; i < s->n_kid; i++) if (!search_one(s->kid[i], id)) return false; return true;
     case S_OR: for (int i = 0; i < s->n_kid; i++) if (search_one(s->kid[i], id)) return true; return false;
     case S_NOT: return !search_one(s->kid[0], id);
-    case S_WORDS: return email_text(m.em[id], s->fields, look_text, &(Look){s});
+    case S_WORDS: return email_says(m.em[id], s, s->fields);
     default: return says(s, id);
     }
 }
@@ -545,7 +663,7 @@ SearchIs search_is(const SNode *s, int id, bool blind) {
     }
     case S_NOT: { const SearchIs k = search_is(s->kid[0], id, blind); return k == IS_SO ? IS_NOT : k == IS_NOT ? IS_SO : k; }
     case S_WORDS:
-        if (email_text(e, s->fields, look_text, &(Look){s})) return IS_SO;
+        if (email_says(e, s, s->fields)) return IS_SO;
         if (!(s->fields & (IN_BODY | IN_FILE))) return IS_NOT;
         if (s->fields == IN_FILE) return text_here(e) || !(e->flags & F_ATTACH) ? IS_NOT : IS_LOOK;
         if (s->n_word > 1) return text_whole(e) ? IS_NOT : text_here(e) ? IS_ASK : IS_LOOK;
@@ -564,10 +682,15 @@ int search_kinds(const SNode *s) {
 }
 
 // ── All emails against the query ────────────────────────────────
-typedef struct { u64 *b; u32 fields; } Fill;
+typedef struct { u64 *b; u32 fields; u8 *in; } Fill; // in: by letter the fields, or NULL
 static void fill_term(const Term *t, void *user) {
     Fill *f = user;
-    for (int i = 0; i < t->n; i++) if (t->v[i] & f->fields) f->b[t->v[i] >> 12] |= 1ull << (t->v[i] >> 6 & 63);
+    for (int i = 0; i < t->n; i++) {
+        if (!(t->v[i] & f->fields)) continue;
+        const int id = ix.of.v[t->v[i] >> 6].id; // 0, nobody, is no letter's
+        f->b[id >> 6] |= 1ull << (id & 63);
+        if (f->in) f->in[id] |= (u8)(t->v[i] & f->fields);
+    }
 }
 typedef struct { Fill f; const char *typed; bool whole; } Other;
 static void fill_other(const Term *t, void *user) {
@@ -575,7 +698,7 @@ static void fill_other(const Term *t, void *user) {
     if (word_spelt(t->s, o->typed, o->whole)) fill_term(t, &o->f);
 }
 static void fill_names(const char *typed, bool whole, Fill f) { // names in the other alphabet: only words that begin with a fitting letter are looked at
-    Other o = {{f.b, f.fields & IN_NAMES}, typed, whole};
+    Other o = {{f.b, f.fields & IN_NAMES, f.in}, typed, whole};
     if (!o.f.fields || !typed[1]) return;
     char one[4] = "";
     if ((u8)typed[0] < 0x80) for (int i = 0x90; i <= 0xB0; i++) { snprintf(one, sizeof one, "\xE1\x83%c", i); if (word_spelt(one, (char[]){typed[0], 0}, false)) each_term(one, false, fill_other, &o); }
@@ -602,24 +725,33 @@ static void run(const SNode *s, u64 *out, int w) {
         return;
     }
     u64 *t = xmalloc((size_t)w * sizeof *t);
+    // Whether several stand in a row the letter itself has to say, and only in the fields in which it has all of them: "winter paper" may be asked of 50,000
+    const bool row = s->n_word > 1;
+    const size_t n = row ? (size_t)w * 64 : 0;
+    u8 *in = row ? xmalloc(n) : NULL, *all = row ? xmalloc(n) : NULL;
+    if (row) memset(all, 0xFF, n);
     for (int k = 0; k < s->n_word; k++) {
-        Fill f = {k ? t : out, (u32)s->fields};
+        Fill f = {k ? t : out, (u32)s->fields, in};
         memset(f.b, 0, (size_t)w * sizeof *t);
+        if (row) memset(in, 0, n);
         each_term(s->word[k], k < s->n_word - 1 || s->last_whole, fill_term, &f);
         fill_names(s->word[k], k < s->n_word - 1 || s->last_whole, f);
         for (int i = 0; k && i < w; i++) out[i] &= t[i];
+        for (size_t i = 0; i < n; i++) all[i] &= in[i];
     }
     free(t);
-    // Words in a row, and emails whose text has changed, are looked at themselves
     for (int i = 0; i < w; i++)
         for (u64 b = out[i]; b; b &= b - 1) {
             int id = i * 64 + __builtin_ctzll(b);
-            if (id >= m.n_em || !email_live(id) || ((s->n_word > 1 || ix.done[id].state & STALE) && !search_one(s, id))) out[i] &= ~(b & -b);
+            if (id >= m.n_em || !email_live(id) || (row && (!all[id] || !email_says(m.em[id], s, all[id])))) out[i] &= ~(b & -b);
         }
+    free(in), free(all);
 }
-void search_run(const SNode *s, u64 *bits) {
-    search_finish();
+bool search_run(const SNode *s, u64 *bits) {
+    const bool whole = search_some();
     run(s, bits, (m.n_em + 63) / 64);
+    for (int i = ix.next; !whole && i < ix.wait.n; i++) bits[ix.wait.v[i] >> 6] &= ~(1ull << (ix.wait.v[i] & 63)); // nothing is known of them yet, and "not this word" would name them all
+    return whole;
 }
 
 // ── Remembered and saved searches ───────────────────────────────
@@ -844,7 +976,7 @@ int mail_suggest(const char *input, int cursor, Suggestion *out, int max) {
     const char *p = word;
     if (fold_word(&p, word + strlen(word), w) && !*p) {
         Top top = {.typed = w};
-        search_finish();
+        search_some();
         each_term(w, false, top_term, &top);
         for (int i = 0; i < 3 && top.best[i]; i++) offer(&o, top.best[i]->s, "", 0, 0);
     }

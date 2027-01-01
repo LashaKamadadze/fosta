@@ -34,6 +34,7 @@ A named thing may take up to a second to appear.
 | `scroll PLACE DX DY` | one step of a wheel, in pixels |
 | `swipe PLACE DX DY` | the same with two fingers on a touchpad, smoothly; with `hold` at the end the fingers stay down until `lift` |
 | `drop PLACE PATH` | a file dragged in from another program; `dropover` does not let go |
+| `lands PLACE PATH`, then `arrives` or `fails` | a file is let go of (or `lands PLACE text/plain WORDS`), and its data comes only later, or not at all; `arrives 1`: that of the first one that landed |
 | `clip MIME PATH` | puts a file on the clipboard |
 | `source PATH` | writes the open letter, as it came, to a file |
 | `window N` | the commands after it go to the N-th letter in a window of its own; `window 0`: to the main window |

@@ -119,10 +119,8 @@ def not_the_organiser():
 def from_before():
     """Events with guests from before the cure: opened and saved nobody is told; it says that they were never invited, and invites when it is asked to"""
     a, t = app[0], "Forgotten"; raw(t, participants={"k": person("beka")}); note(f"the server has as organiser: {organiser(ana, t)}"); edit(t); a.shot("invite-before")
-    if any(organiser(ana, t)): # 1.3.2 names one by itself: then nothing shows that nobody was asked
-        a.do('click "Notes" text', "type hello"); check(seen("Save and tell the guests", "button"), "it says that they are told"); button("Save and tell the guests"); hears(beka, t, ["Invitation"], "saved"); return
     check(seen("These guests have not been invited yet.") and seen("Save", "button") and not seen("Save and tell"), "it is said")
-    a.do('click "Notes" text', "type hello"); button("Save"); same(lambda: "hello" in json.dumps(events(ana, t)), True, "saved"); hears(beka, t, [], "saved"); check(not any(organiser(ana, t)), "and still nobody organises it", organiser(ana, t))
+    a.do('click "Notes" text', "type hello"); button("Save"); same(lambda: "hello" in json.dumps(events(ana, t)), True, "saved"); hears(beka, t, [], "saved"); check(ONE or not any(organiser(ana, t)), "and still nobody organises it, but for 1.3.2, which names her by itself (plain.py)", organiser(ana, t))
     edit(t); a.do('click "Send invitations" button', "wait 700"); hears(beka, t, ["Invitation"], "invited on purpose"); check(organiser(ana, t) == ["ana@example.org"], "by ana", organiser(ana, t))
 
 @test("beside")
@@ -134,9 +132,8 @@ def from_a_letter():
     check(seen("These guests have not been invited yet.") and seen("Create", "button"), "it does not ask anybody by itself"); button("Create"); same(lambda: len(events(ana, t)), 1, "it is in the calendar")
     e = events(ana, t); there = {(p.get("calendarAddress") or "").replace("mailto:", "") for p in (e[0].get("participants") or {}).values()}; check({"beka@example.org", "big@example.org"} <= there, "with both of them", there); check((e[0]["start"][11:16] >= "10:00"), "at the time it was dropped on", e[0]["start"]); note(f"the server has as organiser: {organiser(ana, t)}")
     for who in (beka, big): hears(who, t, [], "dropped"); check(not events(who, t), f"{who.user} has nothing in the calendar", events(who, t))
-    a.do(f'click "{t}" event', "wait 400", 'click "Edit" button', "wait 500"); a.shot("beside-edit"); button("Send invitations" if seen("Send invitations", "button") else "Save and tell the guests") if not any(organiser(ana, t)) else a.tell("key esc")
-    if not any(organiser(ana, t)) or ONE is False:
-        for who in (beka, big): hears(who, t, ["Invitation"], "invited on purpose")
+    a.do(f'click "{t}" event', "wait 400", 'click "Edit" button', "wait 500"); a.shot("beside-edit"); button("Send invitations")
+    for who in (beka, big): hears(who, t, ["Invitation"], "invited on purpose")
     a.do(f'click "{row}"', "wait 500", "cmd letter-event", "wait 500"); check(seen("These guests have not been invited yet."), "the command: the same form"); button("Create"); same(lambda: len(events(ana, t)), 2, "a second one")
     for who in (beka, big): hears(who, t, [], "by the command")
     a.do("cmd calendar-beside", "size 1300 1200 1", "wait 300"); ana.ask("CalendarEvent/set", destroy=[x["id"] for x in events(ana, t)]) # that day is full in the month, and the next tests look for theirs there
@@ -399,7 +396,6 @@ def asked_after_it_has_moved():
     a, t = app[0], "Soliloquy"; dato.ask("Calendar/set", update={cal(dato): {"shareWith": None}}); dato_too(); becomes(lambda: len(a.json("calendar")["calendars"]) == 2, "hers and his, and none that is shared", 60); large(f"{t} tomorrow 9:00"); button("Create"); same(lambda: len(events(ana, t)), 1, "it is hers"); first = a.model("none")["accounts"][0]["id"]; cals = a.json("calendar")["calendars"]; hers, his = [next(c["name"] for c in cals if (c["account"] == first) == mine) for mine in (True, False)]
     edit(t); guest("beka"); a.do("scroll 650 600 0 3000", "wait 500", f'click "{hers}" combobox', "wait 400", f'click "{his}" menuitem', "wait 500"); check(seen("The event goes to another account first.") and seen("Save", "button") and not seen("Send invitations", "button"), "it says that he is not asked yet"); a.shot("from-later"); button("Save")
     same(lambda: (len(events(dato, t)), len(events(ana, t))), (1, 0), "it is there", 20); hears(beka, t, [], "the move")
-    if any(organiser(dato, t)): return note("1.3.2 names dato by itself")
     edit(t); check(seen("These guests have not been invited yet."), "it is said"); a.do('click "Send invitations" button', "wait 700"); hears(beka, t, ["Invitation"], "asked then"); check(organiser(beka, t) == ["dato@example.org"], "by dato", organiser(beka, t))
 
 @test("beside")

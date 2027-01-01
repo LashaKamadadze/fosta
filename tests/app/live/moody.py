@@ -29,6 +29,7 @@ class Ask(http.server.BaseHTTPRequestHandler):
     def say(self, code, body, kind="application/json", more=(), cut=False):
         self.send_response(code); self.send_header("Content-Type", kind); self.send_header("Content-Length", str(len(body)))
         for k, v in more: self.send_header(k, v)
+        if getattr(self.server, "closes", False): self.send_header("Connection", "close"); self.close_connection = True # closes.py: each connection, behind its answer
         self.end_headers(); self.wfile.write(body[:len(body) // 2] if cut else body); self.wfile.flush()
         if cut: self.close_connection = True; self.connection.shutdown(socket.SHUT_RDWR)
     def do_POST(self): self.do_GET(self.rfile.read(int(self.headers.get("Content-Length") or 0)))

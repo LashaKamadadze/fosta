@@ -7,6 +7,7 @@
 #undef main
 #include "ui/edit.h"
 
+#define HASNT(got, want) do { const char *g_ = got; if (strstr(g_, want)) bad++, printf("line %d: %s\n         has %s\n", __LINE__, g_, want); } while (0)
 const char *tr(const char *english) { return english; } // the application is not here
 static UI *ui;
 static int pressed;
@@ -15,6 +16,27 @@ static float volume = .5f, side = 200;
 static bool threads;
 static Editor *letter;
 
+static bool asking, card, arrows; // a question, a card with nothing to press, and a view whose arrows work without the keyboard's focus
+static const char *says;
+static float beside = 100;
+static Id row;
+static void more_view(void) {
+    Rect b;
+    if (says) ui_access(ui, ID("says"), rect(10, 200, 100, 20), "status", says, NULL);
+    if (arrows) for (int i = 0; i < 2; i++) ui_access(ui, ID("row%d", i), rect(10, 220 + 20 * (float)i, 100, 20), "listitem", i ? "Second" : "First", NULL);
+    ui_access_active(ui, 0, arrows ? row = ID("row1") : 0);
+    if (arrows) beside = ui_splitter_right(ui, ID("right"), rect(596, 0, 2, ui->h), beside, 50, 200, 100), ui_access(ui, ID("right"), rect(596, 0, 2, ui->h), "splitter", "Width of the day", NULL);
+    if (ui_modal_begin(ui, ID("ask"), &asking, 300, 200, &b)) {
+        ui_access(ui, ID("title"), rect(b.x, b.y, 200, 20), "heading", "Is this right?", NULL);
+        ui_access(ui, ID("text"), rect(b.x, b.y + 30, 200, 20), "label", "Look at it first.", NULL);
+        ui_modal_end(ui);
+    }
+    if (card && ui_popup_begin(ui, ID("card"), 200, 100, &b)) {
+        ui_access(ui, ID("name"), rect(b.x, b.y, 200, 20), "heading", "Lunch", NULL);
+        ui_access(ui, ID("when"), rect(b.x, b.y + 30, 200, 20), "label", "13:00 to 14:00", NULL);
+        ui_popup_end(ui);
+    }
+}
 static void view(void) {
     if (ui_button(ui, ID("b"), rect(10, 10, 80, 32), IC_NONE, "Archive", 0)) {
         pressed++;
@@ -31,6 +53,7 @@ static void view(void) {
     side = ui_splitter(ui, ID("s"), r, side, 160, 300);
     ui_access(ui, ID("s"), r, "splitter", "Width of the list", NULL);
     editor_view(ui, ID("l"), letter, rect(310, 10, 280, 200), (EditOpt){.placeholder = "Letter"}, NULL);
+    more_view();
 }
 static int frames;
 static void on_event(Window *w, const Event *e, void *user) {
@@ -116,6 +139,56 @@ int main(void) {
     headless_event(w, &(Event){.type = EV_TEXT, .text = "ო"});
     turn();
     IS(ask("(Atspi.Text.get_text(find('Letter'), 9, 14), find('Letter').get_caret_offset())"), "('გამოა', 13)");
+
+    // What nobody has the keyboard on is told all the same: a sentence that changes, once it rests
+    ask("happened()");
+    says = "Friday 1 January";
+    turn();
+    HASNT(ask("happened()"), "Friday 1 January");
+    says = "Friday 1 January, 21:00";
+    for (int i = 0; i < 50; i++) loop_step(0.02);
+    win_redraw(win), turn();
+    HAS(ask("happened()"), "Friday 1 January, 21:00");
+    turn(), turn();
+    HASNT(ask("happened()"), "Friday 1 January"); // once
+    // a view whose arrows work without the focus says where they are
+    ui_focus(ui, 0);
+    arrows = true;
+    turn();
+    HAS(ask("states('Second')"), "'focused'");
+    // the line at the left of a column: its number is the width of the column, and larger is wider
+    IS(ask("[f(find('Width of the day')) for f in (Atspi.Value.get_minimum_value, Atspi.Value.get_maximum_value, Atspi.Value.get_current_value)]"), "[50.0, 200.0, 100.0]");
+    ask("Atspi.Value.set_current_value(find('Width of the day'), 150)");
+    turn();
+    OK(beside == 150);
+    // a card is read out, once, and the keyboard stays where it was
+    ask("happened()");
+    card = true;
+    ui_popup_open(ui, ui_id(ui, "card"), rect(10, 10, 20, 20));
+    turn();
+    HAS(ask("happened()"), "Lunch. 13:00 to 14:00");
+    turn();
+    HASNT(ask("happened()"), "Lunch. 13:00");
+    HAS(ask("states('Second')"), "'focused'");
+    card = false;
+    turn();
+    // a question has its title for a name, and is what the reader goes to when nothing in it has the keyboard
+    asking = true;
+    turn();
+    HAS(ask("states('Is this right?')"), "'focused'");
+    IS(ask("find('Is this right?').get_child_at_index(1).get_name()"), "Look at it first.");
+    // what changes under it is not said through it, but afterwards
+    ask("happened()");
+    says = "Saturday 2 January";
+    turn();
+    for (int i = 0; i < 50; i++) loop_step(0.02);
+    win_redraw(win), turn();
+    HASNT(ask("happened()"), "Saturday");
+    asking = false;
+    turn();
+    for (int i = 0; i < 50; i++) loop_step(0.02);
+    win_redraw(win), turn();
+    HAS(ask("happened()"), "Saturday 2 January");
 
     if (bad) {
         Buf b = {0};

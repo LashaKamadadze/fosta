@@ -21,6 +21,9 @@ $gpg -u gia@x.ge -b -a -o x part; sig gia@x.ge x > "$fix/gpg-signed.eml"
 # What must not count: a key of 1024 bits, a signature over SHA-1
 $gpg --quick-generate-key 'Weak <weak@x.ge>' rsa1024 cert,sign never; $gpg -a --export weak@x.ge > "$fix/weak.pub"
 $gpg -u weak@x.ge -b -a -o x part; sig weak@x.ge x > "$fix/gpg-weak.eml"
+# and one of 1024 bits whose subkeys are sound: whoever breaks it can give it others
+$gpg --quick-generate-key 'Short <short@x.ge>' rsa1024 cert never; f=$(gpg --batch --with-colons -k short@x.ge | awk -F: '/^fpr/{print $10; exit}'); $gpg --quick-add-key "$f" ed25519 sign never; $gpg --quick-add-key "$f" cv25519 encr never
+$gpg -a --export short@x.ge > "$fix/weak-main.pub"; $gpg -u short@x.ge -b -a -o x part; sig short@x.ge x > "$fix/gpg-weak-main.eml"
 $gpg --digest-algo SHA1 -u gia@x.ge -b -a -o x part; sig gia@x.ge x > "$fix/gpg-sha1.eml"
 printf 'Hello\n- dash\nFrom me  \n' > clear; $gpg -u rusa@x.ge --clearsign -o x clear; { printf 'From: Rusa <rusa@x.ge>\r\n\r\n'; cat x; } > "$fix/gpg-clear.eml"
 rev=$t/gpg/openpgp-revocs.d/$(gpg --batch --with-colons -k rusa@x.ge | awk -F: '/^fpr/{print $10; exit}').rev
@@ -64,4 +67,7 @@ openssl cms -sign -binary -nodetach -stream -signer eka.crt -inkey eka.key -in p
 openssl cms -encrypt -binary -aes256 -in part lia.crt | mail eka > "$fix/cms-rsa-cbc.eml"
 openssl cms -encrypt -binary -aes-256-gcm -in part -recip lia.crt -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256 | mail eka > "$fix/cms-oaep-gcm.eml"
 openssl cms -sign -binary -signer eka.crt -inkey eka.key -in part | openssl cms -encrypt -binary -aes-128-gcm -recip eka.crt | mail eka > "$fix/cms-ecdh-signed.eml"
+# A certificate with a key of 2047 bits, which looks as long as one of 2048: 256 bytes
+export MAIL=short@x.ge; openssl req -x509 -newkey rsa:2047 -nodes -keyout short.key -out "$fix/short.crt" -days 36000 -subj "/CN=Short" -config <(printf '[req]\ndistinguished_name=d\n[d]\n'; cat ext) -extensions leaf 2>/dev/null
+openssl cms -sign -binary -signer "$fix/short.crt" -inkey short.key -in part | mail short > "$fix/cms-short.eml"
 cp part "$fix/part"; ls -l "$fix"

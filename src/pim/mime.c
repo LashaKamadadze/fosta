@@ -267,13 +267,14 @@ static const Mime *walk(const Mime *m, int *index) {
     return NULL;
 }
 const Mime *mime_part(const Mime *m, int index) { return index < 0 ? NULL : walk(m, &index); }
+bool mime_cut(const Mime *m) { return mime_part(m, MAX_PARTS - 1) != NULL; }
 
 // ── File types ──────────────────────────────────────────────────
 static const char *const kinds[][2] = {
     {".pdf", "application/pdf"}, {".jpg", "image/jpeg"}, {".jpeg", "image/jpeg"}, {".png", "image/png"}, {".gif", "image/gif"}, {".webp", "image/webp"},
     {".svg", "image/svg+xml"}, {".bmp", "image/bmp"}, {".heic", "image/heic"}, {".tif", "image/tiff"}, {".tiff", "image/tiff"}, {".txt", "text/plain"}, {".log", "text/plain"},
     {".html", "text/html"}, {".htm", "text/html"}, {".css", "text/css"}, {".csv", "text/csv"}, {".md", "text/markdown"}, {".ics", "text/calendar"}, {".vcf", "text/vcard"},
-    {".eml", "message/rfc822"}, {".json", "application/json"}, {".xml", "application/xml"}, {".zip", "application/zip"}, {".gz", "application/gzip"},
+    {".eml", "message/rfc822"}, {".msg", "application/vnd.ms-outlook"}, {".json", "application/json"}, {".xml", "application/xml"}, {".zip", "application/zip"}, {".gz", "application/gzip"},
     {".tar", "application/x-tar"}, {".7z", "application/x-7z-compressed"}, {".rar", "application/vnd.rar"}, {".rtf", "application/rtf"},
     {".doc", "application/msword"}, {".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
     {".xls", "application/vnd.ms-excel"}, {".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
@@ -475,6 +476,11 @@ static void add_file(const Mime *root, const Mime *m, const char *cid, Email *ou
     a.type = xstrdup(better ? better : m->type);
     a.inline_ = cid != NULL || (a.cid && out->html && out->files.n < 200 && strstr(out->html, a.cid));
     if (!a.inline_) out->flags |= F_ATTACH;
+    if (str_eq(m->type, "text/calendar")) {
+        char *whole = mime_header(m->headers, "Content-Type", false);
+        mime_method(whole, a.method);
+        free(whole);
+    }
     if (str_eq(m->type, "text/calendar") || str_eq(m->type, "application/ics")) out->flags |= F_INVITE;
     vec_push(&out->files, a);
 }

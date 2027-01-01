@@ -25,8 +25,9 @@ extern char **environ;
 
 static char *known_text;
 static int only_fs;
-static bool all_rot, all_files, all_encrypt, all_photos, all_slow, all_moves, all_full;
-static const char *given[10]; // SIM_FS and so on, see elsewhere
+static bool all_rot, all_files, all_encrypt, all_photos, all_slow, all_moves, all_full, all_busy, all_choices, all_closes;
+static int all_at;
+static const char *given[14]; // SIM_FS and so on, see elsewhere
 static const char *tests_dir(void) { const char *d = getenv("SIM_DIR"); return d ? d : SIM_DIR; }
 static u8 *kept;      // the world as it was prepared
 static size_t kept_n;
@@ -65,17 +66,19 @@ static int lives(void) { // until the person is done
         fflush(NULL);
         pid_t p = fork();
         if (p < 0) die("no process left");
-        if (!p) W->began = W->now, one_life();
+        if (!p) W->began = W->starts[W->life] = W->now, one_life();
         int st;
         while (waitpid(p, &st, 0) < 0 && errno == EINTR) {}
         int how = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
         if (how < 0 && !W->failed[0]) wrong(WTERMSIG(st) == SIGALRM ? "the program computes for ever, or waits for something that is not simulated" : "the program has crashed, signal %d", WTERMSIG(st));
         else if (how < END_QUIT || how > END_BUG) wrong("the program ended with %d", how);
+        W->ends[W->life] = W->now, W->hows[W->life] = how;
         W->last_end = how, W->ended = W->now, W->ended_full = disk_full();
         if (!W->first_end) W->first_end = W->now;
         if (W->failed[0]) return END_WRONG;
         if (how == END_QUIT && W->person) W->person->quit_took = (double)(W->now - W->person->quit_at) / 1e9;
-        if (how == END_CUT) W->cuts[W->n_cuts % COUNT(W->cuts)] = W->now, disk_power_cut(), W->sures[W->n_cuts++ % COUNT(W->cuts)] = W->log_sure;
+        if (how == END_QUIT && W->at == 5 && !W->n_cuts && !setting_up) how = END_CUT; // SIM_AT=off: he ends the program, and switches the computer off at once
+        if (how == END_CUT) W->lit[W->n_cuts % COUNT(W->cuts)] = W->began, W->cuts[W->n_cuts % COUNT(W->cuts)] = W->now, disk_power_cut(), W->sures[W->n_cuts++ % COUNT(W->cuts)] = W->log_sure;
         wire_life_over();
         if (setting_up && how != END_QUIT) wrong("it ended with %d", how);
         if (how == END_DONE || setting_up) { world_goes_on(3600); return W->failed[0] ? END_WRONG : END_DONE; }
@@ -100,6 +103,7 @@ static void prepare(void) {
     disk_put("/etc/machine-id", id, sizeof id - 1, 0444);
     font_put();
     disk_put("/home/sim/config/fosta/settings", "undo_send = 5\n", 14, 0600);
+    disk_put("/home/sim/run", NULL, 0, 0700);
     setting_up = true, W->loud = getenv("SIM_LOUD") != NULL;
     if (lives() != END_DONE) die("the world could not be prepared: %s", W->failed);
     setting_up = false;
@@ -116,7 +120,7 @@ static u64 sweep_seed(Fault f, int arg, int at, u64 base) { return SWEEP | (u64)
 static void run(u64 seed, bool loud) {
     memcpy(W, kept, kept_n);
     memset(W->met, 0, sizeof W->met);
-    W->only_fs = only_fs, W->all_rot = all_rot, W->all_files = all_files || all_photos, W->all_photos = all_photos, W->all_encrypt = all_encrypt, W->all_slow = all_slow, W->all_full = all_full, W->all_moves = all_moves;
+    W->only_fs = only_fs, W->all_rot = all_rot, W->all_files = all_files || all_photos, W->all_photos = all_photos, W->all_encrypt = all_encrypt, W->all_choices = all_choices, W->at = all_at, W->all_slow = all_slow, W->all_full = all_full, W->all_moves = all_moves, W->all_busy = all_busy, W->all_closes = all_closes;
     const bool sweep = seed & SWEEP;
     streams(sweep ? seed & 0xFFFFFFF : seed);
     W->seed = seed, W->loud = loud, W->hash = 0, W->steps = 0, W->armed_at = -1;
@@ -200,7 +204,7 @@ static int many(const u64 *seeds, u64 from, long n, int jobs, double seconds, lo
     return sh->bads ? 1 : 0;
 }
 static int list(const char *path, int jobs) { // seeds.txt: first those as they are, then those of each kind
-    static const char *const KIND[] = {"", "files", "moves", "moves+encrypt"};
+    static const char *const KIND[] = {"", "files", "moves", "moves+encrypt", "moves+busy", "busy"};
     Buf t = {0};
     static u64 v[COUNT(KIND)][1000];
     int n[COUNT(KIND)] = {0}, bad = 0;
@@ -215,7 +219,7 @@ static int list(const char *path, int jobs) { // seeds.txt: first those as they 
         if (n[k] < COUNT(v[0])) v[k][n[k]++] = seed;
     }
     for (int i = 0; i < COUNT(KIND); i++) {
-        all_files = i == 1, all_moves = i > 1, all_encrypt = i > 2;
+        all_files = i == 1, all_moves = i > 1 && i < 5, all_encrypt = i == 3, all_busy = i >= 4;
         printf("%d seeds that are always run%s%s\n", n[i], i ? ": " : "", KIND[i]);
         bad |= many(v[i], 0, n[i], jobs, 0, 0);
     }
@@ -241,7 +245,7 @@ static void elsewhere(u64 seed) { // as on another machine, and by another start
     char number[24], *argv[] = {(char *)"/proc/self/exe", number, NULL}, junk[3000];
     snprintf(number, sizeof number, "%llu", (unsigned long long)seed);
     memset(junk, 'x', sizeof junk - 1), junk[sizeof junk - 1] = 0;
-    static const char *const names[] = {"SIM_FS", "SIM_ROT", "SIM_FILES", "SIM_ENCRYPT", "SIM_STRICT", "SIM_DIR", "SIM_PHOTOS", "SIM_SLOW", "SIM_MOVES", "SIM_FULL"}; // these belong to the story
+    static const char *const names[] = {"SIM_FS", "SIM_ROT", "SIM_FILES", "SIM_ENCRYPT", "SIM_STRICT", "SIM_DIR", "SIM_PHOTOS", "SIM_SLOW", "SIM_MOVES", "SIM_FULL", "SIM_BUSY", "SIM_CHOICES", "SIM_AT", "SIM_CLOSES"}; // these belong to the story
     char *env[COUNT(names) + 12], pair[COUNT(names)][400];
     int n = 0;
     for (int i = 0; i < COUNT(names); i++) if (given[i]) snprintf(pair[i], sizeof pair[i], "%s=%s", names[i], given[i]), env[n++] = pair[i];
@@ -305,8 +309,10 @@ int main(int argc, char **argv) {
     const bool strict = getenv("SIM_STRICT");
     const char *fs = getenv("SIM_FS"); // only power cuts of this file system: ext4, btrfs or POSIX
     for (int i = 0; fs && i < FS_COUNT; i++) if (str_eq(fs, FS_NAMES[i])) only_fs = i + 1;
-    all_rot = getenv("SIM_ROT"), all_files = getenv("SIM_FILES"), all_encrypt = getenv("SIM_ENCRYPT"), all_photos = getenv("SIM_PHOTOS"), all_slow = getenv("SIM_SLOW"), all_moves = getenv("SIM_MOVES"), all_full = getenv("SIM_FULL");
-    given[0] = fs, given[1] = getenv("SIM_ROT"), given[2] = getenv("SIM_FILES"), given[3] = getenv("SIM_ENCRYPT"), given[4] = getenv("SIM_STRICT"), given[5] = getenv("SIM_DIR"), given[6] = getenv("SIM_PHOTOS"), given[7] = getenv("SIM_SLOW"), given[8] = getenv("SIM_MOVES"), given[9] = getenv("SIM_FULL");
+    all_rot = getenv("SIM_ROT"), all_files = getenv("SIM_FILES"), all_encrypt = getenv("SIM_ENCRYPT"), all_photos = getenv("SIM_PHOTOS"), all_slow = getenv("SIM_SLOW"), all_moves = getenv("SIM_MOVES"), all_full = getenv("SIM_FULL"), all_busy = getenv("SIM_BUSY");
+    given[0] = fs, given[1] = getenv("SIM_ROT"), given[2] = getenv("SIM_FILES"), given[3] = getenv("SIM_ENCRYPT"), given[4] = getenv("SIM_STRICT"), given[5] = getenv("SIM_DIR"), given[6] = getenv("SIM_PHOTOS"), given[7] = getenv("SIM_SLOW"), given[8] = getenv("SIM_MOVES"), given[9] = getenv("SIM_FULL"), given[10] = getenv("SIM_BUSY");
+    given[11] = getenv("SIM_CHOICES"), given[12] = getenv("SIM_AT"), all_at = !given[12] ? 0 : str_eq(given[12], "sent") ? 1 : str_eq(given[12], "back") ? 2 : str_eq(given[12], "gone") ? 3 : str_eq(given[12], "still") ? 4 : str_eq(given[12], "off") ? 5 : 0, all_choices = given[11];
+    given[13] = getenv("SIM_CLOSES"), all_closes = given[13];
     if (fs && !only_fs) return fputs("SIM_FS: ext4, btrfs or POSIX\n", stderr), 2;
     static char *env[] = {(char *)"HOME=/home/sim", (char *)"XDG_CONFIG_HOME=/home/sim/config", (char *)"XDG_DATA_HOME=/home/sim/data", (char *)"XDG_CACHE_HOME=/home/sim/cache", (char *)"XDG_RUNTIME_DIR=/home/sim/run",
                           (char *)"FOSTA_HOME_OK=1", (char *)"LANG=C.UTF-8", (char *)"TZ=UTC0", (char *)"PATH=/none", NULL, NULL, NULL};

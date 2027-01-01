@@ -90,7 +90,7 @@ static const char *kind_name(const Attachment *a) {
     if (str_istarts(t, "audio/")) return tr("Sound");
     if (str_istarts(t, "video/")) return tr("Video");
     if (str_ieq(t, "application/pdf")) return "PDF";
-    if (str_ieq(t, "message/rfc822")) return tr("Letter");
+    if (str_ieq(t, "message/rfc822") || str_ieq(t, "application/vnd.ms-outlook")) return tr("Letter");
     if (str_ieq(t, "text/calendar")) return tr("Event");
     if (str_istarts(t, "text/vcard") || str_istarts(t, "text/x-vcard")) return tr("Contact");
     if (str_ifind(t, "spreadsheet") || str_ifind(t, "excel") || str_ieq(t, "text/csv")) return tr("Spreadsheet");
@@ -293,11 +293,17 @@ static int seal_notices(UI *ui, const Letter *l, Notice *out) {
         else if (!l->source.n || l->sec_lost) out[0].act[0] = tr("Try again"), out[0].id[0] = NA_RETRY_SEC;
         return 1;
     }
+    if (s->sig == SIG_GOOD && s->list.to) { // one of the lists ends while the letter lies open
+        const i64 left = smime_list_left(&s->list);
+        if (left > 0) ui_repaint_in(ui, (double)left + 1); else smime_look_again(l->sec);
+    }
     Notice *o = out;
     switch (seal_of(s)) {
     case SEAL_GOOD:
         *o = (Notice){enc ? IC_LOCK : IC_SHIELD_CHECK, t->ok, arena_printf(&ui->frame, enc ? tr("Encrypted, and signed by %s") : tr("Signed by %s"), who), .verdict = tr("The signature is good")};
-        if (seal_unsure(s)) o->text = arena_printf(&ui->frame, tr("%s. Whether the certificate was withdrawn could not be checked."), o->text), o->tone = t->text2, o->icon = enc ? IC_LOCK : IC_SHIELD;
+        break;
+    case SEAL_CHECKING: // as it began (crypto 1): never good first and then not
+        *o = (Notice){IC_LOCK, t->text2, enc ? tr("Encrypted. Checking the signature") : tr("Checking the signature"), .busy = true, .verdict = tr("The signature is being checked")};
         break;
     case SEAL_BROKEN:
         *o = (Notice){IC_BLOCK, t->danger, *s->error ? why : tr("The signature does not match this letter."), .wash = true,
@@ -312,6 +318,7 @@ static int seal_notices(UI *ui, const Letter *l, Notice *out) {
         break;
     case SEAL_UNCHECKED:
         *o = (Notice){enc ? IC_LOCK : IC_SHIELD, t->text2,
+                      s->sig == SIG_GOOD ? arena_printf(&ui->frame, tr("%s. Whether the certificate was withdrawn could not be checked."), arena_printf(&ui->frame, enc ? tr("Encrypted, and signed by %s") : tr("Signed by %s"), who)) :
                       s->sig == SIG_UNTRUSTED ? why : s->sig == SIG_EXPIRED ? arena_printf(&ui->frame, tr("Signed by %s, but the signature or its key has expired"), who) :
                       enc ? tr("Encrypted, and signed with a key you do not have") : tr("Signed with a key you do not have"), .verdict = tr("The signature could not be checked")};
         break;
@@ -323,7 +330,7 @@ static int seal_notices(UI *ui, const Letter *l, Notice *out) {
     }
     o->act[0] = tr("Details");
     o->id[0] = NA_SEC_DETAILS;
-    if (!*s->error || (seal_of(s) != SEAL_GOOD && seal_of(s) != SEAL_NONE)) return 1;
+    if (!*s->error || (s->sig != SIG_GOOD && s->sig != SIG_NONE) || seal_of(s) == SEAL_CHECKING) return 1;
     out[1] = (Notice){IC_INFO, t->text2, why}; // a good seal, with text around it that it does not cover
     return 2;
 }
@@ -344,11 +351,11 @@ static int notices(UI *ui, const Letter *l, Notice *out) {
     if (copy.doubt) o = copy; // To and Cc have it
     if (o.id && o.doubt) { // sent once more it could come twice: so that is the last choice
         const char *title = letter_stuck(&o);
-        out[n++] = (Notice){IC_WARNING, t->warn, o.error ? o.error : "", {tr("Let it be"), !o.begun ? tr("Take back") : o.again ? tr("Send again") : NULL, !o.begun && o.again ? tr("Send again") : NULL},
+        out[n++] = (Notice){IC_WARNING, t->warn, o.error ? o.error : "", {o.rests ? NULL : tr("Let it be"), o.rests ? NULL : !o.begun ? tr("Take back") : o.again ? tr("Send again") : NULL, !o.begun && o.again ? tr("Send again") : NULL},
                             {NA_LET_BE, o.begun ? NA_SEND_AGAIN : NA_TAKE_BACK, NA_SEND_AGAIN}, .wash = true, .title = title, .verdict = title};
     } else if (o.id && o.state == 2)
         out[n++] = (Notice){IC_WARNING, t->danger, o.error && *o.error ? o.error : tr("The reason is not known. Try again, or take the letter back and look at it."),
-                            {o.again ? tr("Try again") : tr("Take back"), o.again ? tr("Take back") : NULL}, {o.again ? NA_SEND_AGAIN : NA_TAKE_BACK, NA_TAKE_BACK}, .wash = true, .title = tr("Could not be sent"), .verdict = tr("Could not be sent")};
+                            {o.rests ? NULL : o.again ? tr("Try again") : tr("Take back"), o.again ? tr("Take back") : NULL}, {o.again ? NA_SEND_AGAIN : NA_TAKE_BACK, NA_TAKE_BACK}, .wash = true, .title = tr("Could not be sent"), .verdict = tr("Could not be sent")};
     else if (o.id) {
         char when[80] = "";
         bool late = o.state == 1 && e->send_at && o.when < time(NULL) - 120; // Fosta was closed, or there was no connection
@@ -367,7 +374,7 @@ static int notices(UI *ui, const Letter *l, Notice *out) {
         out[n++] = (Notice){grave ? IC_WARNING : IC_INFO, grave ? (l->warning == WARN_LINKS ? t->warn : t->danger) : t->text2, l->warn_text,
                             {grave ? tr("Details") : NULL, grave ? tr("Hide") : NULL}, {NA_DETAILS, NA_WARN_HIDE}, .wash = grave};
     }
-    if (l->crypto == 1) out[n++] = (Notice){IC_LOCK, t->text2, tr("Checking the signature"), .busy = true};
+    if (l->crypto == 1 && !l->winmail) out[n++] = (Notice){IC_LOCK, t->text2, tr("Checking the signature"), .busy = true};
     else if (l->sec) {
         n += seal_notices(ui, l, out + n);
         if (l->wrapped && l->inner)
@@ -389,6 +396,10 @@ static int notices(UI *ui, const Letter *l, Notice *out) {
     for (int i = 0; in && in != e && in->flags & F_INVITE && i < in->files.n && !dates; i++) dates = in->files.v[i].type && str_istarts(in->files.v[i].type, "text/calendar") && file_shown(in, i);
     if (dates) out[n++] = (Notice){IC_CALENDAR, t->text2, tr("There is an invitation or a date in this letter. Open its file below to see it.")};
     if (l->invite_why && !dates) out[n++] = (Notice){IC_CALENDAR, t->text2, l->invite_why, {tr("Try again")}, {NA_INVITE_AGAIN}};
+    bool outlook = false; // from Outlook, and it has not been opened (winmail_open)
+    for (int i = 0; in && l->crypto != 1 && i < in->files.n; i++) outlook |= mail_held(in->files.v[i].type, in->files.v[i].name, NULL, 0) == HOLDS_TNEF;
+    if (outlook && l->winmail && l->inner) out[n++] = (Notice){IC_WARNING, t->warn, tr("Not everything in the file winmail.dat could be read. A meeting or a file may be missing here. Ask the sender to send it another way.")};
+    else if (outlook && !dates && !l->invite && !l->invite_why) out[n++] = (Notice){IC_INFO, t->text2, tr("The file winmail.dat could not be read. An invitation or other files may be in it. Ask the sender to send them another way.")};
     int blocked = l->doc ? l->blocked : 0;
     const char *spy = !l->tracker_n ? NULL : l->trackers[0] ? arena_printf(&ui->frame, tr("A tracker from %s was kept out."), l->trackers) : tr("A tracker was kept out.");
     if (blocked && letter_sealed(l))
@@ -498,7 +509,7 @@ static float notice_row(UI *ui, Letter *l, const Notice *n, int index, float x, 
     for (int i = 0; i < COUNT(n->act) && n->act[i]; i++) {
         float bw = ui_button_width(ui, IC_NONE, n->act[i], BTN_QUIET | BTN_SMALL);
         if (below && ax > least && ax + bw > ends) ax = least, ay += 32;
-        if (ui_button(ui, ID("notice %d %d", index, i), rect(ax, ay, bw, 28), IC_NONE, n->act[i], BTN_QUIET | BTN_SMALL | (n->busy ? BTN_DISABLED : 0))) notice_do(l, n->id[i]);
+        if (ui_button(ui, ID("notice %d %d", index, i), rect(ax, ay, bw, 28), IC_NONE, n->act[i], BTN_QUIET | BTN_SMALL | (n->busy && n->id[i] != NA_SEC_DETAILS ? BTN_DISABLED : 0))) notice_do(l, n->id[i]);
         ax += bw + 4;
     }
     return h;

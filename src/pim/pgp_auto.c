@@ -113,6 +113,7 @@ static void files_gone(void) {
     snprintf(path, sizeof path, "%s/keys", dir_data());
     sync_path(path);
 }
+static bool files_there(void) { char dir[4096]; peers_dir(dir, sizeof dir); return !access(dir, F_OK); } // of an earlier version
 static bool files_taken(void) { // true: each of them is in the store now, or what is there is newer. One that cannot be read just now stays
     char dir[4096], path[4200];
     bool all = true;
@@ -156,20 +157,21 @@ static void waited(void) { // what earlier runs have learnt while the store was 
     bool ok = !all || store->clear();
     if (ok && all) files_gone(); // first: what comes now must not find an old yes in them
     for (int i = 0; i < v.n && ok; i++) if (!str_eq(v.v[i].addr, EVERYBODY) && v.v[i].at > all) ok = join(&v.v[i]);
-    ok = ok && (!v.n || store->sure());
+    ok = ok && (!v.n || store->noted()); // what comes after it in the same log is never there without it
     for (int i = 0; i < v.n; i++) { if (ok) store->late(v.v[i].addr, NULL, 0); peer_free(&v.v[i]); }
     vec_free(&v);
 }
 static bool opened(void) { // is the store there? What waited for it goes in first
     if (!store || !store->open()) return false;
     waited();
-    if (all_forgotten && !(store->clear() && store->sure())) return true;
+    if (all_forgotten && !(store->clear() && store->noted())) return true;
     if (all_forgotten) files_gone(), store->late(EVERYBODY, NULL, 0), all_forgotten = false;
     if (held.n) {
         bool ok = true;
         for (int i = 0; i < held.n && ok; i++) ok = join(&held.v[i]);
-        if (ok && store->sure()) { for (int i = 0; i < held.n; i++) store->late(held.v[i].addr, NULL, 0), peer_free(&held.v[i]); vec_free(&held); }
+        if (ok && store->noted()) { for (int i = 0; i < held.n; i++) store->late(held.v[i].addr, NULL, 0), peer_free(&held.v[i]); vec_free(&held); }
     }
+    if (!files_looked && !files_there()) files_looked = true;
     if (!files_looked && files_taken() && store->sure()) files_gone(), files_looked = true; // in this order: a power cut leaves both, or the sealed one
     return true;
 }
@@ -203,7 +205,7 @@ static bool peer_load(const char *email, Peer *p) {
 }
 static bool peer_save(const Peer *p) {
     if (learnt_in != dirs_here()) return false;
-    if (opened()) return stored_put(p) && store->sure();
+    if (opened()) return stored_put(p) && store->noted();
     Peer *m = held_find(p->addr);
     if (!m) {
         if (held.n >= HELD_MAX) return false;
@@ -220,9 +222,8 @@ static PgpCert *key_of(const Buf *raw) {
     if (!raw->n) return NULL;
     Rd r = pgp_rd_of(raw->p, raw->n);
     bool more;
-    PgpCert *c = pgp_cert_read(&r, &more);
+    PgpCert *c = pgp_cert_read(&r, &more, NULL);
     if (c && (more || r.bad || pgp_cert_is_secret(c))) { pgp_cert_free(c); return NULL; }
-    if (c) pgp_cert_judge(c, time(NULL));
     return c;
 }
 static void name_of(const PgpCert *c, char out[72]) { pgp_hex_of(c->c.v[0].key.fpr, c->c.v[0].key.fpr_n, out, 72); }
@@ -254,7 +255,8 @@ PgpCert *pgp_peer_cert(const char *email, bool accepted) {
 // ── Reading the field ───────────────────────────────────────────
 // "addr=a@b; prefer-encrypt=mutual; keydata=..."
 static bool read_field(const char *v, char addr[320], bool *mutual, Buf *key) {
-    bool ok = strlen(v) < 200000, have = false;
+    const bool small = strlen(v) < 200000; // a larger one is not kept. What it withdraws is heard all the same (key_of)
+    bool ok = true, have = false;
     *addr = 0;
     *mutual = false;
     key->n = 0;
@@ -276,7 +278,7 @@ static bool read_field(const char *v, char addr[320], bool *mutual, Buf *key) {
     lower(addr);
     if (!ok || !have || !strchr(addr, '@')) return false;
     PgpCert *c = key_of(key);
-    ok = c && c->c.v[0].key.bound;
+    ok = c && small && c->c.v[0].key.bound;
     pgp_cert_free(c);
     return ok;
 }
@@ -356,19 +358,25 @@ void pgp_autocrypt_get(bool *send, bool *prefer) {
     Buf b = {0};
     settings_path(path, sizeof path);
     errno = 0;
-    const bool read = read_file(path, &b), there = read && b.n >= 2;
+    const bool read = late_read(path, &b), there = read && b.n >= 2;
     *send = there ? b.p[0] == '1' : !read && errno == ENOENT; // what cannot be read may say no (650)
     *prefer = there && b.p[1] == '1';
     buf_free(&b);
 }
-bool pgp_autocrypt_set(bool send, bool prefer) {
+static void (*set_failed)(void);
+static void set_done(void *user, int why) { // user: which choice it was
+    int is = (int)(intptr_t)user;
+    if (!why) atomic_compare_exchange_strong(&unwritten, &is, 0);
+    else if (set_failed) set_failed();
+}
+bool pgp_autocrypt_set(bool send, bool prefer, void (*failed)(void)) {
     char path[4096];
-    snprintf(path, sizeof path, "%s/keys", dir_data());
-    make_dirs(path);
     settings_path(path, sizeof path);
-    const bool ok = write_file(path, (char[]){send ? '1' : '0', prefer ? '1' : '0', '\n'}, 3, 0600);
-    atomic_store(&unwritten, ok ? 0 : 4 | send | prefer << 1);
-    return ok;
+    set_failed = failed;
+    const int is = 4 | send | prefer << 1;
+    atomic_store(&unwritten, is);
+    file_later(path, (char[]){send ? '1' : '0', prefer ? '1' : '0', '\n'}, 3, 0600, set_done, (void *)(intptr_t)is);
+    return !atomic_load(&unwritten);
 }
 // The least that works: the primary key, one user id, one subkey to encrypt to, each with the signature that counts
 static bool small_key(const PgpCert *c, const char *email, Buf *out) {
@@ -503,18 +511,16 @@ void pgp_autocrypt_forget(const char *email) {
         for (int i = 0; i < held.n; i++) { if (store) store->late(held.v[i].addr, NULL, 0); peer_free(&held.v[i]); }
         vec_free(&held);
         if (!there) late_put(&(Peer){.addr = (char *)EVERYBODY, .afresh = true});
-        all_forgotten = !there || !(store->clear() && store->sure());
+        all_forgotten = !there || !(store->clear() && store->noted());
         files_gone();
     } else {
         char path[4096], *a = xstrdup(email);
         lower(a);
         for (int i = held.n; i-- > 0;) if (str_eq(held.v[i].addr, a)) { peer_free(&held.v[i]); vec_del(&held, i); }
-        if (there) store->put(a, NULL, 0), store->sure(); // for certain, or a power cut brings back a key that was accepted once
+        if (there) store->put(a, NULL, 0), store->noted();
         else vec_push(&held, ((Peer){.addr = xstrdup(a), .afresh = true})), late_put(&held.v[held.n - 1]);
         peer_path(a, path, sizeof path);
-        unlink(path);
-        *strrchr(path, '/') = 0;
-        sync_path(path);
+        file_later(path, NULL, 0, 0, NULL, NULL);
         free(a);
     }
     pthread_mutex_unlock(&peer_lock);
@@ -538,7 +544,7 @@ bool pgp_autocrypt_is_setup(const Mime *m, char begin[8]) {
     if (hint) sscanf(hint + 17, " %7[0-9]", begin);
     return p;
 }
-bool pgp_autocrypt_setup(const Mime *m, const char *code, char err[CRYPT_ERR]) {
+CLEAN(bool, pgp_autocrypt_setup, BELOW_256K, (const Mime *m, const char *code, char err[CRYPT_ERR]), (m, code, err)) {
     char begin[8], digits[64];
     int n = 0;
     err[0] = 0;

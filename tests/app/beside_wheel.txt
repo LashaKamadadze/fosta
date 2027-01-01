@@ -1,0 +1,119 @@
+# The day beside the mail under Ctrl and the wheel, under two fingers, and dragged wider by its edge.
+size 1600 900 1
+wait 500
+key ctrl+shift+\
+wait 400
+check beside 300
+check hour 52
+# the wheel alone scrolls, and an hour stays as tall as it was
+scroll 1450 600 0 -160
+wait 300
+check hour 52
+# with Ctrl at once, and the pointer has not moved since: a notch is 8 %, as for a letter
+hold ctrl
+scroll 1450 600 0 -80
+check hour 56
+scroll 1450 600 0 -80
+check hour 61
+scroll 1450 600 0 80
+check hour 56
+scroll 1450 600 0 80
+check hour 52
+# as far as it goes, and no further
+swipe 1450 600 0 -2000
+check hour 128
+swipe 1450 600 0 2000
+check hour 32
+# let go of Ctrl: the wheel scrolls again
+hold
+scroll 1450 600 0 160
+wait 300
+check hour 32
+hold ctrl
+swipe 1450 600 0 -221
+hold
+check hour 52
+# two fingers to the side turn the day, there and back
+absent "Today" button
+swipe 1450 600 300 0
+wait 400
+expect "Today" button
+swipe 1450 600 -300 0
+wait 400
+absent "Today" button
+# the same hours in the calendar itself, and there by the wheel too
+cmd go-calendar
+key d
+wait 400
+check hour 52
+hold ctrl
+scroll 900 500 0 -80
+hold
+check hour 56
+cmd go-mail
+wait 400
+check hour 56
+check beside 300
+
+# The edge: wider, by the arrows, back to the usual by a double click, and no further than it goes
+drag 1300 600 1220 600
+wait 200
+check beside 380
+drag 1220 600 1400 600
+wait 200
+check beside 240
+dclick 1360 600
+wait 200
+check beside 300
+drag 1300 600 1000 600
+wait 200
+check beside 480
+drag 1120 600 1250 600
+wait 200
+check beside 350
+# shut and opened it is as wide as it was; in a narrower window it gives way, and comes back
+key ctrl+shift+\
+wait 400
+check beside shut
+key ctrl+shift+\
+wait 400
+check beside 350
+size 1300 900 1
+wait 300
+check beside 268
+size 1100 900 1
+wait 300
+check beside shut
+click "Day beside the mail" button
+wait 400
+check beside over
+key esc
+wait 400
+check beside shut
+size 1600 900 1
+wait 300
+check beside 350
+# In a narrow window it lies over the letter that is open: there, too, the hours grow and the day turns, and the letter keeps its size
+cmd calendar-beside
+wait 300
+check beside shut
+click "Giorgi, me, Bookshelf"
+wait 600
+size 420 800 1
+wait 400
+key ctrl+shift+\
+wait 500
+check beside over
+check hour 56
+pinch 300 500 1
+check hour 61
+pinch 300 500 -1
+check hour 56
+finger 300 500 300 0
+wait 400
+expect "Today" button
+finger 300 500 -300 0
+wait 400
+absent "Today" button
+check zoom 100
+check letter Bookshelf

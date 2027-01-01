@@ -72,7 +72,7 @@ static const Key keys[] = {
     {"undo_send", K_DOUBLE, AT(undo_send), 0, 120, NULL, "Seconds in which a sent letter can be taken back"},
     BOOL(spell, "Check spelling"),
     TEXT(spell_langs, "Dictionaries, separated by commas"),
-    BOOL(photo_place, "Take the place where a photo was taken out of it before it is sent"),
+    BOOL(photo_place, "Send photos and videos without their location and camera details"),
     BOOL(markdown, "Turn **bold**, # headings and - lists into formatting as you type"),
     BOOL(notify, "Notifications for new mail"),
     WORD(notify_shows, "What a notification shows: mail (only that there is some), subject (sender and subject), words (the first words of the letter too)",
@@ -277,7 +277,7 @@ void settings_changed(void) { follow(); settings_save(); changed(); }
 
 static void reload(void) {
     Buf b = {0};
-    if (read_file(path_file(), &b)) {
+    if (late_read(path_file(), &b)) { // as it is to be: an event may still tell of the version before
         u64 h = hash_bytes(b.p, b.n, 7);
         if (h != file_hash) {
             file_hash = h;
@@ -310,6 +310,10 @@ static void append(Buf *b, const char *help, const char *key, const char *value)
     buf_fmt(b, "%s = %s\n", key, value);
 }
 // The file as it is now, with our changes put in their places
+// What the last writing that has not ended yet brings to the disk. Until it has, a value that is as it was saved before is a change as well: else what is on its way would stay (the location in photos)
+static Settings sent;
+static bool on_way;
+static bool differs(const Key *k) { return !same(&cfg, &saved, k) || (on_way && !same(&cfg, &sent, k)); }
 static void merge(const Buf *old, Buf *out) {
     bool fresh = !old->n;
     bool seen[COUNT(keys)] = {0};
@@ -327,7 +331,7 @@ static void merge(const Buf *old, Buf *out) {
             bool replace = false;
             if (k) {
                 seen[k - keys] = true;
-                if ((replace = !same(&cfg, &saved, k))) put_value(&cfg, k, &v);
+                if ((replace = differs(k))) put_value(&cfg, k, &v);
             } else if (is_touched(key)) {
                 Extra *e = extra_find(key);
                 if ((replace = e != NULL)) { buf_str(&v, e->value); vec_push(&done, xstrdup(key)); }
@@ -346,7 +350,7 @@ static void merge(const Buf *old, Buf *out) {
         if (keep) { buf_add(out, line, (size_t)(end - at)); buf_ch(out, '\n'); }
         at = end + 1;
     }
-    for (int i = 0; i < COUNT(keys); i++) if (!seen[i] && (fresh || !same(&cfg, &saved, &keys[i]))) {
+    for (int i = 0; i < COUNT(keys); i++) if (!seen[i] && (fresh || differs(&keys[i]))) {
         Buf v = {0};
         put_value(&cfg, &keys[i], &v);
         append(out, keys[i].help, keys[i].key, v.p ? v.p : "");
@@ -374,37 +378,90 @@ static void unsaved(const char *path, const char *what, int why, bool tell) { //
     else snprintf(text, sizeof text, tr("This could not be saved, so it holds only until Fosta closes. Check the file %.300s"), path);
     unsaved_said = on_unsaved(text);
 }
+static int flushes, touched_sent; // the last one counts; so many of `touched` are in it
+typedef struct { int no, touched; bool mine; Settings is; Buf text; } Flush;
+static void flushed(void *user, int why) {
+    Flush *f = user;
+    if (f->no == flushes) on_way = false;
+    if (why) unsaved(path_file(), "write", why, f->mine);
+    else if (f->no == flushes) {
+        saved = f->is;
+        for (int i = 0; i < f->touched; i++) free(touched.v[i]);
+        for (int i = f->touched; i < touched.n; i++) touched.v[i - f->touched] = touched.v[i];
+        touched.n -= f->touched, touched_sent = 0;
+        if (!touched.n) vec_free(&touched);
+        take(&f->text); // what others changed meanwhile was kept by the merge: that holds as well
+        was_there = true;
+    }
+    buf_free(&f->text);
+    free(f);
+}
+static bool any_changed(bool *mine) { // false: there is nothing to be written
+    *mine = touched.n; // the person has changed something; without that a file with the standard ones is made
+    for (int i = 0; i < COUNT(keys) && !*mine; i++) *mine = differs(&keys[i]);
+    return *mine || !was_there;
+}
+static int file_read(const char *path, Buf *out) { // 0, or errno: it is there, and cannot be read just now: that is no empty one, over which everything is written as we think it is
+    if (late_read(path, out)) return 0;
+    const int why = errno;
+    return !access(path, F_OK) && why != ENOENT ? why : 0;
+}
+static void flush_over(Buf *old, int why, bool mine) { // old: the file as it is to be by now
+    Buf now = {0};
+    if (why) { unsaved(path_file(), "read", why, mine); return; }
+    merge(old, &now);
+    file_hash = hash_bytes(now.p, now.n, 7);
+    Flush *f = xcalloc(1, sizeof *f);
+    *f = (Flush){.no = ++flushes, .touched = touched_sent = touched.n, .mine = mine, .is = cfg};
+    buf_add(&f->text, now.p, now.n);
+    if (!on_way && old->n && old->n == now.n && !memcmp(old->p, now.p, now.n)) flushed(f, 0); // it is there already
+    else sent = cfg, on_way = true, file_later(path_file(), now.p, now.n, 0600, flushed, f);
+    buf_free(&now);
+}
 void settings_flush(void) {
+    bool mine;
     if (!loaded) return;
     if (timer) loop_cancel(timer);
     timer = 0;
-    bool mine = touched.n; // the person has changed something; without that a file with the standard ones is made
-    for (int i = 0; i < COUNT(keys) && !mine; i++) mine = !same(&cfg, &saved, &keys[i]);
-    if (!mine && was_there) return;
-    Buf old = {0}, now = {0};
-    if (!read_file(path_file(), &old) && !access(path_file(), F_OK)) { // it is there, and cannot be read just now: that is no empty one, over which everything is written as we think it is
-        unsaved(path_file(), "read", errno, mine);
-        buf_free(&old);
-        return;
-    }
-    merge(&old, &now);
-    if (write_linked(path_file(), now.p, now.n, 0600)) {
-        // What others changed meanwhile was kept by the merge: take it over as well
-        file_hash = hash_bytes(now.p, now.n, 7);
-        saved = cfg;
-        for (int i = 0; i < touched.n; i++) free(touched.v[i]);
-        vec_free(&touched);
-        take(&now);
-        was_there = true;
-    } else unsaved(path_file(), "write", errno, mine);
+    if (!any_changed(&mine)) return;
+    Buf old = {0};
+    const int why = file_read(path_file(), &old);
+    flush_over(&old, why, mine);
     buf_free(&old);
-    buf_free(&now);
 }
-static void on_timer(void *user) { (void)user; timer = 0; settings_flush(); }
+// The same while the program runs: the file is read by a thread, for the folder may be one that does not answer
+typedef struct { char *path; Buf old; int why, no; } Look;
+static bool looks;
+static void look_done(void *user) {
+    Look *l = user;
+    bool mine;
+    looks = false;
+    if (l->no != flushes || !str_eq(l->path, path_file())) settings_now(); // it has been written since, or is another one (the demo)
+    else if (loaded && any_changed(&mine)) flush_over(&l->old, l->why, mine);
+    free(l->path), buf_free(&l->old), free(l);
+}
+static void *look_run(void *user) {
+    Look *l = user;
+    l->why = file_read(l->path, &l->old);
+    loop_post(look_done, l);
+    return NULL;
+}
+void settings_now(void) {
+    bool mine;
+    if (!loaded) return;
+    if (timer) loop_cancel(timer);
+    timer = 0;
+    if (looks || !any_changed(&mine)) return; // what has changed meanwhile goes along: it is asked when the file has been read
+    Look *l = xcalloc(1, sizeof *l);
+    *l = (Look){.path = xstrdup(path_file()), .no = flushes};
+    looks = true;
+    loop_thread(look_run, l);
+}
+static void on_timer(void *user) { (void)user; timer = 0; settings_now(); }
 void settings_save(void) {
     if (!loaded) return;
     if (timer) loop_cancel(timer);
-    timer = loop_timer(0.4, on_timer, NULL);
+    timer = loop_timer(0.2, on_timer, NULL);
 }
 
 const char *setting_get(const char *key) {
@@ -414,7 +471,9 @@ const char *setting_get(const char *key) {
 void setting_set(const char *key, const char *value) {
     Extra *e = extra_find(key);
     if (e ? value && !strcmp(e->value, value) : !value) return;
-    if (!is_touched(key)) vec_push(&touched, xstrdup(key));
+    bool noted = false; // since the last writing: what is on its way says what stood there before
+    for (int i = touched_sent; i < touched.n; i++) noted |= !strcmp(touched.v[i], key);
+    if (!noted) vec_push(&touched, xstrdup(key));
     if (!value) {
         int i = (int)(e - extras.v);
         free(e->key); free(e->value);
@@ -460,7 +519,7 @@ void settings_load(void) {
     system_defaults();
     saved = cfg;
     Buf b = {0};
-    was_there = read_file(path_file(), &b) && b.n;
+    was_there = late_read(path_file(), &b) && b.n;
     file_hash = hash_bytes(b.p ? b.p : "", b.n, 7);
     if (was_there) take(&b);
     buf_free(&b);
@@ -490,20 +549,25 @@ static const char *allowed_path(void) {
     return p;
 }
 static int allowed_find(const char *s);
+static int allowed_no;
+static void allowed_saved(void *user, int why) {
+    if ((intptr_t)user != allowed_no) return;
+    allowed_due = why;
+    if (why) unsaved(allowed_path(), "write", why, true);
+}
 static void allowed_save(void) {
     if (!allowed_read) { unsaved(allowed_path(), "read", EIO, true); return; } // it is there and could not be read: nobody else has the names in it (646)
     Buf b = {0};
     buf_str(&b, "# Pictures in letters from these senders load without asking\n");
     for (int k = 0; k < allowed.n; k++) buf_fmt(&b, "%s\n", allowed.v[k]);
-    allowed_due = !write_linked(allowed_path(), b.p, b.n, 0600);
-    if (allowed_due) unsaved(allowed_path(), "write", errno, true);
+    file_later(allowed_path(), b.p, b.n, 0600, allowed_saved, (void *)(intptr_t)++allowed_no);
     buf_free(&b);
 }
 static void allowed_load(void) { // again and again, until it can be read
     if (allowed_read) return;
     Buf b = {0};
     struct stat st;
-    if (!read_file(allowed_path(), &b) && !lstat(allowed_path(), &st)) { buf_free(&b); return; }
+    if (!late_read(allowed_path(), &b) && !lstat(allowed_path(), &st)) { buf_free(&b); return; }
     allowed_read = true;
     for (int at = 0; at < (int)b.n;) {
         int end = next_line(&b, at), a = at, z = end;
@@ -606,6 +670,7 @@ void settings_anew(void) {
     for (int i = 0; i < touched.n; i++) free(touched.v[i]);
     for (int i = 0; i < allowed.n; i++) free(allowed.v[i]);
     vec_free(&extras), vec_free(&touched), vec_free(&allowed);
+    touched_sent = 0, flushes++, on_way = false; // what is still on its way says nothing about these any more
     allowed_read = allowed_due = unsaved_said = false;
     cfg = standard;
     settings_load();

@@ -63,7 +63,8 @@ static u32 sum16(const u8 *p, size_t n) { u32 s = 0; while (n--) s += *p++; retu
 static bool rsa_session(const PgpKey *k, const Secret *s, int ver, Rd *r, Session *out) {
     Bytes c = pgp_rd_mpi(r);
     u8 in[1024] = {0}, em[1024], t[35];
-    if (r->bad || pgp_rd_left(r) || !pgp_key_strong(k) || c.n > k->n.n) return false;
+    WIPE_AFTER(em); WIPE_AFTER(t);
+    if (r->bad || pgp_rd_left(r) || k->n.n < 256 || k->n.n > 1024 || c.n > k->n.n) return false;
     memcpy(in + k->n.n - c.n, c.p, c.n);
     if (!rsa_private(k->n.p, k->n.n, s->d, s->n, in, k->n.n, em)) return false;
     size_t head = ver == 3; // the cipher comes first in the old kind
@@ -80,46 +81,40 @@ static bool rsa_session(const PgpKey *k, const Secret *s, int ver, Rd *r, Sessio
     }
     out->sym = (int)sym;
     out->n = len;
-    wipe(em, sizeof em);
-    wipe(t, sizeof t);
     return true;
 }
 static bool session_open(const PgpKey *k, const Secret *s, int ver, Rd r, Session *out) {
+    r.exact = ver == 6;
     if (k->algo == ALG_RSA || k->algo == ALG_RSA_E) return rsa_session(k, s, ver, &r, out);
     Aes kek;
     u8 shared[48], t[64];
+    WIPE_AFTER(kek); WIPE_AFTER(shared); WIPE_AFTER(t);
     size_t sn, n;
-    bool ok = false;
     *out = (Session){0};
     if (k->algo == ALG_X25519) {
         Bytes eph = pgp_rd_bytes(&r, 32), w = pgp_rd_bytes(&r, pgp_rd_be(&r, 1));
-        if (r.bad || pgp_rd_left(&r) || !w.n) goto out;
+        if (r.bad || pgp_rd_left(&r) || !w.n) return false;
         if (ver == 3) { out->sym = w.p[0]; w.p++; w.n--; }
-        if (w.n > 40 || !agree(k, s->d, eph.p, 32, shared, &sn)) goto out;
+        if (w.n > 40 || !agree(k, s->d, eph.p, 32, shared, &sn)) return false;
         x25519_kek(eph.p, k->point.p, shared, &kek);
         n = w.n - 8;
-        if (!pgp_key_unwrap(&kek, w.p, w.n, t)) goto out;
+        if (!pgp_key_unwrap(&kek, w.p, w.n, t)) return false;
         memcpy(out->key, t, out->n = n);
     } else if (k->algo == ALG_ECDH) {
         Bytes eph = pgp_rd_mpi(&r), w = pgp_rd_bytes(&r, pgp_rd_be(&r, 1));
-        if (r.bad || pgp_rd_left(&r) || w.n < 24 || w.n > sizeof t) goto out;
-        if (k->curve == CV_X25519) { if (eph.n != 33 || eph.p[0] != 0x40) goto out; eph.p++; eph.n--; }
-        if (!agree(k, s->d, eph.p, eph.n, shared, &sn) || !ecdh_kek(k, shared, sn, &kek) || !pgp_key_unwrap(&kek, w.p, w.n, t)) goto out;
+        if (r.bad || pgp_rd_left(&r) || w.n < 24 || w.n > sizeof t) return false;
+        if (k->curve == CV_X25519) { if (eph.n != 33 || eph.p[0] != 0x40) return false; eph.p++; eph.n--; }
+        if (!agree(k, s->d, eph.p, eph.n, shared, &sn) || !ecdh_kek(k, shared, sn, &kek) || !pgp_key_unwrap(&kek, w.p, w.n, t)) return false;
         n = w.n - 8;
         size_t pad = t[n - 1], head = ver == 3;
-        if (!pad || pad > n) goto out;
-        for (size_t i = n - pad; i < n; i++) if (t[i] != pad) goto out;
+        if (!pad || pad > n) return false;
+        for (size_t i = n - pad; i < n; i++) if (t[i] != pad) return false;
         n -= pad;
-        if (n < head + 2 + 16 || n > head + 2 + 32 || sum16(t + head, n - head - 2) != ((u32)t[n - 2] << 8 | t[n - 1])) goto out;
+        if (n < head + 2 + 16 || n > head + 2 + 32 || sum16(t + head, n - head - 2) != ((u32)t[n - 2] << 8 | t[n - 1])) return false;
         if (head) out->sym = t[0];
         memcpy(out->key, t + head, out->n = n - head - 2);
-    } else goto out;
-    ok = ver == 6 || pgp_cipher_bits(out->sym) == (int)out->n * 8;
-out:
-    wipe(t, sizeof t);
-    wipe(shared, sizeof shared);
-    wipe(&kek, sizeof kek);
-    return ok;
+    } else return false;
+    return ver == 6 || pgp_cipher_bits(out->sym) == (int)out->n * 8;
 }
 static bool session_put(const PgpKey *k, const Session *s, bool v6, bool hidden, Buf *out) {
     Buf b = {0};
@@ -185,42 +180,33 @@ static bool session_from_pass(Bytes b, const char *pass, Session *out) { // a me
     u8 key[32], t[33], prk[32], kek[32], iv[16] = {0};
     Bytes spec;
     Aes a;
-    bool ok = false;
+    WIPE_AFTER(key); WIPE_AFTER(t); WIPE_AFTER(prk); WIPE_AFTER(kek); WIPE_AFTER(a);
     if (ver != 4 && ver != 6) return false;
     if (ver == 6) pgp_rd_be(&r, 1);
     int sym = (int)pgp_rd_be(&r, 1), bits = pgp_cipher_bits(sym), aead = ver == 6 ? (int)pgp_rd_be(&r, 1) : 0;
     if (ver == 6) pgp_rd_be(&r, 1);
-    if (!pgp_s2k_read(&r, &spec) || !bits || !pgp_s2k_key(spec, pass, key, (size_t)bits / 8)) return false;
+    if (!pgp_s2k_read(&r, &spec) || !bits || (ver == 6 && pgp_s2k_weak(spec)) || !pgp_s2k_key(spec, pass, key, (size_t)bits / 8)) return false;
     *out = (Session){.sym = sym, .n = (size_t)bits / 8};
     if (ver == 4) {
         size_t n = pgp_rd_left(&r);
         memcpy(out->key, key, 32);
-        if (!n) ok = true;
-        if (!n || n > 33) goto out;
+        if (!n || n > 33) return !n;
         aes_init(&a, key, bits);
         pgp_cfb_decrypt(&a, iv, r.p, t, n);
         out->sym = t[0];
         out->n = n - 1;
         memcpy(out->key, t + 1, n - 1);
-        ok = pgp_cipher_bits(out->sym) == (int)out->n * 8;
-        goto out;
+        return pgp_cipher_bits(out->sym) == (int)out->n * 8;
     }
     Bytes nonce = pgp_rd_bytes(&r, (size_t)pgp_aead_nonce(aead));
     size_t n = pgp_rd_left(&r);
-    if (r.bad || !nonce.n || n < 32 || n > 48) goto out;
+    if (r.bad || !nonce.n || n < 32 || n > 48) return false;
     const u8 info[4] = {0xC0 | PKT_SKESK, 6, (u8)sym, (u8)aead};
     hkdf_extract(256, NULL, 0, key, (size_t)bits / 8, prk);
     hkdf_expand(256, prk, info, 4, kek, (size_t)bits / 8);
     aes_init(&a, kek, bits);
     out->n = n - 16;
-    ok = pgp_aead_open(aead, &a, nonce.p, info, 4, r.p, n - 16, r.p + n - 16, out->key);
-out:
-    wipe(key, sizeof key);
-    wipe(t, sizeof t);
-    wipe(prk, sizeof prk);
-    wipe(kek, sizeof kek);
-    wipe(&a, sizeof a);
-    return ok;
+    return pgp_aead_open(aead, &a, nonce.p, info, 4, r.p, n - 16, r.p + n - 16, out->key);
 }
 
 // ── Taking a message apart ──────────────────────────────────────
@@ -256,21 +242,20 @@ static bool unlock_message(Open *o, const Locks *l, int tag, Bytes body) {
                 have_key = true;
                 Secret s;
                 Session ses;
+                WIPE_AFTER(s); WIPE_AFTER(ses);
                 Unlock u = pgp_key_unlock(key, k > 0, o->pass, &s);
                 if (u == UNLOCK_NEEDS_PASS || u == UNLOCK_WRONG_PASS) { *(u == UNLOCK_NEEDS_PASS ? &needs : &wrong) = true; whose = cert->name; }
                 bool ok = u == UNLOCK_OK && session_open(key, &s, ver, r, &ses);
                 tried |= u == UNLOCK_OK;
-                wipe(&s, sizeof s);
                 ok = ok && try_open(o, tag, body, &ses);
-                wipe(&ses, sizeof ses);
                 if (ok) { o->opened_by = cert; return true; }
             }
     }
     for (int i = 0; i < l->pass.n && o->pass; i++) {
         if (!l->pass.v[i].n || l->pass.v[i].p[0] != (wanted == 6 ? 6 : 4)) continue;
         Session s;
+        WIPE_AFTER(s);
         bool ok = session_from_pass(l->pass.v[i], o->pass, &s) && try_open(o, tag, body, &s);
-        wipe(&s, sizeof s);
         if (ok) return true;
         wrong = true;
     }
@@ -313,7 +298,7 @@ static bool take_message(Open *o, Rd *r, int depth) {
         if (k.tag == PKT_PKESK && locks.pub.n < 100) { vec_push(&locks.pub, k.body); continue; }
         if (k.tag == PKT_SKESK && locks.pass.n < 4) { vec_push(&locks.pass, k.body); continue; }
         if (k.tag == PKT_OPS && bare && one_pass < 16) { one_pass++; continue; }
-        if (k.tag == PKT_SIG && bare && !one_pass && o->sigs.n < 16) { vec_push(&o->sigs, k.body); continue; }
+        if (k.tag == PKT_SIG && bare && o->sigs.n < 16) { vec_push(&o->sigs, k.body); continue; }
         done = true;
         if (k.tag == PKT_LITERAL && bare && !o->have_text) {
             Rd l = pgp_rd_of(k.body.p, k.body.n);
@@ -363,18 +348,10 @@ static void hash_text(Hash *h, const char *p, size_t n) { // line ends as CR LF
     }
     if (n > from) hash_add(h, p + from, n - from);
 }
-static SigState judge(const Open *o, Bytes body, const Buf *text, CryptoResult *r) {
-    Sig s;
+static SigState worth(const Open *o, const Sig *sig, const PgpKey *k, const PgpCert *cert, const Buf *text, CryptoResult *r) { // made by this key, as it says?
+    const Sig s = *sig;
     Hash h;
-    const PgpCert *cert = NULL;
-    if (!pgp_sig_parse(body, &s)) { say(r, tr("The signature is of a kind that is not supported.")); return SIG_UNKNOWN_KEY; }
-    const PgpKey *k = pgp_ring_issuer(o->ring, &s, &cert);
-    if (s.issuer_fpr.n) pgp_hex_of(s.issuer_fpr.p, s.issuer_fpr.n, r->fingerprint, sizeof r->fingerprint);
-    else if (s.has_issuer) pgp_hex_of(s.issuer, 8, r->fingerprint, sizeof r->fingerprint);
-    for (int i = 0; !k && o->peer && i < o->peer->c.n; i++)
-        if (o->peer->c.v[i].key.ver && pgp_sig_by(&s, &o->peer->c.v[i].key)) { cert = o->peer; k = &cert->c.v[i].key; }
-    if (!k) { say(r, tr("You do not have the key this was signed with, so the signature could not be checked.")); return SIG_UNKNOWN_KEY; }
-    snprintf(r->signer, sizeof r->signer, "%s", cert->name);
+    crypt_say(r->signer, sizeof r->signer, "%s", cert->name);
     pgp_hex_of(cert->c.v[0].key.fpr, cert->c.v[0].key.fpr_n, r->fingerprint, sizeof r->fingerprint);
     if (s.type > 1 || !pgp_sig_begin(&s, &h)) { say(r, tr("The signature is of a kind that is not supported.")); return SIG_UNTRUSTED; }
     if (s.type == 1) hash_text(&h, text->p, text->n); else hash_add(&h, text->p, text->n);
@@ -384,13 +361,14 @@ static SigState judge(const Open *o, Bytes body, const Buf *text, CryptoResult *
     i64 now = time(NULL);
     if (s.critical_unknown) { say(r, tr("The signature has conditions that are not supported.")); return SIG_UNTRUSTED; }
     if (s.hash == 2) { say(r, tr("The signature uses SHA-1, which can be forged today.")); return SIG_UNTRUSTED; }
-    if (!pgp_key_strong(k)) { say(r, tr("The signature was made with a key too short to be safe.")); return SIG_UNTRUSTED; }
+    if (!pgp_key_strong(k) || !pgp_key_strong(primary)) { say(r, tr("The signature was made with a key too short to be safe.")); return SIG_UNTRUSTED; }
     if (k->revoked || primary->revoked) {
         bool then = pgp_key_good(cert, k, s.created);
         if (!then) { say(r, tr("The owner has withdrawn this key.")); return SIG_UNTRUSTED; }
     }
     if (s.created > now + 86400 || s.created < k->created) { say(r, tr("The date of the signature cannot be right.")); return SIG_UNTRUSTED; }
     if (s.expires_in && s.created + s.expires_in <= now) { say(r, tr("The signature has expired.")); return SIG_EXPIRED; }
+    if (cert->in_doubt) { say(r, tr("Whether this key was withdrawn could not be read from the disk, so it is not believed.")); return SIG_UNTRUSTED; }
     if (!pgp_key_good(cert, k, s.created)) {
         bool expired = (k->expires && k->expires <= s.created) || (primary->expires && primary->expires <= s.created);
         say(r, expired ? tr("The key had expired when this was signed.") : tr("The key has no valid signature of its own."));
@@ -413,18 +391,51 @@ static SigState judge(const Open *o, Bytes body, const Buf *text, CryptoResult *
     }
     return SIG_GOOD;
 }
-static void judge_all(Open *o, const Buf *text) { // the best one counts, but a broken one is worse than one we cannot check
+static bool better(CryptoResult *best, const CryptoResult *t) { // a broken one is worse than one we cannot check
     static const int rank[] = {[SIG_NONE] = 0, [SIG_UNKNOWN_KEY] = 1, [SIG_BAD] = 2, [SIG_EXPIRED] = 3, [SIG_UNTRUSTED] = 4, [SIG_GOOD] = 5};
-    CryptoResult *out = o->out;
+    if (rank[t->sig] <= rank[best->sig]) return false;
+    best->sig = t->sig;
+    memcpy(best->signer, t->signer, sizeof t->signer);
+    memcpy(best->fingerprint, t->fingerprint, sizeof t->fingerprint);
+    memcpy(best->error, t->error, sizeof t->error);
+    best->why = t->why;
+    return true;
+}
+// What it says of who made it is only a hint, and there can be several: each key that fits is tried, and the one it verifies with is the one. *by: that key, or one that was tried
+static SigState judge(const Open *o, Bytes body, const Buf *text, CryptoResult *r, const PgpKey **by, const PgpCert **whose) {
+    Sig s;
+    const PgpCert *cert = NULL;
+    *by = NULL;
+    r->sig = SIG_UNKNOWN_KEY;
+    if (!pgp_sig_parse(body, &s)) { say(r, tr("The signature is of a kind that is not supported.")); return r->sig; }
+    int at = 0;
+    for (const PgpKey *k; (k = pgp_ring_issuer(o->ring, &s, &at, &cert));) {
+        CryptoResult t = {0};
+        t.sig = worth(o, &s, k, cert, text, &t);
+        if (better(r, &t)) *by = k, *whose = cert;
+    }
+    // The key that came with his letters speaks only where none of the ring has signed it
+    const bool unsigned_here = r->sig == SIG_UNKNOWN_KEY || r->sig == SIG_BAD;
+    for (int i = 0; unsigned_here && o->peer && i < o->peer->c.n; i++) {
+        const PgpKey *k = &o->peer->c.v[i].key;
+        if (!k->ver || !pgp_sig_by(&s, k)) continue;
+        CryptoResult t = {0};
+        t.sig = worth(o, &s, k, o->peer, text, &t);
+        if (better(r, &t)) *by = k, *whose = o->peer;
+    }
+    if (*by) return r->sig;
+    if (s.issuer_fpr.n) pgp_hex_of(s.issuer_fpr.p, s.issuer_fpr.n, r->fingerprint, sizeof r->fingerprint);
+    else if (s.has_issuer) pgp_hex_of(s.issuer, 8, r->fingerprint, sizeof r->fingerprint);
+    say(r, tr("You do not have the key this was signed with, so the signature could not be checked."));
+    return r->sig;
+}
+static void judge_all(Open *o, const Buf *text) { // the best one counts
     for (int i = 0; i < MIN(o->sigs.n, 16); i++) {
         CryptoResult t = {0};
-        t.sig = judge(o, o->sigs.v[i], text, &t);
-        if (rank[t.sig] <= rank[out->sig]) continue;
-        out->sig = t.sig;
-        memcpy(out->signer, t.signer, sizeof t.signer);
-        memcpy(out->fingerprint, t.fingerprint, sizeof t.fingerprint);
-        memcpy(out->error, t.error, sizeof t.error);
-        out->why = t.why;
+        const PgpKey *k;
+        const PgpCert *cert;
+        judge(o, o->sigs.v[i], text, &t, &k, &cert);
+        better(o->out, &t);
     }
 }
 
@@ -488,6 +499,8 @@ static void open_clear(Open *o, const char *p, const char *end) { // the clearte
     const char *sig = NULL;
     while (p < end && !sig) {
         const char *e = memchr(p, '\n', (size_t)(end - p)), *stop = e ? e : end, *next = e ? e + 1 : end;
+        const bool escaped = !head && stop - p >= 2 && p[0] == '-' && p[1] == ' '; // before the spaces at the end go: an empty line may be "- "
+        if (escaped) p += 2;
         while (stop > p && (stop[-1] == ' ' || stop[-1] == '\t' || stop[-1] == '\r')) stop--;
         size_t n = (size_t)(stop - p);
         if (head) { // only "Hash:" may stand here: anything else would be shown as if it were signed
@@ -496,8 +509,7 @@ static void open_clear(Open *o, const char *p, const char *end) { // the clearte
             p = next;
             continue;
         }
-        if (n >= 2 && p[0] == '-' && p[1] == ' ') { p += 2; n -= 2; }
-        else if (n && *p == '-') {
+        if (!escaped && n && *p == '-') {
             if (n == 29 && !memcmp(p, "-----BEGIN PGP SIGNATURE-----", 29)) sig = p; else ok = false;
             break;
         }
@@ -559,7 +571,7 @@ static void open_clean(Open *o) {
     vec_free(&o->keep);
     vec_free(&o->sigs);
 }
-void pgp_open(const Mime *m, const char *passphrase, CryptoResult *out) {
+CLEAN_VOID(pgp_open, BELOW_256K, (const Mime *m, const char *passphrase, CryptoResult *out), (m, passphrase, out)) {
     *out = (CryptoResult){0};
     if (!m) return;
     Ring *ring = pgp_ring_get();
@@ -607,14 +619,14 @@ void pgp_unlock_error(Unlock u, const char *whose, char err[CRYPT_ERR]) {
 static const PgpKey *signer(const Ring *ring, const char *who, const char *pass, Secret *s, const PgpCert **cert, char err[CRYPT_ERR]) {
     const PgpCert *c = pgp_ring_find(ring, who, CAN_SIGN, true);
     const PgpKey *k = c ? pgp_cert_key(c, CAN_SIGN, true, time(NULL)) : NULL;
-    if (!k) { CRYPT_SAY(err, c ? tr("Your key for %.150s has expired or cannot sign.") : tr("You have no key of your own for %.150s."), who); return NULL; }
+    if (!k) { CRYPT_SAY(err, c && c->in_doubt ? tr("Whether the key for %.200s was withdrawn could not be read from the disk, so it is not used.") : c ? tr("Your key for %.150s has expired or cannot sign.") : tr("You have no key of your own for %.150s."), who); return NULL; }
     Unlock u = pgp_key_unlock(k, k != &c->c.v[0].key, pass, s);
     *cert = c;
     if (u == UNLOCK_OK) return k;
     pgp_unlock_error(u, c->name, err);
     return NULL;
 }
-bool pgp_sign(const char *p, size_t n, const char *sign_as, const char *pass, Buf *armored, char err[CRYPT_ERR]) {
+CLEAN(bool, pgp_sign, BELOW_256K, (const char *p, size_t n, const char *sign_as, const char *pass, Buf *armored, char err[CRYPT_ERR]), (p, n, sign_as, pass, armored, err)) {
     err[0] = 0;
     Ring *ring = pgp_ring_get();
     const PgpCert *cert;
@@ -640,7 +652,8 @@ bool pgp_sign(const char *p, size_t n, const char *sign_as, const char *pass, Bu
 bool pgp_encrypt(const char *p, size_t n, const char *const *emails, const char *sign_as, const char *pass, Buf *armored, char err[CRYPT_ERR]) {
     return pgp_encrypt_to(p, n, emails, NULL, sign_as, pass, armored, err);
 }
-bool pgp_encrypt_to(const char *p, size_t n, const char *const *emails, const char *const *hidden, const char *sign_as, const char *pass, Buf *armored, char err[CRYPT_ERR]) {
+// *again: while it was at work a withdrawal was heard. Nothing has been wrapped for any key then
+static bool encrypt_once(const char *p, size_t n, const char *const *emails, const char *const *hidden, const char *sign_as, const char *pass, Buf *armored, char err[CRYPT_ERR], bool *again) {
     err[0] = 0;
     Ring *ring = pgp_ring_get();
     i64 now = time(NULL);
@@ -660,7 +673,7 @@ bool pgp_encrypt_to(const char *p, size_t n, const char *const *emails, const ch
             if (peer) { vec_push(&peers, peer); c = peer; }
         }
         if (!c || !pgp_cert_key(c, CAN_ENCRYPT, false, now)) {
-            CRYPT_SAY(err, c ? tr("The key for %.200s has expired or cannot be used to encrypt.") : tr("There is no key for %.200s."), who);
+            CRYPT_SAY(err, c && c->in_doubt ? tr("Whether the key for %.200s was withdrawn could not be read from the disk, so it is not used.") : c ? tr("The key for %.200s has expired or cannot be used to encrypt.") : tr("There is no key for %.200s."), who);
             goto out;
         }
         vec_push(&to, ((To){c, list}));
@@ -702,12 +715,14 @@ bool pgp_encrypt_to(const char *p, size_t n, const char *const *emails, const ch
     aes256 = v2 ? ocb256 : aes256;
     Session ses = {.sym = aes256 ? 9 : 7, .n = aes256 ? 32 : 16};
     random_bytes(ses.key, ses.n);
-    ok = true;
+    ok = pgp_withdrawn_wait(ring->news);
+    *again = !ok;
     for (int i = 0; ok && i < to.n; i++) {
         bool twice = false;
         for (int j = 0; j < to.n; j++) twice |= to.v[j].c == to.v[i].c && (to.v[i].hidden > to.v[j].hidden || (to.v[i].hidden == to.v[j].hidden && j < i));
         if (!twice) ok = session_put(pgp_cert_key(to.v[i].c, CAN_ENCRYPT, false, now), &ses, v2, to.v[i].hidden, &out);
     }
+    if (!*again) pgp_withdrawn_go_on();
     if (!ok) CRYPT_SAY(err, tr("The letter could not be encrypted."));
     else {
         if (v2) pgp_seipd2_put(&ses, AEAD_OCB, &plain, &out); else pgp_seipd1_put(&ses, &plain, &out);
@@ -723,5 +738,10 @@ out:
     for (int i = 0; i < peers.n; i++) pgp_cert_free(peers.v[i]);
     vec_free(&peers);
     pgp_ring_put(ring);
+    return ok;
+}
+CLEAN(bool, pgp_encrypt_to, BELOW_256K, (const char *p, size_t n, const char *const *emails, const char *const *hidden, const char *sign_as, const char *pass, Buf *armored, char err[CRYPT_ERR]), (p, n, emails, hidden, sign_as, pass, armored, err)) {
+    bool ok = false, again = true;
+    for (int i = 0; i < 5 && again; i++) again = false, ok = encrypt_once(p, n, emails, hidden, sign_as, pass, armored, err, &again);
     return ok;
 }

@@ -25,6 +25,7 @@ typedef struct {
     struct pollfd *poll; nfds_t polls;
     int rank;
     pthread_mutex_t *lock;   // it waits for whoever holds this
+    i64 ready;               // since when it could go on, and somebody else does; 0: it is its turn, or it waits
 } Th;
 static Th th[THREADS];
 static int threads;          // so many entries were ever used
@@ -57,6 +58,7 @@ void due_run(void) {
 // ── The baton ───────────────────────────────────────────────────
 static void wait_for_baton(Th *t) {
     while (!atomic_exchange(&t->baton, 0)) futex(&t->baton, FUTEX_WAIT, 0);
+    t->ready = 0;
     if (left) { Th *gone = left; left = NULL; __real_pthread_join(gone->real, NULL); if (gone->loose) gone->state = FREE; }
 }
 static Th *choose(bool must) { // must: this one cannot go on
@@ -67,6 +69,7 @@ static Th *choose(bool must) { // must: this one cannot go on
         for (int i = 0; i < threads; i++) {
             Th *t = &th[i];
             if (t->state == WAITS && t->until && t->until <= W->now) t->state = READY, t->roused = false;
+            if (t->state != READY) t->ready = 0; else if (t != me && !t->ready) t->ready = W->now;
             if (t->state == READY) ready[n++] = t;
         }
         if (!n) {
@@ -76,6 +79,8 @@ static Th *choose(bool must) { // must: this one cannot go on
             W->now = MAX(W->now, next);
             continue;
         }
+        // On no computer does one that draws all the time keep the others from the processor for long: whoever could have gone on for a second does
+        for (int i = 0; !must && i < n; i++) if (ready[i] != me && W->now - ready[i]->ready > SECOND) return ready[i];
         if (!must && (n == 1 || chance(R_ORDER, W->mood.stay))) return me;
         if (!W->mood.ranks) return ready[dice(R_ORDER, n)];
         Th *best = ready[0]; // the one with the highest rank, and now and then the ranks change
@@ -178,7 +183,7 @@ static bool take(pthread_mutex_t *m) {
     m->__data.__count++;
     return true;
 }
-// The window may never wait until the disk says that it has something for certain: neither itself, nor for a lock whose holder does, however many others wait in between
+// The window may never wait for the disk, neither until it has something for certain nor until it takes what is written: neither itself, nor for a lock whose holder does, however many others wait in between
 // (890). Counted from one look at what there is to do (poll) to the next. Not at the start and at the end, where nobody has a window that he could press anything in
 static struct { i64 since, stood; } still;
 void still_disk(i64 from) { // the disk has kept this thread since then

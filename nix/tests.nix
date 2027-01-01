@@ -19,6 +19,7 @@
   python3,
   swtpm,
   tzdata,
+  valgrind,
 }:
 
 fosta.overrideAttrs {
@@ -39,6 +40,7 @@ fosta.overrideAttrs {
   nativeBuildInputs = [
     dbus
     procps
+    valgrind # no branch and no address may depend on a key (crypto_ct)
   ];
 
   env = {

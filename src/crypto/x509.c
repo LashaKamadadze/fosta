@@ -316,7 +316,8 @@ static bool parse_ext(Der id, Der v, bool critical, Cert *c) {
         c->constraints = it.body;
         return true;
     case 31: // read when it is needed (pim/smime_crl.c). One that must be understood is left to those who always look
-        if (take(&v, 0x30, &it) && !v.n) c->places = it.body;
+    case 46:
+        if (take(&v, 0x30, &it) && !v.n) *(id.p[2] == 31 ? &c->places : &c->fresh) = it.body;
         break;
     case 32: // Policies: every policy is acceptable here, so there is nothing to enforce
         return true;
@@ -769,7 +770,7 @@ static bool in_date(Check *k, const Cert *c, const char *what) {
     }
     return true;
 }
-static bool strong_key(const Cert *c) {
+bool cert_key_strong(const Cert *c) {
     if (c->key_type == PK_RSA || c->key_type == PK_RSA_PSS) return c->key_n.n >= MIN_RSA && (c->key_n.n > MIN_RSA || c->key_n.p[0] >= 128);
     return c->key_type != PK_NONE;
 }
@@ -785,7 +786,7 @@ static bool may_issue(Check *k, const Cert *ca, const Cert *const *path, int n, 
     if (!old_root && !ca->is_ca) return no(k, WHY_BAD, tr("\"%s\" signed the server's certificate but is not a certificate authority."), ca->name);
     if (ca->key_usage >= 0 && !(ca->key_usage & KU_CERTS)) return no(k, WHY_BAD, tr("%s does not allow it to sign other certificates."), what);
     if (!(k->host ? ca->eku_ok_server : ca->eku_ok_email)) return no(k, WHY_BAD, k->host ? tr("%s is not meant for servers.") : tr("%s is not meant for mail."), what);
-    if (!strong_key(ca)) return no(k, WHY_UNSUPPORTED, tr("%s has a key that is too weak or of an unknown kind."), what);
+    if (!cert_key_strong(ca)) return no(k, WHY_UNSUPPORTED, tr("%s has a key that is too weak or of an unknown kind."), what);
     int below = 0;
     for (int i = 1; i < n; i++) below += !self_issued(path[i]);
     if (ca->path_len >= 0 && below > ca->path_len) return no(k, WHY_BAD, tr("%s does not allow a chain this long."), what);
@@ -837,7 +838,7 @@ static bool check_leaf(Check *k, const Cert *c) {
     if (c->critical_unknown) return no(k, WHY_UNSUPPORTED, tr("%s has rules that Fosta does not know, so it cannot be trusted."), what);
     if (!(k->host ? c->eku_ok_server : c->eku_ok_email)) return no(k, WHY_UNSUPPORTED, k->host ? tr("%s is not meant for servers.") : tr("%s is not meant for mail."), what);
     if (k->host && c->key_usage >= 0 && !(c->key_usage & KU_SIGN)) return no(k, WHY_UNSUPPORTED, tr("%s does not allow its key to sign, which TLS 1.3 needs."), what);
-    if (!strong_key(c)) return no(k, WHY_UNSUPPORTED, tr("%s has a key that is too weak or of an unknown kind."), what);
+    if (!cert_key_strong(c)) return no(k, WHY_UNSUPPORTED, tr("%s has a key that is too weak or of an unknown kind."), what);
     return true;
 }
 static bool check_all(Check *k) {
@@ -924,10 +925,10 @@ Staple staple_read(Der response, const Cert *leaf, const Cert *issuer, i64 now, 
     }
     if (said == STAPLE_NONE) return said;
     // Only now, when it matters, the signature: by the issuer, or by somebody whom the issuer has made its speaker
-    bool ok = strong_key(issuer) && check_sig(issuer, how.sig_alg, how.sig_hash, how.pss_salt, data.whole, sig);
+    bool ok = cert_key_strong(issuer) && check_sig(issuer, how.sig_alg, how.sig_hash, how.pss_salt, data.whole, sig);
     for (int i = 0; !ok && i < MAX_SPEAKERS && take(&speakers, 0x30, &it); i++) {
         Cert c;
-        if (!cert_parse(it.whole.p, it.whole.n, &c) || !c.eku_ocsp || c.critical_unknown || !strong_key(&c) || (c.key_usage >= 0 && !(c.key_usage & KU_SIGN))) continue;
+        if (!cert_parse(it.whole.p, it.whole.n, &c) || !c.eku_ocsp || c.critical_unknown || !cert_key_strong(&c) || (c.key_usage >= 0 && !(c.key_usage & KU_SIGN))) continue;
         if (made < c.not_before - SKEW || made > c.not_after || !same_name(c.issuer, issuer->subject)) continue;
         ok = check_sig(&c, how.sig_alg, how.sig_hash, how.pss_salt, data.whole, sig) && cert_verify_sig(&c, issuer);
     }
@@ -981,7 +982,7 @@ bool crl_signed(Der list, const Cert *issuer, Der *tbs) {
     if (!take(&d, 0x30, &inside) || !same(alg.whole, inside.whole) || !parse_sig_alg(alg.body, &how)) return false;
     if (issuer->key_usage >= 0 && !(issuer->key_usage & KU_CRL)) return false;
     *tbs = body.whole;
-    return strong_key(issuer) && check_sig(issuer, how.sig_alg, how.sig_hash, how.pss_salt, body.whole, sig);
+    return cert_key_strong(issuer) && check_sig(issuer, how.sig_alg, how.sig_hash, how.pss_salt, body.whole, sig);
 }
 static bool take_flag(Der *d, int tag, bool *v) {
     DerItem it;
@@ -989,27 +990,85 @@ static bool take_flag(Der *d, int tag, bool *v) {
     *v = it.body.n == 1 && it.body.p[0] == 0xFF;
     return *v; // DER leaves out what is false
 }
-// Which certificates the list is about. If it is only for one place, that has to be one where this certificate says to look: on the way
-// somebody could give us another list of the same issuer, on which it cannot stand
-static bool take_scope(Der v, Der places, CrlHead *h) {
-    DerItem seq, point, full, name, it;
-    bool indirect = false, attributes = false, fits = false;
+static bool take_reasons(Der bits, int *out) { // ReasonFlags, 4.2.1.13. The first, "unused", says nothing
+    if (bits.n < 2 || bits.n > 3 || bits.p[0] > 7) return false;
+    *out = 0;
+    for (int i = 1; i < 9; i++) if ((size_t)(1 + i / 8) < bits.n && bits.p[1 + i / 8] >> (7 - i % 8) & 1) *out |= 1 << i;
+    return true;
+}
+static void put_head(Buf *b, int tag, size_t n) { // of up to 65535 bytes
+    buf_ch(b, (char)tag);
+    if (n > 255) buf_ch(b, (char)0x82), buf_ch(b, (char)(n >> 8)); else if (n > 127) buf_ch(b, (char)0x81);
+    buf_ch(b, (char)n);
+}
+// A DistributionPointName as GeneralNames: as they stand, or the issuer's name with one part more behind it (nameRelativeToCRLIssuer)
+static bool put_names(Der point, Der issuer, Buf *out) {
+    DerItem it, seq;
+    if (take(&point, 0xA0, &it) && !point.n) { buf_add(out, it.body.p, it.body.n); return valid_general_names(it.body); }
+    if (!take(&point, 0xA1, &it) || point.n || !take(&issuer, 0x30, &seq) || issuer.n) return false;
+    if (seq.body.n + it.body.n > 60000) return false;
+    Buf set = {0}, name = {0};
+    put_head(&set, 0x31, it.body.n), buf_add(&set, it.body.p, it.body.n);
+    put_head(&name, 0x30, seq.body.n + set.n), buf_add(&name, seq.body.p, seq.body.n), buf_add(&name, set.p, set.n);
+    const bool ok = valid_name((Der){(u8 *)name.p, name.n});
+    put_head(out, 0xA4, name.n), buf_add(out, name.p, name.n);
+    buf_free(&set), buf_free(&name);
+    return ok;
+}
+bool cert_same_name(Der a, Der b) { return same_name(a, b); }
+static bool share_a_name(Der a, Der b) {
+    DerItem x, y;
+    int budget = 1000;
+    while (a.n && der_next(&a, &x))
+        for (Der d = b; d.n && der_next(&d, &y) && budget-- > 0;)
+            if (x.tag == y.tag && (same(x.body, y.body) || (x.tag == 0xA4 && same_name(x.body, y.body)))) return true;
+    return false;
+}
+bool crl_place(Der *places, Der issuer, CrlPlace *out) {
+    DerItem point, name = {0}, it;
+    while (take(places, 0x30, &point)) {
+        out->names.n = 0, out->by = (Der){0}, out->reasons = CRL_ALL;
+        const bool named = take(&point.body, 0xA0, &name);
+        if (take(&point.body, 0x81, &it) && !take_reasons(it.body, &out->reasons)) continue;
+        if (take(&point.body, 0xA2, &it)) { // the names of whoever keeps the list: one of them is his in the directory
+            DerItem x;
+            bool whole = true;
+            for (Der d = it.body; whole && d.n;) if ((whole = der_next(&d, &x)) && !out->by.n && x.tag == 0xA4 && valid_name(x.body)) out->by = x.body;
+            if (!whole || !out->by.n) continue;
+            if (!named) buf_add(&out->names, it.body.p, it.body.n);
+        }
+        if (point.body.n || (!named && !out->by.n) || (named && !put_names(name.body, out->by.n ? out->by : issuer, &out->names))) continue;
+        if (out->by.n && same_name(out->by, issuer)) out->by = (Der){0}; // the same after all
+        return true;
+    }
+    return false;
+}
+static bool take_scope(Der v, const CrlWant *want, CrlHead *h) { // IssuingDistributionPoint: which certificates the list is about
+    DerItem seq, point, it;
+    bool attributes = false;
+    h->scope = v;
     if (!take(&v, 0x30, &seq) || v.n) return false;
     if (take(&seq.body, 0xA0, &point)) {
-        if (!take(&point.body, 0xA0, &full) || point.body.n) return false; // named as a part of the issuer's name: nobody does that
-        while (full.body.n) {
-            if (!der_next(&full.body, &name)) return false;
-            for (Der d = places; !fits && d.n && der_next(&d, &it);) fits = same(it.whole, name.whole);
-        }
-        if (!fits) return false;
+        Buf names = {0};
+        const bool ok = put_names(point.body, want->by, &names);
+        h->here = ok && share_a_name((Der){(u8 *)names.p, names.n}, want->names);
+        buf_free(&names);
+        if (!ok) return false;
     }
     if (!take_flag(&seq.body, 0x81, &h->people) || !take_flag(&seq.body, 0x82, &h->authorities)) return false;
-    if (take(&seq.body, 0x83, &it)) h->partly = true;
-    if (!take_flag(&seq.body, 0x84, &indirect) || !take_flag(&seq.body, 0x85, &attributes)) return false;
-    return !seq.body.n && !indirect && !attributes && !(h->people && h->authorities);
+    if (take(&seq.body, 0x83, &it) && !take_reasons(it.body, &h->reasons)) return false;
+    if (!take_flag(&seq.body, 0x84, &h->indirect) || !take_flag(&seq.body, 0x85, &attributes)) return false;
+    return !seq.body.n && !attributes && !(h->people && h->authorities);
 }
-// The extensions of the list, or of one entry (reason not NULL). False also for one that is critical and not known
-static bool crl_extensions(Der d, int *reason, Der places, CrlHead *h) {
+static bool take_number(Der v, Der *out) { // up to 20 bytes, 5.2.3
+    DerItem it;
+    if (!take(&v, 0x02, &it) || v.n || !good_int(it.body) || it.body.p[0] >= 128 || it.body.n > 21) return false;
+    *out = it.body;
+    return true;
+}
+typedef struct { int reason; Der of; } Entry; // of: whose certificates, from this entry on (certificateIssuer)
+// The extensions of the list, or of one entry (e not NULL). False also for one that is critical and not known
+static bool crl_extensions(Der d, Entry *e, const CrlWant *want, CrlHead *h) {
     DerItem ext, id, crit, val, it;
     Der seen[MAX_EXT];
     for (int n = 0; d.n; n++) {
@@ -1023,34 +1082,56 @@ static bool crl_extensions(Der d, int *reason, Der places, CrlHead *h) {
         for (int i = 0; i < n; i++) if (same(seen[i], id.body)) return false;
         seen[n] = id.body;
         const int which = id.body.n == 3 && id.body.p[0] == 0x55 && id.body.p[1] == 0x1D ? id.body.p[2] : 0;
-        if (reason && which == 21) {
+        if (e && which == 21) {
             if (!take(&val.body, 0x0A, &it) || val.body.n || it.body.n != 1 || it.body.p[0] > 10 || it.body.p[0] == 7) return false;
-            *reason = it.body.p[0];
-        } else if (reason && which == 29) return false; // an entry of another issuer
-        else if (!reason && which == 27) return false;  // a delta: only what has changed since another list
-        else if (!reason && which == 28) { if (!take_scope(val.body, places, h)) return false; }
-        else if (critical && !(reason ? which == 24 : which == 20 || which == 35)) return false; // the day the key was lost; its number, the key of the issuer
+            e->reason = it.body.p[0];
+        } else if (e && which == 29) {
+            if (!h->indirect || !take(&val.body, 0x30, &it) || val.body.n || !valid_general_names(it.body)) return false;
+            e->of = it.body;
+        } else if (e && which == 24) {} // the day on which the key was lost
+        else if (!e && which == 20) { if (critical || !take_number(val.body, &h->number)) return false; } // 5.2.3: never critical
+        else if (!e && which == 27) { if (!take_number(val.body, &h->base)) return false; h->delta = true; }
+        else if (!e && which == 28) { if (!take_scope(val.body, want, h)) return false; }
+        else if (!e && which == 46) { if (!take(&val.body, 0x30, &it) || val.body.n) return false; h->fresh = it.body; }
+        else if (critical && (e || which != 35)) return false; // the key of the issuer
     }
     return true;
 }
-bool crl_read(Der tbs, Der issuer, Der places, CrlHead *h, void (*fn)(Der serial, i64 when, int reason, void *user), void *user) {
-    DerItem seq, it, list, one, serial;
+bool crl_issuer(Der list, Der *name) {
+    DerItem seq, body, it;
+    if (!take(&list, 0x30, &seq) || !take(&seq.body, 0x30, &body)) return false;
+    take(&body.body, 0x02, &it);
+    if (!take(&body.body, 0x30, &it) || !take(&body.body, 0x30, &it) || !valid_name(it.whole)) return false;
+    *name = it.whole;
+    return true;
+}
+bool crl_read(Der tbs, const CrlWant *want, CrlHead *h, void (*fn)(Der serial, i64 when, int reason, void *user), void *user) {
+    DerItem seq, it, list = {0}, one, serial;
     int version;
-    *h = (CrlHead){0};
+    *h = (CrlHead){.here = true, .reasons = CRL_ALL};
     if (!take(&tbs, 0x30, &seq) || tbs.n) return false;
     Der d = seq.body;
     const bool v2 = d.n && d.p[0] == 0x02; // else version 1: openssl writes that when nothing is asked of it. It cannot say more than who is on it
     if ((v2 && (!take_small(&d, &version) || version != 1)) || !take(&d, 0x30, &it)) return false;
-    if (!take(&d, 0x30, &it) || !valid_name(it.whole) || !same_name(it.whole, issuer)) return false;
+    if (!take(&d, 0x30, &it) || !valid_name(it.whole) || !same_name(it.whole, want->by)) return false;
     if (!take_time(&d, &h->from) || !d.n || (d.p[0] != 0x17 && d.p[0] != 0x18) || !take_time(&d, &h->to) || h->to < h->from) return false; // without an end it could be shown to us for ever
-    if (take(&d, 0x30, &list)) while (list.body.n) {
+    take(&d, 0x30, &list);
+    // What the list is about stands behind it, and is needed to read it
+    if (v2 && take(&d, 0xA0, &it) && (!take(&it.body, 0x30, &seq) || it.body.n || !crl_extensions(seq.body, NULL, want, h))) return false;
+    if (d.n) return false;
+    bool ours = same_name(want->by, want->of);
+    if (!ours && !h->indirect) return false; // who keeps a list for others has to say so, 6.3.3 (b) (1)
+    while (list.body.n) {
         i64 when;
-        int reason = 0;
+        Entry e = {0};
         if (!take(&list.body, 0x30, &one) || !take(&one.body, 0x02, &serial) || !good_int(serial.body) || serial.body.n > 21 || !take_time(&one.body, &when)) return false;
-        if (v2 && take(&one.body, 0x30, &it) && !crl_extensions(it.body, &reason, places, h)) return false;
+        if (v2 && take(&one.body, 0x30, &it) && !crl_extensions(it.body, &e, want, h)) return false;
         if (one.body.n) return false;
-        if (reason != 8) fn(serial.body, when, reason, user);
+        if (e.of.n) { // holds for the entries behind it as well, 5.3.3
+            ours = false;
+            for (Der n = e.of; !ours && n.n && der_next(&n, &it);) ours = it.tag == 0xA4 && same_name(it.body, want->of);
+        }
+        if (ours) fn(serial.body, when, e.reason, user);
     }
-    if (v2 && take(&d, 0xA0, &it) && (!take(&it.body, 0x30, &seq) || it.body.n || !crl_extensions(seq.body, NULL, places, h))) return false;
-    return !d.n;
+    return true;
 }

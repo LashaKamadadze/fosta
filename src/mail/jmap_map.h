@@ -61,7 +61,7 @@ char *contact_to_json(const Contact *c, const char *(*member)(int id)); // a new
 // Patches for a card that is there, as JSON. They name each thing by its path, "phones/p1/number", so that whatever we do not show or
 // do not know stays as it is, to the byte:
 char *contact_patch_json(const char *card, const Contact *from, const Contact *to, const char *(*member)(int id)); // what the person has made of `from`
-typedef struct { const char *data, *blob; } ContactPhoto; // base64, or on the server
+typedef struct { const char *data, *blob; } ContactPhoto; // "data:…", or on the server
 void jmap_contact_from_json(const Json *j, Contact *c, ContactPhoto *photo);
 char *card_step_json(const char *now, const char *from, const char *to);  // undo and redo: from one state of the card to another, without what somebody else has changed since
 char *card_joined_json(const char *card, const char *other, bool (*same)(const char *a, const char *b, bool phone)); // everything that only the other one has

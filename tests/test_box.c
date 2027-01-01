@@ -130,11 +130,12 @@ static void refused(void) {
 // ── Each layer by itself, without the others ────────────────────
 static int in_child(int (*fn)(void)) { // what it returns; -1: it died
     fflush(stdout);
-    pid_t p = fork();
+    pid_t p = fork(), got;
     if (!p) { int r = fn(); fflush(stdout); _exit(r); }
     int st = 0;
-    waitpid(p, &st, 0);
-    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    if (p < 0) return -1;
+    do got = waitpid(p, &st, 0); while (got < 0 && errno == EINTR);
+    return got == p && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 static int files_seen(void) { // what of the world can be opened
     int n = 0;
@@ -154,12 +155,15 @@ static int only_spaces(void) {
     syscall(SYS_capget, &h, c);
     return files_seen() + 20 * out + 40 * (c[0].effective || c[0].permitted || c[1].permitted) + 80 * (mkdir("/x", 0700) == 0);
 }
+// The gate knows what its machines can do, and there nothing may be missing without a word (GATE_BOX). Whoever builds this somewhere else has the kernel that he has: then it is said
+static bool strict(void) { return getenv("GATE_BOX") != NULL; }
+#define HOLDS_HERE(r, without) do { const int r_ = (r); if (r_ == 77 && !strict()) puts("not tested: " without); else CHECK(r_ == 0); } while (0) // 77: not on this system
 static void layers(void) {
     CHECK(files_seen() >= 4);
     int r = in_child(only_landlock);
-    if (r == 77) printf("this kernel has no Landlock\n"); else CHECK(r == 0);
+    HOLDS_HERE(r, "this kernel has no Landlock");
     r = in_child(only_spaces);
-    if (r == 77) printf("this system gives no user namespaces\n"); else CHECK(r == 0);
+    HOLDS_HERE(r, "this system gives no user namespaces");
 }
 
 // ── What it has with it ─────────────────────────────────────────
@@ -436,6 +440,22 @@ static int locks_itself(void) { // the second layer, in a process of its own: it
 static void shell(void *user) { if (system(user)) puts("cannot tidy up"); }
 static void *writes(void *path) { return write_file(path, "x", 1, 0600) ? path : NULL; }
 static bool there(const char *path) { return !access(path, F_OK); }
+// Whether a file may go from one folder to another behind a fence that allows just that, everywhere in own. A layer that somebody else has put around us may
+// forbid it without a word about files: Nix keeps the sockets of a build apart with one, and up to Linux 7.3 nothing moves in there as soon as any fence is added.
+// Nothing of ours needs it: what is replaced or set aside stays in its folder. The layer is this thread's alone
+static void *moves_in_a_fence(void *own) {
+    char a[128], b[128];
+    const u64 refer = 1 << 13;
+    struct { u64 rights; i32 fd; } __attribute__((packed)) r = {refer, open(own, O_PATH | O_CLOEXEC)};
+    const int rules = (int)syscall(SYS_landlock_create_ruleset, &refer, sizeof refer, 0);
+    if (rules >= 0 && (syscall(SYS_landlock_add_rule, rules, 1, &r, 0) || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || syscall(SYS_landlock_restrict_self, rules, 0))) return "no fence to compare with";
+    if (rules >= 0) close(rules);
+    close(r.fd);
+    snprintf(a, sizeof a, "%s/one", (char *)own), snprintf(b, sizeof b, "%s/first", (char *)own);
+    if (mkdir(b, 0700) || !write_file(a, "x", 1, 0600)) return "cannot write";
+    snprintf(b, sizeof b, "%s/first/one", (char *)own);
+    return !rename(a, b) ? NULL : errno == EXDEV ? "EXDEV" : "not even the reason is right";
+}
 static int writes_at_home(void) { // the fence: the program's own folders, and elsewhere only what the person has chosen
     char d[64] = "/tmp/fosta-fence-XXXXXX", own[100], other[100], a[128], b[128], c[128];
     if (!mkdtemp(d)) return 1;
@@ -448,16 +468,25 @@ static int writes_at_home(void) { // the fence: the program's own folders, and e
     write_file(AT(a, other, "theirs"), "theirs", 6, 0600);
     CAN(!symlink(other, AT(a, own, "way-out")));
     write_file(AT(a, own, "mine"), "mine", 4, 0600);
-    // Inside of somebody else's Landlock, as when nix builds, nothing moves from one folder to another, whatever our own fence allows
-    const bool moves = !mkdir(AT(b, own, "first"), 0700) && write_file(AT(a, own, "one"), "x", 1, 0600) && !rename(a, AT(b, own, "first/one"));
-    if (!moves && errno != EXDEV) bad++, puts("behind the fence: nothing moves before there is one");
+    pthread_t t;
+    void *said = "no thread";
+    if (!pthread_create(&t, NULL, moves_in_a_fence, own)) pthread_join(t, &said);
+    const bool moves = !said;
+    if (said && !str_eq(said, "EXDEV")) bad++, printf("behind the fence, before there is one: %s\n", (char *)said);
+    puts(moves ? "around us: nothing that forbids a move from one folder to another, so ours may not either" : "around us: somebody else's layer that lets nothing move from one folder to another");
+    if (!moves && strict()) bad++, puts("where the gate runs there is no such layer");
     self_lock();
     self_fence((const char *const[]){own, "/nowhere/at/all"}, 2);
     if (self_locked) CAN(!self_fenced && write_file(AT(a, other, "before"), "x", 1, 0600)); // a folder that is missing: no fence
     self_fence((const char *const[]){own}, 1);
-    if (!self_fenced) return 77;
+    if (!self_fenced) return bad ? MIN(bad, 70) : 77; // what was wrong until here is not forgotten
     CAN(write_file(AT(a, own, "new"), "x", 1, 0600));
-    CAN(!mkdir(AT(b, own, "sub"), 0700) && (moves ? !rename(a, AT(b, own, "sub/moved")) && !unlink(b) : !unlink(a)) && !rmdir(AT(b, own, "sub")));
+    CAN(!mkdir(AT(b, own, "sub"), 0700));
+    if (moves) CAN(!rename(a, AT(b, own, "sub/moved")) && !there(a) && !unlink(b));
+    // EXDEV is said only where every other right is there, for both folders: a right that is missing in our own fence would be EACCES. And nothing is lost
+    else CAN(rename(a, AT(b, own, "sub/moved")) && errno == EXDEV && !there(b) && !unlink(a));
+    CAN(!rmdir(AT(b, own, "sub")));
+    CAN(!rename(AT(a, own, "mine"), AT(b, own, "aside")) && !link(b, a) && !unlink(b)); // in one folder, whoever is around us: so the program replaces and sets aside
     CAN(!truncate(AT(a, own, "mine"), 2));
     int fd = open("/dev/null", O_WRONLY);
     CAN(fd >= 0 && !close(fd));
@@ -484,8 +513,7 @@ static int writes_at_home(void) { // the fence: the program's own folders, and e
     CAN(f && fputs("chosen", f) >= 0 && !fclose(f) && there(c));
     CAN(!write_chosen("/proc/not/there", "x", 1, 0600) && errno == ENOENT);
     CAN(!open_chosen("/proc/not/there", "w") && errno == ENOENT);
-    pthread_t t; // and every thread that starts later has the same fence
-    void *said = NULL;
+    said = NULL; // and every thread that starts later has the same fence
     AT(a, other, "from-a-thread");
     if (pthread_create(&t, NULL, writes, a) || pthread_join(t, &said) || said || there(a)) bad++, puts("behind the fence: a thread is not");
     buf_free(&in);
@@ -540,9 +568,10 @@ int main(int argc, char **argv) {
     CHECK(!box_holds().known);
     layers(); // before there are threads
     int own = in_child(locks_itself);
-    if (own == 77) printf("this kernel does not lock the program itself\n"); else CHECK(own == 0);
+    HOLDS_HERE(own, "this kernel does not lock the program itself");
     int fence = in_child(writes_at_home);
-    if (fence == 77) printf("this kernel puts no fence around what the program writes\n"); else CHECK(fence == 0);
+    if (SANITIZED) CHECK(fence == 77); // it goes without (self_fence)
+    else HOLDS_HERE(fence, "this kernel puts no fence around what the program writes");
     if (getuid()) CHECK(in_child(cannot_start) == 0);
     box_warm();
     refused();

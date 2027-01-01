@@ -1,6 +1,7 @@
 // Labels, templates and the vacation reply.
 #include "app/prefs.h"
 #include "base/loop.h"
+#include "pim/pim.h"
 #include <time.h>
 
 static const char *text(const Buf *b) { return b->p ? b->p : ""; }
@@ -76,6 +77,7 @@ static void template_write(void) {
     if (!te.dirty || !te.open || (!te.name.n && !te.subject.n && !te.key.n && editor_empty(te.body))) return;
     Buf html = {0};
     editor_html(te.body, &html);
+    if (cfg.photo_place) photo_places_in_text(&html);
     const char *name = te.name.n ? te.name.p : te.subject.n ? te.subject.p : te.key.n ? te.key.p : tr("Untitled");
     te.id = template_save(te.id, name, text(&te.subject), html.p ? html.p : "", text(&te.key));
     te.dirty = false;
@@ -254,7 +256,9 @@ void page_vacation(void) {
     bool focused = ui_has_focus(ui, ID("vacation-text"));
     dl_rect(ui->d, box, ui->t->hover, 6);
     pref_frame(box, focused);
+    ui_drop_for(ui, 5ull << 60 | (u32)va.account); // one editor for all accounts
     if (pref_editor(ID("vacation-text"), va.body, inset(box, 12, 12), opt)) vacation_touch(false);
+    ui_drop_for(ui, 0);
     pref_name(ID("vacation-text"), box, tr("Text"), opt.placeholder);
 }
 void lists_leave(void) {

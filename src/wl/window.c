@@ -246,4 +246,5 @@ void drag_start(Window *w, const ClipItem *items, int n, const Image *icon, Drag
     own_drag.active = true;
     be->drag(w, icon);
 }
+bool drag_own(void) { return own_drag.active; }
 void win_drag_accept(Window *w, const char *mime, bool move) { if (!w->closed) be->drag_accept(w, mime, move); }

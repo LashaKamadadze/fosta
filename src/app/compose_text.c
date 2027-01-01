@@ -31,6 +31,7 @@ static const char *quote_sealed(Composer *c) {
     u64 key = seal_key(c->quote_raw);
     const bool later = long_one(c->quote_raw) && raw_packed(c->quote_raw); // a thread cleans it, never the window: letter_quote
     if (!c->quote_seal || c->quote_seal_of != key || (c->quote_rough && !later && now_s() >= letter_lost)) {
+        const bool was_rough = c->quote_rough && c->quote_seal;
         free(c->quote_seal);
         c->quote_rough = false;
         const double lost = letter_lost;
@@ -38,6 +39,13 @@ static const char *quote_sealed(Composer *c) {
         c->quote_seal = letter_seal_quote(c->quote_raw, &c->quote_rough);
         letter_lost = lost;
         c->quote_seal_of = key;
+        if (was_rough && !c->quote_rough && c->quote && !c->redirect && editor_version(c->quote) == c->quote_ver) { // it lies open since before it was clean: what one sees is what goes
+            char *whole = raw_open(c->quote_seal);
+            letter_looks(c->quote, whole, (int)strlen(whole));
+            free(whole);
+            c->quote_ver = editor_version(c->quote);
+            files_images(c);
+        }
     }
     return c->quote_seal;
 }
@@ -180,13 +188,14 @@ static bool set_html(Editor *e, const char *html, int n) {
 bool (*letter_looks)(Editor *e, const char *html, int n) = set_html;
 // Returns it as it came, but cleaned (compose_split.c): so it is saved and sent until somebody changes the words. The editor does not know everything that other
 // programs write, and who corrects a subject has not asked for another look of the letter (756). NULL: what the editor makes of it is all there is
-static char *fill(Editor *e, bool plain, const char *s, bool *rough) {
-    *rough = false;
+// unread: neither the one nor the other for now. It is kept to the byte, and cleaned as soon as it is asked for again: a slow moment is no reason to rewrite a letter
+static char *fill(Editor *e, bool plain, const char *s, bool *rough, bool *unread_) {
+    *rough = *unread_ = false;
     if (plain) { editor_set_text(e, s, (int)strlen(s)); return NULL; }
-    char *kept = letter_kept(s);
+    char *kept = letter_kept(s, unread_);
     if (kept) s = kept; // what one sees is what goes: the editor would show words that were hidden, or leave them in the text part
     *rough = !letter_looks(e, s, (int)strlen(s));
-    return kept || !*rough ? kept : xstrdup(s);
+    return kept || (!*rough && !*unread_) ? kept : xstrdup(s);
 }
 bool parts_coming(const Composer *c) { return editor_part_coming(c->ed) || editor_part_coming(c->sig) || (c->quote && editor_part_coming(c->quote)) || quote_coming(c); }
 bool parts_lost(Composer *c) {
@@ -202,12 +211,8 @@ bool letter_as_it_came(const Composer *c, Editor *e) { // nobody has changed it,
 bool letter_rough(const Composer *c) { return c->body_rough && body_as_it_came(c); }
 static void set_str(char **to, char *s) { free(*to); *to = s; }
 static char *unread(const Composer *c, bool sig) { // it could not be cleaned when it came
-    if (c->d.plain) return NULL;
-    if (!sig && letter_rough(c)) return xstrdup(c->body_raw);
-    if ((sig ? c->sig_raw : c->body_raw) || !editor_as_set(sig ? c->sig : c->ed)) return NULL;
-    Buf b = {0};
-    editor_html(sig ? c->sig : c->ed, &b);
-    return b.p;
+    Editor *e = sig ? c->sig : c->ed;
+    return !c->d.plain && (sig ? c->sig_unread : c->body_unread) && letter_as_it_came(c, e) ? xstrdup(sig ? c->sig_raw : c->body_raw) : NULL;
 }
 char *letter_unread_part(const Composer *c, bool sig) { return sig && c->sig_own ? NULL : unread(c, sig); }
 bool letter_unread(const Composer *c) {
@@ -218,13 +223,33 @@ bool letter_unread(const Composer *c) {
 }
 void letter_cleaned(Composer *c, bool sig, const char *was, char *html) {
     char *now = unread(c, sig);
-    if (str_eq(now, was)) { set_str(sig ? &c->sig_raw : &c->body_raw, html), html = NULL; if (!sig) c->body_rough = false; } // else it has been written in by now
+    if (now && str_eq(now, was)) { // else it has been written in by now
+        Editor *e = sig ? c->sig : c->ed;
+        if (!sig) c->body_rough = false;
+        *(sig ? &c->sig_unread : &c->body_unread) = false;
+        if (strcmp(html, was)) { // what one sees is what goes: words that a style had hidden stand there until now
+            int from, to;
+            editor_selection(e, &from, &to);
+            letter_looks(e, html, (int)strlen(html));
+            editor_select(e, from, to);
+            *(sig ? &c->sig_ver : &c->body_ver) = editor_version(e);
+            files_images(c);
+        }
+        set_str(sig ? &c->sig_raw : &c->body_raw, html), html = NULL;
+    }
     free(now), free(html);
 }
-static void part_html(Composer *c, bool sig, Buf *out) {
-    char *was = unread(c, sig), *kept = was ? letter_kept(was) : NULL; // perhaps now
+void letter_only_words(Composer *c) { // "Remove them and edit" was pressed, and now it is to go: so be it
+    if (editor_only_words(c->ed)) set_str(&c->body_raw, NULL), c->body_rough = c->body_unread = false;
+    if (editor_only_words(c->sig)) set_str(&c->sig_raw, NULL), c->sig_unread = false;
+}
+static void part_clean(Composer *c, bool sig) {
+    char *was = unread(c, sig), *kept = was ? letter_kept(was, &(bool){0}) : NULL; // perhaps now
     if (kept) letter_cleaned(c, sig, was, kept);
     free(was);
+}
+static void part_html(Composer *c, bool sig, Buf *out) {
+    part_clean(c, sig);
     Editor *e = sig ? c->sig : c->ed;
     if (sig ? c->sig_raw && editor_version(e) == c->sig_ver : body_as_it_came(c)) buf_str(out, sig ? c->sig_raw : c->body_raw);
     else editor_html(e, out);
@@ -243,9 +268,9 @@ static void put_parts(Composer *c, char *body, char *sig, char *quote) {
     c->sig = new_editor(!plain);
     c->quote = NULL;
     c->quote_open = false;
-    set_str(&c->body_raw, fill(c->ed, plain, body, &c->body_rough));
+    set_str(&c->body_raw, fill(c->ed, plain, body, &c->body_rough, &c->body_unread));
     c->body_ver = editor_version(c->ed);
-    set_str(&c->sig_raw, fill(c->sig, plain, sig ? sig : "", &rough));
+    set_str(&c->sig_raw, fill(c->sig, plain, sig ? sig : "", &rough, &c->sig_unread));
     c->sig_own = false;
     c->sig_ver = editor_version(c->sig);
     free(c->quote_raw);
@@ -307,9 +332,9 @@ void letter_signature(Composer *c) {
     if (letter_is_blank_html(html)) html = "";
     if (c->d.plain) {
         char *t = to_text(html);
-        set_str(&c->sig_raw, fill(c->sig, true, t, &rough));
+        set_str(&c->sig_raw, fill(c->sig, true, t, &rough, &c->sig_unread));
         free(t);
-    } else set_str(&c->sig_raw, fill(c->sig, false, html, &rough));
+    } else set_str(&c->sig_raw, fill(c->sig, false, html, &rough, &c->sig_unread));
     c->sig_ver = editor_version(c->sig);
     c->sig_own = true;
 }
@@ -354,6 +379,8 @@ void letter_collect(Composer *c) {
     set_str(&d->subject, xstrdup(c->subject.p ? c->subject.p : ""));
     Buf text = {0}, html = {0}, part = {0};
     buf_str(&text, "");
+    part_clean(c, false), part_clean(c, true); // before the words are taken: what a style had hidden is none of them
+    if (!d->plain && !c->quote_gone && !c->redirect) quote_sealed(c);
     void (*text_of)(Editor *, Buf *) = d->plain ? editor_text : editor_plain;
     text_of(c->ed, &text);
     while (text.n && text.p[text.n - 1] == '\n') text.p[--text.n] = 0;

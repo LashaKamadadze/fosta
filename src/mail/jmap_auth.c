@@ -76,7 +76,7 @@ static char *grant_text(const Grant *g) {
     return w.b.p;
 }
 static bool grant_read(const char *text, Grant *g) {
-    Arena a = {0};
+    Arena a = {.secret = true};
     const Json *j = json_parse(&a, text, strlen(text));
     bool ok = json_str(j, "access");
     if (ok) *g = (Grant){copy(json_str(j, "access")), copy(json_str(j, "refresh")), copy(json_str(j, "endpoint")), copy(json_str(j, "client")), json_int(j, "expires", 0)};
@@ -90,7 +90,7 @@ static bool save(const Cred *c, const Grant *g, char why[ERR_TEXT], const atomic
     return ok;
 }
 // Makes sure the secret is there: saves a new one, or asks the keyring. why: "" or what went wrong
-bool jmap_cred_load(Cred *c, char why[ERR_TEXT], bool *unsaved, const atomic_bool *stop) {
+CLEAN(bool, jmap_cred_load, BELOW_64K, (Cred *c, char why[ERR_TEXT], bool *unsaved, const atomic_bool *stop), (c, why, unsaved, stop)) {
     *why = 0;
     *unsaved = false;
     pthread_mutex_lock(&c->mu);
@@ -117,7 +117,7 @@ bool jmap_cred_load(Cred *c, char why[ERR_TEXT], bool *unsaved, const atomic_boo
     pthread_mutex_unlock(&c->mu);
     return have;
 }
-char *jmap_cred_secret(Cred *c, u64 *gen, i64 *expires) { // a copy; NULL if there is none
+CLEAN(char *, jmap_cred_secret, BELOW_4K, (Cred *c, u64 *gen, i64 *expires), (c, gen, expires)) { // a copy; NULL if there is none
     pthread_mutex_lock(&c->mu);
     char *s = copy(c->g.access);
     if (gen) *gen = c->gen;
@@ -156,7 +156,7 @@ static void form(Buf *b, const char *key, const char *value) {
 typedef struct { Net net; Grant g; char error[64], text[ERR_TEXT]; int interval; } TokenAnswer;
 static void token_post(HttpClient *h, const char *url, const Buf *body, TokenAnswer *out) {
     HttpRes r;
-    Arena a = {0};
+    Arena a = {.secret = true};
     *out = (TokenAnswer){0};
     const char *headers[] = {"Content-Type: application/x-www-form-urlencoded", "Accept: application/json", NULL};
     bool ok = http_do(h, &(HttpReq){.method = "POST", .url = url, .headers = headers, .body = body->p, .body_n = body->n, .timeout = 30, .max_size = 1 << 20}, &r);
@@ -171,14 +171,13 @@ static void token_post(HttpClient *h, const char *url, const Buf *body, TokenAns
         snprintf(out->error, sizeof out->error, "%s", error);
         if (said) snprintf(out->text, sizeof out->text, tr("The server refused: %.200s"), CLIP(said, 200));
     } else if (out->net == NET_OK) { out->net = NET_REFUSED; snprintf(out->text, sizeof out->text, "%s", tr("Fosta does not understand the server's answer to the sign-in. Try again, or use a password.")); }
-    if (r.body.p) wipe(r.body.p, r.body.n);
     http_res_free(&r);
     arena_free(&a);
 }
 // A new access token in place of the one with number `gen`. Whoever comes second finds
 // the work done. A server may give a new refresh token with it and forget the old one
 // (rotation): so it is saved before anybody uses what came with it.
-Net jmap_cred_renew(Cred *c, HttpClient *h, u64 gen, const Trust *t, bool *ours, bool *unsaved, char err[ERR_TEXT], const atomic_bool *stop) {
+CLEAN(Net, jmap_cred_renew, BELOW_64K, (Cred *c, HttpClient *h, u64 gen, const Trust *t, bool *ours, bool *unsaved, char err[ERR_TEXT], const atomic_bool *stop), (c, h, gen, t, ours, unsaved, err, stop)) {
     *ours = *unsaved = false;
     pthread_mutex_lock(&c->mu);
     if (!begin(c, stop)) { pthread_mutex_unlock(&c->mu); snprintf(err, ERR_TEXT, "%s", tr("Cancelled.")); return NET_OFFLINE; }
@@ -367,11 +366,11 @@ static void say(Flow *f, int step, const char *text) { jmap_told_send(jmap_told_
 static void step(int n, const char *text, void *user) { say(user, n, text); }
 static void random_text(char out[44]) { // 256 bits, as base64url
     u8 r[32];
-    Buf b = {0};
+    Buf b = {.secret = true};
     random_bytes(r, sizeof r);
     base64_encode(r, sizeof r, true, &b);
     snprintf(out, 44, "%.43s", b.p);
-    wipe(b.p, b.n);
+    wipe(r, sizeof r);
     buf_free(&b);
 }
 static void answer_page(int fd, int status, const char *title, const char *format) { // format: with our name for %s
@@ -391,10 +390,10 @@ static char *param(const char *query, const char *name) { // decoded, or NULL
     for (const char *s = query; s && *s;) {
         size_t k = strcspn(s, "& ");
         if (!strncmp(s, name, n) && s[n] == '=') {
-            Buf b = {0};
+            Buf b = {.secret = true};
             buf_str(&b, "");
             for (size_t i = n + 1; i < k; i++) if (s[i] == '+') { buf_str(&b, "%20"); } else buf_ch(&b, s[i]);
-            Buf out = {0};
+            Buf out = {.secret = true};
             url_decode(&out, b.p, b.n);
             buf_free(&b);
             return out.p ? out.p : xstrdup("");
@@ -477,7 +476,7 @@ static Net by_browser(Flow *f, const Offer *o, const char *client, Grant *g, cha
     snprintf(back, sizeof back, "http://127.0.0.1:%d/callback", ntohs(at.sin_port));
     buf_str(&url, o->authorize);
     buf_str(&url, strchr(o->authorize, '?') ? "&" : "?");
-    Buf q = {0};
+    Buf q = {.secret = true};
     form(&q, "response_type", "code"); form(&q, "client_id", client); form(&q, "redirect_uri", back); form(&q, "state", state);
     form(&q, "code_challenge", challenge.p); form(&q, "code_challenge_method", "S256");
     if (o->scope) form(&q, "scope", o->scope);
@@ -502,16 +501,15 @@ static Net by_browser(Flow *f, const Offer *o, const char *client, Grant *g, cha
         wipe(code, strlen(code));
         free(code);
     }
-    if (q.p) wipe(q.p, q.n);
     wipe(verifier, sizeof verifier);
     buf_free(&q); buf_free(&url); buf_free(&challenge);
     return n;
 }
 static void rest(Flow *f, double seconds) { for (double end_ = now_s() + seconds; now_s() < end_ && !atomic_load(&f->stop);) usleep(50000); }
 static Net by_code(Flow *f, const Offer *o, const char *client, Grant *g, char err[ERR_TEXT]) { // RFC 8628
-    Buf q = {0};
+    Buf q = {.secret = true};
     HttpRes r;
-    Arena a = {0};
+    Arena a = {.secret = true};
     form(&q, "client_id", client);
     if (o->scope) form(&q, "scope", o->scope);
     bool ok = http_do(f->http, &(HttpReq){.method = "POST", .url = o->device, .headers = (const char *const[]){"Content-Type: application/x-www-form-urlencoded", "Accept: application/json", NULL},
@@ -549,13 +547,13 @@ static Net by_code(Flow *f, const Offer *o, const char *client, Grant *g, char e
     }
     free(page);
     free(full);
-    if (q.p) wipe(q.p, q.n);
     buf_free(&q);
     http_res_free(&r);
     arena_free(&a);
     return n;
 }
-static void *flow_main(void *user) {
+static void *flow_main(void *user);
+CLEAN(void *, flow_main, BELOW_64K, (void *user), (user)) {
     Flow *f = user;
     char err[ERR_TEXT] = "", ask[256] = "", *url = NULL, *login = NULL;
     const char *at = strrchr(f->email, '@');

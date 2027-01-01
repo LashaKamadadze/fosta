@@ -147,6 +147,7 @@ static void damage(void) {
     CHECK(work_s() - t < 2, "a form that draws itself stops");
     CHECK(!pdf_pages(NULL) && !pdf_render(NULL, 0, 10), "no file at all");
 }
+static Image *page_held(void *user, int i) { return image_hold(((Image **)user)[i]); }
 static void writing(void) {
     Image *page[3];
     for (int k = 0; k < 3; k++) page[k] = image_new(k == 2 ? 283 : 200, k == 2 ? 200 : 283);
@@ -155,8 +156,8 @@ static void writing(void) {
         page[k]->px[y * page[k]->w + x] = 0xFF000000u | v;
     }
     Buf b = {0};
-    CHECK(pdf_write_pages(page, 3, &b), "writes");
-    CHECK(!pdf_write_pages(page, 0, &b), "no pages, no file");
+    CHECK(pdf_write_pages(page_held, page, 3, &b), "writes");
+    CHECK(!pdf_write_pages(page_held, page, 0, &b), "no pages, no file");
     Pdf *p = pdf_open(b.p, b.n);
     CHECK(p && pdf_pages(p) == 3, "three pages come back");
     for (int k = 0; k < 3 && p; k++) {

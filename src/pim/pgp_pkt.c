@@ -122,7 +122,8 @@ bool pgp_s2k_read(Rd *r, Bytes *spec) {
     *spec = (Bytes){start, (size_t)(r->p - start)};
     return !r->bad;
 }
-bool pgp_s2k_key(Bytes spec, const char *pass, u8 *key, size_t n) {
+bool pgp_s2k_weak(Bytes spec) { return spec.n > 1 && spec.p[0] != 4 && (spec.p[1] < 8 || !spec.p[0]); }
+CLEAN(bool, pgp_s2k_key, BELOW_16K, (Bytes spec, const char *pass, u8 *key, size_t n), (spec, pass, key, n)) {
     size_t pn = strlen(pass);
     if (!spec.n) return false;
     if (spec.p[0] == 4) {
@@ -227,7 +228,7 @@ static void seipd2_keys(const Session *s, const u8 info[5], const u8 salt[32], A
     wipe(prk, sizeof prk);
     wipe(okm, sizeof okm);
 }
-bool pgp_seipd_open(int tag, Bytes b, const Session *s, Buf *plain) {
+CLEAN(bool, pgp_seipd_open, BELOW_16K, (int tag, Bytes b, const Session *s, Buf *plain), (tag, b, s, plain)) {
     Rd r = pgp_rd_of(b.p, b.n);
     u32 ver = pgp_rd_be(&r, 1);
     bool ok = false;
@@ -252,7 +253,7 @@ bool pgp_seipd_open(int tag, Bytes b, const Session *s, Buf *plain) {
     wipe(&a, sizeof a);
     return ok;
 }
-void pgp_seipd1_put(const Session *s, const Buf *plain, Buf *out) {
+CLEAN_VOID(pgp_seipd1_put, BELOW_16K, (const Session *s, const Buf *plain, Buf *out), (s, plain, out)) {
     size_t n = 18 + plain->n + 22;
     u8 *t = xmalloc(n + 1);
     t[0] = 1;
@@ -275,7 +276,7 @@ void pgp_seipd1_put(const Session *s, const Buf *plain, Buf *out) {
     wipe(&a, sizeof a);
     free(t);
 }
-void pgp_seipd2_put(const Session *s, int aead, const Buf *plain, Buf *out) {
+CLEAN_VOID(pgp_seipd2_put, BELOW_16K, (const Session *s, int aead, const Buf *plain, Buf *out), (s, aead, plain, out)) {
     enum { BITS = 16 }; // chunks of 64 KB
     u8 info[5] = {0xC0 | PKT_SEIPD, 2, (u8)s->sym, (u8)aead, BITS - 6}, salt[32], iv[16], tag[16], aad[13];
     random_bytes(salt, 32);

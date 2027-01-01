@@ -89,13 +89,13 @@ static int servers(struct sockaddr_storage out[SERVERS]) {
     buf_free(&b);
     return n;
 }
-static bool until(int fd, short what, double deadline) {
+static bool until(int fd, short what, double deadline, Cancel *stop) {
     for (;;) {
         double left = deadline - now_s();
-        struct pollfd pf = {fd, what, 0};
-        int r = left <= 0 ? 0 : poll(&pf, 1, (int)(left * 1000) + 1);
+        struct pollfd pf[2] = {{fd, what, 0}, {stop->fd, POLLIN, 0}};
+        int r = left <= 0 || atomic_load(&stop->on) ? 0 : poll(pf, 2, (int)(left * 1000) + 1);
         if (r < 0 && errno == EINTR) continue;
-        return r > 0;
+        return r > 0 && !atomic_load(&stop->on);
     }
 }
 static bool answers(Packet q, Packet a) { // whether a is the reply to q, question and all
@@ -112,13 +112,13 @@ static int dial(const struct sockaddr_storage *to, int type) {
     if (fd >= 0 && connect(fd, (const struct sockaddr *)to, len) && errno != EINPROGRESS) { close(fd); fd = -1; }
     return fd;
 }
-static bool ask_udp(const struct sockaddr_storage *to, Packet q, Buf *out) {
+static bool ask_udp(const struct sockaddr_storage *to, Packet q, Buf *out, Cancel *stop) {
     int fd = dial(to, SOCK_DGRAM); // connected: only this server's packets arrive
     double deadline = now_s() + WAIT_FOR;
     bool ok = false;
     if (fd < 0) return false;
     if (send(fd, q.p, q.n, MSG_NOSIGNAL) == (ssize_t)q.n)
-        while (!ok && until(fd, POLLIN, deadline)) {
+        while (!ok && until(fd, POLLIN, deadline, stop)) {
             u8 b[4096];
             ssize_t r = recv(fd, b, sizeof b, 0);
             if (r < 0 && errno != EAGAIN && errno != EINTR) break;
@@ -130,18 +130,18 @@ static bool ask_udp(const struct sockaddr_storage *to, Packet q, Buf *out) {
     close(fd);
     return ok;
 }
-static bool ask_tcp(const struct sockaddr_storage *to, Packet q, Buf *out) {
+static bool ask_tcp(const struct sockaddr_storage *to, Packet q, Buf *out, Cancel *stop) {
     int fd = dial(to, SOCK_STREAM);
     double deadline = now_s() + WAIT_FOR * 2;
     if (fd < 0) return false;
     u8 msg[2 + 512] = {(u8)(q.n >> 8), (u8)q.n};
     memcpy(msg + 2, q.p, q.n);
-    bool ok = until(fd, POLLOUT, deadline) && send(fd, msg, q.n + 2, MSG_NOSIGNAL) == (ssize_t)q.n + 2;
+    bool ok = until(fd, POLLOUT, deadline, stop) && send(fd, msg, q.n + 2, MSG_NOSIGNAL) == (ssize_t)q.n + 2;
     out->n = 0;
     size_t want = 2;
     while (ok && out->n < want) {
         u8 b[4096];
-        ok = until(fd, POLLIN, deadline);
+        ok = until(fd, POLLIN, deadline, stop);
         ssize_t r = ok ? recv(fd, b, MIN(sizeof b, want - out->n), 0) : 0;
         if (r < 0 && (errno == EAGAIN || errno == EINTR)) continue;
         if (r <= 0) { ok = false; break; }
@@ -152,7 +152,7 @@ static bool ask_tcp(const struct sockaddr_storage *to, Packet q, Buf *out) {
     if (ok) buf_drop(out, 2);
     return ok && out->n >= 12 && answers(q, (Packet){(const u8 *)out->p, out->n});
 }
-static bool ask(const char *name, int type, Buf *out) {
+static bool ask(const char *name, int type, Buf *out, Cancel *stop) {
     struct sockaddr_storage to[SERVERS];
     u8 q[12 + 255 + 4] = {[2] = 1, [5] = 1}; // one question, please find out
     int n = servers(to);
@@ -161,11 +161,11 @@ static bool ask(const char *name, int type, Buf *out) {
     q[12 + len + 1] = (u8)type;
     q[12 + len + 3] = 1;
     for (int round = 0; round < ROUNDS; round++)
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < n && !atomic_load(&stop->on); i++) {
             random_bytes(q, 2);
             Packet m = {q, 12 + len + 4};
-            if (!ask_udp(&to[i], m, out)) continue;
-            if ((out->p[2] & 2) && !ask_tcp(&to[i], m, out)) continue;
+            if (!ask_udp(&to[i], m, out, stop)) continue;
+            if ((out->p[2] & 2) && !ask_tcp(&to[i], m, out, stop)) continue;
             int rcode = out->p[3] & 15;
             if (rcode == 0 || rcode == 3) return true;
         }
@@ -232,13 +232,13 @@ static void draw_lots(SrvList *l) { // RFC 2782: by priority, then at random by 
         l->v[i] = s;
     }
 }
-int dns_srv(const char *name, Srv *out, int max) {
+int dns_srv(HttpClient *c, const char *name, Srv *out, int max) {
     Buf b = {0};
     SrvList l = {0};
     const char *of = name;
     while (*of == '_' && strchr(of, '.')) of = strchr(of, '.') + 1; // "_jmap._tcp.x.ge" is about x.ge
-    if (http_by_proxy(of)) return 0;
-    if (ask(name, T_SRV, &b)) each_record((Packet){(const u8 *)b.p, b.n}, name, T_SRV, on_srv, &l);
+    if (http_by_proxy(c, of)) return 0;
+    if (ask(name, T_SRV, &b, http_stop(c))) each_record((Packet){(const u8 *)b.p, b.n}, name, T_SRV, on_srv, &l);
     buf_free(&b);
     draw_lots(&l);
     int n = CLAMP(max, 0, l.n);

@@ -2,6 +2,7 @@
 // letters, events and contacts, with the way to the next one.
 #include "app/reader.h"
 #include "app/shell.h"
+#include "base/loop.h"
 #include "app/calendar.h"
 #include "app/contacts.h"
 #include <math.h>
@@ -48,6 +49,9 @@ static struct {
     CalEvent **events;
     Contact **people;
     int n;
+    bool unsure; void *rereading; char set[16]; // contacts whose character set is a guess: the person may choose another, and data has the file for that. rereading: the PeopleJob that does it
+    ContactFile read_in;    // and those people ready to be brought in; people lies in it
+    bool cut;               // the file holds more of them than are taken from one
     u64 look;               // theme and zoom the document was made for
 } v;
 
@@ -74,8 +78,7 @@ static void clear(void) {
     vec_free(&v.pics);
     for (int i = 0; v.events && i < v.n; i++) event_free(v.events[i]);
     free(v.events);
-    for (int i = 0; v.people && i < v.n; i++) contact_free(v.people[i]);
-    free(v.people);
+    contacts_read_free(&v.read_in); // the people lie in it
     buf_free(&v.data);
     u32 serial = v.serial;
     memset(&v, 0, sizeof v);
@@ -149,10 +152,15 @@ static void lost_words(const Buf *file) {
     v.lost = LOST_SAID;
 }
 
-typedef struct { u32 serial; Buf data; Mime *mime; Email *mail; } LetterJob;
+typedef struct { u32 serial; Buf data; Mime *mime; Email *mail; bool partly; } LetterJob;
 static void letter_run(void *user) {
     LetterJob *j = user;
-    j->mime = mime_foreign(j->data.p, j->data.n, &j->mail);
+    Buf plain = {0};
+    const OutlookRead read = outlook_begins(j->data.p, j->data.n) ? outlook_foreign(j->data.p, j->data.n, NULL, NULL, &plain) : OUTLOOK_NOT;
+    if (read != OUTLOOK_NOT) buf_free(&j->data), j->data = plain; // a .msg, as an ordinary letter
+    else buf_free(&plain);
+    j->partly = read == OUTLOOK_SOME;
+    if (!outlook_begins(j->data.p, j->data.n)) j->mime = mime_foreign(j->data.p, j->data.n, &j->mail);
 }
 static void letter_done(void *user) {
     LetterJob *j = user;
@@ -160,6 +168,7 @@ static void letter_done(void *user) {
         v.mime = j->mime; v.mail = j->mail;
         v.kind = KIND_LETTER;
         if (!v.mail) lost_words(&j->data);
+        else if (j->partly) ui_toast(app.ui, tr("Not everything in this file could be read. Something may be missing here."), NULL, NULL, NULL);
         if (v.mail && v.mail->html && html_hollow(v.mail->html, v.mail->text)) free(v.mail->html), v.mail->html = NULL;
     } else {
         email_free(j->mail);
@@ -171,24 +180,95 @@ static void letter_done(void *user) {
 }
 
 // So are contacts and events
-typedef struct { u32 serial; bool dates; Buf data; Contact **people; CalEvent **events; int n; } PeopleJob;
+typedef struct { u32 serial; bool dates, add; char asked[16], next[16]; Buf data; Contact **people; CalEvent **events; int n; VcardSet is; ContactFile file; bool cut; } PeopleJob; // is: of contacts, in which character set they were read. next: another set was chosen meanwhile, and that one counts. add: Add was pressed: they go into the contacts when those of the last set are here, whether or not the preview is still open
 static void people_run(void *user) {
     PeopleJob *j = user;
     enum { SECONDS = 6 };
     char method[16];
     j->n = j->dates ? ics_foreign(j->data.p, j->data.n, &j->events, method, SECONDS) : vcard_foreign(j->data.p, j->data.n, &j->people, SECONDS);
+    if (!j->dates) j->is = *vcard_set();
+    j->cut = j->n > 0 && (j->dates ? *ics_cut() : j->is.cut);
+    if (j->cut && !j->dates) j->file = (ContactFile){.v = j->people, .n = j->n}; // nobody of them comes in
+    else if (!j->dates && j->n > 0) contacts_file_of(j->people, j->n, &j->file);
+}
+// As from a file: somebody who is known is not there twice, groups find their people, and very many come a little at a time
+typedef struct { ContactFile f; char name[300]; } Adding; // name: who it is, where the names may not have stood there yet
+static void added_all(void *user);
+static void added_not(void *user);
+static void added(void *user, bool stopped) {
+    Adding *a = user;
+    if (app.locked) { loop_timer(.5, stopped ? added_not : added_all, a); return; } // nothing changes, and nothing is said, behind the lock
+    char err[256] = "", said[500] = "";
+    int fresh, known;
+    const int n = a->f.n;
+    if (stopped) contacts_read_free(&a->f), snprintf(said, sizeof said, "%s", tr("Stopped. Nothing was changed."));
+    else if (!contacts_import_read(&a->f, err)) snprintf(said, sizeof said, "%s", err);
+    else {
+        contacts_imported(&fresh, &known); // what is said is what was done
+        size_t at = 0;
+        if (fresh && *a->name && n == 1) at = (size_t)snprintf(said, sizeof said, tr("Added %s to your contacts"), a->name);
+        else if (fresh && !*a->name) at = (size_t)snprintf(said, sizeof said, "%s", tr("Added to the contacts"));
+        else if (fresh) at = (size_t)snprintf(said, sizeof said, fresh == 1 ? tr("Imported 1 contact") : tr("Added %d contacts"), fresh);
+        else if (!known) snprintf(said, sizeof said, "%s", tr("Imported groups of contacts"));
+        if (known && at < sizeof said - 2) {
+            if (at) at += (size_t)snprintf(said + at, sizeof said - at, ", ");
+            snprintf(said + at, sizeof said - at, known == 1 ? tr("1 was there already") : tr("%d were there already"), known);
+        }
+    }
+    free(a);
+    if (app.ui) ui_toast(app.ui, said, NULL, NULL, NULL);
+}
+static void added_all(void *user) { added(user, false); }
+static void added_not(void *user) { added(user, true); }
+static void people_add(ContactFile *f, const char *name, const char *path) { // takes them, and leaves nobody. path: what the file is called
+    Adding *a = xcalloc(1, sizeof *a);
+    ContactFile *one = &a->f;
+    a->f = *f, *f = (ContactFile){0};
+    snprintf(a->name, sizeof a->name, "%s", name ? name : "");
+    if (contacts_import_files(&one, &path, 1, added, a)) long_shown(); else added(a, false);
+}
+static const char *file_called(void) { const Attachment *a = file_get(v.email, v.file); const char *dir = a && a->name ? strrchr(a->name, '/') : NULL; return dir ? dir + 1 : a && a->name ? a->name : ""; } // no path: nothing on the disk is meant
+static void people_done(void *user);
+static void people_again(PeopleJob *of, const char *set, const Buf *file) { // in another set of characters. of: the job before it, which hands on what is wanted
+    PeopleJob *j = xcalloc(1, sizeof *j);
+    const char *line = of ? memchr(of->data.p, '\n', of->data.n) : NULL; // the set stands before the file
+    j->serial = of ? of->serial : v.serial, j->add = of && of->add;
+    buf_fmt(&j->data, VCARD_AS ":%s\r\n", set), snprintf(j->asked, sizeof j->asked, "%s", set);
+    if (of) buf_add(&j->data, line + 1, of->data.n - (size_t)(line + 1 - of->data.p)); else buf_add(&j->data, file->p, file->n);
+    if (v.open && v.serial == j->serial) v.rereading = j;
+    work_post(people_run, people_done, j);
 }
 static void people_done(void *user) {
     PeopleJob *j = user;
-    if (v.open && v.serial == j->serial) {
-        v.people = j->people; v.events = j->events; v.n = MAX(j->n, 0);
+    const bool here = v.open && v.serial == j->serial;
+    if (*j->next || j->add) {
+        if (here) v.rereading = NULL;
+        if (*j->next) people_again(j, j->next, NULL);
+        else if (j->n > 0) { // who it was is said, for these names may not have stood there yet
+            char name[300];
+            snprintf(name, sizeof name, "%s", j->people[0]->name && *j->people[0]->name ? j->people[0]->name : j->people[0]->emails.n ? j->people[0]->emails.v[0].value : "?");
+            if (j->cut) { if (app.ui) ui_toast(app.ui, arena_printf(&app.ui->frame, tr("There are more than %d contacts in this file. Nothing was imported. Split it into smaller files."), VCARD_MOST), NULL, NULL, NULL); } else people_add(&j->file, name, here ? file_called() : ""), j->people = NULL, j->n = 0;
+            if (here) v.open = false;
+        } else if (app.ui) ui_toast(app.ui, tr("The contacts could not be read in this character set, so nothing was added."), NULL, NULL, NULL);
+        contacts_read_free(&j->file), buf_free(&j->data), free(j);
+        views_repaint();
+        return;
+    }
+    if (v.open && v.serial == j->serial && !(v.rereading && j->n <= 0)) { // else what is shown stays
+        contacts_read_free(&v.read_in); // read once more, in another set
+        v.people = j->people; v.events = j->events; v.n = MAX(j->n, 0), v.read_in = j->file, v.cut = j->cut;
+        v.rereading = NULL;
+        if (!j->dates && !v.unsure && !j->is.sure && v.n > 0) v.unsure = true, buf_add(&v.data, j->data.p, j->data.n);
+        memcpy(v.set, j->is.set, sizeof v.set);
         if (v.n > 0) v.kind = j->dates ? KIND_EVENTS : KIND_PEOPLE;
         else if (j->n < 0) lost_words(&j->data);
         else as_words(j->data.p, j->data.n, KIND_TEXT);
     } else {
-        for (int i = 0; i < j->n; i++) if (j->dates) event_free(j->events[i]); else contact_free(j->people[i]);
-        free(j->people);
+        for (int i = 0; i < j->n && j->dates; i++) event_free(j->events[i]);
+        contacts_read_free(&j->file);
         free(j->events);
+        if (here && v.rereading && app.ui) ui_toast(app.ui, tr("The contacts could not be read in this character set."), NULL, NULL, NULL); // the names that stand there stay, and the set that they are in
+        if (v.serial == j->serial) v.rereading = NULL;
     }
     buf_free(&j->data);
     free(j);
@@ -291,7 +371,7 @@ static void loaded(const void *data, size_t n, const char *err, void *user) {
         buf_add(&v.book->data, data, n);
         v.kind = KIND_WAIT;
         page_ask(-1, 0, false);
-    } else if (str_ieq(type, "message/rfc822") || str_ends(name, ".eml")) {
+    } else if (str_ieq(type, "message/rfc822") || str_ends(name, ".eml") || (outlook_begins(data, n) && mail_held(type, name, data, n) == HOLDS_MSG)) {
         LetterJob *j = xcalloc(1, sizeof *j);
         j->serial = v.serial;
         buf_add(&j->data, data, n);
@@ -323,7 +403,6 @@ void preview_open(int email, int attachment) {
 }
 
 // ── Pictures ────────────────────────────────────────────────────
-static float pinch = 1, pinch_x, pinch_y; // two fingers, or Ctrl and the wheel, since the last frame
 
 static float fitted(Rect r) { return MIN(1, MIN(r.w / (float)v.im->w, r.h / (float)v.im->h)); }
 
@@ -340,9 +419,9 @@ static void zoom_at(Rect r, float to, float px, float py) {
 static void picture(UI *ui, Rect r) {
     const Theme *t = ui->t;
     float dx, dy;
-    if (pinch != 1) zoom_at(r, v.zoom * pinch, pinch_x, pinch_y);
-    pinch = 1;
     if (ui_wheel(ui, r, &dx, &dy) && dy != 0) zoom_at(r, v.zoom * powf(1.0022f, -dy), ui->mx, ui->my);
+    const float larger = ui_zoom(ui, ID("picture zoom"), r);
+    if (larger != 1) zoom_at(r, v.zoom * larger, ui->mx, ui->my);
     Hit h = ui_hit(ui, ID("picture"), r);
     if (h.held || h.dragging) {
         static float px, py;
@@ -373,10 +452,7 @@ static void picture(UI *ui, Rect r) {
 }
 
 static void zoom_keys(UI *ui, Rect r, float least, float most) {
-    float dx, dy;
-    v.zoom *= pinch;
-    pinch = 1;
-    if (ui->mods & MOD_CTRL && ui_wheel(ui, r, &dx, &dy)) v.zoom *= powf(1.0022f, -dy);
+    v.zoom *= ui_zoom(ui, ID("page zoom"), r);
     if (ui_shortcut(ui, "+") || ui_shortcut(ui, "=") || ui_shortcut(ui, "ctrl+=")) v.zoom *= 1.2f;
     if (ui_shortcut(ui, "-") || ui_shortcut(ui, "ctrl+-")) v.zoom /= 1.2f;
     if (ui_shortcut(ui, "0") || ui_shortcut(ui, "ctrl+0")) v.zoom = 1;
@@ -591,6 +667,9 @@ static void sheet_view(UI *ui, Rect r) {
         if (text_width_l(ui->d, small, to, -1) + text_width_l(ui->d, small, when, -1) > rest) time_exact(when, sizeof when, v.mail->sent ? v.mail->sent : v.mail->date);
         ui_textf(ui, rect(x, y + th + 40, inner - 112, 20), T_SMALL, t->text2, -1, "%s, %s", to, when);
         letter_stamp(ui, rect(at.x + w - 24 - 88, at.y + 24, 88, 106), v.mail, 1);
+        ui_access(ui, ID("sheet letter"), at, "article", from->name && *from->name ? from->name : from->email, v.mail->preview);
+        ui_access(ui, ID("sheet subject"), rect(x, y - 4, inner - 112, th), "heading", subject, NULL);
+        ui_access(ui, ID("sheet when"), rect(x, y + th + 40, inner - 112, 20), "label", arena_printf(&ui->frame, "%s, %s", to, when), NULL);
     }
     Rect text = rect(x, y + head, inner, h);
     if (with) {
@@ -641,9 +720,14 @@ static void cards_view(UI *ui, Rect r) {
     // Said before there is anything to press: the calendar and the contacts lie on the server, and an answer goes out as an ordinary letter (436)
     const char *leaves = !letter_opened(v.email) ? NULL : events ? tr("This came encrypted. If you answer it or add it to the calendar, it leaves the encryption: the mail servers can read it.")
                                                                 : tr("This came encrypted. If you add it to the contacts, it leaves the encryption: the mail server can read it.");
+    if (v.cut) leaves = arena_printf(&ui->frame, events ? tr("There are more than %d events in this file. Nothing was imported. Split it into smaller files.") : // and there is nothing to press, as with a file
+                                                         tr("There are more than %d contacts in this file. Nothing was imported. Split it into smaller files."), events ? ICS_MOST : VCARD_MOST);
     TextStyle st = ui_type(ui, T_BODY);
     float said = leaves ? dl_paragraph(NULL, st, rect(0, 0, w - 28, 0), MAX(20, ceilf(st.size * 1.45f)), 0, 0, leaves, -1) + 16 : 0;
-    total += 64 + said;
+    const Email *of = v.unsure ? email_get(v.email) : NULL;
+    const char *guess = !v.unsure ? NULL : contacts_set_said(ui, of && v.file < of->files.n && of->files.v[v.file].name ? of->files.v[v.file].name : "vcf");
+    const float guess_h = guess ? dl_paragraph(NULL, st, rect(0, 0, w, 0), ui_line(ui, 20), 0, 0, guess, -1) : 0;
+    total += 64 + said + (guess ? guess_h + 8 + 32 + 20 : 0);
     Scroll s = ui_scroll_begin(ui, ID("cards %u", v.serial), r, total);
     float x = roundf(r.x + (r.w - w) / 2), y = r.y + 16 - *s.offset;
     if (leaves) {
@@ -651,6 +735,15 @@ static void cards_view(UI *ui, Rect r) {
         dl_paragraph(ui->d, st, rect(x + 28, y, w - 28, 0), MAX(20, ceilf(st.size * 1.45f)), 0, t->text, leaves, -1);
         ui_access(ui, ID("leaves"), rect(x, y, w, said - 16), "status", leaves, NULL);
         y += said;
+    }
+    if (guess) {
+        dl_paragraph(ui->d, st, rect(x, y, w, 0), ui_line(ui, 20), 0, t->text2, guess, -1);
+        ui_access(ui, ID("cards-guess"), rect(x, y, w, guess_h), "label", guess, NULL);
+        PeopleJob *const runs = v.rereading;
+        const char *other = contacts_set_pick(ui, ID("cards-set"), rect(x, y + guess_h + 8, MIN(w, 340), 32), !runs ? v.set : *runs->next ? runs->next : runs->asked);
+        if (other && runs) snprintf(runs->next, sizeof runs->next, "%s", other);
+        else if (other) people_again(NULL, other, &v.data);
+        y += guess_h + 8 + 32 + 20;
     }
     for (int i = 0; i < n; i++) {
         ui_push_id(ui, ID("card %d", i));
@@ -666,6 +759,7 @@ static void cards_view(UI *ui, Rect r) {
             addr_letters(&(Addr){c->name, (char *)mail}, letters);
             dl_stamp(ui->d, rect(in.x + in.w - 60, in.y, 60, 72), mail, letters, 0, 0, c->photo, t->dark);
             ui_text(ui, rect(in.x, in.y, in.w - 80, 28), T_TITLE, t->text, -1, c->name ? c->name : mail);
+            ui_access(ui, ID("card-name"), rect(in.x, in.y, in.w - 80, 28), "heading", c->name ? c->name : mail, c->company);
             ui_text(ui, rect(in.x, in.y + 30, in.w - 80, 20), T_BODY, t->text2, -1, c->title && *c->title && c->company && *c->company ? arena_printf(&ui->frame, "%s, %s", c->title, c->company) : c->company ? c->company : "");
             float ly = in.y + 72;
             for (int k = 0; k < MIN(c->emails.n, 6); k++, ly += 22) ui_text(ui, rect(in.x, ly, in.w, 20), T_BODY, t->text, -1, c->emails.v[k].value);
@@ -676,9 +770,10 @@ static void cards_view(UI *ui, Rect r) {
     }
     const char *add = events ? tr("Add to the calendar") : v.n > 1 ? tr("Add all to the contacts") : tr("Add to the contacts");
     float bw = ui_button_width(ui, IC_PLUS, add, BTN_PRIMARY);
-    if (ui_button(ui, ID("add"), rect(x, y, bw, 36), IC_PLUS, add, BTN_PRIMARY)) {
+    if (!v.cut && ui_button(ui, ID("add"), rect(x, y, bw, 36), IC_PLUS, add, BTN_PRIMARY)) {
+        if (v.rereading) { ((PeopleJob *)v.rereading)->add = true; ui_scroll_end(ui, &s); return; } // not the names that stand here, but those that are asked for
         const char *before = act_last();
-        if (events && !cal_take(v.events, v.n, cal_default())) ui_toast(ui, tr("Add a calendar first. The ones you have are read-only."), NULL, NULL, NULL);
+        if (events && !cal_take(v.events, v.n, cal_default())) ui_toast(ui, cal_nowhere(), NULL, NULL, NULL);
         else if (events) { // as when the file is dropped on the calendar
             int fresh = 0, newer = 0, known = 0;
             char came[300];
@@ -686,11 +781,8 @@ static void cards_view(UI *ui, Rect r) {
             events_said(fresh, newer, known, came, sizeof came);
             if (act_last() != before) toast_undo_as(came); else ui_toast(ui, came, NULL, NULL, NULL);
         } else {
-            char err[256]; // as from a file: somebody who is known is not there twice, and groups find their people
-            ContactFile f = {.v = v.people, .n = v.n};
+            people_add(&v.read_in, NULL, file_called());
             v.people = NULL;
-            contacts_import_read(&f, err);
-            ui_toast(ui, tr("Added to the contacts"), NULL, NULL, NULL);
         }
         v.open = false;
     }
@@ -708,14 +800,7 @@ static int neighbour(const Email *e, int dir) {
     return -1;
 }
 
-bool preview_event(const Event *e) {
-    if (!v.open) return false;
-    pinch *= powf(1.0022f, -e->dy);
-    pinch_x = e->x;
-    pinch_y = e->y;
-    ui_repaint(app.ui);
-    return true;
-}
+float preview_zoom(void) { return v.open ? v.zoom : 0; }
 
 void view_preview(void) {
     UI *ui = app.ui;
@@ -727,6 +812,7 @@ void view_preview(void) {
     if (!a) { clear(); return; }
     Rect r;
     if (!ui_modal_begin(ui, ID("preview"), &v.open, ui->w, ui->h, &r)) return;
+    ui_access(ui, ID("preview"), r, "dialog", a->name, NULL);
     const Theme *t = ui->t;
     dl_rect(ui->d, r, t->ink, 0);
     Rect bar = cut_top(&r, BAR_H);
@@ -767,9 +853,11 @@ void view_preview(void) {
     size_text(size, sizeof size, a->size);
     int all = 0, at = 0;
     for (int i = 0; e && i < e->files.n; i++) if (file_shown(e, i)) { all++; if (i <= v.file) at++; }
-    ui_text(ui, rect(x, bar.y + 8, right - x - 8, 20), T_BODY_BOLD, t->text, -1, name);
-    if (v.kind == KIND_IMAGE) ui_textf(ui, rect(x, bar.y + 27, right - x - 8, 16), T_SMALL, t->text2, -1, "%d × %d, %s", v.im->w, v.im->h, size);
-    else ui_text(ui, rect(x, bar.y + 27, right - x - 8, 16), T_SMALL, t->text2, -1, size);
+    const float l1 = ui_line(ui, 20), l2 = ui_line(ui, 16), up = (l1 + l2 - 36) / 2; // in large text they need more, and stay in the middle
+    const Rect sub = rect(x, bar.y + 7 - up + l1, right - x - 8, l2);
+    ui_text(ui, rect(x, bar.y + 8 - up, right - x - 8, l1), T_BODY_BOLD, t->text, -1, name);
+    if (v.kind == KIND_IMAGE) ui_textf(ui, sub, T_SMALL, t->text2, -1, "%d × %d, %s", v.im->w, v.im->h, size);
+    else ui_text(ui, sub, T_SMALL, t->text2, -1, size);
 
     int prev = e ? neighbour(e, -1) : -1, next = e ? neighbour(e, 1) : -1, go = -1;
     Rect inner = r;

@@ -26,6 +26,7 @@ int pgp_hash(int id);     // 160, 256, 384, 512, or 0
 int pgp_cipher_bits(int id);  // of the AES ciphers, or 0
 bool pgp_s2k_read(Rd *r, Bytes *spec); // steps over a specifier
 bool pgp_s2k_key(Bytes spec, const char *pass, u8 *key, size_t n);
+bool pgp_s2k_weak(Bytes spec); // with MD5, SHA-1 or RIPEMD-160, which version 6 forbids (9.5), or without a salt, which nothing of version 6 ever was
 
 typedef struct { int sym; u8 key[32]; size_t n; } Session;
 // The plaintext, only once all of it proved to be unchanged
@@ -50,6 +51,8 @@ typedef struct {
     i64 expires;             // 0: never
     int revoked;             // 1: retired at revoked_at, 2: not to be trusted at all
     i64 revoked_at;
+    struct { i64 from, to; } gaps[4]; // it was withdrawn only for these times, which are over
+    int n_gaps;
 } PgpKey;
 typedef struct { u8 d[1024]; size_t n; } Secret; // RSA: d. Curves: the scalar or seed as crypto.h wants it
 typedef enum { UNLOCK_OK, UNLOCK_NEEDS_PASS, UNLOCK_WRONG_PASS, UNLOCK_NONE } Unlock;
@@ -65,19 +68,19 @@ bool pgp_key_strong(const PgpKey *k);
 typedef struct {
     int ver, type, algo, hash;
     Bytes head, salt, mpis;   // head: version to the end of the hashed subpackets
-    Bytes hashed, loose;      // the two areas of subpackets
+    Bytes hashed, loose;      // the two areas of subpackets. In the second anybody can write
     u8 left[2];
     i64 created;
     u32 expires_in, key_expires_in;
-    u8 issuer[8];
-    bool has_issuer, primary_uid, critical_unknown, seipd2;
-    Bytes issuer_fpr, embedded, pref_sym, pref_aead, recipients[16];
-    int n_recipients, flags, reason; // -1: not given
+    u8 issuer[8];             // for showing: one that it names. Whether it may be somebody's, pgp_sig_by says
+    bool has_issuer, primary_uid, critical_unknown, seipd2, key_expiry; // key_expiry: key_expires_in was there, 0 or not
+    Bytes issuer_fpr, pref_sym, pref_aead, recipients[16];
+    int n_recipients, flags, reason; // flags, reason: -1: not given
 } Sig;
 bool pgp_sig_parse(Bytes body, Sig *s);
 bool pgp_sig_begin(const Sig *s, Hash *h);                // the hash, salted; false when we do not know it
 bool pgp_sig_check(const Sig *s, Hash h, const PgpKey *k); // h: with the content already added
-bool pgp_sig_by(const Sig *s, const PgpKey *k);           // says it was made by this key
+bool pgp_sig_by(const Sig *s, const PgpKey *k);           // says it was made by this key, or one of the things it says does: outside the hashed area there can be more than one
 
 typedef struct { Hash h; int type, hash; const PgpKey *key; u8 salt[24]; size_t salt_n; } SigMaker; // hash: the number OpenPGP has for it
 void pgp_sigmake_begin(SigMaker *m, const PgpKey *k, int type);
@@ -86,26 +89,49 @@ void pgp_subpacket(Buf *b, int type, const void *p, size_t n);
 
 // A certificate: the primary key, then user ids and subkeys, each with the signatures on it
 typedef struct { int tag; Bytes body; Vec(Bytes) sigs; PgpKey key; bool valid, primary; i64 since; Bytes bind; } Comp; // bind: the signature that counts
-typedef struct { Buf raw; Vec(Comp) c; bool seipd2, aes256, ocb256; char name[256]; } PgpCert;
-PgpCert *pgp_cert_read(Rd *r, bool *more); // the next one in a stream of packets
+// known: what was heard of its withdrawal; in_doubt: that could not be read just now, so it is good for nothing. until: then a signature on it begins or ends, and
+// it has to be judged anew; 0: never
+typedef struct { Buf raw, known; Vec(Comp) c; bool in_doubt, seipd2, aes256, ocb256; char name[256]; i64 until; } PgpCert;
+typedef enum { CERT_TAKEN, CERT_NONE, CERT_TOO_LARGE, CERT_STRANGE } CertFate; // STRANGE: with something that nobody knows and that is marked as one that has to be
+// What became of it. withdraws: something of it is withdrawn, as it says itself; unwritten: and that could not be written down
+typedef struct { CertFate fate; char name[128]; bool withdraws, unwritten; } CertNews;
+// The next one in a stream of packets. This is the one way from bytes to a key that can be used, wherever they come from: every withdrawal in them that is
+// signed rightly is written down, also when the rest is refused, and what was ever written down of this key counts. After that it is judged as of now.
+// NULL: refused, or there was none. n: what became of it, or NULL
+PgpCert *pgp_cert_read(Rd *r, bool *more, CertNews *n);
 void pgp_cert_free(PgpCert *c);
 void pgp_comp_write(const Comp *x, bool secret, Buf *out);
 void pgp_cert_write(const PgpCert *c, bool secret, Buf *out);
 PgpCert *pgp_cert_merge(const PgpCert *a, const PgpCert *b);
-void pgp_cert_judge(PgpCert *c, i64 now);  // checks the signatures and fills in what they say
+// Whether a key of it may be believed for what it did at this time. Nobody else decides that, and no key is encrypted to that pgp_cert_key does not give
 bool pgp_key_good(const PgpCert *c, const PgpKey *k, i64 at);
 const PgpKey *pgp_cert_key(const PgpCert *c, int flags, bool secret, i64 now); // the best one for this use
+
 void pgp_show_name(Bytes uid, char *out, size_t max);
 bool pgp_cert_is_secret(const PgpCert *c);
 bool pgp_cert_has_email(const PgpCert *c, const char *email);
 
+// ── What was ever heard of withdrawn keys (pgp_withdrawn.c) ─────
+// Packets: PKT_MARKER for the key itself, or a part of it, and behind each its withdrawals. Those that came alone nobody has checked yet
+bool pgp_withdrawn_get(const u8 id[8], Buf *out); // false: there is something that cannot be read
+bool pgp_withdrawn_add(const u8 id[8], const Buf *packets); // false: not written yet, until then it holds as long as the program runs
+bool pgp_withdrawn_sure(const u8 id[8]); // all that was heard of this key is on the disk: only then may anybody be told that it is settled
+// Between the two nothing new can be heard: what was judged at this number still holds. false: it does not, judge anew
+bool pgp_withdrawn_wait(unsigned since);
+void pgp_withdrawn_go_on(void);
+unsigned pgp_withdrawn_news(void); // another number after each that is new. Asked whenever keys are used: what could not be written is tried again then
+
 // ── The key ring: never changes; a new one takes its place ──────
-typedef struct { int refs; const void *dirs; Vec(PgpCert *) certs; } Ring; // dirs: whose folder it was read from, see dirs_here
+typedef struct { int refs; const void *dirs; Vec(PgpCert *) certs; i64 until; unsigned news; } Ring; // dirs: whose folder it was read from, see dirs_here
 Ring *pgp_ring_get(void);
 void pgp_ring_put(Ring *r);
 const PgpCert *pgp_ring_find(const Ring *r, const char *who, int flags, bool secret); // fingerprint or address
-const PgpKey *pgp_ring_issuer(const Ring *r, const Sig *s, const PgpCert **cert);
-bool pgp_ring_add(const u8 *p, size_t n, int *added, char err[CRYPT_ERR]);
+// Every key that may have made this signature, one after the other from *at = 0 on: more than one can fit what it says, and only checking it tells which it was
+const PgpKey *pgp_ring_issuer(const Ring *r, const Sig *s, int *at, const PgpCert **cert);
+typedef struct { int added, refused; Buf good, bad; int more_good, more_bad; } Imported; // good: the names of those that were taken; bad: a sentence for each of the others
+typedef enum { HEARD_NOT, HEARD_KEPT, HEARD_TOO_MANY, HEARD_HERE } LoneNews; // it could not be written down; it is; it names more keys than are kept, and none is; all that it names have been tried
+LoneNews pgp_cert_heard(const Sig *s, Bytes body, const Ring *tried); // a withdrawal alone, of a key that is not here: written down for when it comes. tried: the keys in there are not meant, it is not theirs
+bool pgp_ring_add(const u8 *p, size_t n, Imported *im);
 // Changes one certificate: fn writes its packets anew. primary is unlocked with pass, unless fn can do without (need_key false)
 typedef bool (*PgpEdit)(const PgpCert *c, const Secret *s, i64 now, void *arg, Buf *out, char err[CRYPT_ERR]);
 bool pgp_ring_edit(const char *fingerprint, bool need_key, const char *pass, PgpEdit fn, void *arg, char err[CRYPT_ERR]);

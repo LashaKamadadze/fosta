@@ -523,7 +523,7 @@ static void test_behind(void) {
 }
 // A picture that comes with other words becomes a file of the letter (764); one that only the quotation shows goes with it (758)
 static void test_pictures_along(void) {
-    static const char png[] = "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAFUlEQVR42mNk+M9Qz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC";
+    static const char png[] = "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAFUlEQVR42mNk+M9Qz0AEYBxVSF+FABJADveWg9rLAAAAAElFTkSuQmCC";
     Composer *c = fresh();
     c->focus_next = 3; compose_redraw(c); settle(.1);
     Buf h = {0}; buf_fmt(&h, "<p>x</p><img src=\"data:image/png;base64,%s\">", png);
@@ -540,16 +540,21 @@ static void test_pictures_along(void) {
     put_away();
 }
 // Kept as it came is what the writer has been able to see: what is hidden in it, or counts readers, goes to nobody (851)
+static bool no_box(bool clean, const char *html, size_t n, double seconds, Buf *out);
 static void test_theirs_hidden(void) {
+    static const BoxCalls slow = {.job = no_box};
     static const char *const bits[] = {"<div style=\"display:none\">SECRET</div>", "<div style=\"font-size:0\">SECRET</div>", "<div style=\"height:0;overflow:hidden\">SECRET</div>",
         "<img src=\"https://SECRET.example/a.png\" width=\"1\" height=\"1\">", "<img src=\"https://SECRET.example/a.png\" style=\"display:none\">", "<b onclick=\"SECRET()\">b</b>", "<a href=\"javascript:SECRET\">c</a>", "<form action=\"https://SECRET.example\">d</form>",
         "<img src=\"file:///SECRET\">", "<p style=\"background:url(https://SECRET.example)\">e</p>", "<input value=\"SECRET\">"};
     static const char *const at[] = {"<div>Mine</div>%s<div>end</div>", "<div>Mine</div><div class=\"fosta-signature\"><b>Me</b>%s</div>", "<div>Mine</div><div class=\"gmail_quote\">On 1 May Ana wrote:<blockquote type=\"cite\">theirs%s</blockquote></div>"};
     win = app.win;
-    for (int k = 0; k < COUNT(at); k++) for (int i = 0; i < COUNT(bits); i++) {
+    for (int late = 0; late < 2; late++) for (int k = 0; k < COUNT(at); k++) for (int i = 0; i < COUNT(bits); i++) {
         Buf h = {0}; buf_fmt(&h, at[k], bits[i]);
         Draft d = {.account = account_at(0)->id, .html = h.p, .subject = xstrdup("x"), .draft_email = 1};
-        Composer *c = compose_open(&d); settle(.02); SOON(!editor_late(c->ed)); letter_collect(c);
+        if (late) doc_box_test(&slow); // the box that cleans is slow just now, and the one that reads for the sheet is not
+        Composer *c = compose_open(&d); settle(.02); SOON(!editor_late(c->ed));
+        doc_box_test(NULL), letter_lost = 0;
+        letter_collect(c); // the first time counts: it may be the one that goes
         for (int turn = 0; turn < 2; turn++) { // also when one has looked at the quotation
             checks++; if (strstr(c->d.html, "SECRET") || strstr(c->d.text, "SECRET") || !strstr(c->d.html, "Mine")) { failed++; printf("goes out: %s\n  %s\n  %s\n", bits[i], c->d.html, c->d.text); }
             letter_unfold(c); if (c->quote) editor_insert_text(c->quote, "X", 1);
@@ -821,8 +826,7 @@ static void test_one_frame(void) {
             headless_event(win, &(Event){.type = EV_MOTION, .x = x, .y = y});
             for (int down = 1; down >= 0; down--) headless_event(win, &(Event){.type = EV_BUTTON, .x = x, .y = y, .button = BTN_LEFT, .down = down, .clicks = 1});
         }
-        settle(.1);
-        CHECK(way == 2 ? c->link_from == 24 : way == 3 || c->sent_at > 0);
+        if (way == 3) settle(.1); else SOON(way == 2 ? c->link_from == 24 : c->sent_at > 0); // no longer than that: half a second later the letter is away, and on a busy computer that is soon
         SAME(letter_of(c), "first words and the last");
         if (way < 2) { CHECK(c->d.html && strstr(c->d.html, "first words and the last")); settle(.6); CHECK(alive() == 0); }
         put_away();
@@ -1004,7 +1008,8 @@ static void test_quote(void) {
 static void test_redirect(void) {
     const char *raw = "<table bgcolor=\"#eee\"><tr><td>As <b>written</b></td></tr></table><blockquote>older</blockquote>";
     int some = 0;
-    for (int i = 1; i < 500 && !some; i++) if (email_get(i)) some = i;
+    for (int i = 1; i < 500 && !some; i++) if (email_get(i) && about_secret(email_get(i)) == ABOUT_NOTHING) some = i; // the first one may be of the tests before this, with a file that nobody has looked into yet: then Encrypt goes on
+    CHECK(some);
     Draft d = {.account = account_at(0)->id, .html = xstrdup(raw), .subject = xstrdup("News"), .forward_email = some, .redirect = true};
     addr_add(&d.reply_to, "Ana", "ana@example.org");
     win = app.win;
@@ -1245,10 +1250,11 @@ static void test_files_inside(void) {
     CHECK(fd >= 0 && write(fd, "low water", 9) == 9);
     close(fd);
     demo_blob_put("fi-1", "low water", 9);
-    for (int gone = 0; gone < 2; gone++) {
+    for (int gone = 0; gone < 3; gone++) { // 2: of an earlier version of the program, without a hash: nobody knows whether it is still the same one, so it is taken from the server
         Draft d = {.account = home, .encrypt = true, .html = xstrdup("<p>Sealed</p>"), .subject = xstrdup("Inside"), .mark = xstrdup("0123456789abcdef01234567")};
         vec_push(&d.files, FROM("fi-1"));
-        d.files.v[0].blob_in = home, d.files.v[0].path = xstrdup(gone ? "/tmp/fosta-none/tide.txt" : here);
+        d.files.v[0].blob_in = home, d.files.v[0].path = xstrdup(gone == 1 ? "/tmp/fosta-none/tide.txt" : here);
+        if (gone < 2) d.files.v[0].sum = draft_sum(&(OutFile){.data = {.p = (char *)"low water", .n = 9}});
         win = app.win;
         Composer *c = compose_open(&d);
         const OutFile *f = &c->d.files.v[0];
@@ -1491,20 +1497,20 @@ static void test_goes_on(void) {
         CHECK(write_file(file, "%PDF the plan", 13, 0600));
         if (way == FILE_OUT || way >= FOLDER) file_add_path(c, file, false);
         settle(.1);
+        if (way >= FOLDER) SOON(c->d.files.v[0].data.n == 13);
         if (way == FOLDER) CHECK(!unlink(file) && !mkdir(file, 0700));
         if (way == LONGER) CHECK(write_file(file, "%PDF the plan, and more", 23, 0600));
         const int num = c->num;
         no_threads = way == NO_THREAD;
         send_try(c, 0);
         no_threads = false;
-        if (way >= FOLDER) {
-            const char *const says[] = {"plan.pdf: This file cannot be read.", "“plan.pdf” has changed since it was attached. Attach it once more.", "The computer is short of memory. Close some programs and try again."};
+        if (way == FOLDER) rmdir(file);
+        if (way == NO_THREAD) {
             CHECK(c->seal_ask && !c->sealing && !c->d.sealed && c->sent_at <= 0);
-            SAME(c->seal_error, says[way - FOLDER]);
+            SAME(c->seal_error, "The computer is short of memory. Close some programs and try again.");
             settle(.6); CHECK(compose_by_num(num) && !waits_as(subject));
             c->seal_ask = false;
             put_away();
-            if (way == FOLDER) rmdir(file);
             continue;
         }
         CHECK(open_ || c->sealing);
@@ -1533,7 +1539,8 @@ static void test_goes_on(void) {
         CHECK((last != NULL) == !plain || (printf("    %s: finished %d\n", NAMES[way], last != NULL), false));
         CHECK(e && (strstr(e->html, "at three") != NULL) == more && strstr(e->html, "at noon"));
         if (in) CHECK((strstr(in, "at three") != NULL) == more || (printf("    %s: %.300s\n", NAMES[way], in), false));
-        if (in) CHECK((strstr(in, "plan.pdf") != NULL) == false);
+        const bool file_ = way == FOLDER || way == LONGER; // it was read when it was attached: those bytes go, whatever has become of it since
+        if (in) CHECK((strstr(in, "plan.pdf") != NULL) == file_ && (strstr(in, "JVBERiB0aGUgcGxhbg==") != NULL) == file_);
         if (way == PEOPLE || way == LANDING_PEOPLE) CHECK(e && e->cc.n == 1 && last && strstr(last, "nino@example.org"));
         CHECK(way != NOTHING || seals == 1); // and not over and over
         free(last), free(in);
@@ -1608,16 +1615,16 @@ static void test_asked_once(void) {
 }
 // An answer to an invitation is taken back: no letter opens, for its words would tell no calendar anything, and the event asks again (707)
 static void test_answer_back(void) {
-    int in = 0;
-    for (int i = 1; i < 2000 && !in; i++) { const CalEvent *e = event_get(i); if (e && !e->recurrence && event_foreign(e) && event_me(e) && event_answer(i, 2, "Another day?") && outbox_message(outbox_at(outbox_count() - 1).id)) in = i; }
+    int in = 0; // no series: of that, days that had been answered by themselves would get letters of their own
+    for (int i = 1; i < 2000 && !in; i++) { const CalEvent *e = event_get(i); if (e && !e->recurrence && !event_series(e) && event_foreign(e) && event_me(e) && event_answer(i, 2, "Another day?") && outbox_message(outbox_at(outbox_count() - 1).id)) in = i; }
     CHECK(in);
     if (!in) return;
     const int box = outbox_at(outbox_count() - 1).id, before = alive(), many = outbox_count();
     CHECK(event_get(in)->my_status == 2);
     model_sent(box, SENT_NO, "Too busy");
     sent_take_back(box);
-    settle(.2);
-    CHECK(alive() == before && outbox_count() == many - 1 && event_get(in)->my_status == 0);
+    SOON(outbox_count() == many - 1 && event_get(in)->my_status == 0);
+    CHECK(alive() == before);
     CHECK(showing("The answer was not sent. The invitation asks you again."));
 }
 static int child_code(const char *what) {
@@ -1704,11 +1711,20 @@ static int comes(const char *jid, const char *thread, const char *from, const ch
     model_email_ready(e, false);
     return e->id;
 }
-static About with_file(int mail, const char *name, const char *type, const char *beside) {
+static About with_file(int mail, const char *name, const char *type, const char *beside) { // once it has been looked into, if that is left open
+    static char blob[40][2][20];
+    static int n;
     Email *e = email_get(mail);
     e->files.n = 0;
-    vec_push(&e->files, ((Attachment){.part = "2", .name = (char *)name, .type = (char *)type, .size = 9}));
-    if (beside) vec_push(&e->files, ((Attachment){.part = "3", .name = (char *)beside, .type = "application/pdf", .size = 9}));
+    for (int i = 0; i < 2; i++) snprintf(blob[n][i], 20, "with-%d-%d", n, i), demo_blob_put(blob[n][i], "some bytes", 10);
+    vec_push(&e->files, ((Attachment){.part = "2", .blob = blob[n][0], .name = (char *)name, .type = (char *)type, .size = 10}));
+    if (beside) vec_push(&e->files, ((Attachment){.part = "3", .blob = blob[n][1], .name = (char *)beside, .type = "application/pdf", .size = 10}));
+    n++;
+    const About was = about_secret(e);
+    CHECK(was == ABOUT_UNKNOWN || was == ABOUT_NOTHING);
+    about_learn(e);
+    CHECK(about_looking(e) == (was == ABOUT_UNKNOWN)); // nothing else is fetched
+    for (double end = now_s() + 20; about_looking(e) && now_s() < end;) settle(.01);
     return about_secret(e);
 }
 static Composer *answers(int mail, bool forward) {
@@ -1742,17 +1758,18 @@ static void test_about(void) {
     CHECK(with_file(plain, "report.pdf.asc", "application/pgp-signature", NULL) == ABOUT_NOTHING);
     CHECK(with_file(plain, "message.asc", "text/plain", NULL) == ABOUT_FILE); CHECK(with_file(plain, "signature.asc", "text/plain", NULL) == ABOUT_NOTHING);
     CHECK(with_file(plain, "0x12AB.asc", "application/octet-stream", NULL) == ABOUT_NOTHING); CHECK(with_file(plain, "vera.pub.asc", "application/pgp-keys", NULL) == ABOUT_NOTHING);
-    CHECK(with_file(plain, "report.pdf", "application/pdf", NULL) == ABOUT_NOTHING); CHECK(with_file(plain, ".gpg", NULL, NULL) == ABOUT_NOTHING);
+    CHECK(with_file(plain, "report.pdf", "application/pdf", NULL) == ABOUT_NOTHING); CHECK(with_file(plain, "report.pdf", "application/octet-stream", NULL) == ABOUT_NOTHING); CHECK(with_file(plain, ".gpg", NULL, NULL) == ABOUT_NOTHING);
     email_get(plain)->files.n = 0;
     // An answer in the clear to an encrypted letter that lies in the same conversation
     int shut = comes("ab-2", "ab-t2", "vera@example.org", "ab2@x", NULL, F_ENCRYPTED);
     int open = comes("ab-3", "ab-t2", "vera@example.org", "ab3@x", "<ab0@x> <ab2@x>", 0), other = comes("ab-4", "ab-t2", "vera@example.org", "ab4@x", "<ab22@x> <xab2@x>", 0);
-    CHECK(about_secret(email_get(shut)) == ABOUT_SEALED); CHECK(about_secret(email_get(open)) == ABOUT_REPLY); CHECK(about_secret(email_get(other)) == ABOUT_NOTHING);
+    CHECK(about_secret(email_get(shut)) == ABOUT_SEALED); CHECK(about_secret(email_get(open)) == ABOUT_REPLY); 
 
     // Nobody has a key: it stays off, and is said
     Composer *c = fresh();
     const Identity *me = letter_identity(c);
     put_away();
+    CHECK(about_secret(email_get(other)) == (pgp_find(me->email, &k) && k.secret ? ABOUT_MISSING : ABOUT_NOTHING));
     if (!pgp_find(me->email, &k)) {
         c = answers(open, false);
         CHECK(!c->d.encrypt && says(c, "replies to an encrypted one") && says(c, "You have no key yet")); put_away();
@@ -1762,6 +1779,39 @@ static void test_about(void) {
     CHECK(!c->d.encrypt && says(c, "vera@example.org has no key, so this one goes out unencrypted")); CHECK(showing("The original letter replies to an encrypted one"));
     send_check(c); CHECK(!problem_with(c, "unencrypted")); // on a sheet it stands there: that is enough
     click(arena_printf(&app.ui->frame, "%s", "Close")); settle(.1);
+    put_away();
+    // The earlier letter lies in another conversation, for outside it had another subject; or it is in no mailbox at all: that is said, and nothing goes on for it
+    int lone = comes("am-5", "am-t5", "vera@example.org", "am5@x", "<ab2@x>", 0), lost = comes("am-6", "am-t6", "vera@example.org", "am6@x", "<nowhere@x>", 0), list = comes("am-7", "am-t7", "vera@example.org", "am7@x", "<nowhere@x>", 0);
+    email_get(list)->list_id = xstrdup("<list.example.org>");
+    CHECK(about_secret(email_get(lone)) == ABOUT_REPLY && about_secret(email_get(lost)) == ABOUT_MISSING && about_secret(email_get(list)) == ABOUT_NOTHING && about_open_so_far(email_get(lost)));
+    // A long list of names is read to its end: the last of 200 is the one that was encrypted, or the one that is missing
+    for (int way = 0; way < 2; way++) {
+        Buf refs = {0};
+        char jid[20], mid[30], name[30];
+        for (int i = 0; i < 199; i++) { snprintf(jid, sizeof jid, "al-%d", i); snprintf(mid, sizeof mid, "al%d@x", i); comes(jid, "al-t", "vera@example.org", mid, NULL, 0); buf_fmt(&refs, "<%s> ", mid); }
+        buf_str(&refs, way ? "<never-seen@x>" : "<ab2@x>");
+        snprintf(name, sizeof name, "am-%d", 90 + way);
+        const int far = comes(name, name, "vera@example.org", name, refs.p, 0);
+        CHECK(about_secret(email_get(far)) == (way ? ABOUT_MISSING : ABOUT_REPLY));
+        c = answers(far, false); CHECK(c->about == (way ? ABOUT_MISSING : ABOUT_REPLY)); compose_redraw(c); settle(.05); put_away(); // 199 letters that are here: counted without going over the edge of a number
+        buf_free(&refs);
+    }
+    // A letter of that name lies in another account: in this one it is missing all the same
+    const int elsewhere = comes("x7-1", "x7-a", "vera@example.org", "seven@x", NULL, 0);
+    email_get(elsewhere)->account = account_at(1)->id == email_get(lost)->account ? account_at(0)->id : account_at(1)->id;
+    CHECK(about_secret(email_get(comes("x7-2", "x7-b", "vera@example.org", "seven2@x", "<seven@x>", 0))) == ABOUT_MISSING);
+    email_get(elsewhere)->account = email_get(lost)->account;
+    // While the first mail is still coming nobody can tell either: it is said, and goes when that letter is here
+    Account *home = account_get(email_get(lost)->account);
+    const float all_here = home->sync;
+    home->sync = .5f;
+    c = answers(lost, false);
+    CHECK(c->about == ABOUT_MISSING && compose_secret_note(c));
+    home->sync = all_here; compose_redraw(c); SOON(c->about == ABOUT_MISSING && says(c, "is not in your mailbox")); put_away();
+    c = answers(lost, false);
+    CHECK(!c->d.encrypt && says(c, "is not in your mailbox, so Fosta cannot tell") && showing("An earlier letter of this conversation is not in your mailbox"));
+    encrypt_set(c, true); encrypt_off(c); CHECK(!c->d.encrypt && !c->off_ask); // nothing is known, so nothing is asked
+    CHECK(comes("am-8", "am-t8", "vera@example.org", "nowhere@x", NULL, F_ENCRYPTED)); settle(.1); CHECK(c->about == ABOUT_REPLY && says(c, "replies to an encrypted one")); // it has come after all
     put_away();
     c = answers(plain, false); CHECK(!c->d.encrypt && !compose_secret_note(c)); put_away();
     // In the field under the letter it is asked
@@ -1780,6 +1830,21 @@ static void test_about(void) {
     CHECK(c->d.encrypt && !compose_secret_note(c) && !c->said_before);
     editor_insert_text(c->ed, words, (int)strlen(words)); compose_touch(c); settle(1.4);
     CHECK(mails_with(words) == 0 && !c->d.draft_email);
+    // With the files of an ordinary letter, and no connection: off at once, and it stays off. Only with one that says nothing of itself it is on
+    for (int i = 0; i < 2; i++) {
+        Composer *was = c;
+        Email *e = email_get(plain);
+        e->files.n = 0;
+        vec_push(&e->files, ((Attachment){.part = "2", .blob = "never-fetched", .name = "report.pdf", .type = "application/pdf", .size = 3 << 20}));
+        vec_push(&e->files, ((Attachment){.part = "3", .blob = "never-fetched-2", .name = "beach.jpg", .type = "image/jpeg", .size = 60 << 20}));
+        if (i) vec_push(&e->files, ((Attachment){.part = "4", .blob = "never-fetched-3", .name = "details.bin", .type = "application/octet-stream", .size = 4000}));
+        c = answers(plain, false);
+        CHECK(c->d.encrypt == (i == 1) && (i || (!compose_secret_note(c) && !about_looking(e)))); settle(1);
+        CHECK(c->d.encrypt == (i == 1));
+        compose_leave(c, false);
+        c = was;
+        e->files.n = 0;
+    }
     // Somebody without a key joins: it stays on, sending stops
     addr_add(&c->d.cc, "", "nokey2@example.org"); compose_redraw(c); settle(.1);
     CHECK(c->d.encrypt && says(c, "nokey2@example.org has no key: ask for it")); send_check(c); CHECK(problem_with(c, "nokey2@example.org has no key"));
@@ -1974,6 +2039,25 @@ static char *went(void) { // what lies in the outbox, taken back from there
     draft_free(&d);
     return html;
 }
+static void test_file_changed(void) { // another file lies at the path by now, as long as the one that was attached: that does not go, and what was attached is fetched
+    char path[300];
+    snprintf(path, sizeof path, "%s/attached.txt", getenv("HOME"));
+    CHECK(write_file(path, "paper", 5, 0600));
+    Composer *c = fresh();
+    file_add_path(c, path, false);
+    SOON(c->d.files.v[0].blob && c->d.files.v[0].sum);
+    buf_free(&c->d.files.v[0].data); // as after the next start
+    Buf b = {0};
+    CHECK(mime_build(&c->d, letter_identity(c), &b) < 0);
+    CHECK(write_file(path, "straw", 5, 0600));
+    buf_free(&b);
+    CHECK(mime_build(&c->d, letter_identity(c), &b) == 0 && file_as_it_was(c, 0));
+    SOON(c->d.files.v[0].data.n);
+    CHECK(c->d.files.v[0].data.n == 5 && !memcmp(c->d.files.v[0].data.p, "paper", 5) && !draft_from(&c->d.files.v[0]));
+    b.n = 0;
+    CHECK(mime_build(&c->d, letter_identity(c), &b) < 0 && strstr(b.p, "cGFwZXI"));
+    buf_free(&b); unlink(path); put_away();
+}
 static void test_left_where(void) { // the unencrypted copy is being removed only while the server that has it can be reached (1052)
     Composer *c = fresh();
     Account *one = account_at(0), *other = account_at(1);
@@ -1983,6 +2067,14 @@ static void test_left_where(void) { // the unencrypted copy is being removed onl
     one->state = ACC_OFFLINE; CHECK(!open_reached(c));
     one->state = ACC_OK, other->state = ACC_OFFLINE; CHECK(open_reached(c));
     other->state = ACC_OK;
+    // The server will not delete it. While one of its files may be only in there, nobody is told to delete it himself
+    CHECK(str_ends(open_stays(c), "Delete it there."));
+    vec_push(&c->d.files, ((OutFile){.name = xstrdup("only there.pdf"), .type = xstrdup("application/pdf"), .blob = xstrdup("G-only"), .size = 9, .progress = 1}));
+    CHECK(strstr(open_stays(c), "Save that file first") && !strstr(open_stays(c), "Delete it there."));
+    c->d.files.v[0].path = xstrdup("/proc/self/exe"); // something lies there, and whether it is that one nobody has looked
+    CHECK(strstr(open_stays(c), "Save that file first"));
+    buf_str(&c->d.files.v[0].data, "here");
+    CHECK(str_ends(open_stays(c), "Delete it there."));
     put_away();
 }
 // The line "-- " that Gmail and Thunderbird write themselves stands once in the text, and in the HTML as it came (929)
@@ -2039,7 +2131,7 @@ static void test_unread(void) {
             if (way != GIVEN_UP && way != WRITTEN_ON) doc_box_test(NULL), letter_lost = now_s() + 1e6; // it is back, and only the thread asks
             send_try(c, 0);
         }
-        if (way == SIGNED) { SOON(c->seal_ask); CHECK(crypt_asks_pass(c->seal_error) && !letter_unread(c)); type("open sesame\n"); }
+        if (way == SIGNED) { SOON(c->seal_ask && ui_has_focus(ui_of(win), comp_id(c, "seal-pass")) && !c->hushed && !c->woke); CHECK(crypt_asks_pass(c->seal_error) && !letter_unread(c)); type("open sesame\n"); } // it came forward by itself: what is typed in the first moment was meant for something else, and is dropped (compose_early)
         SOON(!alive());
         doc_box_test(NULL); letter_lost = 0;
         if (alive()) { printf("way %d stays: %s\n", way, c->seal_error); c->seal_ask = false; put_away(); continue; }
@@ -2231,6 +2323,24 @@ static void test_lost(void) {
     letter_looks = looks;
     buf_free(&body);
 }
+// A table from right to left, marked in the reader, copied and pasted into a letter: the first column stays at the right, and a cell over two of them over two (279)
+static void test_table_along(void) {
+    static const char html[] = "<div dir=\"rtl\"><table border=\"1\"><tr><th>\u05D0\u05D0</th><th>\u05D1\u05D1</th><th>\u05D2\u05D2</th></tr><tr><td>\u05D3\u05D3</td><td>2</td><td>36</td></tr><tr><td colspan=\"2\">\u05D4\u05D4</td><td>72</td></tr></table></div>";
+    Doc *d = doc_html(html, sizeof html - 1, &(DocOptions){0});
+    doc_box_patient(true);
+    CHECK(doc_layout(d, 600, 1) > 0);
+    Buf copied = {0};
+    doc_select_all(d); doc_selection_clip(d, &copied);
+    doc_box_patient(false);
+    CHECK(copied.n && strstr(copied.p, "rtl") && strstr(copied.p, "colspan"));
+    Composer *c = fresh(); c->focus_next = 3; compose_redraw(c); settle(.1);
+    clip_set(&(ClipItem){"text/html", copied.p, copied.n}, 1); key('v', MOD_CTRL, NULL); SOON(editor_in_table(c->ed) || strstr(letter_of(c), "72"));
+    SOON(!editor_late(c->ed) && !editor_part_coming(c->ed)); settle(.1);
+    letter_collect(c);
+    CHECK(strstr(c->d.html, "<table dir=\"rtl\"") && strstr(c->d.html, "<td colspan=\"2\""));
+    const char *a = strstr(letter_of(c), "\u05D0\u05D0"); CHECK(a && strstr(a, "\u05D0\u05D0\t\u05D1\u05D1\t\u05D2\u05D2") && strstr(a, "\u05D4\u05D4\t\t72")); // the order of the columns, and the sum in its own
+    buf_free(&copied); doc_free(d); put_away();
+}
 static void test_no_room(void) {
     struct rlimit all, none;
     signal(SIGXFSZ, SIG_IGN);
@@ -2275,6 +2385,33 @@ static void test_no_room(void) {
     click("Quit without saving"); settle(.3);
     SOON(quits == before + 2 && alive() == 0); SOON(kept_files() == 2);
     setrlimit(RLIMIT_FSIZE, &all);
+    // While the question stands a file of the letter is there at last, and has its true size. Nobody has typed: the program ends all the same as soon as there is room
+    c = fresh();
+    encrypt_set(c, true);
+    vec_push(&c->d.files, ((OutFile){.name = xstrdup("late.txt"), .type = xstrdup("text/plain"), .size = 9, .progress = .5f}));
+    setrlimit(RLIMIT_FSIZE, &none);
+    editor_insert_text(c->ed, secret, (int)strlen(secret)); compose_touch(c); settle(.1);
+    app_quit(); SOON(showing("Quit without saving"));
+    c->d.files.v[0].size = 10; compose_redraw(c); settle(.3);
+    setrlimit(RLIMIT_FSIZE, &all);
+    keep_write(c);
+    SOON(quits == before + 3 && alive() == 0);
+    // Words typed while the letter seemed to be gone, and then it stays after all, for Send is pressed again: they are saved as well, or no end would ever come
+    c = fresh();
+    field_paste(c, FL_TO, "zaza@example.org"); buf_str(&c->subject, "Stays");
+    editor_insert_text(c->ed, "one ", 4); compose_touch(c); settle(.1);
+    send_try(c, 0);
+    for (double end = now_s() + STEADY; c->sent_at <= 0 && now_s() < end;) loop_step(.001);
+    CHECK(c->sent_at > 0);
+    c->dirty = true, c->changed_at = now_s() - 10; // the time to save falls into that moment
+    editor_insert_text(c->ed, "two ", 4); field_paste(c, FL_CC, "ana@example.org"); compose_redraw(c);
+    for (double end = now_s() + STEADY; c->sent_at > 0 && now_s() < end;) loop_step(.001);
+    CHECK(c->wait_files); // it goes once more, with that word and to her as well
+    c->sent_press = 0; // no double click
+    send_try(c, 0);
+    CHECK(!c->sends && !c->wait_files && c->sent_at <= 0);
+    SOON(!c->dirty);
+    put_away();
     char cmd[300]; snprintf(cmd, sizeof cmd, "rm -f '%s'/letters/*", dir_data());
     CHECK(!system(cmd));
     app.demo = true;
@@ -2504,6 +2641,49 @@ static void test_same_again(void) { // 656: by hand
     type("nino@new.example\xC2\xA0"); ui_focus(app.ui, comp_id(c, "subject")); settle(.1); // the wide blank of some keyboards (661)
     CHECK(lists(&c->d.to, "nino@new.example"));
     put_away();
+}
+// The letter came back older than the version of it in Drafts, and that one lies there in the open: with Encrypt on that is asked at Send, and not when it is there no more
+static void test_beside(void) {
+    win = app.win;
+    Composer *newer = fresh();
+    newer->d.encrypt = false;
+    field_paste(newer, FL_TO, "zaza@example.org"), buf_str(&newer->subject, "Twice there"), newer->dirty = true;
+    compose_save(newer); settle(.2);
+    const int saved = newer->d.draft_email;
+    char *name_of_it = xstrdup(newer->d.mark);
+    Buf id = {0};
+    mark_version(&id, name_of_it, 5), buf_str(&id, "@kobalia.example"); // as a server has it: the demo gives none
+    if (saved) free(email_get(saved)->message_id), email_get(saved)->message_id = xstrdup(id.p);
+    buf_free(&id);
+    CHECK(saved && draft_find(newer->d.account, name_of_it) == saved);
+    compose_leave(newer, true); settle(.2);
+    for (int way = 0; way < 3; way++) { // 0: Encrypt is off; 1: on; 2: and the newer one has been deleted
+        Composer *c = fresh();
+        field_paste(c, FL_TO, "zaza@example.org"), buf_str(&c->subject, "Twice there");
+        c->d.encrypt = way > 0, c->beside = xstrdup(way == 2 ? "0123456789abcdef01234567" : name_of_it); // nothing of that name lies there
+        send_try(c, 0); SOON(c->checking || c->sent_at > 0 || c->sealing);
+        CHECK(problem_with(c, "A newer version of this letter is in Drafts") == (way == 1) || (printf("    way %d: %d problems\n", way, c->problems.n), false));
+        put_away();
+    }
+    // Such a one is not given to the server as long as nobody writes on in it. Closed as it is, it goes there by its own name; written on, by another, or the same old copy would take its place at the next start
+    for (int way = 0; way < 2; way++) {
+        Draft d = {.account = account_at(0)->id, .mark = mark_beside(name_of_it, 3), .subject = xstrdup("An older copy"), .html = xstrdup("<p>old words</p>")};
+        char *name = xstrdup(d.mark);
+        Composer *c = compose_open(&d);
+        c->held = 3, c->touched = c->dirty = true, c->beside = xstrdup(name_of_it);
+        compose_save(c); settle(.4);
+        CHECK(!c->d.draft_email && str_eq(c->d.mark, name) && c->held);
+        const int num = c->num;
+        if (way) { editor_insert_text(c->ed, "new ", 4); c->dirty = true, compose_save(c); CHECK(!c->held && c->d.draft_email); SOON(c->d.draft_email); CHECK(!c->held && !str_eq(c->d.mark, name)); }
+        else {
+            const int before = mail_list(&(Query){.box = box_role(c->d.account, ROLE_DRAFTS)->id, .account = c->d.account}).n;
+            compose_leave(c, true); settle(.2);
+            CHECK(!compose_by_num(num) && mail_list(&(Query){.box = box_role(account_at(0)->id, ROLE_DRAFTS)->id, .account = account_at(0)->id}).n == before + 1);
+        }
+        put_away();
+        free(name);
+    }
+    free(name_of_it);
 }
 static void test_right_file(void) {
     // Taken out while it goes up, and another one of its name and size put in its place (655)
@@ -2819,12 +2999,13 @@ static void into_here(Buf *html, bool whole, void *user) { Buf *to = user; CHECK
 static void test_photo_in_template(void) {
     win = app.win;
     Buf raw = {0}, clean = {0}, a = {0}, b = {0};
-    CHECK(read_file("tests/data/photo/little.jpg", &raw) && read_file("tests/data/photo/little.jpg", &clean) && photo_place_out(&clean, false) == PHOTO_PLACE_GONE);
+    CHECK(read_file("tests/data/photo/little.jpg", &raw) && photo_bare(raw.p, raw.n, &clean) == PHOTO_PLACE);
     base64_encode(raw.p, raw.n, false, &a), base64_encode(clean.p, clean.n, false, &b);
     for (int way = 0; way < 4; way++) { // by its path, not looked at; pasted, not looked at; it was looked at and only its file is there; put back
         Composer *c = fresh();
         OutFile f = {.name = xstrdup("sea.jpg"), .type = xstrdup("image/jpeg"), .cid = xstrdup("sea"), .size = way == 2 ? clean.n : raw.n, .spot = way == 2 ? SPOT_TAKEN : way == 3 ? SPOT_STAYS : SPOT_LOOK, .progress = -1};
-        if (way == 1) buf_add(&f.data, raw.p, raw.n); else if (way == 2) f.was = xstrdup("tests/data/photo/little.jpg"); else f.path = xstrdup("tests/data/photo/little.jpg");
+        if (way > 1) f.sum = draft_sum(&(OutFile){.data = way == 2 ? clean : raw}); // as it is written down when it was read in: it is this very photo that the person put back
+        if (way == 1) buf_add(&f.data, raw.p, raw.n); else if (way == 2) f.was = xstrdup("tests/data/photo/little.jpg"); else f.path = xstrdup("tests/data/photo/little.jpg"), f.stamp = draft_stamp(f.path);
         vec_push(&c->d.files, f);
         Buf html = {0}, out = {0};
         buf_str(&html, "<p><img src=\"cid:sea\"></p>");
@@ -2835,10 +3016,110 @@ static void test_photo_in_template(void) {
     }
     buf_free(&raw), buf_free(&clean), buf_free(&a), buf_free(&b);
 }
+// What goes up is what was looked at, and nothing that the same file has become since; and a server that says nothing of a size, or a wrong one, hides nothing by that
+static Buf up_;
+static void up_got(const void *p, size_t n, const char *err, void *user) { (void)user; up_.n = 0; if (!err) buf_add(&up_, p, n); }
+static bool up_is(const Composer *c, const Buf *what) { up_.n = 0; mail_draft_blob(&c->d, 0, up_got, NULL); settle(.1); return up_.n == what->n && !memcmp(up_.p, what->p, up_.n); }
+static void test_one_door(void) {
+    win = app.win;
+    Buf raw = {0}, clean = {0}, out = {0};
+    CHECK(read_file("tests/data/photo/little.jpg", &raw) && photo_bare(raw.p, raw.n, &clean) == PHOTO_PLACE);
+    char path[300];
+    snprintf(path, sizeof path, "%s/door.jpg", dir);
+    for (int way = 0; way < 2; way++) { // without a place at first, and with one: the file is exchanged as soon as it has been looked at
+        CHECK(write_file(path, way ? raw.p : clean.p, way ? raw.n : clean.n, 0600));
+        Composer *c = fresh();
+        file_add_path(c, path, false);
+        SOON(c->d.files.v[0].spot == (way ? SPOT_TAKEN : SPOT_NONE));
+        CHECK(write_file(path, way ? "another file" : raw.p, way ? 12 : raw.n, 0600));
+        SOON(c->d.files.v[0].blob); CHECK(up_is(c, &clean));
+        free(c->d.files.v[0].blob), c->d.files.v[0].blob = NULL, c->d.files.v[0].progress = 0, files_upload(c); // and it goes up once more
+        SOON(c->d.files.v[0].blob); CHECK(up_is(c, &clean) && c->d.files.v[0].size == clean.n);
+        // For the engine, and after another start, the file is all there is: one that was exchanged is not the one that was looked at
+        OutFile f = {.was = path, .sum = c->d.files.v[0].sum, .spot = c->d.files.v[0].spot, .size = clean.n};
+        out.n = 0; CHECK(way ? !draft_bytes(&f, &out) && !out.n : draft_bytes(&f, &out) && out.n == clean.n && !memcmp(out.p, clean.p, out.n)); // the first: that photo bare is what was looked at, to the byte
+        buf_free(&out);
+        CHECK(write_file(path, way ? raw.p : clean.p, way ? raw.n : clean.n, 0600) && draft_bytes(&f, &out) && out.n == clean.n && !memcmp(out.p, clean.p, out.n));
+        buf_free(&out);
+        // An open letter that is restored: the file may be another one by now. What was attached goes, or the person is told
+        for (int k = 0; k < 5; k++) { // the server has it; only the file has it; it was exchanged before the letter was kept; or since; or the server has it, and Encrypt is on, so that it is asked for as well
+            CHECK(write_file(path, way ? raw.p : clean.p, way ? raw.n : clean.n, 0600));
+            Composer *o = fresh();
+            file_add_path(o, path, false);
+            SOON(o->d.files.v[0].blob);
+            const int spot = o->d.files.v[0].spot;
+            char *const at = xstrdup(o->d.files.v[0].blob);
+            if (k && k < 4) free(o->d.files.v[0].blob), o->d.files.v[0].blob = NULL, o->d.files.v[0].progress = 0;
+            if (k == 2) CHECK(write_file(path, "another file", 12, 0600));
+            out.n = 0, draft_to_json(&o->d, &out);
+            if (k == 0 || k == 3) CHECK(write_file(path, "one more file", 13, 0600));
+            put_away();
+            Draft again = {0};
+            CHECK(draft_from_json(out.p, out.n, &again));
+            again.encrypt = k == 4;
+            o = compose_open(&again);
+            SOON(!files_waiting(o) || o->d.files.v[0].error); settle(.2);
+            const OutFile *r = &o->d.files.v[0];
+            if (k == 4) { CHECK(!r->error && !files_waiting(o) && r->progress >= 1 && r->data.n == clean.n && !memcmp(r->data.p, clean.p, clean.n) && r->spot == spot); }
+            else if (k == 3) { CHECK(r->error && strstr(r->error, "has changed since it was attached") && !r->blob && !r->data.n); }
+            else CHECK(!r->error && r->blob && up_is(o, &clean) && r->spot == spot && (k || str_eq(r->blob, at)));
+            free(at), put_away();
+        }
+        CHECK(write_file(path, way ? raw.p : clean.p, way ? raw.n : clean.n, 0600));
+        c = fresh(), file_add_path(c, path, false);
+        SOON(c->d.files.v[0].blob); out.n = 0;
+        for (int gone = 0; gone < 2; gone++) { // what is written down with the draft: a file that was deleted since has its bytes nowhere else
+            if (gone) unlink(path);
+            Draft again = {0};
+            CHECK(!c->d.files.v[0].path && c->d.files.v[0].was && c->d.files.v[0].data.n == clean.n);
+            draft_to_json(&c->d, &out); CHECK(draft_from_json(out.p, out.n, &again) && again.files.n == 1);
+            const OutFile *read = &again.files.v[0];
+            CHECK(gone ? read->data.n == clean.n && !memcmp(read->data.p, clean.p, clean.n) : read->path || read->was);
+            draft_free(&again), buf_free(&out);
+        }
+        put_away();
+    }
+    for (int way = 0; way < 2; way++) { // it came with a letter: its size is not told, or wrong
+        demo_blob_put(way ? "door-2" : "door-1", raw.p, raw.n);
+        Draft d = {.account = account_at(0)->id, .subject = xstrdup("Passed on"), .html = xstrdup("<p>Hers</p>")};
+        addr_add(&d.to, "", "zaza@example.org");
+        vec_push(&d.files, ((OutFile){.name = xstrdup("scan.bin"), .type = xstrdup("text/plain"), .blob = xstrdup(way ? "door-2" : "door-1"), .size = way ? 5 : 0, .progress = 1, .blob_in = d.account}));
+        Composer *c = compose_open(&d);
+        CHECK(files_waiting(c)); // nothing goes before that is done
+        SOON(c->d.files.v[0].spot == SPOT_TAKEN && c->d.files.v[0].blob); CHECK(up_is(c, &clean) && !c->dirty && !files_waiting(c));
+        CHECK(photo_put_back(c, 0)); SOON(c->d.files.v[0].blob); CHECK(up_is(c, &raw) && c->d.files.v[0].spot == SPOT_STAYS);
+        photos_take_out(c);
+        SOON(c->d.files.v[0].spot == SPOT_OUT && c->d.files.v[0].blob); CHECK(up_is(c, &clean));
+        put_away();
+    }
+    unlink(path), buf_free(&raw), buf_free(&clean), buf_free(&up_);
+}
+// In a draft of another program a picture may stand in the text under any type: its bytes say what it is
+static void test_strange_type(void) {
+    win = app.win;
+    const double undo = cfg.undo_send;
+    cfg.undo_send = 5;
+    Buf raw = {0}, code = {0}, html = {0};
+    CHECK(read_file("tests/data/photo/little.jpg", &raw));
+    base64_encode(raw.p, raw.n, false, &code);
+    buf_fmt(&html, "<p>Look</p><img src=\"data:application/octet-stream;base64,%s\"><a href=\"data:text/plain;base64,SGVsbG8=\">x</a>", code.p);
+    Draft d = {.account = account_at(0)->id, .subject = xstrdup("Strange"), .html = html.p, .draft_email = true};
+    char *const as_it_came = xstrdup(html.p);
+    Composer *c = compose_open(&d); settle(.1); SOON(!editor_late(c->ed));
+    free(c->body_raw), c->body_raw = as_it_came; // what cleans a letter leaves no such picture in it today: this must not hang on that
+    field_paste(c, FL_TO, "zaza@example.org");
+    send_try(c, 0);
+    SOON(waits_as("Strange") != NULL);
+    const Email *e = waits_as("Strange");
+    CHECK(e && e->html && !strstr(e->html, "octet-stream") && strstr(e->html, "data:text/plain") && e->files.n == 1 && e->files.v[0].cid && e->files.v[0].size < raw.n);
+    for (int i = outbox_count(); i-- > 0;) if (str_eq(outbox_at(i).subject, "Strange")) { Draft back = {0}; CHECK(mail_unsend(outbox_at(i).id, &back)); draft_free(&back); }
+    buf_free(&raw), buf_free(&code), put_away();
+    cfg.undo_send = undo;
+}
 // A logo in the signature, or a picture in a draft of another program, goes along as a file: as a data: address hardly anybody sees it (927). In a template it is
 // the other way round: a name means something only in the letter that it was written in (928)
 static void test_logo(void) {
-    static const char png[] = "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAFUlEQVR42mNk+M9Qz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC";
+    static const char png[] = "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAFUlEQVR42mNk+M9Qz0AEYBxVSF+FABJADveWg9rLAAAAAElFTkSuQmCC";
     const int home = account_at(0)->id;
     const double undo = cfg.undo_send;
     cfg.undo_send = 5;
@@ -2939,6 +3220,78 @@ static void prepare(void) {
 
 #include "app/compose_shots.h"
 
+static void test_empty_photo(void) { // an empty picture is attached, and nothing is to be taken out of it. Before it has gone up a photo with its place lies at the path: an autosave takes nothing of that
+    char path[300];
+    snprintf(path, sizeof path, "%s/empty.jpg", getenv("HOME"));
+    CHECK(write_file(path, "", 0, 0600));
+    Composer *c = fresh();
+    file_add_path(c, path, false);
+    SOON(c->d.files.v[0].spot == SPOT_NONE);
+    CHECK(c->d.files.v[0].sum);
+    Buf photo = {0}, got = {0};
+    CHECK(read_file("tests/data/photo/little.jpg", &photo) && photo_bare(photo.p, photo.n, NULL) == PHOTO_PLACE && write_file(path, photo.p, photo.n, 0600));
+    Draft d;
+    draft_copy(&d, &c->d);
+    free(d.files.v[0].blob), d.files.v[0].blob = NULL;
+    CHECK(!draft_bytes(&d.files.v[0], &got) && !got.n);
+    // The same as an earlier version of the program wrote it, without a hash: nobody has looked at these bytes, and nothing of them goes
+    d.files.v[0].sum = 0;
+    CHECK(!draft_bytes(&d.files.v[0], &got) && !got.n);
+    free(d.files.v[0].was), d.files.v[0].was = NULL, d.files.v[0].path = xstrdup(path), d.files.v[0].stamp = 0;
+    CHECK(!draft_bytes(&d.files.v[0], &got) && !got.n);
+    d.files.v[0].stamp = draft_stamp(path); // attached at this moment, and not looked at yet: without the place
+    CHECK(draft_bytes(&d.files.v[0], &got) && got.n && got.n < photo.n && photo_bare(got.p, got.n, NULL) != PHOTO_PLACE);
+    buf_free(&got), buf_free(&photo), draft_free(&d); unlink(path); put_away();
+}
+static void test_signed_later(void) { // the place was taken out of a photo; then its signature is attached, and the photo goes as it is, or that would fit nothing. Nobody has asked for that: so he is asked at Send. Not so when he has pressed "Put them back"
+    char path[300], beside[310];
+    snprintf(path, sizeof path, "%s/signed.jpg", getenv("HOME")); snprintf(beside, sizeof beside, "%s.asc", path);
+    Buf photo = {0};
+    CHECK(read_file("tests/data/photo/little.jpg", &photo) && write_file(path, photo.p, photo.n, 0600) && write_file(beside, "-----BEGIN PGP SIGNATURE-----\n", 30, 0600));
+    for (int pressed = 0; pressed < 2; pressed++) {
+        Composer *c = fresh();
+        c->d.encrypt = true; // so it has not gone up
+        file_add_path(c, path, false);
+        SOON(c->d.files.n == 1 && c->d.files.v[0].spot == SPOT_TAKEN);
+        settle(.2);
+        if (pressed) click("Put them back"); else file_add_path(c, beside, false);
+        SOON(c->d.files.v[0].spot == SPOT_STAYS);
+        c->sent_press = now_s(); // and at once Send
+        bool can = false;
+        const char *asks = photos_untold(c, &can);
+        CHECK(pressed ? !asks : asks && can && str_eq(asks, "One photo shows where it was taken."));
+        c->d.encrypt = false; put_away();
+    }
+    buf_free(&photo); unlink(path), unlink(beside);
+}
+static void test_exchanged_photo(void) { // another file lies at the path before the one that was attached could be read: it does not go, whatever is in it and whatever is removed from it. That is said
+    char path[300];
+    snprintf(path, sizeof path, "%s/holiday.jpg", getenv("HOME"));
+    CHECK(write_file(path, "another", 7, 0600));
+    struct stat st;
+    CHECK(!stat(path, &st));
+    for (int same = 0; same < 2; same++) {
+        Composer *c = fresh();
+        vec_push(&c->d.files, ((OutFile){.name = xstrdup("holiday.jpg"), .type = xstrdup("image/jpeg"), .path = xstrdup(path), .size = 7, .stamp = same ? draft_stamp_of(&st) : 77, .spot = SPOT_LOOK}));
+        files_upload(c);
+        SOON(c->d.files.v[0].error || c->d.files.v[0].blob);
+        CHECK(same ? !c->d.files.v[0].error && c->d.files.v[0].blob : c->d.files.v[0].error && strstr(c->d.files.v[0].error, "has changed since it was attached") && !c->d.files.v[0].blob && !c->d.files.v[0].data.n);
+        put_away();
+    }
+    unlink(path);
+}
+static void test_photo_not_had(void) { // a file that no place is taken out of is not given as if one had been: whoever asks is told no, and has nothing
+    char path[300];
+    snprintf(path, sizeof path, "%s/paper.jpg", getenv("HOME"));
+    CHECK(write_file(path, "paper", 5, 0600));
+    for (int i = 0; i < 2; i++) {
+        Buf out = {0};
+        const OutFile f = {.name = "paper.jpg", .was = path, .spot = i ? SPOT_TAKEN : SPOT_NONE};
+        CHECK(!draft_bytes(&f, &out)); CHECK(!out.n);
+        buf_free(&out);
+    }
+    unlink(path);
+}
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     bool child = argc > 2 && (!strcmp(argv[1], "dies") || !strcmp(argv[1], "leaves") || !strcmp(argv[1], "back") || !strcmp(argv[1], "read") || !strncmp(argv[1], "ends", 4));
@@ -3001,6 +3354,7 @@ int main(int argc, char **argv) {
     RUN(test_whom);
     RUN(test_same_again);
     RUN(test_right_file);
+    RUN(test_beside);
     RUN(test_sender);
     RUN(test_sender_gone_late);
     RUN(test_account_gone);
@@ -3010,6 +3364,8 @@ int main(int argc, char **argv) {
     RUN(test_twice);
     RUN(test_logo);
     RUN(test_photo_in_template);
+    RUN(test_one_door);
+    RUN(test_strange_type);
     RUN(test_wild);
     RUN(test_stories);
     RUN(test_group_gaps);
@@ -3039,14 +3395,16 @@ int main(int argc, char **argv) {
     RUN(test_answer_back);
     RUN(test_never_open);
     RUN(test_about);
-    RUN(test_left_where);
+    RUN(test_empty_photo); RUN(test_signed_later); RUN(test_exchanged_photo); RUN(test_photo_not_had); RUN(test_file_changed); RUN(test_left_where);
     RUN(test_dashes);
     RUN(test_unread);
     RUN(test_long_quote);
     RUN(test_lost);
+    RUN(test_table_along);
     RUN(test_no_room);
     RUN(test_locked);
     RUN(test_ends);
+    RUN(test_photo_not_had);
     RUN(test_crash);
 
     CHECK(compose_close_all());

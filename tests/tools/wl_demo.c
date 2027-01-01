@@ -70,8 +70,9 @@ static void on_event(Window *w, const Event *e, void *user) {
     case EV_TEXT: say("%d text [%s]%s", id, e->text, e->repeat ? " repeat" : ""); break;
     case EV_PREEDIT: say("%d preedit [%s] %d", id, e->text, e->cursor); break;
     case EV_DELETE_AROUND: say("%d delete %d %d", id, e->before, e->after); break;
-    case EV_MOTION: m->mx = e->x; m->my = e->y; say("%d motion %.2f %.2f%s", id, e->x, e->y, e->touch ? " touch" : ""); bar_event(m, e); win_redraw(w); break;
+    case EV_MOTION: m->mx = e->x; m->my = e->y; say("%d motion %.2f %.2f%s%s", id, e->x, e->y, e->touch ? " touch" : "", e->mods & MOD_CTRL ? " ctrl" : ""); bar_event(m, e); win_redraw(w); break;
     case EV_LEAVE: say("%d leave", id); break;
+    case EV_CANCEL: say("%d cancel", id); break;
     case EV_BUTTON: say("%d button %d %s clicks %d mods %d at %.0f %.0f%s", id, e->button, e->down ? "down" : "up", e->clicks, e->mods, e->x, e->y, e->touch ? " touch" : ""); bar_event(m, e); break;
     case EV_SCROLL: say("%d scroll %.2f %.2f%s%s%s%s", id, e->dx, e->dy, e->smooth ? " smooth" : "", e->stop ? " stop" : "", e->touch ? " touch" : "", e->mods & MOD_CTRL ? " ctrl" : ""); break;
     case EV_FOCUS: say("%d focus %d", id, e->focused); break;

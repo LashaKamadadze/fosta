@@ -1,10 +1,12 @@
 // Encryption keys: the list, making one, and a page for each. Whatever touches
 // a secret key takes a while and runs in a thread.
 #include "app/prefs.h"
+#include "app/shell.h"
 #include "base/loop.h"
 #include "crypto/crypto.h"
-#include "pim/pim.h"
+#include "pim/pgp_say.h"
 #include <pthread.h>
+#include <sys/stat.h>
 #include <time.h>
 
 typedef enum { DO_MAKE, DO_PASS, DO_EXPIRY, DO_ADDRESS, DO_REVOKE } What;
@@ -29,6 +31,7 @@ static struct {
     bool p12_ask, p12_busy;
     const char *p12_error;
     char p12_text[768];
+    char report[1600];     // what became of the last files, where it is more than that all was taken
     CertInfo *certs;       // those of S/MIME, one's own first
     int n_certs;
     char cert_ask[72];     // one of one's own is to be deleted
@@ -50,6 +53,7 @@ static void key_close(void) {
     free(pg.addresses);
     pg.addresses = NULL;
 }
+static void cert_next(void);
 static void p12_drop(void) {
     pref_wipe(&pg.p12);
     pref_wipe(&pg.p12_pass);
@@ -57,8 +61,10 @@ static void p12_drop(void) {
     pg.p12_error = NULL;
 }
 void pgp_leave(void) {
+    pg.report[0] = 0;
     key_close();
     p12_drop();
+    cert_next(); // the others that were chosen with it
     pg.ready = pg.auto_known = false;
 }
 static void keys_read(void) {
@@ -127,23 +133,75 @@ static void work_start(Work *w) {
 }
 
 // ── In and out ──────────────────────────────────────────────────
-static void import_bytes(const void *p, size_t n) {
-    char err[768] = "";
-    bool ok = n > 20 && n < (1 << 20) && memmem(p, n, "-----BEGIN PGP", 14) && pgp_import(p, n, err);
-    if (!app.ui) return;
-    ui_toast(app.ui, ok ? tr("Added the key") : err[0] ? tr(err) : tr("There is no OpenPGP key in this. It begins with -----BEGIN PGP."), NULL, NULL, NULL);
+void work_post(void (*run)(void *user), void (*done)(void *user), void *user); // reader_data.c
+// A key or a certificate that comes or goes: the disk is waited for until that is certain, so another thread does it (1189)
+typedef struct { Buf file; char print[72], name[200]; bool cert, key_too, ok, asks; char err[768]; } KeyJob;
+static void key_job(void *user) {
+    KeyJob *j = user;
+    if (j->file.n) j->ok = pgp_import(j->file.p, j->file.n, j->err);
+    else j->ok = j->cert ? smime_delete(j->print, j->key_too) : pgp_delete(j->print);
+    if (!j->cert || j->ok || j->key_too) return;
+    CertInfo *now = xcalloc(256, sizeof *now); // another program has brought its private key meanwhile: then it is asked
+    for (int k = 0, n = MIN(smime_certs(now, 256), 256); k < n; k++) j->asks |= now[k].secret && !strcmp(now[k].fingerprint, j->print);
+    free(now);
+}
+static void key_job_done(void *user) {
+    KeyJob *j = user;
+    if (j->asks) snprintf(pg.cert_ask, sizeof pg.cert_ask, "%s", j->print), pg.cert_asking = true;
+    else if (j->cert && !j->ok) shell_error(tr("The certificate could not be deleted. Check that the data folder can be written to."));
+    const char *say = j->file.n ? j->ok ? tr("Added the key") : j->err[0] ? tr(j->err) : tr("There is no OpenPGP key in this. It begins with -----BEGIN PGP.")
+        : !j->cert && !j->ok ? tr("The key could not be deleted. Check that the data folder can be written to.") : NULL;
+    char gone[400];
+    if (j->cert && j->ok && !j->key_too) snprintf(gone, sizeof gone, tr("Deleted the certificate of %s"), j->name), say = gone;
+    if (say && app.ui) ui_toast(app.ui, say, NULL, NULL, NULL);
+    if (j->file.n && j->err[0]) crypt_say(pg.report + strlen(pg.report), sizeof pg.report - strlen(pg.report), "%s%s", pg.report[0] ? "\n" : "", j->err); // a message at the foot goes away, and may be cut
     pg.ready = false;
-    ui_repaint(app.ui);
+    pref_wipe(&j->file);
+    buf_free(&j->file);
+    free(j);
+    if (app.ui) ui_repaint(app.ui);
+}
+static void key_goes(const char *print, bool cert, bool key_too, const char *name) {
+    KeyJob *j = xcalloc(1, sizeof *j);
+    j->cert = cert, j->key_too = key_too;
+    snprintf(j->print, sizeof j->print, "%s", print);
+    snprintf(j->name, sizeof j->name, "%s", name);
+    work_post(key_job, key_job_done, j);
+}
+static void import_bytes(const void *p, size_t n) {
+    if (n <= 20 || n >= 1 << 20 || !memmem(p, n, "-----BEGIN PGP", 14)) { if (app.ui) ui_toast(app.ui, tr("There is no OpenPGP key in this. It begins with -----BEGIN PGP."), NULL, NULL, NULL); return; }
+    KeyJob *j = xcalloc(1, sizeof *j);
+    j->file.secret = true;
+    buf_add(&j->file, p, n);
+    work_post(key_job, key_job_done, j);
 }
 // S/MIME: a file from whoever issued it. Tried without a passphrase first
 typedef struct { Buf file; char *pass; const void *dirs; bool ok; char err[768]; } Cert;
+enum { KEY_MOST = 4 << 20 };
+static const void *cert_dirs; // where they were chosen: see KeyFiles
+static Vec(Buf) cert_files; // several were chosen at once: one after the other, for each may ask for its passphrase
+static bool cert_several;  // then what is wrong with one stays to be read, for the word about the next one comes at once
+static bool cert_start(const Buf *file, const char *pass);
+static void cert_bad(const char *why) {
+    if (app.ui) ui_toast(app.ui, why, NULL, NULL, NULL);
+    if (cert_several) crypt_say(pg.report + strlen(pg.report), sizeof pg.report - strlen(pg.report), "%s%s", pg.report[0] ? "\n" : "", why);
+}
+static void cert_next(void) {
+    while (!pg.p12_busy && !pg.p12_ask && cert_files.n) {
+        Buf b = cert_files.v[0];
+        vec_del(&cert_files, 0);
+        if (!cert_files.n) vec_free(&cert_files);
+        if (cert_dirs == dirs_here() && !cert_start(&b, NULL)) cert_bad(tr("There is no key or certificate in this file."));
+        pref_wipe(&b), buf_free(&b);
+    }
+}
 static void cert_done(void *user) {
     Cert *c = user;
     pg.p12_busy = false;
     if (c->ok) {
         p12_drop();
         pg.ready = false;
-        if (app.ui) ui_toast(app.ui, tr("Added the certificate"), NULL, NULL, NULL);
+        if (app.ui) ui_toast(app.ui, c->err[0] ? c->err : tr("Added the certificate"), NULL, NULL, NULL); // added, and there is something to say about it
     } else if (crypt_asks_pass(c->err)) { // the first try only finds out that there is one
         bool asked = pg.p12_ask;
         pref_wipe(&pg.p12);
@@ -151,11 +209,12 @@ static void cert_done(void *user) {
         pg.p12_ask = true;
         snprintf(pg.p12_text, sizeof pg.p12_text, "%s", c->err);
         pg.p12_error = asked || c->pass ? pg.p12_text : NULL;
-    } else if (app.ui) ui_toast(app.ui, c->err[0] ? tr(c->err) : tr("There is no key or certificate in this file."), NULL, NULL, NULL);
+    } else cert_bad(c->err[0] ? tr(c->err) : tr("There is no key or certificate in this file."));
     drop_secret(c->pass);
     pref_wipe(&c->file);
     buf_free(&c->file);
     free(c);
+    cert_next();
     if (app.ui) ui_repaint(app.ui);
 }
 static void *cert_run(void *user) {
@@ -165,8 +224,8 @@ static void *cert_run(void *user) {
     loop_post(cert_done, c);
     return NULL;
 }
-static void cert_start(const Buf *file, const char *pass) {
-    if (pg.p12_busy || !file->n || file->n > 4 << 20) return;
+static bool cert_start(const Buf *file, const char *pass) { // false: it cannot be one
+    if (pg.p12_busy || !file->n || file->n > KEY_MOST) return false;
     Cert *c = xcalloc(1, sizeof *c);
     c->file.secret = true;
     buf_add(&c->file, file->p, file->n);
@@ -176,33 +235,61 @@ static void cert_start(const Buf *file, const char *pass) {
     c->dirs = dirs_here();
     if (pthread_create(&t, NULL, cert_run, c)) cert_run(c);
     else pthread_detach(t);
+    return true;
+}
+typedef struct { Vec(char *) paths; Vec(Buf) got; const void *dirs; } KeyFiles; // dirs: where they were chosen. What was for the demo does not get among the keys of the person
+static void key_files_read(void *user) {
+    KeyFiles *k = user;
+    const bool here = k->dirs == dirs_here();
+    if (here) pg.report[0] = 0, cert_several = k->got.n > 1, cert_dirs = k->dirs;
+    for (int i = 0; i < k->got.n; i++) {
+        Buf b = k->got.v[i];
+        if (!here) { pref_wipe(&b), buf_free(&b); continue; }
+        if (b.n && !memmem(b.p, MIN(b.n, 1 << 20), "-----BEGIN PGP", 14)) { vec_push(&cert_files, b); continue; }
+        if (b.n) import_bytes(b.p, b.n); else cert_bad(tr("This file could not be read."));
+        pref_wipe(&b), buf_free(&b);
+    }
+    cert_next();
+    for (int i = 0; i < k->paths.n; i++) free(k->paths.v[i]);
+    vec_free(&k->paths), vec_free(&k->got), free(k);
+}
+static void *key_files_run(void *user) { // where the person has chosen them, perhaps in a network folder that does not answer
+    KeyFiles *k = user;
+    for (int i = 0; i < k->paths.n; i++) {
+        Buf b = {.secret = true};
+        struct stat st; // no key is larger, and several large files chosen by mistake would not fit into the memory
+        if (stat(k->paths.v[i], &st) || st.st_size > KEY_MOST || !read_file(k->paths.v[i], &b)) b.n = 0;
+        vec_push(&k->got, b);
+    }
+    loop_post(key_files_read, k);
+    return NULL;
 }
 static void import_paths(char **paths, int n, void *user) {
     (void)user;
     if (!files_given(n)) return;
-    for (int i = 0; i < n; i++) {
-        Buf b = {.secret = true};
-        if (read_file(paths[i], &b) && b.n) {
-            if (memmem(b.p, MIN(b.n, 1 << 20), "-----BEGIN PGP", 14)) import_bytes(b.p, b.n);
-            else cert_start(&b, NULL);
-        }
-        buf_free(&b);
-    }
+    KeyFiles *k = xcalloc(1, sizeof *k);
+    k->dirs = dirs_here();
+    for (int i = 0; i < n; i++) vec_push(&k->paths, xstrdup(paths[i]));
+    loop_thread(key_files_run, k);
 }
+static void auto_unsaved(void) { if (app.ui) ui_toast(app.ui, tr("This could not be saved, so it holds only until Fosta closes. Check that there is room on the disk."), NULL, NULL, NULL); }
 static void import_clip(const char *mime, const void *data, size_t size, void *user) {
     (void)mime, (void)user;
+    pg.report[0] = 0;
     import_bytes(data ? data : "", size);
 }
 typedef enum { OUT_PUBLIC, OUT_SECRET, OUT_REVOCATION } Out;
 typedef struct { char print[72]; Out out; } Export;
 static bool export_text(const char *print, Out out, Buf *b) { return out == OUT_REVOCATION ? pgp_revocation(print, b) : pgp_export(print, out == OUT_SECRET, b); }
+static void exported(void *user, int why) {
+    (void)user;
+    if (app.ui) ui_toast(app.ui, !why ? tr("Saved") : tr("The file could not be written. Choose another folder."), NULL, NULL, NULL);
+}
 static void export_path(const char *path, void *user) {
     Export *x = user;
     Buf b = {.secret = x->out != OUT_PUBLIC};
-    if (path) {
-        bool ok = export_text(x->print, x->out, &b) && write_chosen(path, b.p, b.n, x->out == OUT_PUBLIC ? 0644 : 0600);
-        if (app.ui) ui_toast(app.ui, ok ? tr("Saved") : tr("The file could not be written. Choose another folder."), NULL, NULL, NULL);
-    }
+    if (path && export_text(x->print, x->out, &b)) loop_save(path, &b, x->out == OUT_PUBLIC ? 0644 : 0600, exported, NULL), saving_watch();
+    else if (path) exported(NULL, 1);
     buf_free(&b);
     free(x);
 }
@@ -221,6 +308,7 @@ static void export_key(const KeyInfo *k, Out out) {
 static const char *key_life(const KeyInfo *k) {
     UI *ui = app.ui;
     char when[64] = "";
+    if (k->unsure) return tr("not used, for whether it was withdrawn could not be read from the disk");
     if (k->revoked) return tr("withdrawn");
     if (!k->expires) return k->expired ? tr("expired") : tr("never expires");
     time_exact(when, sizeof when, k->expires);
@@ -335,7 +423,7 @@ bool pgp_page(void) {
     const char *q = arena_printf(&ui->frame, tr("Delete the key of %s?"), k->name);
     const char *why = k->secret ? tr("This is your secret key. Without it, letters encrypted for you can never be read again.") : tr("You can no longer encrypt letters to this person.");
     if (ui_confirm(ui, ID("key-ask"), &pg.ask_delete, q, why, tr("Delete"), true) == 1) {
-        if (!pgp_delete(k->fingerprint)) ui_toast(ui, tr("The key could not be deleted. Check that the data folder can be written to."), NULL, NULL, NULL);
+        key_goes(k->fingerprint, false, true, "");
         key_close();
         pg.ready = false;
     }
@@ -386,21 +474,14 @@ static void certs_section(void) {
         ui_pop_id(ui);
         if (!drop) continue;
         if (c->secret) { snprintf(pg.cert_ask, sizeof pg.cert_ask, "%s", c->fingerprint); pg.cert_asking = true; }
-        else {
-            if (smime_delete(c->fingerprint, false)) ui_toast(ui, arena_printf(&ui->frame, tr("Deleted the certificate of %s"), name), NULL, NULL, NULL);
-            else shell_error(tr("The certificate could not be deleted. Check that the data folder can be written to."));
-            pg.ready = false;
-            ui_repaint(ui);
-            break;
-        }
+        else key_goes(c->fingerprint, true, false, name);
     }
     const char *who = "";
     for (int i = 0; i < pg.n_certs; i++) if (!strcmp(pg.certs[i].fingerprint, pg.cert_ask)) who = pg.certs[i].email;
     if (ui_confirm(ui, ID("cert-delete"), &pg.cert_asking, arena_printf(&ui->frame, tr("Delete your certificate for %s?"), who),
                    tr("Its private key goes too, and nobody can bring it back. Letters encrypted for it can then never be read again on this computer, the old ones included, unless you still have the file it came from."), tr("Delete"), true) == 1) {
-        if (!smime_delete(pg.cert_ask, true)) shell_error(tr("The certificate could not be deleted. Check that the data folder can be written to."));
+        key_goes(pg.cert_ask, true, true, "");
         pg.cert_ask[0] = 0;
-        pg.ready = false;
     }
 }
 void pgp_section(void) {
@@ -441,13 +522,18 @@ void pgp_section(void) {
         if (ui_button(ui, ID("key-file"), rect(r.x + pw + 8, r.y, fw, 32), IC_NONE, file, 0)) portal_open_files(true, import_paths, NULL);
     }
     pref_drop(top, import_paths);
+    if (pg.report[0] && !pf.needle) {
+        const float from = pf.y;
+        pref_error(pg.report);
+        ui_access(ui, ID("key-report"), rect(pf.x, from, pf.w, pf.y - from), "label", pg.report, NULL);
+    }
     if (pg.p12_ask && !pf.needle) {
         int f = 0;
         pref_password("Passphrase of the file", "Whoever gave you the file also gave you this.", ID("p12-pass"), &pg.p12_pass, &f);
         if (f & FIELD_CHANGED) pg.p12_error = NULL;
         pref_error(pg.p12_error);
         bool cancel, go = pref_form(pg.p12_busy ? "Opening the file" : "Open the file", !pg.p12_busy && pg.p12_pass.n, &cancel) || f & FIELD_ENTER;
-        if (cancel) p12_drop();
+        if (cancel) p12_drop(), cert_next();
         else if (go && pg.p12_pass.n) cert_start(&pg.p12, pg.p12_pass.p);
     }
     if (!mine) { certs_section(); return; }
@@ -455,6 +541,6 @@ void pgp_section(void) {
     bool changed = false;
     changed |= pref_toggle("Put my public key into letters", "Programs that understand Autocrypt can then answer encrypted by themselves.", "autocrypt openpgp public key", &pg.auto_send);
     if (pg.auto_send) changed |= pref_toggle("Ask others to encrypt", "Their programs then encrypt to you whenever they can.", "autocrypt openpgp prefer mutual", &pg.auto_prefer);
-    if (changed && !pgp_autocrypt_set(pg.auto_send, pg.auto_prefer) && app.ui) ui_toast(app.ui, tr("This could not be saved, so it holds only until Fosta closes. Check that there is room on the disk."), NULL, NULL, NULL);
+    if (changed) pgp_autocrypt_set(pg.auto_send, pg.auto_prefer, auto_unsaved);
     certs_section();
 }

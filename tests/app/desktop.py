@@ -350,7 +350,7 @@ def test_look_around(d):
     person(d, lock=True)
     was = belongings(d)
     script = d.path('script.txt')
-    open(script, 'w').write(LOOK)
+    open(script, 'w').write(LOOK.replace('P12', os.path.join(os.path.dirname(os.path.abspath(__file__)), '../pgp/fix/lia.p12')))
     r = subprocess.run([d.program, '--headless', script, 'mailto:nino@post.example?subject=Before'], env=dict(d.env, FOSTA_HOME_OK='1', FOSTA_PATIENCE='5'), capture_output=True, text=True, timeout=120)
     holds(r.returncode == 0, 'the script: ' + (r.stdout + r.stderr)[-600:])
     now = belongings(d)
@@ -358,7 +358,7 @@ def test_look_around(d):
         now.pop(k, None)  # of the real one, which begins and ends here
     holds(not differ(was, now), 'nothing of the person has changed: ' + differ(was, now))
     holds(not [n for n in os.listdir(d.path('run/fosta-open')) if n[0].isdigit()], 'and nothing is left of the demo')
-    holds("smime" not in d.ask('[i.attrs for i in secrets.items.values()]'), 'the keyring was left alone: ' + d.ask('[i.attrs for i in secrets.items.values()]'))
+    holds('smime' not in d.ask('[i.attrs for i in secrets.items.values()]'), 'the keyring was left alone: ' + d.ask('[i.attrs for i in secrets.items.values()]'))
 
 
 LOOK = '''
@@ -409,6 +409,15 @@ key enter
 wait 3000
 absent "Create the key"
 expect "Open" button
+# A certificate with its secret key, whose seal goes into a keyring: in the demo not into the person's
+drop "Add a key you have" label P12
+expect "Passphrase of the file" password
+click "Passphrase of the file" password
+type pw
+key enter
+expect "Added the certificate"
+scroll 800 500 0 3000
+expect "lia@"
 click "Accounts" tab
 click "Add an account"
 expect "Another account"
@@ -440,6 +449,59 @@ wait 300
 expect "Set a passphrase"
 quit
 '''
+
+
+def test_password_copied(d):
+    """Beside Fosta runs a real program that keeps all that is ever copied (cliphist, by wl-paste --watch). A password that is copied out of Fosta it does not get. One that
+    another program copied it has before Fosta sees anything of it, and it keeps it when the clipboard is emptied afterwards: that Fosta empties it would take back nothing"""
+    desktop(d)
+    def run(cmd):  # wl-copy goes on in the background, and must not hold our end of a pipe
+        with open(d.path('said'), 'w+') as f:
+            subprocess.run(cmd, shell=True, env=d.env, stdout=f, stderr=subprocess.DEVNULL, timeout=20)
+            f.seek(0)
+            return f.read()
+    d.running.append(subprocess.Popen(['wl-paste', '--watch', 'cliphist', 'store'], env=d.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    kept = lambda word: any(line.split('\t', 1)[-1].strip() == word for line in run('cliphist list').splitlines())
+    d.fosta()
+    d.see('Welcome to Fosta')
+    until(d.windows, 8, 'the window')
+    focus = lambda n: d.at(d.owner, n[4], 'GrabFocus', None, 'Component')
+
+    def write(field, words):
+        """Into this field, and it stands there: on a busy machine a key may come before the field has the focus"""
+        for _ in range(6):
+            focus(field())
+            run('wtype -M ctrl a -m ctrl; wtype "%s"' % words)
+            if soon(lambda: field() and field()[2] == words, 3): return
+        raise Failed('"%s" cannot be written' % words)
+
+    def copied(field, words, write=False):
+        for _ in range(6):
+            focus(field())
+            if write: run('wtype -M ctrl a -m ctrl; wtype "%s"' % words)
+            run('wtype -M ctrl a -m ctrl; wtype -M ctrl c -m ctrl')
+            if soon(lambda: run('wl-paste -n') == words, 3): return True
+        return False
+    write(lambda: d.find('Your email address', 'entry'), 'ana@mail.localhost')  # leads nowhere but to this computer
+    d.press('Continue')
+    d.see('Try again', 'button', 30)
+    d.press('Set up by hand')
+    name, secret = lambda: d.find('Your name', 'entry'), lambda: d.find('Password', 'password text')  # which never tells what is in it
+    d.see('Your name', 'entry')
+    write(name, 'Ana Marble')
+    holds(copied(name, 'Ana Marble') and soon(lambda: kept('Ana Marble')), 'what is copied goes into the history: that one runs')
+    d.press('Show password')
+    holds(copied(secret, 'geheim-7-words', write=True), 'the password that is shown can be copied: ' + run('wl-paste -n'))
+    run('printf after-it | wl-copy')  # the history has gone on since
+    holds(soon(lambda: kept('after-it')) and not kept('geheim-7-words'), 'but the history does not get it: ' + run('cliphist list'))
+    run('printf from-elsewhere | wl-copy')
+    holds(soon(lambda: kept('from-elsewhere')), 'one that another program copied is in the history at once, before anybody pastes it')
+    run('wl-copy --clear')
+    holds(soon(lambda: run('wl-paste -n') == '') is not None and kept('from-elsewhere'), 'and it stays there when the clipboard is emptied')
+    run('printf from-a-manager | wl-copy --sensitive')
+    there = soon(lambda: run('wl-paste -n') == 'from-a-manager')
+    run('printf last-of-all | wl-copy')
+    holds(there and soon(lambda: kept('last-of-all')) and not kept('from-a-manager'), 'only who copies can say that it is a secret')
 
 
 def test_login(d):

@@ -1,5 +1,5 @@
 #!/bin/sh
-# bash tests/letter/fuzz.sh html|text|wire|talk|answers|mime|header|cal|card|crl|image|svg|pdf|json|bus|link|pgp|words|parts|split [seconds]: needs clang, from PATH or nixpkgs
+# bash tests/letter/fuzz.sh html|text|wire|talk|answers|mime|header|cal|card|crl|outlook|image|svg|pdf|json|bus|link|pgp|words|parts|split [seconds]: needs clang, from PATH or nixpkgs
 # B: where to build. DIR: what it finds and keeps (B/fuzz/NAME). CORPUS: more examples, only read. seconds 0: only build
 set -e
 cd "$(dirname "$0")/../.."

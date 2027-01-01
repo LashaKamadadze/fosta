@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -42,6 +43,10 @@ static struct {
     int next_id;
 } P;
 
+static atomic_bool is_there; // somebody here has heard a question about proxies, in this run: when it is away for a moment, or starts anew, that is no answer
+static void (*ways_changed)(bool sure);
+void portal_on_proxies(void (*fn)(bool sure)) { ways_changed = fn; }
+
 // ── Light or dark ───────────────────────────────────────────────
 static void set_scheme(u32 v) {
     int scheme = v <= 2 ? (int)v : 0;
@@ -74,11 +79,14 @@ static void on_setting(Bus *b, const Msg *m, void *user) {
     Rd r = msg_read(m), v;
     const char *space, *key;
     u32 n;
-    if (rd_get(&r, "ss", &space, &key) && !strcmp(space, LOOK) && !strcmp(key, "color-scheme") && rd_into(&r, &v) && rd_get(&v, "u", &n)) set_scheme(n);
+    if (!rd_get(&r, "ss", &space, &key)) return;
+    if (ways_changed && (strstr(space, "proxy") || strstr(key, "proxy"))) ways_changed(true);
+    if (!strcmp(space, LOOK) && !strcmp(key, "color-scheme") && rd_into(&r, &v) && rd_get(&v, "u", &n)) set_scheme(n);
 }
 static void on_portal(Bus *b, const char *owner, void *user) {
     (void)user;
     if (owner) bus_call(b, read_call("ReadOne"), 25, got_scheme, NULL); // also after a restart: it may have changed
+    if (owner && ways_changed) ways_changed(false);
 }
 void portal_begin(Bus *b) {
     bus_match(b, SERVICE, OBJECT, P_("Settings"), "SettingChanged", on_setting, NULL);
@@ -270,6 +278,43 @@ void portal_choose_folder(void (*fn)(const char *, void *), void *user) {
     Request *r = request_new(ASK_FOLDER, files_done, user);
     r->fn.path = fn;
     dialog(r, "OpenFile", say("Choose a folder"), false);
+}
+
+// ── The way out ─────────────────────────────────────────────────
+// Over a connection of its own: the network asks from its threads, and may have to wait. Where a script (PAC) decides, the portal runs it.
+// "" is an answer: there is no proxy. "?" (HTTP_NOBODY_TO_ASK): there is nobody here whose business that is. NULL is none: there is somebody, and he does not say
+static bool nobody_to_ask(const Msg *r) { // no portal, and none that would be started; or an older one, that has no word for it
+    static const char *const NAMES[] = {"ServiceUnknown", "NameHasNoOwner", "UnknownMethod", "UnknownInterface", "UnknownObject"};
+    for (int i = 0; r && r->type == MSG_ERROR && r->error && !atomic_load(&is_there) && i < COUNT(NAMES); i++)
+        if (str_starts(r->error, "org.freedesktop.DBus.Error.") && str_ends(r->error, NAMES[i])) return true;
+    return false;
+}
+char *portal_proxies(const char *url) {
+    char *address = dbus_session_address();
+    if (!address || !dbus_there(address)) { free(address); return atomic_load(&is_there) ? NULL : xstrdup("?"); }
+    Conn *c = conn_open(address, 5);
+    free(address);
+    if (!c) { log_msg("portal: no word about proxies: the bus does not answer"); return NULL; }
+    Buf b = {0};
+    Msg *m = msg_call(SERVICE, OBJECT, P_("ProxyResolver"), "Lookup");
+    msg_put(m, "s", url);
+    Msg *r = conn_call(c, m, 25, NULL, NULL);
+    bool said = nobody_to_ask(r);
+    if (!said) atomic_store(&is_there, true); // also an error, or silence, comes from somebody
+    if (r && r->type == MSG_RETURN) {
+        Rd rd = msg_read(r), list;
+        said = str_eq(r->sig, "as") && rd_into(&rd, &list); // also an empty list has to be one of words
+        const bool any = said && rd_more(&list);
+        if (any) for (const char *s; b.n < 65536 && rd_more(&list) && rd_get(&list, "s", &s);) if (*s && !strchr(s, '\n')) buf_fmt(&b, "%s\n", s);
+        said &= b.n || !any; // something, but nothing that can be read, is not "none"
+    }
+    if (!said) log_msg("portal: no word about proxies: %s", r && r->error ? r->error : r ? "nothing that can be read" : "no answer");
+    const bool nobody = said && r->type != MSG_RETURN;
+    msg_free(r);
+    conn_close(c);
+    if (said && !b.p) return xstrdup(nobody ? "?" : "");
+    if (!said) buf_free(&b);
+    return b.p;
 }
 
 // ── Opening ─────────────────────────────────────────────────────

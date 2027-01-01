@@ -41,6 +41,7 @@ bool doc_lost(Doc *d);    // its box died, hung or talked nonsense: from now on 
 // nothing written) and doc_waits is true until `news`: then ask again, and it is there. While a letter is laid out anew the one before is
 // still here, with its height, and is painted. After some seconds without an answer the letter is lost
 bool doc_waits(Doc *d);
+double doc_patience(double seconds); // how long one question may hold the window from now on; what it was before. For who asks hundreds of letters in turn
 bool doc_lost_by(Doc *d); // and it was this one that was being read
 void doc_set_options(Doc *d, const DocOptions *o);
 void doc_images_changed(Doc *d);

@@ -3,6 +3,7 @@
 #include "app/prefs.h"
 #include "base/loop.h"
 #include "crypto/crypto.h"
+#include <errno.h>
 #include <math.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -15,6 +16,7 @@ static const char *lock_path(void) {
     return p;
 }
 typedef struct { int rounds; u8 salt[16], hash[32]; } Lock;
+typedef struct { FileDone done; void *user; } LockSet;
 static bool hex(const char *s, u8 *out, int n) {
     for (int i = 0; i < n; i++) {
         unsigned v;
@@ -26,7 +28,7 @@ static bool hex(const char *s, u8 *out, int n) {
 static bool lock_read(Lock *l) {
     Buf b = {0};
     char salt[33] = "", hash[65] = "";
-    bool ok = read_file(lock_path(), &b) && b.p && sscanf(b.p, "pbkdf2-sha256 %d %32[0-9a-f] %64[0-9a-f]", &l->rounds, salt, hash) == 3 &&
+    bool ok = late_read(lock_path(), &b) && b.p && sscanf(b.p, "pbkdf2-sha256 %d %32[0-9a-f] %64[0-9a-f]", &l->rounds, salt, hash) == 3 &&
               l->rounds > 0 && l->rounds <= 10000000 && strlen(salt) == 32 && strlen(hash) == 64 && hex(salt, l->salt, 16) && hex(hash, l->hash, 32);
     buf_free(&b);
     return ok;
@@ -35,7 +37,11 @@ static int enabled = -1;
 static const void *enabled_in; // the demo has a lock of its own
 bool lock_enabled(void) {
     if (enabled_in != dirs_here()) enabled = -1, enabled_in = dirs_here();
-    if (enabled < 0) enabled = access(lock_path(), F_OK) == 0; // a damaged one still locks
+    if (enabled < 0) {
+        Buf b = {0};
+        enabled = late_read(lock_path(), &b) || (errno != ENOENT && !access(lock_path(), F_OK)); // a damaged one still locks
+        buf_free(&b);
+    }
     return enabled;
 }
 bool lock_check(const char *pass) {
@@ -48,9 +54,17 @@ bool lock_check(const char *pass) {
     wipe(got, sizeof got);
     return ok;
 }
-bool lock_set(const char *pass) {
+static void lock_known(void *user, int why) { // it may not have got there: then the one before holds
+    LockSet *s = user;
     enabled = -1;
-    if (!pass || !*pass) { unlink(lock_path()); return true; }
+    if (s->done) s->done(s->user, why);
+    free(s);
+}
+void lock_set(const char *pass, FileDone done, void *user) {
+    LockSet *s = xcalloc(1, sizeof *s);
+    *s = (LockSet){done, user};
+    enabled = -1;
+    if (!pass || !*pass) { file_later(lock_path(), NULL, 0, 0, lock_known, s); return; }
     Lock l = {.rounds = lock_rounds};
     random_bytes(l.salt, sizeof l.salt);
     pbkdf2_sha256(pass, l.salt, sizeof l.salt, l.rounds, l.hash, sizeof l.hash);
@@ -60,9 +74,8 @@ bool lock_set(const char *pass) {
     buf_ch(&b, ' ');
     for (int i = 0; i < 32; i++) buf_fmt(&b, "%02x", l.hash[i]);
     buf_ch(&b, '\n');
-    bool ok = write_file(lock_path(), b.p, b.n, 0600);
+    file_later(lock_path(), b.p, b.n, 0600, lock_known, s);
     buf_free(&b);
-    return ok;
 }
 
 // ── The locked window ───────────────────────────────────────────

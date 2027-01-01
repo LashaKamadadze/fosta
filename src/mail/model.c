@@ -34,18 +34,22 @@ static u32 dict_slot(const Dict *d, u64 h) {
     return i;
 }
 int dict_get(const Dict *d, u64 h) { return d->cap ? d->v[dict_slot(d, h)] : 0; }
+static void dict_grow(Dict *d, i64 more) {
+    Dict old = *d;
+    int live = 0;
+    for (int i = 0; i < old.cap; i++) live += old.v[i] != 0;
+    i64 cap = 64;
+    while (cap * 3 < (live + more) * 10) cap *= 2;
+    *d = (Dict){xcalloc((size_t)cap, sizeof(u64)), xcalloc((size_t)cap, sizeof(int)), (int)cap, live};
+    for (int i = 0; i < old.cap; i++)
+        if (old.v[i]) { u32 s = dict_slot(d, old.h[i]); d->h[s] = old.h[i]; d->v[s] = old.v[i]; }
+    free(old.h); free(old.v);
+}
+void dict_room(Dict *d, int more) { if (more > 64 && ((i64)d->used + more) * 10 >= (i64)d->cap * 6) dict_grow(d, more); }
 void dict_set(Dict *d, u64 h, int v) {
     if (!d->cap || d->used * 10 >= d->cap * 6) {
         if (!v && !dict_get(d, h)) return;
-        Dict old = *d;
-        int live = 0;
-        for (int i = 0; i < old.cap; i++) live += old.v[i] != 0;
-        int cap = 64;
-        while (cap * 3 < (live + 1) * 10) cap *= 2;
-        *d = (Dict){xcalloc((size_t)cap, sizeof(u64)), xcalloc((size_t)cap, sizeof(int)), cap, live};
-        for (int i = 0; i < old.cap; i++)
-            if (old.v[i]) { u32 s = dict_slot(d, old.h[i]); d->h[s] = old.h[i]; d->v[s] = old.v[i]; }
-        free(old.h); free(old.v);
+        dict_grow(d, 1);
     }
     u32 s = dict_slot(d, h);
     if (!d->h[s]) { if (!v) return; d->h[s] = h; d->used++; }
@@ -129,7 +133,7 @@ static void account_free(void *p) {
     for (int i = 0; i < a->identities.n; i++) identity_free(&a->identities.v[i]);
     vec_free(&a->identities);
     account_unsay(a, NULL);
-    vec_free(&a->says);
+    vec_free(&a->says); vec_free(&a->unsaid);
     free(a->name); free(a->email); free(a->error); free(a->unsaved); free(a);
 }
 Account *model_account(int id, const char *email) {
@@ -182,10 +186,12 @@ void model_account_gone(int id) {
     rules_account_gone(id);
     times_account_gone(id);
     opened_account_gone(id);
+    if (account_of(id)) days_out_account_gone(account_of(id)->email);
     keep(KEEP_BOXES);
     keep_now(); // as in outbox_account_gone
 }
 void account_remove(int id) {
+    act_long_end();
     if (!account_of(id)) return;
     act_commit();
     act_reset();
@@ -778,8 +784,35 @@ static void box_remembered(Mailbox *b, bool role) {
 bool email_live(int id) { return id > 0 && id < m.n_em && m.hot[id].bits & H_LIVE; }
 Email *email_get(int id) { return email_live(id) ? m.em[id] : NULL; }
 Email *email_known(int id) { return id > 0 && id < m.n_em ? m.em[id] : NULL; }
+extern __typeof(engine_store) engine_store __attribute__((weak)); // single tests go without
+extern __typeof(engine_store_was) engine_store_was __attribute__((weak));
+char *mail_name(const Email *e) {
+    Buf b = {0};
+    const char *mark = engine_store && *e->jid != '#' ? engine_store(e->account) : "";
+    buf_fmt(&b, *mark ? "%s %s" : "%s", e->jid, mark);
+    return b.p;
+}
+char *mail_name_read(int account, const char *name) {
+    if (!name) return NULL;
+    const char *mark = strchr(name, ' ');
+    if (engine_store_was && *name != '#' && engine_store_was(account, mark ? mark + 1 : "")) return NULL;
+    Buf b = {0};
+    const char *now = mark || !engine_store || *name == '#' ? "" : engine_store(account);
+    buf_fmt(&b, *now ? "%s %s" : "%s", name, now);
+    return b.p;
+}
+static Email *find_kept(int account, const char *name) { // also a bare id
+    const char *mark = strchr(name, ' ');
+    if (!mark) return model_find(account, name);
+    if (engine_store_was && engine_store_was(account, mark + 1)) return NULL;
+    char *jid = xstrndup(name, (size_t)(mark - name));
+    Email *e = model_find(account, jid);
+    free(jid);
+    return e;
+}
+Email *mail_named(int account, const char *name) { return name ? find_kept(account, name) : NULL; }
 int email_find(int account, const char *jid) {
-    const Email *e = jid ? model_find(account, jid) : NULL;
+    const Email *e = jid ? find_kept(account, jid) : NULL;
     return e && email_live(e->id) ? e->id : 0;
 }
 bool email_in(const Email *e, int box) { return ints_has(e->boxes.v, e->boxes.n, box); }
@@ -891,11 +924,11 @@ void email_clear(Email *e) {
     addrs_free(&e->from); addrs_free(&e->to); addrs_free(&e->cc); addrs_free(&e->bcc); addrs_free(&e->reply_to);
     for (int i = 0; i < e->files.n; i++) {
         Attachment *f = &e->files.v[i];
-        free(f->part); free(f->blob); free(f->name); free(f->type); free(f->cid);
+        free(f->part); free(f->blob); free(f->name); free(f->type); free(f->cid); free(f->mark);
     }
     vec_free(&e->files);
     char *all[] = {e->jid, e->subject, e->preview, e->message_id, e->in_reply_to, e->references, e->html, e->text, e->headers, e->list_unsub,
-                   e->list_unsub_post, e->list_id};
+                   e->list_unsub_post, e->list_id, e->written};
     for (int i = 0; i < COUNT(all); i++) free(all[i]);
 }
 void email_free(Email *e) { if (e) { email_clear(e); free(e); } }
@@ -1220,13 +1253,14 @@ Email *email_twin(const Email *e, int account, const char *jid, int box) {
     #define SAME(s) .s = e->s ? xstrdup(e->s) : NULL
     *c = (Email){.id = own.id, .account = account, .thread = own.thread, .jid = own.jid, .flags = e->flags, .date = e->date, .sent = e->sent, .size = e->size, .body = e->body == BODY_READY ? BODY_READY : BODY_NONE,
         .flowed = e->flowed, .cut = e->cut, .spf = e->spf, .dkim = e->dkim, .dmarc = e->dmarc, .judged = e->judged, SAME(subject), SAME(preview), SAME(message_id), SAME(in_reply_to), SAME(references),
-        SAME(html), SAME(text), SAME(headers), SAME(list_unsub), SAME(list_unsub_post), SAME(list_id)};
+        SAME(html), SAME(text), SAME(headers), SAME(list_unsub), SAME(list_unsub_post), SAME(list_id), SAME(written)};
     #undef SAME
     addrs_copy(&c->from, &e->from); addrs_copy(&c->to, &e->to); addrs_copy(&c->cc, &e->cc); addrs_copy(&c->bcc, &e->bcc); addrs_copy(&c->reply_to, &e->reply_to);
     for (int i = 0; i < e->labels.n; i++) vec_push(&c->labels, e->labels.v[i]);
     for (int i = 0; i < e->files.n; i++) {
         const Attachment *f = &e->files.v[i];
-        vec_push(&c->files, ((Attachment){f->part ? xstrdup(f->part) : NULL, f->blob ? xstrdup(f->blob) : NULL, f->name ? xstrdup(f->name) : NULL, f->type ? xstrdup(f->type) : NULL, f->cid ? xstrdup(f->cid) : NULL, f->size, f->inline_}));
+        vec_push(&c->files, ((Attachment){f->part ? xstrdup(f->part) : NULL, f->blob ? xstrdup(f->blob) : NULL, f->name ? xstrdup(f->name) : NULL, f->type ? xstrdup(f->type) : NULL, f->cid ? xstrdup(f->cid) : NULL, f->size, f->inline_, f->mark ? xstrdup(f->mark) : NULL}));
+        memcpy(c->files.v[c->files.n - 1].method, f->method, sizeof f->method);
     }
     vec_push(&c->boxes, box);
     email_rehome(c, account, c->jid, thread_there(m.th[e->thread].hash, account));
@@ -1330,7 +1364,7 @@ void mail_when_here(int id, void (*fn)(int email, bool ok, void *user), void *us
     *w = (Awaited){id, loop_timer(PATIENCE, awaited_late, w), fn, user};
     vec_push(&awaited, w);
 }
-void mail_blob(int id, const char *blob, BlobFn fn, void *user) {
+static void blob_ask(int id, const char *blob, bool shown, BlobFn fn, void *user) {
     Email *e = email_get(id);
     if (outbox_blob(blob, fn, user)) return;
     if (m.demo) { demo_blob(blob, fn, user); return; }
@@ -1338,21 +1372,62 @@ void mail_blob(int id, const char *blob, BlobFn fn, void *user) {
     blob = draft_file(id, blob);
     const Attachment *f = NULL;
     for (int i = 0; i < e->files.n; i++) if (str_eq(e->files.v[i].blob, blob)) f = &e->files.v[i];
-    engine_blob(e->account, e->jid, blob, f && f->name ? f->name : "", f && f->type ? f->type : "application/octet-stream", fn, user);
+    (shown ? engine_blob_shown : engine_blob)(e->account, e->jid, blob, f && f->name ? f->name : "", f && f->type ? f->type : "application/octet-stream", fn, user);
 }
+void mail_blob(int id, const char *blob, BlobFn fn, void *user) { blob_ask(id, blob, true, fn, user); }
+void mail_blob_sent(int id, const char *blob, BlobFn fn, void *user) { blob_ask(id, blob, false, fn, user); }
 bool mail_blob_begin(int id, const char *blob, const void **p, size_t *n) {
     const Email *e = email_get(id);
     if (!e || !blob) return false;
     return m.demo ? demo_blob_begin(blob, p, n) : engine_blob_begin(e->account, draft_file(id, blob), p, n);
+}
+int email_last(void) { return m.n_em - 1; }
+static u64 name_key(const char *s, size_t *n) { s += *s == '<'; return hash_bytes(s, *n = strcspn(s, "<> \t,\r\n"), 21); }
+static int by_name(const void *a, const void *b) { const u64 x = *(const u64 *)a, y = *(const u64 *)b; return (x > y) - (x < y); }
+int emails_named(int account, const char *list, const char *more, int **out, bool *missing) {
+    enum { MOST = 5000 }; // names. Of longer lists the rest counts as missing
+    Vec(u64) want = {0};
+    Vec(int) found = {0};
+    const char *const lists[] = {more, list};
+    *missing = false;
+    for (int l = 0; l < COUNT(lists); l++) for (const char *s = lists[l]; s && *(s += strspn(s, "<> \t,\r\n"));) {
+        size_t k;
+        const u64 key = name_key(s, &k);
+        if (want.n == MOST) { *missing = true; break; }
+        vec_push(&want, key);
+        s += k;
+    }
+    if (want.n) qsort(want.v, (size_t)want.n, sizeof *want.v, by_name);
+    bool *here = xcalloc((size_t)want.n + 1, sizeof *here);
+    for (int i = 1; want.n && i < m.n_em; i++) {
+        const Email *e = email_get(i);
+        size_t k;
+        if (!e || e->account != account || e->flags & F_DRAFT || !e->message_id || !*e->message_id) continue;
+        const u64 key = name_key(e->message_id, &k), *at = bsearch(&key, want.v, (size_t)want.n, sizeof key, by_name);
+        if (!at) continue;
+        here[at - want.v] = true;
+        vec_push(&found, i);
+    }
+    for (int w = 0; w < want.n; w++) { // the same name stands in both lists
+        bool is = here[w];
+        for (int k = w - 1; !is && k >= 0 && want.v[k] == want.v[w]; k--) is = here[k];
+        for (int k = w + 1; !is && k < want.n && want.v[k] == want.v[w]; k++) is = here[k];
+        *missing |= !is;
+    }
+    free(here);
+    vec_free(&want);
+    *out = found.v;
+    return found.n;
 }
 void mail_draft_blob(const Draft *d, int i, BlobFn fn, void *user) {
     const OutFile *f = &d->files.v[i];
     const int id = d->draft_email ? d->draft_email : d->forward_email ? d->forward_email : d->reply_to_email, account = f->blob_in;
     const Email *e = email_get(id);
     const bool here = !m.demo && f->blob && (*f->blob != '#' || str_starts(f->blob, "#kept/" KEPT_BACK));
-    if (here && account && !(e && e->account == account)) engine_blob(account, NULL, f->blob, f->name ? f->name : "", f->type ? f->type : "application/octet-stream", fn, user);
-    else if (here && *f->blob != '#' && e && id == d->draft_email && !str_starts(f->blob, "out:")) engine_draft_blob(e->account, e->jid, draft_file(id, f->blob), d, i, fn, user);
-    else mail_blob(id, f->blob, fn, user);
+    const bool mine = e && (!account || e->account == account);
+    if (outbox_blob(f->blob, fn, user)) return;
+    if (here && (account || mine)) engine_file_blob(mine ? e->account : account, mine ? e->jid : NULL, d, i, fn, user);
+    else mail_blob_sent(id, f->blob, fn, user);
 }
 void mail_source(int id, BlobFn fn, void *user) {
     Email *e = email_get(id);
@@ -1594,6 +1669,7 @@ void model_changed(u32 what) {
     if (what & CH_BOXES) rules_box_here();
     if (what & CH_SETTINGS && m.ready) rules_news();
     if (m.ready) outbox_check();
+    if (what & CH_CALENDAR && m.ready) days_out_again();
     if (what & CH_CONTACTS) { lists_names(); journal_all(); }
     if (what & CH_BOXES) {
         // One that was made in an earlier run and is known to nobody by now
@@ -1624,13 +1700,17 @@ void model_changed(u32 what) {
     touch(what);
 }
 static void say_it(Account *a, const char *what, bool letter) {
-    enum { SAYS = 6 }; // each of them stands for 20 s: nobody reads more, and the settings have the last one
+    enum { SAYS = 60 }; // each of them stands for 20 s. Of more the oldest are said after the next start (model_heard)
     if (!a) return;
     set_str(&a->error, what);
     bool waits = !what || !*what;
     for (int i = 0; i < a->says.n && !waits; i++) waits = str_eq(a->says.v[i].text, what);
-    if (!waits && a->says.n == SAYS) { free(a->says.v[0].text); vec_del(&a->says, 0); }
-    if (!waits) vec_push(&a->says, ((Heard){xstrdup(what), letter}));
+    if (!waits && a->says.n == SAYS) {
+        vec_push(&a->unsaid, a->says.v[0].refusal);
+        free(a->says.v[0].text);
+        vec_del(&a->says, 0);
+    }
+    if (!waits) vec_push(&a->says, ((Heard){xstrdup(what), letter, engine_telling()}));
     a->told = a->news = true;
     touch(CH_ACCOUNTS);
 }
@@ -1640,13 +1720,28 @@ void letter_say(Account *a, const char *subject, const char *what) {
     if (a && what && *what) say_it(a, arena_printf(&words, tr("Your letter “%.120s”: %s"), arena_clip(&words, subject && *subject ? subject : tr("(no subject)"), 120), what), true);
     arena_free(&words);
 }
+const Heard *account_next(Account *a) {
+    if (!a->says.n) a->news = false;
+    return a->news ? &a->says.v[0] : NULL;
+}
+void account_shown(Account *a, const char *text) {
+    for (int i = a->says.n; i-- > 0;) if (str_eq(a->says.v[i].text, text)) { free(a->says.v[i].text); vec_del(&a->says, i); }
+    a->news &= a->says.n > 0;
+    model_heard(a->id);
+}
 char *account_heard(Account *a, bool *letter) {
-    if (!a->news || !a->says.n) { a->news = false; return NULL; }
-    char *text = a->says.v[0].text;
-    *letter = a->says.v[0].letter;
-    vec_del(&a->says, 0);
-    a->news = a->says.n > 0;
+    const Heard *is = account_next(a);
+    if (!is) return NULL;
+    char *text = xstrdup(is->text);
+    *letter = is->letter;
+    account_shown(a, text);
     return text;
+}
+void model_says(int account, const char *what) { account_say(account_of(account), what); }
+void model_heard(int account) {
+    const Account *a = account_of(account);
+    for (int i = 0; a && i < a->unsaid.n; i++) if (!a->unsaid.v[i]) return; // of one that was said later, and for several letters together (act_letter_back), nobody knows the refusals: rather all of them once more than one never
+    if (a && !a->says.n && !act_staying(account)) engine_told(account, a->unsaid.v, a->unsaid.n);
 }
 void model_letters_twice(int account, int n, const char *why) {
     account_say(account_of(account), n == 1 ? tr("A letter was moved to another account, and it stays here as well: the old one could not be deleted.") : tr("Letters were moved to another account, and they stay here as well: the old ones could not be deleted."));
@@ -1654,7 +1749,7 @@ void model_letters_twice(int account, int n, const char *why) {
 }
 void model_op_failed(const Op *o, const char *why) {
     Account *a = account_of(o->account);
-    if (o->type == OP_BRING) { act_letter_back(o, why); return; }
+    if (o->type == OP_BRING) { act_letter_back(o, why); model_heard(o->account); return; }
     if (o->type == OP_DESTROY && o->name) { model_letters_twice(o->account, o->n, why); return; }
     if (o->type == OP_WITHDRAW) draft_not_taken(o->temp); // its composer, if it is still there, says it as well
     if (o->type == OP_SEND || o->type == OP_FILED) model_sent(o->temp, SENT_NO, why);
@@ -1677,6 +1772,7 @@ void model_op_failed(const Op *o, const char *why) {
         touch(CH_BOXES);
     }
     touch(CH_ACCOUNTS);
+    model_heard(o->account); // where there was nothing to say
 }
 
 // ── Kept on disk, a moment after the last change ────────────────
@@ -1687,7 +1783,9 @@ static const Keeper KEEPERS[KEEP_COUNT] = {
     [KEEP_SAVED] = {"searches", saved_save, saved_load}, [KEEP_PEOPLE] = {"people", people_save, people_load},
     [KEEP_BLOCKED] = {"blocked", blocked_save, blocked_load}, [KEEP_TIMES] = {"times", times_save, times_load},
     [KEEP_OUTBOX] = {"outbox", outbox_save, outbox_load}, [KEEP_SEALS] = {"opened", seals_save, seals_load},
-    [KEEP_IMPORTS] = {"imports", imports_save, imports_load}};
+    [KEEP_IMPORTS] = {"imports", imports_save, imports_load}, [KEEP_BOOK] = {"book", book_save, book_load},
+    [KEEP_DAYS_OUT] = {"days-out", days_out_save, days_out_load}};
+
 static u32 keep_dirty;
 static int keep_timer;
 void keep_with(Keep k, Op *op) {
@@ -1737,6 +1835,7 @@ void model_kept_again(void) {
 }
 bool mail_locked(void) { return !m.demo && engine_locked(); }
 bool mail_key_full(void) { return !m.demo && engine_key_full(); }
+bool mail_key_file(void) { return !m.demo && engine_key_file(); }
 bool mail_key_lost(void) { return !m.demo && engine_key_lost(); }
 void mail_start_afresh(void) { if (!m.demo) engine_start_afresh(); }
 void keep_load_all(void) {
@@ -1784,6 +1883,7 @@ void mail_init(bool demo) {
     touch(CH_ACCOUNTS | CH_BOXES | CH_EMAILS | CH_CALENDAR | CH_CONTACTS | CH_SETTINGS);
 }
 void mail_shutdown(void) {
+    act_long_end();
     if (!m.ready) return;
     exports_stop();
     act_commit();

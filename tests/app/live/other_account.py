@@ -22,10 +22,10 @@ class Shared(Server): # an account in somebody's session
 ana, beka, big, dato = Server("ana"), Server("beka"), Server("big"), Far("dato")
 
 class Front(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    """lose: the server does this method, and nobody hears its answer. never: it does not even hear it. deny: it refuses it, and why. down: no line. on: called when this method has been done"""
+    """busy: it is too busy for this method, and says so. lose: the server does this method, and nobody hears its answer. never: it does not even hear it. deny: it refuses it, and why. down: no line. on: called when this method has been done"""
     daemon_threads = True; allow_reuse_address = True; request_queue_size = 64
     def __init__(self, up):
-        self.up = urllib.parse.urlparse(up); self.lose = self.never = self.deny = None; self.times, self.down, self.on, self.asked, self.lines, self.wait = 0, False, None, [], set(), 0
+        self.up = urllib.parse.urlparse(up); self.busy = self.lose = self.never = self.deny = None; self.times, self.down, self.on, self.asked, self.lines, self.wait = 0, False, None, [], set(), 0
         super().__init__(("127.0.0.1", 0), Ask); self.base = f"http://127.0.0.1:{self.server_port}"
         threading.Thread(target=self.serve_forever, daemon=True).start()
     def handle_error(self, *_):
@@ -53,6 +53,9 @@ class Ask(http.server.BaseHTTPRequestHandler):
             S.asked.append(names)
             def hit(x): return x and x in names and S.times > 0
             if hit(S.never): S.times -= 1; return self.drop()
+            if S.busy and S.busy in names:
+                data = json.dumps({"methodResponses": [["error", {"type": "serverUnavailable"}, c[2]] for c in json.loads(body)["methodCalls"]], "sessionState": "moody"}).encode()
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data); self.wfile.flush(); return
             if hit(S.deny and S.deny[0]): # the server behind this one never hears of it
                 S.times -= 1; name, args, no = next(c for c in json.loads(body)["methodCalls"] if c[0] == S.deny[0])
                 data = json.dumps({"methodResponses": [[name, {"accountId": args["accountId"], "newState": "x", "notCreated": {k: {"type": S.deny[1]} for k in args.get("emails") or args["create"]}}, no]], "sessionState": "moody"}).encode()
@@ -108,9 +111,13 @@ def goes(a, subject, to): a.do(f'do move "{subject}" {to}')
 def whole(s, subject, was, keys, at="2024-03-05T06:07:08Z"):
     e = s.email(subject)
     if not check(e, f"“{subject}” is there"): return
+    becomes(lambda: not any(k.startswith("$fosta-came-") for k in s.email(subject)["keywords"]), f"“{subject}”: the mark of its order comes off again", 25); e = s.email(subject)
     check(s.blob(e["blobId"]) == was, f"“{subject}”: every byte of it is the same")
-    check(set(k for k in e["keywords"]) == set(keys), f"“{subject}”: its marks", e["keywords"]); check(e["receivedAt"][:19] == at[:19], f"“{subject}”: the time it came", e["receivedAt"])
+    check(set(k for k in e["keywords"] ) == set(keys), f"“{subject}”: its marks", e["keywords"]); check(e["receivedAt"][:19] == at[:19], f"“{subject}”: the time it came", e["receivedAt"])
 def settled(seconds=25): return until(lambda: app[0].pending() == 0, seconds)
+def still(front): # nobody has asked this server for a moment: what comes next comes from what is done next
+    def rests(): n = len(front.asked); time.sleep(0.4); return len(front.asked) == n
+    return until(rests, 15)
 def once(subject, old, new, where, what="", seconds=40):
     """It has gone over: once there, and not here"""
     ok = until(lambda: lies(new, subject) == [[where]] and not lies(old, subject), seconds)
@@ -199,10 +206,10 @@ def refused():
     a = app[0]
     for i in range(3): put(ana, f"Too much {i}", keys=("$flagged",)); seen(f"Too much {i}", "ana")
     two.deny, two.times = ("Email/import", "overQuota"), 3
+    told = set() # in one sentence, or in several when the refusals come apart: heard from the first on
     for i in range(3): goes(a, f"Too much {i}", "dato@example.org/Far shelf")
-    becomes(lambda: all([e["where"] for e in a.emails(f"Too much {i}")] == [["inbox"]] and a.email(f"Too much {i}")["user"] == "ana" for i in range(3)), "all three are back, here", 30); a.shot("refused")
+    becomes(lambda: told.update(said()) or all([e["where"] for e in a.emails(f"Too much {i}")] == [["inbox"]] and a.email(f"Too much {i}")["user"] == "ana" for i in range(3)), "all three are back, here", 30); a.shot("refused")
     check(all(lies(ana, f"Too much {i}") == [["inbox"]] for i in range(3)), "and were never away on the server")
-    told = set() # in one sentence, or in several when the refusals come apart
     def three():
         told.update(said()); all_ = [re.search(r"(?:(\d+) letters|“Too much \d”) could not be moved to this account and (?:are still where they were|is still where it was)\. Your mailbox is full\.", t) for t in told]
         return sum(int(m[1] or 1) for m in all_ if m) == 3
@@ -231,7 +238,7 @@ def killed():
     """The program dies in the middle of it, at each step"""
     for n, (front, method) in enumerate(((two, "Email/query"), (two, "upload"), (two, "Email/import"), (two, "Email/get"), (one, "Email/set"), (one, "Email/get"))):
         a = app[0]; name = f"Killed {n}"; was = put(ana, name, keys=("$seen",)); seen(name, "ana"); settled(40)
-        front.on = (method, lambda: a.p.send_signal(signal.SIGKILL)); goes(a, name, "dato@example.org/Far shelf")
+        check(still(front), "the server is left in peace"); front.on = (method, lambda: a.p.send_signal(signal.SIGKILL)); goes(a, name, "dato@example.org/Far shelf")
         check(until(lambda: a.p.poll() is not None, 20), f"killed at {method}"); front.on = None
         check(lies(ana, name) or lies(dato, name), "it is in one of the two at least")
         a = app[0] = App("others"); once(name, ana, dato, "Far shelf", f"killed at {method}", 60); whole(dato, name, was, ("$seen",)); settled(40); same(lambda: [e["user"] for e in a.emails(name)], ["dato"], "and here once", 15)
@@ -276,6 +283,28 @@ def others_are_faster():
     check(lies(ana, "Elsewhere there") == [["Papers"]], "and stays where somebody has put it: in both", lies(ana, "Elsewhere there")); text = " ".join(said()); check("stays here as well" in text or "“Deleted there”" in text, "it says so", text)
     same(lambda: sorted((e["user"], *e["where"]) for e in a.emails("Elsewhere there")), [("ana", "Papers"), ("dato", "Far shelf")], "and the list shows both", 20)
     same(lambda: a.emails("Deleted there"), [], "the other is gone, and stands nowhere", 20)
+
+@test()
+def busy_for_long():
+    """The server is too busy for a change, for longer than it is tried in a row: no order is given up, and all of them are done when it has time"""
+    a = app[0]
+    for n in ("Busy star", "Busy move"): put(ana, n); seen(n, "ana")
+    settled(); before, old = one.calls("Email/set"), said(); one.busy = "Email/set"
+    a.do('do star "Busy star" on'); goes(a, "Busy move", "dato@example.org/Far shelf"); a.do('do move "Busy star" ana@example.org/Papers')
+    until(lambda: one.calls("Email/set") - before >= 8, 150); check(one.calls("Email/set") - before >= 8, "it was asked more than six times", one.calls("Email/set") - before)
+    check(not any(("refused" in x or "could not" in x) and x not in old for x in said()), "nothing is said to be refused", (said(), old))
+    check([e["where"] for e in a.emails("Busy star", "ana")] == [["Papers"]] and "$flagged" not in ana.keywords("Busy star"), "here it is done, there it is not yet"); one.busy = None
+    becomes(lambda: "$flagged" in ana.keywords("Busy star") and lies(ana, "Busy star") == [["Papers"]], "the star and the move come when it has time", 300); once("Busy move", ana, dato, "Far shelf", seconds=300); settled(300)
+
+@test()
+def the_same_was_there():
+    """The very same letter lies in the new place already: one of them is enough there. Undo: that one stays, and the moved one is back"""
+    a = app[0]; raw = put(ana, "Same there"); put(dato, "Same there", "Far shelf", raw=raw); seen("Same there", "ana"); seen("Same there", "dato")
+    goes(a, "Same there", "dato@example.org/Far shelf"); once("Same there", ana, dato, "Far shelf"); settled()
+    same(lambda: [(e["user"], e["where"]) for e in a.emails("Same there")], [("dato", ["Far shelf"])], "it stands there once", 20)
+    a.do("key ctrl+z", "wait 200"); check(not a.tell('expect "no longer there"')[0], "Undo does not say that it is gone"); a.shot("same-undone")
+    becomes(lambda: lies(ana, "Same there") == [["inbox"]] and lies(dato, "Same there") == [["Far shelf"]], "both lie where they lay", 40); settled()
+    same(lambda: sorted((e["user"], *e["where"]) for e in a.emails("Same there")), [("ana", "inbox"), ("dato", "Far shelf")], "and are shown there", 20)
 
 @test()
 def account_goes():

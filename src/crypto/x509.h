@@ -19,7 +19,7 @@ typedef struct {
     Der constraints;               // the body of NameConstraints
     int version, pss_hash;         // pss_hash: the only hash a PK_RSA_PSS key may be used with, or 0
     int pss_salt;                  // of the signature, if sig_alg is PK_RSA_PSS
-    Der places;                    // the body of CRLDistributionPoints: where its issuer says which certificates it has withdrawn
+    Der places, fresh;             // the body of CRLDistributionPoints, where its issuer says which certificates it has withdrawn; of FreshestCRL, where what has changed since is
     bool eku_ocsp, must_staple;    // eku_ocsp: may speak for its issuer about what is revoked; must_staple: good only with a stapled answer (RFC 7633)
 } Cert;
 // issuer, subject, tbs and spki are whole elements, tag included; serial is the
@@ -30,6 +30,7 @@ enum { PK_NONE, PK_RSA, PK_RSA_PSS, PK_P256, PK_P384, PK_ED25519, PK_X25519 };
 enum { KU_SIGN = 1, KU_COMMIT = 2, KU_ENCIPHER = 4, KU_DATA = 8, KU_AGREE = 16, KU_CERTS = 32, KU_CRL = 64 };
 bool cert_parse(const u8 *der, size_t n, Cert *out);
 void cert_show_name(Der name, char out[256]); // the common name of an issuer or a subject, else its organisation; cleaned for showing
+bool cert_key_strong(const Cert *c); // long enough to be of use, and of a kind that is known
 bool cert_verify_sig(const Cert *c, const Cert *issuer);
 bool cert_matches_host(const Cert *c, const char *host); // names and addresses, wildcards by RFC 6125
 bool pem_next(const char **p, const char *end, const char *label, Buf *der); // label NULL: any
@@ -46,11 +47,25 @@ const char *cert_check_path(const Der *chain, int n, i64 now, int *why, Der path
 // A revocation list (CRL, RFC 5280, 5): in two parts, so that nothing of it is looked at in earnest before it is certain who wrote it.
 // The first is small, and says whether this issuer signed the list and may; *tbs is what the signature covers
 bool crl_signed(Der list, const Cert *issuer, Der *tbs);
-// The second reads that, and belongs into a box. False: damaged, of another issuer, a delta or an indirect list, for another place than one of
-// `places` (GeneralNames, as the certificate names them), or with a rule that is not known here; then nothing that fn was told counts.
-// reason: 0 when none is given; entries that say removeFromCRL (8) mean something only in a delta, and are left out
-typedef struct { i64 from, to; bool people, authorities, partly; } CrlHead; // only about certificates of people, or of authorities; partly: only for some reasons
-bool crl_read(Der tbs, Der issuer, Der places, CrlHead *h, void (*fn)(Der serial, i64 when, int reason, void *user), void *user);
+// The second reads that, and belongs into a box. `want` is what it is read for; names are GeneralNames, those relative to an issuer written out (crl_names).
+// False: damaged, by another than want->by, or with a rule that is not known here; then nothing that fn was told counts. fn gets the entries
+// about certificates of want->of. reason: 0 when none is given; 8, removeFromCRL, means something only in a delta
+enum { CRL_ALL = 0x1FE }; // every reason there is (ReasonFlags, 1 to 8)
+typedef struct { Der by, of, names; } CrlWant; // whose list; whose certificates; the place it was found at
+typedef struct {
+    i64 from, to;
+    bool people, authorities;       // only about certificates of people, or of authorities
+    bool here;                      // for this place, or for all of them. Else it says nothing: on the way somebody could give us another list of the same issuer
+    bool delta, indirect;           // only what has changed since the list with the number `base`; about certificates of others, too
+    int reasons;                    // which it knows of, CRL_ALL: every one
+    Der number, base, scope, fresh; // number: n 0: none. scope: IssuingDistributionPoint as it stands. fresh: the body of FreshestCRL, where its deltas are
+} CrlHead;
+bool crl_read(Der tbs, const CrlWant *want, CrlHead *h, void (*fn)(Der serial, i64 when, int reason, void *user), void *user);
+bool crl_issuer(Der list, Der *name); // whose it says that it is, before anything is certain
+// One DistributionPoint of a certificate or a FreshestCRL, read off *places: false at the end. issuer: of the certificate (or the list) it stands in
+typedef struct { Buf names; Der by; int reasons; } CrlPlace; // by: who keeps the list, when that is somebody else (cRLIssuer), else empty
+bool crl_place(Der *places, Der issuer, CrlPlace *out);
+bool cert_same_name(Der a, Der b); // case and spaces do not count
 void cert_show_day(char out[60], i64 t); // "3 December 2026"
 // The same for a server, with the answer about revocation that it brought along (an OCSPResponse; n 0: none). A signed
 // "revoked" refuses the certificate, alert 44; one that must come with an answer is refused without a good one, alert 113.

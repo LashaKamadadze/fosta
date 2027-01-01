@@ -23,6 +23,8 @@ static bool test_notify_there(int id) { return id; }
 #include "mail/engine.h"
 #include "steady.h"
 #include <unistd.h>
+static void lock_got(void *to, int why) { *(int *)to = why; }
+static bool set_lock(const char *pass) { int why = -1; lock_set(pass, lock_got, &why); return !why; } // alone it is written at once
 
 static int bad;
 #define CHECK(c) do { if (!(c)) bad++, printf("%s:%d: %s\n", __FILE__, __LINE__, #c); } while (0)
@@ -202,6 +204,7 @@ static void nested(int id, const char *blob, const char *raw) {
     e->files.n = 0;
     vec_push(&e->files, ((Attachment){.part = "2", .blob = (char *)blob, .name = (char *)"old letter.eml", .type = (char *)"message/rfc822", .size = strlen(raw)}));
 }
+static bool note_says(const Composer *c, const char *what) { const char *s = compose_secret_note(c); if (s && strstr(s, what)) return true; printf("    the note says: %s\n", s ? s : "nothing"); return false; }
 static bool offers(int id) {
     told.actions[0] = 0;
     note_waits = 4; // no longer
@@ -281,6 +284,32 @@ static void test_long_answer(int id) {
     e->html = html, e->text = text;
     free(h.p);
 }
+// The first mail is still coming, and the letter that this one answers is not here yet. Whoever has a key is not taken at his word unseen: the answer waits for it, and when it does not
+// come it lies open, with the note. When it comes, and was not encrypted, the answer goes
+static void test_first_mail(int id, const char *from) {
+    Email *e = email_get(id), *o = NULL;
+    Account *a = account_get(e->account);
+    char err[CRYPT_ERR], *before = e->references;
+    const float all = a->sync;
+    for (int i = 1; i < 500 && !o; i++) { Email *x = email_get(i); if (x && x != e && !(x->flags & F_DRAFT) && x->message_id && x->body == BODY_READY && about_secret(x) == ABOUT_NOTHING) o = x; }
+    CHECK(o && pgp_generate("Me", a->identities.v[0].email, "open sesame", err));
+    if (!o) return;
+    for (int comes = 0; comes < 2; comes++) {
+        const int n = outbox_count();
+        a->sync = .5f, e->body = BODY_READY, e->files.n = 0;
+        e->references = (char *)"never-seen@x.example";
+        CHECK(about_secret(e) == ABOUT_MISSING);
+        note_clicked("reply", NULL, "Green teapot", (void *)(intptr_t)id);
+        run(1);
+        CHECK(note_answers.n == 1 && outbox_count() == n && !app.composers.n);
+        if (comes) e->references = o->message_id; // it is here
+        for (int i = 0; i < 120 && note_answers.n; i++) run(.1);
+        CHECK(!note_answers.n && outbox_count() == n + comes);
+        if (!comes) CHECK(open_with("Green teapot", from) && !app.composers.v[0]->d.encrypt && compose_secret_note(app.composers.v[0]) && strstr(compose_secret_note(app.composers.v[0]), "is not in your mailbox"));
+        put_away();
+    }
+    e->references = before, a->sync = all;
+}
 static void test_not_known(int id, const char *from) {
     Email *e = email_get(id);
     void *user = (void *)(intptr_t)id;
@@ -294,8 +323,10 @@ static void test_not_known(int id, const char *from) {
     e->flags &= ~(u32)F_ATTACH;
     CHECK(about_secret(e) == ABOUT_UNKNOWN && offers(id));
     note_clicked("reply", NULL, "Amber teapot", user);
-    vec_push(&e->files, ((Attachment){.part = "7", .name = (char *)"plan.pdf.asc", .type = (char *)"application/octet-stream", .size = 9}));
+    vec_push(&e->files, ((Attachment){.part = "7", .name = (char *)"plan.pdf.asc", .blob = (char *)"plan-asc", .type = (char *)"application/octet-stream", .size = 9}));
+    demo_blob_put("plan-asc", "encrypted", 9); // what a file is called says what it is only when it has been looked into
     here(id);
+    SOON(open_with("Amber teapot", from));
     CHECK(outbox_count() == waiting && open_with("Amber teapot", from) && app.composers.v[0]->about == ABOUT_FILE);
     put_away();
     e->files.n = 0;
@@ -309,7 +340,7 @@ static void test_not_known(int id, const char *from) {
             vec_push(&e->files, ((Attachment){.part = "7", .name = (char *)(k ? "menu.pdf.gpg" : "menu.pdf"), .type = (char *)"application/pdf", .size = 9}));
             here(id), run(.6);
         } else run(2.5);
-        CHECK(told.actions[0] && !!strstr(told.actions, "reply") == !k && !fresh.n);
+        CHECK((told.actions[0] && !!strstr(told.actions, "reply") == !k && !fresh.n) || (printf("    way %d: %s\n", k, told.actions), false));
         e->files.n = 0, e->flags &= ~(u32)F_ATTACH;
     }
     // The line broke: it never comes
@@ -342,21 +373,132 @@ static void test_not_known(int id, const char *from) {
         note_clicked("reply", NULL, "Denim teapot", user);
         CHECK(outbox_count() == n && !app.composers.n && note_answers.n == 1); // it is read first
         SOON(!note_answers.n);
-        CHECK(about_secret(e) == (k ? ABOUT_FILE : ABOUT_NOTHING) && outbox_count() == n + !k);
-        if (k) CHECK(open_with("Denim teapot", from) && !app.composers.v[0]->d.encrypt == !!compose_secret_note(app.composers.v[0]));
+        CHECK(about_secret(e) == (k ? ABOUT_WITHIN : ABOUT_NOTHING) && outbox_count() == n + !k);
+        if (k) CHECK(open_with("Denim teapot", from) && app.composers.v[0]->d.encrypt && note_says(app.composers.v[0], "The original letter came with an encrypted file.")); // on, whoever has a key: only the person turns it off
         CHECK(offers(id) == !k);
         put_away();
     }
+    // In whatever it came and however it is named: an encrypted file in a letter that is attached, as .eml and as what Outlook writes, and one that is too large to be looked into
+    static const char *const FILES[] = {"private.gpg", "private.pdf.asc", "private.p7m", "private.pdf", "signature.asc", "plan.pdf.asc"};
+    for (int k = 0; k < COUNT(FILES) * 2; k++) {
+        const char *name = FILES[k / 2];
+        Buf raw = {0};
+        if (k & 1) { // the smallest winmail.dat with one file
+            #define ATTRIBUTE(level, id, p, n, raw) do { const u32 id_ = id, n_ = (u32)(n); u32 sum = 0; buf_ch(&raw, level); buf_add(&raw, &id_, 4); buf_add(&raw, &n_, 4); buf_add(&raw, p, n_); for (u32 i_ = 0; i_ < n_; i_++) sum += ((const u8 *)(p))[i_]; buf_add(&raw, &sum, 2); } while (0)
+            buf_add(&raw, "\x78\x9f\x3e\x22\1\0", 6);
+            ATTRIBUTE(1, 0x0002800C, "Words", 6, raw);
+            for (int f = 0; f < 2; f++) { // the second is plan.pdf
+                const char *is = f ? "plan.pdf" : name;
+                ATTRIBUTE(2, 0x00069002, "\1\0\0\0\0\0\0\0\0\0\0\0\0\0", 14, raw);
+                ATTRIBUTE(2, 0x00018010, is, strlen(is) + 1, raw);
+                ATTRIBUTE(2, 0x0006800F, "\1\2\3\4", 4, raw);
+            }
+        } else buf_fmt(&raw, "From: a@x.example\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nx\r\n--b\r\nContent-Type: application/octet-stream; name=\"%s\"\r\n\r\n1234\r\n--b\r\nContent-Type: application/pdf; name=\"plan.pdf\"\r\n\r\n1234\r\n--b--\r\n", name);
+        char blob[20];
+        snprintf(blob, sizeof blob, "named-%d", k);
+        demo_blob_put(blob, raw.p, raw.n);
+        e->files.n = 0;
+        vec_push(&e->files, ((Attachment){.part = "2", .blob = blob, .name = (char *)(k & 1 ? "winmail.dat" : "old letter.eml"), .type = (char *)(k & 1 ? "application/ms-tnef" : "message/rfc822"), .size = raw.n}));
+        about_learn(e);
+        SOON(!about_looking(e));
+        const About is = about_secret(e);
+        CHECK(is == (k / 2 < 3 ? ABOUT_WITHIN : ABOUT_NOTHING) || (printf("    %s in %s: %d\n", name, k & 1 ? "winmail.dat" : "an .eml", is), false));
+        buf_free(&raw);
+    }
+    // Every file counts, and the one that asks for most care decides, wherever it stands; and a winmail.dat is one under any name or kind, for the reader and for this
+    static const char *const AS[][2] = {{"details.dat", "application/vnd.ms-tnef"}, {"details.dat", "application/octet-stream"}, {"winmail.dat", "application/octet-stream"}, {"ATT00001", ""}, {"details.bin", "application/octet-stream"}, {"details.xyz", "application/octet-stream"}, {"details", "application/x-unknown"}, {"details.v2", "foo/bar"}, {"a plan", "application/"}};
+    Buf tnef = {0};
+    buf_add(&tnef, "\x78\x9f\x3e\x22\1\0", 6);
+    ATTRIBUTE(2, 0x00069002, "\1\0\0\0\0\0\0\0\0\0\0\0\0\0", 14, tnef);
+    ATTRIBUTE(2, 0x00018010, "private.gpg", 12, tnef);
+    ATTRIBUTE(2, 0x0006800F, "\1\2\3\4", 4, tnef);
+    for (int k = 0; k < COUNT(AS) * 3; k++) {
+        char blob[20];
+        snprintf(blob, sizeof blob, "kinds-%d", k);
+        demo_blob_put(blob, tnef.p, tnef.n);
+        e->files.n = 0;
+        if (k % 3 == 1) vec_push(&e->files, ((Attachment){.part = "3", .blob = (char *)"plan", .name = (char *)"plan.pdf.gpg", .type = (char *)"application/octet-stream", .size = 4}));
+        vec_push(&e->files, ((Attachment){.part = "2", .blob = blob, .name = (char *)AS[k / 3][0], .type = (char *)AS[k / 3][1], .size = tnef.n}));
+        if (k % 3 == 2) vec_push(&e->files, ((Attachment){.part = "3", .blob = (char *)"plan", .name = (char *)"plan.pdf.gpg", .type = (char *)"application/octet-stream", .size = 4}));
+        CHECK(about_secret(e) == ABOUT_UNKNOWN);
+        about_learn(e);
+        SOON(!about_looking(e));
+        CHECK(about_secret(e) == ABOUT_WITHIN || (printf("    %s, %s, %d: %d\n", AS[k / 3][0], AS[k / 3][1], k % 3, about_secret(e)), false));
+        note_clicked("reply", NULL, "Garnet teapot", user);
+        SOON(open_with("Garnet teapot", from));
+        CHECK(app.composers.n && app.composers.v[0]->d.encrypt);
+        put_away();
+    }
+    buf_free(&tnef);
+    // What says that it is something else is taken for that: nothing is fetched, and nothing waits, so that an answer without a connection does not stand there with Encrypt on
+    static const struct { const char *name, *type, *cid; } PLAIN[] = {{"plan.pdf", "application/pdf"}, {"holiday.jpg", "image/jpeg"}, {"image001.png", "image/png", "image001@x"}, {"", "image/gif", "two@x"}, {"Scan.PDF", "application/octet-stream"}, {"holiday.HEIC", "application/octet-stream"},
+        {"table.xlsx", "application/octet-stream"}, {"all.zip", "application/zip"}, {"song", "audio/mpeg"}, {"film.bin", "video/mp4"}, {"notes.dat", "text/plain"}, {"signature.asc", "application/pgp-signature"}, {"smime.p7s", "application/pkcs7-signature"}, {"smime.p7s", "application/octet-stream"}, {"0x12AB.asc", "application/pgp-keys"}};
+    for (int k = 0; k <= COUNT(PLAIN); k++) { // each, and then a letter with all of them
+        e->files.n = 0;
+        for (int i = 0; i < COUNT(PLAIN); i++) if (i == k || k == COUNT(PLAIN))
+            vec_push(&e->files, ((Attachment){.part = "2", .blob = (char *)"never-fetched", .name = (char *)PLAIN[i].name, .type = (char *)PLAIN[i].type, .cid = (char *)PLAIN[i].cid, .size = i & 1 ? 60 << 20 : 4000}));
+        const char *what = k < COUNT(PLAIN) ? PLAIN[k].name : "all of them";
+        CHECK((about_secret(e) == ABOUT_NOTHING && offers(id)) || (printf("    %s: %d\n", what, about_secret(e)), false));
+        about_learn(e);
+        CHECK(!about_looking(e) || (printf("    %s is fetched\n", what), false));
+        if (k >= 2 && k < COUNT(PLAIN)) continue;
+        const int n = outbox_count();
+        note_clicked("reply", NULL, "Porcelain teapot", user);
+        run(.1);
+        CHECK(outbox_count() == n + 1 && !app.composers.n && !about_looking(e)); // it goes at once: nobody has to ask
+    }
+    // Called encrypted, or of a kind that is: that says something as well, and it is looked into
+    static const char *const SEALED[][2] = {{"plan.pdf.gpg", "application/octet-stream"}, {"plan.pgp", "application/pdf"}, {"smime.p7m", "application/octet-stream"}, {"x", "application/pkcs7-mime"}, {"y", "application/pgp-encrypted"}, {"old.eml", "application/pdf"}, {"old.msg", "image/png"}, {"old.pdf", "message/rfc822"}, {"old.pdf", "application/ms-tnef"}};
+    for (int k = 0; k < COUNT(SEALED); k++) {
+        e->files.n = 0;
+        vec_push(&e->files, ((Attachment){.part = "2", .blob = (char *)"never-fetched", .name = (char *)SEALED[k][0], .type = (char *)SEALED[k][1], .size = 4000}));
+        const bool said_so = k >= 2 && k <= 4; // its kind alone says that it is encrypted
+        CHECK(about_secret(e) == (said_so ? ABOUT_SEALED : ABOUT_UNKNOWN) || (printf("    %s, %s: %d\n", SEALED[k][0], SEALED[k][1], about_secret(e)), false));
+    }
+    demo_blob_put("holiday", "\xFF\xD8\xFF\xE0 JFIF", 9); // and one whose bytes are here as well
+    e->files.n = 0;
+    vec_push(&e->files, ((Attachment){.part = "2", .blob = (char *)"holiday", .name = (char *)"holiday.jpg", .type = (char *)"image/jpeg", .size = 9}));
+    CHECK(about_secret(e) == ABOUT_NOTHING && offers(id));
+    about_learn(e);
+    SOON(!about_looking(e));
+    CHECK(about_secret(e) == ABOUT_NOTHING);
+    demo_blob_put("plain-dat", "1234", 4); // one that only might be: it was looked into, and is nothing
+    e->files.n = 0;
+    vec_push(&e->files, ((Attachment){.part = "2", .blob = (char *)"plain-dat", .name = (char *)"table.dat", .type = (char *)"application/octet-stream", .size = 4}));
+    about_learn(e);
+    SOON(!about_looking(e));
+    CHECK(about_secret(e) == ABOUT_NOTHING);
+    for (int k = 0; k < 3; k++) {
+        e->files.n = 0;
+        vec_push(&e->files, ((Attachment){.part = "2", .blob = (char *)"never-fetched", .name = (char *)(k ? k == 1 ? "large.msg" : "winmail.dat" : "large.eml"), .type = (char *)"application/octet-stream", .size = 41 << 20}));
+        CHECK(about_secret(e) == ABOUT_UNKNOWN && !offers(id));
+        note_clicked("reply", NULL, "Fireclay teapot", user);
+        SOON(open_with("Fireclay teapot", from));
+        CHECK(app.composers.n && app.composers.v[0]->d.encrypt);
+        for (double end = now_s() + 1; now_s() < end;) run(.05);
+        CHECK(app.composers.n && app.composers.v[0]->d.encrypt); // and it stays on
+        put_away();
+    }
+    Buf many = {0}; // the encrypted part is behind all that are read: nobody has seen it, and nobody says that there is none
+    buf_str(&many, "From: a@x.example\r\nSubject: Tea\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n");
+    for (int i = 0; i < 4200; i++) buf_str(&many, "--b\r\n\r\nx\r\n");
+    buf_str(&many, "--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--b--\r\n");
+    nested(id, "nest-many", many.p);
+    about_learn(e);
+    SOON(!about_looking(e));
+    CHECK(about_secret(e) == ABOUT_UNKNOWN && !offers(id));
+    buf_free(&many);
     test_earlier(id, from);
     test_to_others(id);
     test_long_answer(id);
-    // An Outlook letter as a file, which nobody can read: never answered unseen, and Encrypt stays as it is
+    // An Outlook letter as a file that cannot be fetched: never answered unseen. It may be encrypted like any other attached letter that nobody has looked into, so Encrypt is on
     vec_push(&e->files, ((Attachment){.part = "9", .name = (char *)"Old letter.msg", .type = (char *)"application/octet-stream", .size = 9}));
     const int now = outbox_count();
-    CHECK(about_secret(e) == ABOUT_OUTLOOK && !offers(id));
+    CHECK(about_secret(e) == ABOUT_UNKNOWN && !offers(id));
     note_clicked("reply", NULL, "Ebony teapot", user);
     SOON(open_with("Ebony teapot", from));
-    CHECK(outbox_count() == now && !app.composers.v[0]->d.encrypt && strstr(compose_secret_note(app.composers.v[0]), "Outlook file"));
+    for (double end = now_s() + 2; now_s() < end && !compose_secret_note(app.composers.v[0]);) run(.05); // it says nothing as long as it may still find out
+    CHECK(outbox_count() == now && app.composers.v[0]->d.encrypt && note_says(app.composers.v[0], "It is not known whether the original letter was encrypted."));
     put_away();
     vec_free(&e->files);
     e->files = files, e->flags = flags;
@@ -433,9 +575,10 @@ int main(void) {
         email_get(id)->flags &= ~kind;
     }
     // In the clear, but with an encrypted file: not sent unasked. It opens, and says what it cannot do
-    vec_push(&email_get(id)->files, ((Attachment){.part = "7", .name = (char *)"plan.pdf.gpg", .type = (char *)"application/octet-stream", .size = 9}));
+    vec_push(&email_get(id)->files, ((Attachment){.part = "7", .name = (char *)"plan.pdf.gpg", .blob = (char *)"plan-gpg", .type = (char *)"application/octet-stream", .size = 9}));
+    demo_blob_put("plan-gpg", "encrypted", 9);
     note_clicked("reply", NULL, "About the plan", user);
-    run(.1);
+    SOON(open_with("About the plan", from));
     CHECK(outbox_count() == waiting && open_with("About the plan", from) && !app.composers.v[0]->d.encrypt && compose_secret_note(app.composers.v[0]));
     put_away();
     email_get(id)->files.n--;
@@ -495,6 +638,7 @@ int main(void) {
     CHECK(outbox_count() == waiting && app.composers.n == 1);
     put_away();
     test_not_known(id, from);
+    test_first_mail(id, from);
     waiting = outbox_count();
 
     // The letter was deleted for good in the meantime
@@ -557,7 +701,7 @@ int main(void) {
     {
         extern int lock_rounds;
         lock_rounds = 1;
-        lock_set("tea");
+        set_lock("tea");
         vec_push(&fresh, e->id), notes_show(NULL);
         for (int i = 0; i < 4; i++) vec_push(&fresh, e->id);
         notes_show(NULL);
@@ -570,7 +714,7 @@ int main(void) {
         run(.2);
         CHECK(app.locked && closes == still);
         for (int i = 0; i < COUNT(shown_notes); i++) CHECK(!shown_notes[i].note);
-        lock_set(NULL);
+        set_lock(NULL);
         app.locked = false;
         run(.1);
     }
@@ -670,7 +814,7 @@ int main(void) {
     files_dropped(uris, strlen(uris), archive);
     run(.3);
     CHECK(box_get(archive)->total == before + 1);
-    CHECK(ui_access_find(app.ui, "This file cannot be read here.", "alert", &(Rect){0}));
+    CHECK(ui_access_find(app.ui, "“none.xyz”: This file cannot be read here.", "alert", &(Rect){0}));
     CHECK(ui_access_find(app.ui, "Imported 1 letter into Archive", "alert", &(Rect){0}));
 
     // A letter that was called sent and has not gone: said by the bar, and by the desktop when the window is not in front (312, 313)
@@ -740,7 +884,7 @@ int main(void) {
 
     // What is typed in the settings, .8 s before it is written: another page, or the lock comes in between (371)
     const char *const typed[] = {"on another page", "before the lock"};
-    CHECK(lock_set("correct horse")); // without one the lock opens by itself
+    CHECK(set_lock("correct horse")); // without one the lock opens by itself
     for (int i = 0; i < 2; i++) {
         bool there = false; // at once, not when its time has come, after .8 s. On a busy machine a frame may be longer in coming than that: then once more, for who waits for the time is late in all of them
         for (int tried = 0; tried < 5 && !there; tried++) {
@@ -790,7 +934,7 @@ int main(void) {
     SOON(dialog_says(ask_title, lost) && !shows("half a contact") && !shows("Add contact"));
     CHECK(press("Cancel", "button"));
     app.locked = false;
-    lock_set(NULL);
+    set_lock(NULL);
     views_repaint();
     SOON(shows("Add contact") && contact_editor_unsaved());
 

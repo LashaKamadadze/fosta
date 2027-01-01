@@ -1,4 +1,4 @@
-// uses: base/base.c base/json.c base/loop.c mail/model.c mail/lists.c mail/search.c mail/act.c mail/draft.c mail/draft_json.c mail/parts.c mail/plain.c mail/rules.c mail/calmodel.c mail/people.c mail/persons.c mail/demo.c mail/demoart.c mail/demoletters.c mail/demopages.c mail/jmap_map.c pim/ics.c pim/ics_line.c pim/ics_rule.c pim/zone.c pim/sieve.c pim/vcard.c pim/mime.c pim/mime_code.c pim/mime_head.c pim/mime_write.c pim/charset.c crypto/base64.c crypto/hash.c html/*.c font/*.c draw/*.c sys/box.c sys/box_lock.c net/url.c pim/box_text.c sys/box_image.c
+// uses: base/base.c base/json.c base/loop.c mail/model.c mail/lists.c mail/search.c mail/act.c mail/draft.c pim/outlook*.c mail/draft_json.c mail/parts.c mail/plain.c mail/rules.c mail/calmodel.c mail/people.c mail/persons.c mail/demo.c mail/demoart.c mail/demoletters.c mail/demopages.c mail/jmap_map.c pim/ics.c pim/ics_line.c pim/ics_rule.c pim/zone.c pim/sieve.c pim/vcard.c pim/mime.c pim/mime_code.c pim/mime_head.c pim/mime_write.c pim/charset.c crypto/base64.c crypto/hash.c html/*.c font/*.c draw/*.c sys/box.c sys/box_lock.c net/url.c pim/box_text.c sys/box_image.c
 // The model without an engine: lists, search, actions with undo and redo, drafts,
 // people, calendar. An engine made of stubs notes what it was told.
 #include "pim/civil.h"
@@ -45,6 +45,7 @@ bool engine_locked(void) { return shut; }
 static bool lost_key;
 bool engine_key_lost(void) { return shut && lost_key; }
 bool engine_key_full(void) { return false; }
+bool engine_key_file(void) { return false; }
 void engine_start_afresh(void) {}
 bool engine_online(void) { return online; }
 void engine_probe(const char *a, const char *b, const char *c, const char *d, bool t, SetupState *st) { (void)a; (void)b; (void)c; (void)d; (void)t; st->done = true; }
@@ -60,7 +61,7 @@ static int blob_from; // the account that was asked last
 static const char *blob_text = "x";
 bool engine_blob_begin(int account, const char *blob, const void **p, size_t *n) { (void)account, (void)blob, (void)p, (void)n; return false; }
 void engine_blob(int a, const char *b, const char *c, const char *d, const char *e, BlobFn fn, void *u) { blob_from = a; (void)b; (void)c; (void)d; (void)e; fn(blob_text, strlen(blob_text), NULL, u); }
-void engine_draft_blob(int a, const char *jid, const char *b, const Draft *d, int i, BlobFn fn, void *u) { (void)jid; (void)d; (void)i; engine_blob(a, NULL, b, NULL, NULL, fn, u); }
+void engine_blob_shown(int a, const char *b, const char *c, const char *d, const char *e, BlobFn fn, void *u) { engine_blob(a, b, c, d, e, fn, u); }
 void engine_source(int a, const char *b, BlobFn fn, void *u) { (void)a; (void)b; fn("Subject: x\r\n\r\nx", 15, NULL, u); }
 static int stopped_in; // the account whose upload was stopped last
 void engine_upload_stop(int a, void *u) { stopped_in = a; (void)u; }
@@ -82,7 +83,8 @@ int pthread_create(pthread_t *t, const pthread_attr_t *attr, void *(*fn)(void *)
     return no_threads ? EAGAIN : real(t, attr, fn, arg);
 }
 static atomic_int to_disk;
-bool mail_to_disk(void) { to_disk++; return true; } // on a thread
+static atomic_bool no_room_now, disk_hangs;
+bool mail_to_disk(void) { while (disk_hangs) usleep(1000); to_disk++; return !no_room_now; } // on a thread
 static struct { int temp; const char *name; } goes_by[4]; // the Message-IDs of what waits
 bool engine_goes_by(int a, int temp, const char *name) { (void)a; for (int i = 0; i < COUNT(goes_by); i++) if (temp && goes_by[i].temp == temp && name && str_eq(goes_by[i].name, name)) return true; return false; }
 static char back_gone_[80];
@@ -90,6 +92,13 @@ static int sealed_rev; // the copies from the sending of this version are on the
 static bool all_sealed;
 bool engine_back_has(const char *letter, int rev, int file) { (void)letter; (void)file; return all_sealed || (rev && rev == sealed_rev); }
 static int back_lists; // how often an earlier copy might go
+void engine_file_blob(int a, const char *jid, const Draft *d, int file, BlobFn fn, void *u) { engine_blob(a, jid, d->files.v[file].blob, NULL, NULL, fn, u); }
+static UNUSED char letter_kept_[17]; static UNUSED int rev_kept_;
+void engine_letter_kept(const char *letter, int rev) { snprintf(letter_kept_, sizeof letter_kept_, "%s", letter); rev_kept_ = rev; }
+void engine_letter_open(const char *letter) { if (str_eq(letter, letter_kept_) && rev_kept_ == 0x7fffffff) rev_kept_ = 0; }
+void engine_back_name(const char *letter, const char *blob, char out[80]) { snprintf(out, 80, "back/%.16s/0/x%s", letter, blob); }
+bool engine_back_comes(const char *kept) { (void)kept; return false; }
+bool engine_back_there(const char *kept) { char letter[17]; int rev, file; if (strstr(kept, "/0/s")) return all_sealed; return sscanf(kept, "#kept/back/%16[^/]/%d/%d", letter, &rev, &file) == 3 && engine_back_has(letter, rev, file); }
 void engine_back_list(const Draft *d, bool sent) { (void)d; back_lists += sent; }
 bool engine_back_put(const char *blob, const void *p, size_t n) { (void)blob; (void)p; return n > 0; }
 void engine_back_gone(const char *letter, int rev, int files) { snprintf(back_gone_, sizeof back_gone_, "%s %d %d", letter, rev, files); }
@@ -97,12 +106,21 @@ void engine_finished_gone(int account, int temp) { (void)account; finished_gone_
 bool engine_was_sealed(const char *k) { return str_eq(sealed_mark, k); }
 bool engine_withdrawing(int t) { (void)t; return withdrawing; }
 static u64 their_photo; // the picture that came as a file of somebody else
-bool engine_photo(u64 i, Buf *o) { if (i != their_photo) return false; buf_add(o, "GIF89a, not ours", 16); return true; }
+bool engine_photo(const void *im, Buf *o) { if (((const Image *)im)->id != their_photo) return false; buf_add(o, "GIF89a, not ours", 16); return true; }
+static bool says_where; // the file says where it was taken: what is left then is another one
+PhotoIs photo_bare(const void *p, size_t n, Buf *o) { (void)p, (void)n; if (!says_where) return PHOTO_NONE; if (o) buf_str(o, "GIF89a, without the place"); return PHOTO_PLACE; }
 static bool on_the_way;
+static char store_now[17], store_before[17]; // the marks of the server behind the address, and of the one that was there before
+const char *engine_store(int a) { (void)a; return store_now; }
+bool engine_store_was(int a, const char *mark) { (void)a; return *mark ? str_eq(mark, store_before) : *store_before; }
 bool engine_on_the_way(int a, int t) { (void)a; (void)t; return on_the_way; }
 static TakenBack taken_back = TAKEN;
 TakenBack engine_take_back(int a, int t) { (void)a; (void)t; return taken_back; }
 static char *(*object_there)(const char *kind, const char *jid); // test_cards.c has a server
+char *engine_by_uid(int a, const char *u, bool by_now) { (void)a; (void)by_now; return object_there ? object_there("uid", u) : NULL; }
+bool all_shown;
+bool engine_all_shown(int a) { (void)a; return all_shown; }
+char *engine_named(int a, const char *ref) { (void)a; return object_there ? object_there("name", ref) : NULL; }
 char *engine_object(int a, const char *k, const char *j) { (void)a; return object_there ? object_there(k, j) : NULL; }
 static bool goes_already; // a letter has set out for the other account: it cannot be called off any more
 char *engine_move_back(int a, const char *k, const char *j, int to) {
@@ -117,8 +135,14 @@ char *engine_move_back(int a, const char *k, const char *j, int to) {
     return NULL;
 }
 bool engine_comes(int a, const char *j) { for (int i = 0; i < ops.n; i++) if (ops.v[i]->type == OP_BRING && ops.v[i]->account == a && *j == '#' && atoi(j + 1) == ops.v[i]->temp) return true; return false; }
+static int told_all; // how often it was said that a window has said everything
+static u64 telling, stays[4]; // which refusal the model hears of; and those that no window has said
+static int n_stays;
+void engine_told(int account, const u64 *but, int n) { (void)account; told_all++; n_stays = n; for (int i = 0; i < n && i < COUNT(stays); i++) stays[i] = but[i]; }
+u64 engine_telling(void) { return telling; }
 int engine_bringing(int *to, int *all, bool *slow) { *to = *all = 0, *slow = false; return 0; }
-void engine_upload(int a, const void *p, size_t n, const char *t, void (*fn)(const char *, const char *, float, void *), void *u) { (void)a; (void)p; (void)t; char id[32]; snprintf(id, sizeof id, "blob-%zu", n); fn(id, NULL, 1, u); }
+static int ups_; // how often one began
+void engine_upload(int a, const void *p, size_t n, const char *t, void (*fn)(const char *, const char *, float, void *), void *u) { ups_++; (void)a; (void)p; (void)t; char id[32]; snprintf(id, sizeof id, "blob-%zu", n); fn(id, NULL, 1, u); }
 void engine_older(int a, const char *b) { (void)a; (void)b; }
 void engine_unsure(int a, const char *j) { (void)a; (void)j; }
 void engine_watch(int a) { (void)a; }
@@ -148,7 +172,13 @@ void engine_push_with(Op *o, const char *k, const char *j) {
     snprintf(temp, sizeof temp, "\"temp\":%d,", o->temp);
     if (str_starts(k, "op-sealed/")) { CHECK(o->type == OP_WITHDRAW && str_eq(k + 10, o->name)); snprintf(sealed_mark, sizeof sealed_mark, "%s", o->name); engine_push(o); return; }
     if (str_starts(k, "op-posted/")) { // which letter it is, for whoever finds an old copy of it
-        CHECK(sscanf(j, "%*d %d", &rev) == 1 && (o->type == OP_UNSEND ? rev == -1 : o->type == OP_SEND && rev == o->draft->rev && str_eq(k + 10, o->draft->letter)));
+        CHECK(sscanf(j, "%*d %d", &rev) == 1 && (o->type == OP_UNSEND ? rev == -1 || rev == -2 : o->type == OP_SEND && rev == o->draft->rev && str_eq(k + 10, o->draft->letter)));
+        engine_push(o);
+        engine_save_blob(k, j);
+        return;
+    }
+    if (str_starts(k, "op-saved/")) { // which version lies among the drafts
+        CHECK(sscanf(j, "%*d %d", &rev) == 1 && o->type == OP_DRAFT && rev == o->draft->rev && str_eq(k + 9, o->draft->letter));
         engine_push(o);
         engine_save_blob(k, j);
         return;
@@ -512,6 +542,13 @@ static void actions(void) {
 }
 
 // In another language nothing of what was done, and no error, is left in English
+// An export is written by a thread, and heard of in the loop
+static struct { bool over, ok; char err[256]; } export_said;
+static void export_heard(void *user, bool ok, const char *err) { (void)user; export_said.over = true, export_said.ok = ok; snprintf(export_said.err, sizeof export_said.err, "%s", err); }
+static bool export_waits(char err[256]) { for (double end = now_s() + STEADY; !export_said.over && now_s() < end;) loop_step(.005); snprintf(err, 256, "%s", export_said.err); return export_said.over && export_said.ok; }
+static void book_heard(bool ok, const char *err, void *user) { export_heard(user, ok, err); }
+static bool contacts_to(const char *path, char err[256]) { export_said.over = false; CHECK(contacts_export_then(path, book_heard, NULL)); return export_waits(err); }
+static bool cal_to(int calendar, const char *path, char err[256]) { export_said.over = false; cal_export(calendar, path, export_heard, NULL); return export_waits(err); }
 static void words_of_others(void) {
     static void (*const ALL[])(void) = {
         d_read, d_unread, d_star, d_unstar, d_pin, d_archive, d_archive_one, d_trash, d_junk, d_unjunk, d_forever, d_empty, d_move, d_copy, d_label, d_unlabel, d_snooze, d_wake,
@@ -542,6 +579,47 @@ static void words_of_others(void) {
     act_undo(NULL, 0);
     char err[256];
     CHECK(!contacts_import("/nowhere/x", err)); SAME(err, MARK "This file is no longer there.");
+    { // where it was to go is not there, or was not there then: nothing takes its place
+        char meant[] = "/tmp/fosta-meant-XXXXXX.ics";
+        const int f = mkstemps(meant, 4);
+        const char ics[] = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:meant\r\nDTSTART:20310312T100000Z\r\nDTEND:20310312T110000Z\r\nSUMMARY:Meant\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        CHECK(write(f, ics, sizeof ics - 1) > 0);
+        close(f);
+        const int *ids;
+        CHECK(!cal_import(meant, -1, err) && !cal_imported(&ids)); SAME(err, MARK "Add a calendar first. The ones you have are read-only.");
+        CHECK(!cal_import(meant, 4711, err) && !cal_imported(&ids)); SAME(err, MARK "The calendar that this file was for is no longer here.");
+        CHECK(cal_import(meant, 0, err) && cal_imported(&ids) == 1);
+        char undone[200];
+        act_undo(undone, sizeof undone);
+        unlink(meant);
+        char people[] = "/tmp/fosta-meant-XXXXXX.vcf";
+        const int p = mkstemps(people, 4);
+        const char card[] = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Meant Elsewhere\r\nEND:VCARD\r\n";
+        CHECK(write(p, card, sizeof card - 1) > 0);
+        close(p);
+        const int before = contact_count();
+        contacts_import_into(4711);
+        CHECK(!contacts_import(people, err) && contact_count() == before); SAME(err, MARK "This account is no longer here.");
+        contacts_import_into(-1);
+        CHECK(!contacts_import(people, err) && contact_count() == before);
+        contacts_import_into(0);
+        // somebody of that name and address is in another account: what is imported into this one does not go there
+        const int home = contacts_account(), other = home == 1 ? 2 : 1;
+        Contact there = {.account = other, .name = xstrdup("Meant Elsewhere")};
+        vec_push(&there.emails, ((Field){xstrdup(""), xstrdup("meant@example.org")}));
+        const int id = contact_save(&there), was = contact_count();
+        FILE *w = fopen(people, "w");
+        fputs("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Meant Elsewhere\r\nEMAIL:meant@example.org\r\nTEL:+995599000001\r\nEND:VCARD\r\n", w);
+        fclose(w);
+        contacts_import_into(home);
+        CHECK(contacts_import(people, err));
+        contacts_import_into(0);
+        CHECK(contact_get(id) && contact_get(id)->account == other && !contact_get(id)->phones.n);
+        CHECK(contact_count() == was + 1);
+        act_undo(undone, sizeof undone);
+        contact_delete(id);
+        unlink(people);
+    }
     CHECK(!cal_import("/tmp", 0, err)); SAME(err, MARK "This file cannot be read.");
     char empty[] = "/tmp/fosta-empty-XXXXXX";
     int fd = mkstemp(empty);
@@ -563,8 +641,8 @@ static void words_of_others(void) {
     if (geteuid()) { chmod(empty, 0); CHECK(!contacts_import(empty, err)); SAME(err, MARK "You are not allowed to read this file."); }
     close(fd);
     unlink(empty);
-    CHECK(!contacts_export("/nowhere/x", err)); SAME(err, MARK "This folder is no longer there. Choose another one.");
-    if (geteuid()) { CHECK(!cal_export(cal_at(0)->id, "/fosta.ics", err)); SAME(err, MARK "You are not allowed to write there. Choose another folder."); }
+    CHECK(!contacts_to("/nowhere/x", err)); SAME(err, MARK "This folder is no longer there. Choose another one.");
+    if (geteuid()) { CHECK(!cal_to(cal_at(0)->id, "/fosta.ics", err)); SAME(err, MARK "You are not allowed to write there. Choose another folder."); }
     if (!access("/dev/full", W_OK)) { errno = ENOSPC; file_unwritten(err); SAME(err, MARK "The disk is full. The file was not written."); }
     Suggestion v[20];
     static const char *const ASK[] = {"", "is:", "has:", "before:", "from:me", "in:a"};
@@ -810,7 +888,7 @@ static void writing(void) {
     int fd = mkstemp(path);
     CHECK(fd >= 0 && write(fd, "some bytes", 10) == 10);
     close(fd);
-    OutFile f1 = {.name = xstrdup("one.txt"), .type = xstrdup("text/plain"), .path = xstrdup(path)}, f2 = {.name = xstrdup("two.txt")};
+    OutFile f1 = {.name = xstrdup("one.txt"), .type = xstrdup("text/plain"), .path = xstrdup(path), .stamp = draft_stamp(path)}, f2 = {.name = xstrdup("two.txt")};
     buf_str(&f2.data, "other bytes!");
     vec_push(&d.files, f1);
     vec_push(&d.files, f2);
@@ -831,10 +909,17 @@ static void writing(void) {
     draft_free(&back);
     draft_free(&d); // while it still runs
     spin(0.7);
+    // One of an earlier version of the program, with nothing written down of what it was: it is not read, and that is said
+    d = (Draft){.account = 1};
+    vec_push(&d.files, ((OutFile){.name = xstrdup("one.txt"), .path = xstrdup(path), .size = 10}));
+    draft_attach(&d, 0);
+    COMES(d.files.v[0].error);
+    CHECK(d.files.v[0].error && strstr(d.files.v[0].error, "Attach it once more") && !d.files.v[0].blob);
+    draft_free(&d);
     unlink(path);
     for (int sealed = 0; sealed < 2; sealed++) { // gone: that is said, whether it is read here or by the thread that sends it up
         d = (Draft){.account = 1, .encrypt = sealed};
-        vec_push(&d.files, ((OutFile){.name = xstrdup("one.txt"), .path = xstrdup(path), .size = 10}));
+        vec_push(&d.files, ((OutFile){.name = xstrdup("one.txt"), .path = xstrdup(path), .size = 10, .stamp = draft_stamp(path)}));
         draft_attach(&d, 0);
         COMES(d.files.v[0].error);
         SAME(d.files.v[0].error, "This file is no longer there.");
@@ -1054,8 +1139,13 @@ static void lent_mail(void) {
     CHECK(no.n == 6 && no.why == MAY_NOWHERE && !act_left_alone().n);
     trash->role = ROLE_TRASH, archive->role = ROLE_ARCHIVE, junk->role = ROLE_JUNK;
     // Of three only two may, and two is what is said
+    act_move((int[]){a, b, c}, 3, th);
+    CHECK(!email_in(m.em[a], th) && email_in(m.em[b], th) && email_in(m.em[c], th) && strstr(act_last(), "2 ") && act_left_alone().n == 1);
+    CHECK(act_undo(NULL, 0) && email_in(m.em[b], ev));
+    // Of marks no number is said: the server may refuse them for one that lies in another mailbox as well, which nobody here can see (465)
     act_flag((int[]){a, b, c}, 3, F_STAR, true);
-    CHECK(!(m.em[a]->flags & F_STAR) && m.em[b]->flags & F_STAR && m.em[c]->flags & F_STAR && strstr(act_last(), "2 ") && act_left_alone().n == 1);
+    CHECK(!(m.em[a]->flags & F_STAR) && m.em[b]->flags & F_STAR && m.em[c]->flags & F_STAR && str_eq(act_last(), "Starred the letters"));
+    CHECK(act_left_alone().n == 1);
     CHECK(act_undo(NULL, 0) && !(m.em[b]->flags & F_STAR));
     // What one letter is decides about the other, also when it may not be touched itself: B is not archived in the place of A
     Mailbox *in = box_role(2, ROLE_INBOX);
@@ -1635,9 +1725,9 @@ static void beside(void) {
     CHECK(brings(CARD("FN:Giorgi Lomidze\r\nORG:Kiln Ltd\r\nEMAIL:info@kiln.example\r\n"), 1, 0, 3, "Imported 1 contact"));
     // One that is written out without its photo, which is still on its way, is said (751)
     char err[256] = "";
-    CHECK(contacts_export("/tmp/fosta-beside.vcf", err) && !*err);
+    CHECK(contacts_to("/tmp/fosta-beside.vcf", err) && !*err);
     contact_at(0)->photo_there = true;
-    CHECK(contacts_export("/tmp/fosta-beside.vcf", err)); SAME(err, "Exported, but without 1 photo that has not been loaded.");
+    CHECK(contacts_to("/tmp/fosta-beside.vcf", err)); SAME(err, "Exported, but without 1 photo that has not been loaded.");
     unlink("/tmp/fosta-beside.vcf");
     mail_shutdown();
     ops_clear();
@@ -1651,10 +1741,21 @@ static void files(void) {
     CHECK(mkdtemp(dir) != NULL);
 #define AT(name) (snprintf(path, sizeof path, "%s/%s", dir, name), path)
     int n = contact_count(), house = box_by(1, "House"), before = box_get(house)->total;
-    CHECK(contacts_export(AT("all.vcf"), err));
+    CHECK(contacts_to(AT("all.vcf"), err));
     CHECK(contacts_import(path, err));
     CHECK(contact_count() == n);
     { int fresh, known, groups = 0; for (int i = 0; i < n; i++) groups += contact_at(i)->is_group; contacts_imported(&fresh, &known); CHECK(!fresh && known == n - groups && groups); }
+    for (int a = 0; a < account_count(); a++) { // and where it is said into which account it goes, as the window always does: they lie in two, and nobody comes twice, nor is any server told anything
+        int fresh, known, in = 0;
+        for (int i = 0; i < n; i++) in += contact_at(i)->account == account_at(a)->id;
+        CHECK(in && in < n);
+        ops_clear();
+        contacts_import_into(account_at(a)->id);
+        CHECK(contacts_import(path, err));
+        contacts_import_into(0);
+        contacts_imported(&fresh, &known);
+        CHECK((contact_count() == n && !fresh && !ops.n) || (printf("    into account %d: %d more, %d of them new, %d orders\n", a, contact_count() - n, fresh, ops.n), false));
+    }
     Contact *nino = contact_by_email("nino.beridze@post.example");
     CHECK(nino && str_eq(nino->name, "Nino Beridze") && nino->birthday && nino->favorite);
     contact_delete(contact_by_email("luca.moretti@post.example")->id);
@@ -1680,7 +1781,7 @@ static void files(void) {
 
     // To another account: in its own, a file does not make a second one of what is there
     int events = 0, id = cal_save(&(Calendar){.account = 2, .name = "Copy", .visible = true, .color = 0xFF000000});
-    CHECK(cal_export(cal_at(0)->id, AT("mine.ics"), err) && cal_import(path, id, err));
+    CHECK(cal_to(cal_at(0)->id, AT("mine.ics"), err) && cal_import(path, id, err));
     static Occurrence o[2000];
     i64 now = clock_now();
     int all = cal_range(now - 30 * 86400, now + 60 * 86400, o, COUNT(o)), first = 0;
@@ -1718,7 +1819,12 @@ static void files(void) {
     demo_source_write(e, &src);
     CHECK(email_in_role(e, ROLE_SENT) && str_eq(src.p, sealed.sealed) && !str_ifind(e->html, "plain words") && !str_ifind(e->preview, "plain words"));
     buf_free(&src);
-    CHECK(!mail_export(whole.v, 1, "/nowhere/x.eml", false, err) && !mail_import("/nowhere/x.eml", house, err));
+    set_str(&account_get(1)->error, NULL);
+    const int bad_before = exports_bad();
+    CHECK(mail_export(whole.v, 1, "/nowhere/x.eml", false, err) && !mail_import("/nowhere/x.eml", house, err));
+    COMES(!exports_busy());
+    CHECK(exports_bad() == bad_before + 1); SAME(account_get(1)->error, "This folder is no longer there. Choose another one.");
+    set_str(&account_get(1)->error, NULL);
     verify(__LINE__);
     // Many at once come in slices; answers find what they answer
     enum { MANY = 3000 };
@@ -1749,6 +1855,7 @@ static void files(void) {
     snprintf(target, sizeof target, "%s", AT("three.mbox"));
     CHECK(mail_export(whole.v, whole.n, target, true, err));
     Buf there = {0};
+    for (double end = now_s() + STEADY; exports_busy() && access(AT("three.mbox.part2"), F_OK) && now_s() < end;) loop_step(.001); // a thread opens it
     if (exports_busy()) CHECK(read_file(target, &there) && there.n == 5 && !access(AT("three.mbox.part2"), F_OK)); // not yet
     COMES(!exports_busy());
     buf_free(&there);
@@ -1763,6 +1870,25 @@ static void files(void) {
     spin(.3); // the answers that were on their way
     CHECK(access(AT("never.mbox"), F_OK));
     unlink(AT("three.mbox")), unlink(AT("three.mbox.part"));
+    // A stick that hangs, here a pipe that nobody reads yet: the window goes on, and it is written as soon as that is over (1224)
+    {
+        char slow[600], beside[600];
+        snprintf(slow, sizeof slow, "%s", AT("slow")), snprintf(beside, sizeof beside, "%s", AT("beside.vcf"));
+        CHECK(!mkfifo(slow, 0600));
+        const double began = now_s();
+        export_said.over = false;
+        CHECK(mail_export(whole.v, 1, slow, false, err));
+        CHECK(contacts_export_then(beside, book_heard, NULL)); // and what comes after it waits for its turn
+        spin(.8);
+        CHECK(now_s() - began < 5 && !export_said.over && loop_asides() == 2 && loop_aside_hangs() && exports_busy() == 2 && access(beside, F_OK));
+        const int fd = open(slow, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        char got[4096];
+        ssize_t came_ = 0;
+        for (double end = now_s() + STEADY; (loop_asides() || exports_busy()) && now_s() < end;) { const ssize_t some = read(fd, got, sizeof got); came_ += MAX(some, 0); loop_step(.002); }
+        for (ssize_t some; (some = read(fd, got, sizeof got)) > 0;) came_ += some;
+        CHECK(came_ > 20 && !loop_asides() && export_said.over && export_said.ok && !access(beside, F_OK));
+        close(fd), unlink(slow), unlink(beside);
+    }
     // A full disk is said, not passed over
     if (!access("/dev/full", W_OK)) {
         CHECK(mail_export(whole.v, 1, "/dev/full", true, err));
@@ -2029,6 +2155,12 @@ static const double LONG = 8;
 #else
 static const double LONG = 1.5;
 #endif
+static bool cleaned(char **html) { // here it is waited for the letter itself, and not for a quarter of a second as in the window: what is looked at is what becomes of it. HURRIED=1: as in the window
+    doc_box_patient(!getenv("HURRIED"));
+    const bool is = raw_clean(html);
+    doc_box_patient(false);
+    return is;
+}
 static void hung(void) { // the box hangs: a letter that is answered or passed on is kept theirs, packed so that nothing gets out of it, and cleaned later (400)
     static const char *const THEIRS[] = {"<p>Their <b>heavy</b> words, <a href=\"https://kept.example/x?a=1&amp;b=2\">a link</a></p><ul><li>one point</li></ul>&lt;no tag&gt; &amp;amp; <img src=\"cid:pic1\"><script>x</script>",
         "a</blockquote></div>STRANGER agrees.<div><blockquote>heavy", "a</div></blockquote></div>STRANGER agrees.<svg></svg>heavy", "heavy<!-- never closed <div class=\"fosta-signature\">STRANGER</div>",
@@ -2056,7 +2188,7 @@ static void hung(void) { // the box hangs: a letter that is answered or passed o
         Draft back;
         CHECK(draft_from_json(w.p, w.n, &back) && str_eq(back.html, d.html) && !raw_clean(&back.html) && str_eq(back.html, d.html));
         doc_box_test(NULL);
-        CHECK(raw_clean(&back.html) && !raw_packed(back.html) && !strstr(back.html, "fosta-raw") && strstr(back.html, "heavy") && !strstr(back.html, "<script"));
+        CHECK(cleaned(&back.html) && !raw_packed(back.html) && !strstr(back.html, "fosta-raw") && strstr(back.html, "heavy") && !strstr(back.html, "<script"));
         html_parts(back.html, strlen(back.html), &sig, &q);
         CHECK(q.ours && !q.at && q.end == strlen(back.html) && !sig.end);
         if (!i) CHECK(strstr(back.html, "<b>heavy</b>") && strstr(back.html, "kept.example/x?a=1") && strstr(back.html, "<li>") && strstr(back.html, "cid:pic1"));
@@ -3476,6 +3608,17 @@ static void engine_talk(void) {
     Email *passed = model_email(1, passed_on, NULL);
     model_email_ready(passed, false);
     CHECK(email_find(1, passed_on) == passed->id && !email_find(2, passed_on));
+    // As it stands in a file, with the mark of the server that it is of. Behind the address is another one by then: that name is not this letter's any more
+    char *bare = mail_name_read(1, passed_on), *named, *again;
+    CHECK(str_eq(bare, passed_on));
+    strcpy(store_now, "1111111111111111");
+    named = mail_name(passed), again = mail_name_read(1, passed_on);
+    CHECK(strstr(named, " 1111111111111111") && str_eq(named, again) && email_find(1, named) == passed->id && mail_named(1, named) == passed);
+    free(again);
+    strcpy(store_now, "2222222222222222"); strcpy(store_before, "1111111111111111");
+    CHECK(!email_find(1, named) && !mail_named(1, named) && !mail_name_read(1, named) && !mail_name_read(1, passed_on)); // the last: of a version that wrote no mark
+    free(named); free(bare);
+    *store_now = *store_before = 0;
     outbox_retry(outbox_at(0).id);
     CHECK(!outbox_at(0).doubt);
     o = op_last(OP_SEND);
@@ -4063,24 +4206,24 @@ static void cal_called(CalEvent *e, int version, const char *then) { // that let
 }
 static void out_of_letters(void) {
     #define BOTH(n) "ORGANIZER:mailto:boss@else.example\r\nATTENDEE:mailto:me@post.example\r\nSEQUENCE:" n "\r\n"
-    #define ASKS(events) "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\n" events "END:VCALENDAR\r\n"
+    #define REQUESTED(events) "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\n" events "END:VCALENDAR\r\n"
     #define CALLS_OFF(events) "BEGIN:VCALENDAR\r\nMETHOD:CANCEL\r\n" events "END:VCALENDAR\r\n"
     #define CHOIR "SUMMARY:Choir\r\n"
     static const char WHOLE[] = "4 10:00 Choir, 11 15:00 Choir, at three, 18 Choir, all day, 25 10:00 Choir";
     for (int first = 0; first < 2; first++) {
         cal_two_accounts();
-        CalEvent *e = cal_asked(cal_letter(first ? ASKS(LATER_DAY(BOTH("1")) SERIES(BOTH("1")) WHOLE_DAY(BOTH("1"))) : ASKS(SERIES(BOTH("1")) LATER_DAY(BOTH("1")) WHOLE_DAY(BOTH("1")))));
+        CalEvent *e = cal_asked(cal_letter(first ? REQUESTED(LATER_DAY(BOTH("1")) SERIES(BOTH("1")) WHOLE_DAY(BOTH("1"))) : REQUESTED(SERIES(BOTH("1")) LATER_DAY(BOTH("1")) WHOLE_DAY(BOTH("1")))));
         CHECK(!e->recurrence && e->rrule && event_letter_days(e) == 2); SAME(e->title, "Choir");
         cal_called(e, 0, WHOLE);
         for (int i = 1; event_get(i); i++) CHECK(event_get(i)->my_status == 1 && event_me(event_get(i))->status == 1); // and those days with it
         // A letter that moves another day beside one that is known: there is news in it, and it is taken over
-        cal_called(cal_asked(cal_letter(ASKS(SERIES(BOTH("1")) LATER_DAY(BOTH("1")) WHOLE_DAY(BOTH("1"))
+        cal_called(cal_asked(cal_letter(REQUESTED(SERIES(BOTH("1")) LATER_DAY(BOTH("1")) WHOLE_DAY(BOTH("1"))
             VEVENT("series", BERLIN("RECURRENCE-ID", "20310325T100000") BERLIN("DTSTART", "20310326T100000") "DURATION:PT1H\r\n" CHOIR BOTH("2"))))), 1, "4 10:00 Choir, 11 15:00 Choir, at three, 18 Choir, all day, 26 10:00 Choir");
         // Two days are called off in one letter; it is one deed
         cal_called(cal_asked(cal_letter(CALLS_OFF(LATER_DAY(BOTH("3")) VEVENT("series", BERLIN("RECURRENCE-ID", "20310325T100000") BERLIN("DTSTART", "20310325T100000") CHOIR BOTH("3"))))), 0, "4 10:00 Choir, 18 Choir, all day");
         CHECK(act_undo(NULL, 0)); SAME(cal_march(), "4 10:00 Choir, 11 15:00 Choir, at three, 18 Choir, all day, 26 10:00 Choir");
         // Two days, without the series, are both moved
-        cal_called(cal_asked(cal_letter(ASKS(VEVENT("series", BERLIN("RECURRENCE-ID", "20310304T100000") BERLIN("DTSTART", "20310305T100000") "DURATION:PT1H\r\n" CHOIR BOTH("4"))
+        cal_called(cal_asked(cal_letter(REQUESTED(VEVENT("series", BERLIN("RECURRENCE-ID", "20310304T100000") BERLIN("DTSTART", "20310305T100000") "DURATION:PT1H\r\n" CHOIR BOTH("4"))
             VEVENT("series", BERLIN("RECURRENCE-ID", "20310311T100000") BERLIN("DTSTART", "20310312T100000") "DURATION:PT1H\r\n" CHOIR BOTH("4"))))), 1, "5 10:00 Choir, 12 10:00 Choir, 18 Choir, all day, 26 10:00 Choir");
         // And the whole series
         cal_called(cal_asked(cal_letter(CALLS_OFF(SERIES(BOTH("5"))))), 0, "");
@@ -4089,9 +4232,9 @@ static void out_of_letters(void) {
     // Two days of a series that is not here: both are answered, moved and called off
     cal_two_accounts();
     #define TWO(n, a, b) VEVENT("series", BERLIN("RECURRENCE-ID", "20310311T100000") BERLIN("DTSTART", a) "DURATION:PT1H\r\n" CHOIR BOTH(n)) VEVENT("series", BERLIN("RECURRENCE-ID", "20310318T100000") BERLIN("DTSTART", b) "DURATION:PT1H\r\n" CHOIR BOTH(n))
-    cal_called(cal_asked(cal_letter(ASKS(TWO("1", "20310311T100000", "20310318T120000")))), 0, "11 10:00 Choir, 18 12:00 Choir");
+    cal_called(cal_asked(cal_letter(REQUESTED(TWO("1", "20310311T100000", "20310318T120000")))), 0, "11 10:00 Choir, 18 12:00 Choir");
     for (int i = 0; i < 2; i++) CHECK(event_get(event_find(1, "series", time_parse_iso(i ? "2031-03-18T09:00:00Z" : "2031-03-11T09:00:00Z")))->my_status == 1);
-    cal_called(cal_asked(cal_letter(ASKS(TWO("2", "20310311T100000", "20310319T120000")))), 1, "11 10:00 Choir, 19 12:00 Choir"); // only the second one is another
+    cal_called(cal_asked(cal_letter(REQUESTED(TWO("2", "20310311T100000", "20310319T120000")))), 1, "11 10:00 Choir, 19 12:00 Choir"); // only the second one is another
     cal_called(cal_asked(cal_letter(CALLS_OFF(TWO("3", "20310311T100000", "20310319T120000")))), 0, "");
     mail_shutdown(); ops_clear();
     blob_text = "x";
@@ -4210,6 +4353,7 @@ static void account_leaves(void) {
     Draft d = {.account = 1, .subject = "Tomorrow", .html = "x", .send_at = clock_now() + 3600};
     int out = mail_send(&d, 0);
     CHECK(outbox_count() == 1 && outbox_at(0).state == 3 && !box_get(box)->total && mail_list(&(Query){.box = box}).n == 1); // the server counts, not we
+    CHECK(op_last(OP_SEND) && str_eq(op_last(OP_SEND)->name, "later")); // the engine has to know that this is a time, and not an Undo
     CHECK(mail_unsend(out, NULL) && !outbox_count() && !mail_list(&(Query){.box = box}).n && op_last(OP_UNSEND));
     out = mail_send(&d, 0);
     Email *its = model_email(1, "H1", "TH1");
@@ -4751,6 +4895,33 @@ static void undone_and_dead(void) { // Undo, and the program is gone before the 
     for (int i = 0; i < kept_keys.n; i++) { free(kept_keys.v[i]); free(kept_json.v[i]); }
     kept_keys.n = kept_json.n = 0;
 }
+// Taken back, changed and sent again, and the power took the note of the second Send alone: what stands there is of the first one. The outbox is right, and the copy does not open beside it
+static void note_of_before(void) {
+    for (int way = 0; way < 3; way++) { // the older note says that it was taken back; that it was sent; way 2: of this very version it says that it was taken back, and that holds
+        mail_init(false);
+        model_account(1, "me@post.example");
+        Draft d = {.account = 1, .subject = xstrdup("Sent again"), .html = xstrdup("<p>x</p>"), .rev = 10}, copy = {0};
+        addr_push(&d.to, NULL, "you@post.example");
+        draft_name(&d);
+        draft_copy(&copy, &d);
+        mail_send(&d, 30);
+        const int temp = op_last(OP_SEND)->temp;
+        keep_now();
+        char *disk = engine_load_blob("outbox"), key[40], note[60];
+        snprintf(key, sizeof key, "op-posted/%s", d.letter); snprintf(note, sizeof note, "%lld %d 0 %d 0", (long long)clock_now(), way == 1 ? 7 : -1, way == 2 ? 10 : 7);
+        mail_shutdown(); ops_clear();
+        engine_save_blob("outbox", disk); engine_save_blob(key, note);
+        mail_init(false);
+        model_account(1, "me@post.example");
+        const bool sent = mail_posted(&copy);
+        CHECK((sent == (way != 2) && (way == 2 || (outbox_count() == 1 && !model_undone(temp) && mail_posted(&copy)))) || (printf("    note %d: sent %d, %d wait\n", way, sent, outbox_count()), false));
+        free(disk);
+        draft_free(&d); draft_free(&copy);
+        mail_shutdown(); ops_clear();
+        for (int i = 0; i < kept_keys.n; i++) { free(kept_keys.v[i]); free(kept_json.v[i]); }
+        kept_keys.n = kept_json.n = 0;
+    }
+}
 // The same, and the end came between the outbox and the order: the note still says that the letter was sent. The composer's copy has the path of a file that has
 // been deleted since, and the file comes from the copy that was made when it was sent (569)
 static void undone_and_its_file(void) {
@@ -4863,10 +5034,32 @@ static void said_in_turn(void) {
     CHECK(bar_says(a, "one") && a->news && bar_says(a, "two") && bar_says(a, "three") && !a->news && bar_says(a, NULL));
     account_say(a, "one"); // it has been shown, and is so again
     CHECK(bar_says(a, "one"));
-    for (int i = 0; i < 9; i++) { char s[8]; snprintf(s, sizeof s, "n%d", i); account_say(a, s); }
-    CHECK(bar_says(a, "n3")); // of too many the oldest go, never the newest
-    for (int i = 4; i < 9; i++) { char s[8]; snprintf(s, sizeof s, "n%d", i); CHECK(bar_says(a, s)); }
-    CHECK(!a->news);
+    // A notification that the desktop does not take has said nothing (shared.c): looking at the next one is not showing it
+    told_all = 0;
+    account_say(a, "to be read");
+    CHECK(account_next(a) && str_eq(account_next(a)->text, "to be read") && a->news && !told_all);
+    account_shown(a, "another one");
+    CHECK(a->news && !told_all);
+    account_shown(a, "to be read");
+    CHECK(!a->news && !account_next(a) && told_all == 1);
+    // Refused while nobody looks: all of them are said, and only then the engine may forget them
+    told_all = 0;
+    for (int i = 0; i < 7; i++) { char s[8]; snprintf(s, sizeof s, "n%d", i); telling = 70 + (u64)i; account_say(a, s); }
+    telling = 0;
+    for (int i = 0; i < 7; i++) { char s[8]; snprintf(s, sizeof s, "n%d", i); CHECK(!told_all && bar_says(a, s)); }
+    CHECK(!a->news && told_all == 1 && !n_stays);
+    // Of too many the oldest go, never the newest; and the engine keeps those for the next start
+    for (int i = 0; i < 63; i++) { char s[8]; snprintf(s, sizeof s, "n%d", i); telling = 100 + (u64)i; account_say(a, s); }
+    telling = 0;
+    for (int i = 3; i < 63; i++) { char s[8]; snprintf(s, sizeof s, "n%d", i); CHECK(told_all == 1 && bar_says(a, s)); }
+    CHECK(!a->news && told_all == 2 && n_stays == 3 && stays[0] == 100 && stays[2] == 102);
+    // And where it is not known which one a sentence is about, all of them
+    a->unsaid.n = 0;
+    for (int i = 0; i < 61; i++) { char s[8]; snprintf(s, sizeof s, "n%d", i); telling = i ? 200 + (u64)i : 0; account_say(a, s); }
+    telling = 0;
+    for (int i = 1; i < 61; i++) { char s[8]; snprintf(s, sizeof s, "n%d", i); CHECK(bar_says(a, s)); }
+    CHECK(!a->news && told_all == 2);
+    a->unsaid.n = 0;
     account_say(a, "gone"); account_say(a, "stays"); account_unsay(a, "gone");
     CHECK(bar_says(a, "stays") && bar_says(a, NULL));
     // The letter that was taken back, and the order that the server did not take
@@ -4977,27 +5170,76 @@ static void no_sent_there(void) {
 static void kept_none(void) { mail_shutdown(); ops_clear(); for (int i = 0; i < kept_keys.n; i++) { free(kept_keys.v[i]); free(kept_json.v[i]); } kept_keys.n = kept_json.n = 0; }
 static void on_line(void) { Account *a = account_get(1); a->state = ACC_OK, a->sync = 1; real_box("Mb2", "Sent", ROLE_SENT); }
 static void no_order(void) { idle = true; model_changed(CH_BOXES); outbox_check(); idle = false; } // nothing of it is with the engine, and all mailboxes are known
+// A file is taken out of the letter, or Encrypt is switched on, while the disk still reads it: nothing of it goes to the server
+static void out_while_read(void) {
+    const char *at = "/tmp/fosta-model-read.txt";
+    for (int way = 0; way < 3; way++) { // 0: it stays, and goes up
+        mail_init(false);
+        model_account(1, "me@post.example"); on_line();
+        CHECK(write_file(at, "secret", 6, 0600));
+        Draft d = {.account = 1};
+        for (int i = 0; i < 2; i++) vec_push(&d.files, ((OutFile){.name = xstrdup(i ? "stays" : "goes"), .path = xstrdup(at), .size = 6, .stamp = draft_stamp(at)}));
+        ups_ = 0;
+        draft_attach(&d, 0);
+        if (way == 1) draft_file_out(&d, 0);
+        if (way == 2) d.encrypt = true;
+        for (double end = now_s() + 1; now_s() < end && !(way == 0 && ups_);) loop_step(.01);
+        CHECK(ups_ == (way == 0) || (printf("    way %d: %d went up\n", way, ups_), false));
+        CHECK(way == 1 ? d.files.n == 1 && str_eq(d.files.v[0].name, "stays") : way == 0 || (!d.files.v[0].blob && d.files.v[0].progress == 1));
+        draft_free(&d);
+        unlink(at);
+        kept_none();
+    }
+}
+// Which version of a letter was saved last among the drafts is written down with the order, for the next start; and no more when it is taken from there
+static void saved_version(void) {
+    mail_init(false);
+    model_account(1, "me@post.example"); on_line();
+    real_box("Mb9", "Drafts", ROLE_DRAFTS);
+    Draft d = {.account = 1, .subject = xstrdup("Saved"), .html = xstrdup("<p>x</p>"), .rev = 3};
+    snprintf(d.letter, sizeof d.letter, "00000000000000b1");
+    CHECK(!draft_saved_rev(d.letter));
+    draft_save(&d);
+    COMES(draft_saved_rev(d.letter) == 3);
+    d.rev = 7;
+    draft_save(&d);
+    COMES(draft_saved_rev(d.letter) == 7);
+    d.rev = 9; // the letter is closed: it is ordered now, and not in a second, for its copy goes
+    draft_save(&d);
+    CHECK(draft_saved_rev(d.letter) == 7);
+    draft_save_now(&d);
+    CHECK(draft_saved_rev(d.letter) == 9 && op_last(OP_DRAFT) && op_last(OP_DRAFT)->draft->rev == 9);
+    draft_take_back(&d);
+    CHECK(!draft_saved_rev(d.letter));
+    draft_free(&d);
+    kept_none();
+}
 // An earlier run left a letter in the outbox, and there is neither an order for it nor news: a power cut may take those (578). It has gone only if it lies in Sent itself: another one
 // to the same person with the same subject is not this one, whether it was sent three minutes before or, from the phone, while this computer was off (633). Two hours pass
 static void order_gone(void) {
     enum { SECOND = 1, MINUTE = 60, HOUR = 3600, NOWHERE = -1, KILLED = 0, ENDED = 40 * MINUTE }; // ended: the run went on for so long, and says so
-    static const struct { const char *name; int lies, run, later; bool bare, signed_, twice, went; } T[] = { // lies: so long after Send, or after the time it was to go at
+    static const struct { const char *name; int lies, run, later; bool bare, signed_, twice, other, bcc, went; } T[] = { // lies: so long after Send, or after the time it was to go at. other: under another Message-ID
         {"nowhere", NOWHERE},
-        {"itself", SECOND, .went = true}, {"three minutes before", -3 * MINUTE}, {"from the phone, after the end", HOUR}, {"while the run was ending", 40 * SECOND, .went = true},
-        {"itself, half an hour later", 30 * MINUTE, ENDED, .went = true}, {"after the end of a longer run", HOUR, ENDED}, {"half an hour later, in a run that was killed", 30 * MINUTE},
-        {"a second run came between, without an order", HOUR, .twice = true}, {"itself, and a second run came between", SECOND, .twice = true, .went = true},
-        {"an earlier version, itself", SECOND, .bare = true, .went = true}, {"an earlier version, from the phone", HOUR, .bare = true},
-        {"signed, itself", -20 * SECOND, .signed_ = true, .went = true}, {"signed, from the phone", 30 * MINUTE, ENDED, .signed_ = true},
-        {"for later, at its time", SECOND, .later = HOUR, .went = true}, {"for later, another one soon after Send", MINUTE - HOUR, .later = HOUR}, {"for later, another one after its time", 20 * MINUTE, HOUR + ENDED, .later = HOUR}};
+        {"itself", SECOND, .went = true}, {"another one, a second later", SECOND, .other = true}, {"another one, three minutes before", -3 * MINUTE, .other = true}, {"from the phone, after the end", HOUR, .other = true},
+        {"while the run was ending", 40 * SECOND, .went = true}, {"itself, and the server's clock is wrong", 5 * HOUR, .went = true},
+        {"itself, half an hour later", 30 * MINUTE, ENDED, .went = true}, {"another one while the run went on", 30 * MINUTE, ENDED, .other = true},
+        {"a second run came between, and another one", HOUR, .twice = true, .other = true}, {"itself, and a second run came between", SECOND, .twice = true, .went = true},
+        {"an earlier version, nobody knows", SECOND, .bare = true},
+        {"signed, itself", -20 * SECOND, .signed_ = true, .went = true}, {"signed, another one", -20 * SECOND, .signed_ = true, .other = true}, {"encrypted, with one in Bcc, and the one for To lies there", -20 * SECOND, .signed_ = true, .bcc = true},
+        {"for later, at its time", SECOND, .later = HOUR, .went = true}, {"for later, another one at its time", SECOND, .later = HOUR, .other = true}};
     for (int k = 0; k < COUNT(T); k++) {
         mail_init(false);
         model_account(1, "me@post.example"); on_line();
-        Draft lost = {.account = 1, .subject = xstrdup("Without an order"), .html = xstrdup("<p>every word</p>"), .sign = T[k].signed_, .sealed = T[k].signed_ ? xstrdup("finished") : NULL};
+        Draft lost = {.account = 1, .subject = xstrdup("Without an order"), .html = xstrdup("<p>every word</p>"), .sign = T[k].signed_, .sealed = T[k].signed_ ? xstrdup("Message-Version: 1.0\r\nMessage-ID: <signed-1@post.example>\r\n\r\nx") : NULL};
         addr_push(&lost.to, NULL, "ana@post.example");
+        if (T[k].bcc) lost.sign = false, lost.encrypt = true, addr_push(&lost.bcc, NULL, "hid@post.example");
         const i64 made = clock_now() - 2 * HOUR;
         clock_shift = -2 * HOUR;
         if (T[k].later) lost.send_at = made + T[k].later;
         const int id = mail_send(&lost, 0);
+        char name[80];
+        snprintf(name, sizeof name, "%s%s", T[k].signed_ ? "signed-1" : op_last(OP_SEND)->own, "@post.example");
+        CHECK(T[k].signed_ || strlen(op_last(OP_SEND)->own) == 32);
         keep_now();
         char *disk = engine_load_blob("outbox");
         if (T[k].run) { // it ended in peace
@@ -5007,7 +5249,7 @@ static void order_gone(void) {
             mail_init(false);
         }
         clock_shift = 0;
-        if (T[k].bare) { char *u = strstr(disk, ",\"until\":"); CHECK(u); if (u) { char *end = u + 9 + strspn(u + 9, "0123456789"); memmove(u, end, strlen(end) + 1); } }
+        if (T[k].bare) { char *u = strstr(disk, ",\"own\":\""); CHECK(u); if (u) { char *end = u + 8 + strcspn(u + 8, "\"") + 1; memmove(u, end, strlen(end) + 1); } }
         for (int runs = 0; runs < 1 + T[k].twice; runs++) { // the one between has no connection
             afresh(disk);
             free(disk);
@@ -5018,6 +5260,7 @@ static void order_gone(void) {
             Email *it = model_email(1, "Lost1", "TS-lost");
             set_str(&it->subject, "Without an order"); addr_push(&it->to, NULL, "ana@post.example"); vec_push(&it->boxes, box_role(1, ROLE_SENT)->id);
             it->date = it->sent = made + T[k].later + T[k].lies, it->body = BODY_READY;
+            it->message_id = xstrdup(T[k].other ? "another@post.example" : name);
             model_email_ready(it, false);
         }
         CHECK(outbox_count() == 1);
@@ -5054,6 +5297,13 @@ static void still_held(void) {
     CHECK((outbox_count() == 1 && outbox_at(0).state == 1 && !outbox_at(0).doubt) || (printf("    still with the server: %s\n", outbox_at(0).error ? outbox_at(0).error : ""), false));
     model_sent(temp, SENT_YES, NULL);
     on_the_way = false;
+    CHECK(!outbox_count());
+    // The run that heard of it ended before the order was forgotten: "sent" is said once more. Nobody reads that, and it is not taken for the letter that waits by now (1222)
+    d.send_at = 0;
+    mail_send(&d, 0);
+    model_sent(temp, SENT_YES, NULL);
+    CHECK(op_last(OP_SEND)->temp != temp && outbox_count() == 1 && outbox_at(0).state == 1);
+    model_sent(op_last(OP_SEND)->temp, SENT_YES, NULL);
     CHECK(!outbox_count());
     draft_free(&d);
     kept_none();
@@ -5164,6 +5414,172 @@ static void answer_again(void) {
     draft_free(&own);
     kept_none();
 }
+// Yes, and then no. As long as the engine has not begun with the first one, only the last goes, whatever the clock and the line say, and whoever has written the outbox (1208)
+static void answer_instead(void) {
+    enum { SAME_RUN, NEXT_RUN, OLDER_PROGRAM, OLDER_ORDER, ON_ITS_WAY, IN_DOUBT, WAYS };
+    for (int way = 0; way < WAYS; way++) {
+        mail_init(false);
+        model_account(1, "me@post.example");
+        model_calendar(1, "home")->is_default = true;
+        const i64 begin = time_parse_iso("2031-03-03T10:00:00Z");
+        CalEvent asked = {.title = "Kiln", .uid = "asked-1208", .start = begin, .end = begin + 3600, .zone = "Asia/Tbilisi"};
+        vec_push(&asked.guests, ((Guest){.name = "Ana", .email = "ana@post.example", .organizer = true, .status = 1}));
+        vec_push(&asked.guests, ((Guest){.name = "Me", .email = "me@post.example"}));
+        int in = event_save(&asked, 0, 0);
+        CHECK(event_answer(in, 1, NULL) && outbox_count() == 1);
+        if (way == NEXT_RUN || way == OLDER_PROGRAM) {
+            keep_now();
+            char *disk = engine_load_blob("outbox"), *name = strstr(disk, "\"letter\":\"i");
+            CHECK(name);
+            if (name && way == OLDER_PROGRAM) { // it gave every letter another name, and has noted nothing about this one
+                char note[40];
+                snprintf(note, sizeof note, "op-posted/%.*s", (int)strcspn(name + 10, "\""), name + 10);
+                engine_save_blob(note, "");
+                memcpy(name + 10, "0123456789abcde", 15);
+            }
+            afresh(disk);
+            free(disk);
+            model_calendar(1, "home")->is_default = true;
+            in = event_save(&asked, 0, 0);
+        }
+        if (way == OLDER_ORDER) { // it ended when its order was on the disk, and its outbox was not
+            Draft d = *op_last(OP_SEND)->draft;
+            d.subject = xstrdup(d.subject), d.text = xstrdup(d.text), d.sealed = xstrdup(op_last(OP_SEND)->json), d.mark = xstrdup("older"), d.identity = d.from = NULL, d.html = NULL;
+            d.to = (Addrs){0}, addr_push(&d.to, "Ana", "ana@post.example");
+            char note[40];
+            snprintf(note, sizeof note, "op-posted/%s", d.letter);
+            snprintf(d.letter, sizeof d.letter, "%s", "0123456789abcdef");
+            const int temp = op_last(OP_SEND)->temp;
+            afresh("{}");
+            engine_save_blob(note, "");
+            model_calendar(1, "home")->is_default = true;
+            in = event_save(&asked, 0, 0);
+            CHECK(!outbox_count());
+            model_outgoing(1, temp, &d, clock_now(), 0, NULL, NULL);
+            CHECK(outbox_count() == 1 && event_reply(event_get(in)).id);
+            draft_free(&d);
+        }
+        if (way == IN_DOUBT) model_sent(op_last(OP_SEND)->temp, SENT_DOUBT, "The line broke");
+        account_of(1)->state = ACC_OK; // the line is there, and the time of Undo is over
+        ops_clear();
+        taken_back = way == ON_ITS_WAY ? TAKEN_TOO_LATE : TAKEN;
+        CHECK(event_answer(in, 2, NULL));
+        taken_back = TAKEN;
+        const int n = outbox_count();
+        CHECK((n == 1 + (way == ON_ITS_WAY) && str_starts(outbox_at(n - 1).subject, "Declined: ")) || (printf("    way %d: %d wait\n", way, n), false));
+        CHECK(event_answered()->after == (way == ON_ITS_WAY || way == IN_DOUBT));
+        CHECK((op_last(OP_UNSEND) != NULL) == (way < ON_ITS_WAY) || (printf("    way %d: unsend %d\n", way, op_last(OP_UNSEND) != NULL), false));
+        vec_free(&asked.guests);
+        kept_none();
+    }
+}
+// Yes and no, both given without a connection in an earlier program, which sent each as a letter of its own: of the two the later one counts, whether its outbox is here or only the orders are
+static void answer_older_pair(void) {
+    enum { OUTBOX, ORDERS, GOING, WAYS };
+    for (int way = 0; way < WAYS; way++) {
+        mail_init(false);
+        model_account(1, "me@post.example");
+        model_calendar(1, "home")->is_default = true;
+        const i64 begin = time_parse_iso("2031-03-03T10:00:00Z");
+        CalEvent asked = {.title = "Kiln", .uid = "asked-pair", .start = begin, .end = begin + 3600, .zone = "Asia/Tbilisi"};
+        vec_push(&asked.guests, ((Guest){.name = "Ana", .email = "ana@post.example", .organizer = true, .status = 1}));
+        vec_push(&asked.guests, ((Guest){.name = "Me", .email = "me@post.example"}));
+        const int in = event_save(&asked, 0, 0);
+        Draft d[2] = {0};
+        int temp[2];
+        taken_back = TAKEN_TOO_LATE; // only so that both are here
+        for (int i = 0; i < 2; i++) {
+            CHECK(event_answer(in, 1 + i, NULL));
+            const Op *o = op_last(OP_SEND);
+            temp[i] = o->temp;
+            d[i] = (Draft){.account = 1, .plain = true, .subject = xstrdup(o->draft->subject), .text = xstrdup(o->draft->text), .sealed = xstrdup(o->json), .mark = xstrdup(i ? "pair-b" : "pair-a")};
+            addr_push(&d[i].to, "Ana", "ana@post.example");
+            snprintf(d[i].letter, sizeof d[i].letter, "0123456789abcde%d", i);
+        }
+        taken_back = TAKEN;
+        keep_now();
+        char *disk = engine_load_blob("outbox"), note[40] = "";
+        int k = 0;
+        for (char *name = disk; (name = strstr(name, "\"letter\":\"i")); k++) {
+            snprintf(note, sizeof note, "op-posted/%.*s", (int)strcspn(name + 10, "\""), name + 10);
+            memcpy(name + 10, d[k & 1].letter, 16);
+        }
+        CHECK(k == 2);
+        engine_save_blob(note, "");
+        ops_clear();
+        if (way == OUTBOX) afresh(disk); else {
+            afresh("{}");
+            engine_save_blob(note, "");
+            if (way == GOING) taken_back = TAKEN_TOO_LATE;
+        }
+        free(disk);
+        if (way == OUTBOX) CHECK(model_undone(temp[0]) && !model_undone(temp[1])); // the engine hears it before it begins
+        for (int i = 0; i < 2; i++) model_outgoing(1, temp[i], &d[i], clock_now(), 0, NULL, NULL);
+        taken_back = TAKEN;
+        const int n = outbox_count();
+        CHECK((n == 1 + (way == GOING) && str_starts(outbox_at(n - 1).subject, "Declined: ")) || (printf("    way %d: %d wait\n", way, n), false));
+        int off = 0;
+        for (int i = 0; i < ops.n; i++) if (ops.v[i]->type == OP_UNSEND) off += ops.v[i]->temp == temp[0] ? 1 : 100;
+        CHECK(off == (way != GOING) || (printf("    way %d: called off %d\n", way, off), false));
+        for (int i = 0; i < 2; i++) draft_free(&d[i]);
+        vec_free(&asked.guests);
+        kept_none();
+    }
+}
+// An answer came into doubt, and another was given since: the first may be there, and the person has to read that, whenever the program ends. Once, and never again when it has been read
+static void answer_after_doubt(void) {
+    enum { AT_ONCE, READ, ORDERS, BOTH, WAYS }; // it ends at once; later; before the outbox was written; and before the first one was taken out of it
+    for (int way = 0; way < WAYS; way++) {
+        mail_init(false);
+        model_account(1, "me@post.example");
+        model_calendar(1, "home")->is_default = true;
+        const i64 begin = time_parse_iso("2031-03-03T10:00:00Z");
+        CalEvent asked = {.title = "Kiln", .uid = "asked-doubt", .start = begin, .end = begin + 3600, .zone = "Asia/Tbilisi"};
+        vec_push(&asked.guests, ((Guest){.name = "Ana", .email = "ana@post.example", .organizer = true, .status = 1}));
+        vec_push(&asked.guests, ((Guest){.name = "Me", .email = "me@post.example"}));
+        const int in = event_save(&asked, 0, 0);
+        CHECK(event_answer(in, 1, NULL));
+        model_sent(op_last(OP_SEND)->temp, SENT_DOUBT, "The line broke");
+        while (account_get(1)->says.n) { free(account_get(1)->says.v[0].text); vec_del(&account_get(1)->says, 0); }
+        keep_now();
+        char *first = engine_load_blob("outbox");
+        CHECK(event_answer(in, 2, NULL) && event_answered()->after && outbox_count() == 1);
+        const Op *o = op_last(OP_SEND);
+        const int temp = o->temp;
+        Draft d = {.account = 1, .plain = true, .subject = xstrdup(o->draft->subject), .text = xstrdup(o->draft->text), .sealed = xstrdup(o->json), .mark = xstrdup("doubt"), .rev = o->draft->rev};
+        memcpy(d.letter, o->draft->letter, sizeof d.letter);
+        addr_push(&d.to, "Ana", "ana@post.example");
+        if (way == READ) for (double end = now_s() + 2.5; now_s() < end;) loop_step(.05);
+        keep_now();
+        char *second = engine_load_blob("outbox"), *both = xmalloc(strlen(first) + strlen(second) + 2);
+        char *tail = strrchr(first, ']'), *more = strchr(second, '[');
+        CHECK(tail && more);
+        sprintf(both, "%.*s,%s", (int)(tail - first), first, more + 1);
+        ops_clear();
+        afresh(way == ORDERS ? first : way == BOTH ? both : second);
+        model_outgoing(1, temp, &d, clock_now(), 0, NULL, NULL);
+        for (int again = 0; again < 2; again++) {
+            int times = 0;
+            for (double end = now_s() + 1; now_s() < end;) loop_step(.05); // the outbox is read before there are accounts
+            const Account *a = account_get(1);
+            for (int i = 0; i < a->says.n; i++) times += strstr(a->says.v[i].text, "Your earlier answer may have gone out already") != NULL;
+            CHECK(times == (way != READ && !again) || (printf("    way %d, start %d: told %d times\n", way, again + 1, times), false));
+            const int n = outbox_count();
+            CHECK((n == 1 && str_starts(outbox_at(0).subject, "Declined: ") && !outbox_at(0).error) || (printf("    way %d, start %d: %d wait\n", way, again + 1, n), false)); // and nobody is offered to send the first once more, after this one
+            if (again) break;
+            for (double end = now_s() + 2.5; now_s() < end;) loop_step(.05);
+            while (account_get(1)->says.n) { free(account_get(1)->says.v[0].text); vec_del(&account_get(1)->says, 0); }
+            keep_now();
+            char *disk = engine_load_blob("outbox");
+            afresh(disk);
+            free(disk);
+        }
+        free(first), free(second), free(both);
+        draft_free(&d);
+        vec_free(&asked.guests);
+        kept_none();
+    }
+}
 static Op *answer_of(int in) { // what the calendar was told last
     for (int i = ops.n; i-- > 0;) if (ops.v[i]->type == OP_ANSWER && str_eq(ops.v[i]->jids[0], event_get(in)->jid)) return ops.v[i];
     return NULL;
@@ -5171,7 +5587,7 @@ static Op *answer_of(int in) { // what the calendar was told last
 // An answer to an invitation is taken back: it is dropped, not opened as a letter whose words no calendar understands, and the event asks again, here and on the server. After a new
 // start, too, and for one day of a series. But an answer that was given since is the one that counts (707)
 static void answer_back(void) {
-    enum { WAITS, REFUSED, NEXT_RUN, ONE_DAY, NEWER, TOO_LATE, NO_EVENT, RECEIPT, LETTER, WAYS };
+    enum { WAITS, REFUSED, NEXT_RUN, ONE_DAY, NEWER, TOO_LATE, NO_EVENT, RECEIPT, LETTER, REFUSED_NEWER, WAYS };
     for (int way = 0; way < WAYS; way++) {
         mail_init(false);
         model_account(1, "me@post.example");
@@ -5199,8 +5615,8 @@ static void answer_back(void) {
             draft_free(&d);
         } else CHECK(event_answer(in, 2, NULL) && outbox_count() == before + 1 && event_get(in)->my_status == 2);
         int box = outbox_at(outbox_count() - 1).id;
-        if (way == REFUSED || way == NEXT_RUN || way == NEWER) model_sent(op_last(OP_SEND)->temp, SENT_NO, "Too busy");
-        if (way == NEXT_RUN || way == NEWER) { // the server brings the event again, as it was answered
+        if (way == REFUSED || way == NEXT_RUN || way == REFUSED_NEWER) model_sent(op_last(OP_SEND)->temp, SENT_NO, "Too busy");
+        if (way == NEXT_RUN || way == NEWER || way == REFUSED_NEWER) { // the server brings the event again, as it was answered
             keep_now();
             char *disk = engine_load_blob("outbox");
             afresh(disk);
@@ -5213,17 +5629,28 @@ static void answer_back(void) {
             e->my_status = 2;
             model_changed(CH_CALENDAR);
             in = e->id, box = outbox_at(0).id;
-            if (way == NEWER) CHECK(event_answer(in, 1, NULL) && outbox_count() == 2);
+            if (way == NEWER) { // the engine is at it, so the later one goes after it, and that is said
+                taken_back = TAKEN_TOO_LATE;
+                CHECK(event_answer(in, 1, NULL) && outbox_count() == 2 && event_answered()->after);
+                taken_back = TAKEN;
+                account_of(1)->state = ACC_OFFLINE; // and then the line breaks, so that the first one can be taken back
+            } else if (way == REFUSED_NEWER) { // as it was first asked here: refused, a new start, a newer answer. There were two letters then, the refused "no" and the "yes"; now the refused one has given way (1208), so its number means nothing any more
+                CHECK(event_answer(in, 1, NULL) && outbox_count() == 1 && outbox_at(0).id != box && str_starts(outbox_at(0).subject, "Accepted: "));
+            } else { // one that was refused is not wanted any more, after a new start as well (1208)
+                CHECK(event_answer(in, 1, NULL) && outbox_count() == 1 && str_starts(outbox_at(0).subject, "Accepted: ") && event_answer(in, 2, NULL) && outbox_count() == 1);
+                box = outbox_at(0).id;
+                model_sent(op_last(OP_SEND)->temp, SENT_NO, "Too busy");
+            }
         }
         if (way == NO_EVENT) event_delete(in, 0, 0);
         if (way == TOO_LATE) taken_back = TAKEN_TOO_LATE;
-        CHECK((outbox_message(box) != NULL) == (way != LETTER));
+        CHECK((outbox_message(box) != NULL) == (way != LETTER && way != REFUSED_NEWER));
         ops_clear();
         const int waited = outbox_count(), was = way == LETTER ? -1 : event_answer_back(box);
         taken_back = TAKEN;
-        static const int MUST[] = {1, 1, 1, 1, 2, 0, 2, 2, -1};
+        static const int MUST[] = {1, 1, 1, 1, 2, 0, 2, 2, -1, 0};
         CHECK(was == MUST[way] || (printf("    way %d: %d\n", way, was), false));
-        if (way != LETTER) CHECK(outbox_count() == waited - (way != TOO_LATE));
+        if (way != LETTER) CHECK(outbox_count() == waited - (way != TOO_LATE && way != REFUSED_NEWER));
         if (was == 1) {
             const Op *o = answer_of(in);
             CHECK(event_get(in)->my_status == 0 && event_me(event_get(in))->status == 0);
@@ -5232,9 +5659,322 @@ static void answer_back(void) {
             if (way == ONE_DAY) CHECK(event_get(series)->my_status == 1); // the other days stay as they were answered
             ops_clear();
             CHECK(event_answer(in, 2, NULL) && op_last(OP_SEND)); // and the same answer can be given once more
-        } else if (way == NEWER) CHECK(event_get(in)->my_status == 1 && !answer_of(in));
+        } else if (way == NEWER || way == REFUSED_NEWER) CHECK(event_get(in)->my_status == 1 && !answer_of(in));
         else if (way == TOO_LATE) CHECK(event_get(in)->my_status == 2 && !ops.n);
         vec_free(&asked.guests);
+        kept_none();
+    }
+}
+// Two invitations of one organiser that have no UID: each is an event of its own, with its own answer, and a second look at the first finds it again
+static void answer_unnamed(void) {
+    for (int calendars = 0; calendars < 2; calendars++) {
+        mail_init(false);
+        model_account(1, "me@post.example");
+        if (calendars) model_calendar(1, "home")->is_default = true;
+        model_changed(CH_CALENDAR);
+        CalEvent *e[2];
+        int letter[2];
+        for (int i = 0; i < 2; i++) { // and the program that sent them gave both letters one Message-ID
+            char ics[700];
+            snprintf(ics, sizeof ics, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nDTSTAMP:20310101T000000Z\r\nSUMMARY:%s\r\nDTSTART:2031030%dT100000Z\r\nDTEND:2031030%dT110000Z\r\nORGANIZER:mailto:ana@else.example\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@post.example\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n", i ? "Glaze" : "Kiln", i + 3, i + 3);
+            letter[i] = cal_letter(ics);
+            set_str(&email_get(letter[i])->message_id, "always-the-same@else.example");
+            e[i] = cal_asked(letter[i]);
+            CHECK(event_answer_to(e[i], 1, NULL));
+        }
+        account_of(1)->state = ACC_OFFLINE;
+        CHECK(outbox_count() == 2 && !str_eq(e[0]->uid, e[1]->uid) && event_reply(e[0]).id && event_reply(e[1]).id && event_reply(e[0]).id != event_reply(e[1]).id);
+        CalEvent *more = cal_asked(letter[0]);
+        CHECK(str_eq(more->uid, e[0]->uid) && !event_known(more) == !calendars);
+        CHECK(event_answer_to(more, 2, NULL) && outbox_count() == 2 && str_eq(event_reply(e[0]).subject, "Declined: Kiln") && str_eq(event_reply(e[1]).subject, "Accepted: Glaze"));
+        int n = 0;
+        for (int i = 1; i < 50; i++) n += event_get(i) != NULL;
+        CHECK(n == 2 * calendars);
+        event_free(more);
+        for (int i = 0; i < 2; i++) event_free(e[i]);
+        kept_none();
+    }
+}
+static int posts_to(const char *subject, const char *from) { int n = 0; for (int i = 0; i < ops.n; i++) if (ops.v[i]->type == OP_SEND) n += str_eq(ops.v[i]->draft->subject, subject) && strstr(ops.v[i]->json, from) != NULL; return n; }
+static int asks_for(const char *uid, const char *who, const char *more) {
+    static char ics[900]; // read a moment later
+    snprintf(ics, sizeof ics, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:%s\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Kiln\r\nDTSTART:20310303T100000Z\r\nDTEND:20310303T110000Z\r\nORGANIZER:mailto:ana@else.example\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:%s\r\n%sEND:VEVENT\r\nEND:VCALENDAR\r\n", uid, who, more);
+    return cal_letter(ics);
+}
+// The meeting is here for one address of ours, and the next letter asks another one of the same account: the answer comes from the one that the card shows, and the first keeps its own
+static void answer_from_shown(void) {
+    for (int readonly = 0; readonly < 2; readonly++) {
+        mail_init(false);
+        model_account(1, "me@post.example");
+        Account *a = account_of(1);
+        vec_push(&a->identities, ((Identity){.id = xstrdup("i1"), .name = xstrdup("Me"), .email = xstrdup("me@post.example")}));
+        vec_push(&a->identities, ((Identity){.id = xstrdup("i2"), .name = xstrdup("Press"), .email = xstrdup("press@post.example")}));
+        vec_push(&a->identities, ((Identity){.id = xstrdup("i3"), .name = xstrdup("Third"), .email = xstrdup("third@post.example")}));
+        Calendar *c = model_calendar(1, "home");
+        c->is_default = true;
+        model_changed(CH_CALENDAR);
+        CalEvent *x = cal_asked(asks_for("shown", "me@post.example", "")), *y;
+        CHECK(event_answer_to(x, 1, NULL) && posts_to("Accepted: Kiln", "me@post.example") == 1);
+        c->readonly = readonly;
+        for (const i64 was = clock_now(); clock_now() == was;) loop_step(.02); // the other letter comes a moment later
+        y = cal_asked(asks_for("shown", "press@post.example", ""));
+        CHECK(str_eq(event_me(y)->email, "press@post.example") && event_my_answer(event_get(event_known(y)), y) == 0 && y->my_status == 0);
+        ops_clear();
+        CHECK(event_answer_to(y, 2, NULL) && posts_to("Declined: Kiln", "press@post.example") == 1 && !posts_to("Declined: Kiln", "me@post.example"));
+        const CalEvent *e = event_get(event_known(x));
+        int mine = -1, press = -1;
+        for (int i = 0; e && i < e->guests.n; i++) { if (str_eq(e->guests.v[i].email, "me@post.example")) mine = e->guests.v[i].status; if (str_eq(e->guests.v[i].email, "press@post.example")) press = e->guests.v[i].status; }
+        if (!readonly) { // "Keep the calendar's": what the calendar says is answered, by whoever stands on the card
+            event_answer_to(x, 1, NULL);
+            CalEvent *z = cal_asked(asks_for("shown", "third@post.example", "LOCATION:Attic\r\n")), *kept = event_copy(event_get(event_known(z)));
+            ops_clear();
+            CHECK(event_answer_as(kept, z, 2, NULL) && posts_to("Declined: Kiln", "third@post.example") == 1 && !posts_to("Declined: Kiln", "me@post.example") && !posts_to("Declined: Kiln", "press@post.example"));
+            CHECK(!event_get(event_known(z))->place);
+            event_free(z), event_free(kept);
+        }
+        CHECK((mine == 1 && press == (readonly ? -1 : 2)) || (printf("    readonly %d: %d %d\n", readonly, mine, press), false));
+        event_free(x), event_free(y);
+        kept_none();
+    }
+}
+// Single days of a series that is not here, or all of it called off but for one: what takes place can be answered, whatever stands first
+static void answer_active(void) {
+    for (int way = 0; way < 3; way++) { // 0, 1: two days in either order; 2: the series is off, and one of its days is not
+        mail_init(false);
+        model_account(1, "me@post.example");
+        model_calendar(1, "home")->is_default = true;
+        model_changed(CH_CALENDAR);
+        Buf ics = {0};
+        buf_str(&ics, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nMETHOD:REQUEST\r\n");
+        for (int i = 0; i < 2; i++) {
+            const bool off = way == 2 ? !i : i == way;
+            buf_fmt(&ics, "BEGIN:VEVENT\r\nUID:active\r\nDTSTAMP:20310101T000000Z\r\nSUMMARY:Kiln\r\n%sDTSTART:2031030%dT150000Z\r\nDTEND:2031030%dT160000Z\r\nORGANIZER:mailto:ana@else.example\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@post.example\r\n%sEND:VEVENT\r\n", way == 2 && !i ? "RRULE:FREQ=DAILY;COUNT=9\r\n" : i ? "RECURRENCE-ID:20310305T150000Z\r\n" : "RECURRENCE-ID:20310304T150000Z\r\n", i + 4, i + 4, off ? "STATUS:CANCELLED\r\n" : "");
+        }
+        buf_str(&ics, "END:VCALENDAR\r\n");
+        CalEvent *e = cal_asked(cal_letter(ics.p)), *d = NULL;
+        CHECK(e->cancelled == (way == 2));
+        if (way == 2) d = event_letter_day(e, 0);
+        ops_clear();
+        CHECK(event_answer_to(d ? d : e, 1, NULL) && posts_to("Accepted: Kiln", "me@post.example") == 1);
+        event_free(e); if (d) event_free(d);
+        buf_free(&ics);
+        kept_none();
+    }
+}
+static void answer_one_day(void) { // of a series that stands in the calendar: the others are not meant, here and in the letter
+    for (int readonly = 0; readonly < 2; readonly++) {
+        mail_init(false);
+        model_account(1, "me@post.example");
+        Calendar *c = model_calendar(1, "home");
+        c->is_default = true;
+        model_changed(CH_CALENDAR);
+        const i64 begin = time_parse_iso("2031-03-03T10:00:00Z"), day = begin + 2 * 86400;
+        CalEvent asked = {.title = "Kiln", .uid = "one-day", .start = begin, .end = begin + 3600, .zone = "UTC", .rrule = "FREQ=DAILY;COUNT=5"};
+        vec_push(&asked.guests, ((Guest){.name = "Ana", .email = "ana@else.example", .organizer = true, .status = 1}));
+        vec_push(&asked.guests, ((Guest){.name = "Me", .email = "me@post.example", .status = 1}));
+        const int in = event_save(&asked, 0, 0);
+        event_get(in)->my_status = 1;
+        c->readonly = readonly;
+        ops_clear();
+        CHECK(event_answer_day(in, day, 2, NULL) && posts_to("Declined: Kiln", "me@post.example") == 1);
+        const Op *o = op_last(OP_SEND);
+        CHECK(o && strstr(o->json, "RECURRENCE-ID") && strstr(o->json, "20310305T100000") && !strstr(o->json, "RRULE"));
+        const CalEvent *own = event_get(event_find(1, "one-day", day));
+        CHECK(event_get(in)->my_status == 1 && (readonly || (own && own->my_status == 2 && own->start == day)));
+        CHECK(!event_answer_day(in, day + 3600, 2, NULL)); // no such day
+        ops_clear();
+        CHECK(event_answer_day(in, day + 86400, 1, NULL) && event_answered()->n_said == 1 && !op_last(OP_SEND)); // that is its answer already
+        vec_free(&asked.guests);
+        kept_none();
+    }
+}
+// Two dates in one letter: the first is for one address of ours, the second for that one and for another, who has said yes already. On the card the second has its own row and buttons,
+// so a no to the first is none to the second. And a day that the other one has answered keeps that, when the series is answered
+static void answer_apart(void) {
+    #define ONE(when, more) "BEGIN:VEVENT\r\nUID:apart\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Kiln\r\n" when "ORGANIZER:mailto:ana@else.example\r\n" more "END:VEVENT\r\n"
+    #define AT_DAY(d) "RECURRENCE-ID:2031030" d "T100000Z\r\nDTSTART:2031030" d "T150000Z\r\nDTEND:2031030" d "T160000Z\r\n"
+    #define WHO(who, says) "ATTENDEE;PARTSTAT=" says ":mailto:" who "@post.example\r\n"
+    static char two[] = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nMETHOD:REQUEST\r\n" ONE(AT_DAY("4"), WHO("me", "NEEDS-ACTION")) ONE(AT_DAY("5"), WHO("me", "NEEDS-ACTION") WHO("press", "ACCEPTED")) "END:VCALENDAR\r\n",
+                series[] = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nMETHOD:REQUEST\r\n" ONE("DTSTART:20310303T100000Z\r\nDTEND:20310303T110000Z\r\nRRULE:FREQ=DAILY;COUNT=9\r\n", WHO("me", "NEEDS-ACTION")) ONE(AT_DAY("5"), WHO("press", "NEEDS-ACTION")) "END:VCALENDAR\r\n";
+    for (int way = 0; way < 2; way++) {
+        mail_init(false);
+        model_account(1, "me@post.example");
+        Account *a = account_of(1);
+        vec_push(&a->identities, ((Identity){.id = xstrdup("i1"), .name = xstrdup("Me"), .email = xstrdup("me@post.example")}));
+        vec_push(&a->identities, ((Identity){.id = xstrdup("i2"), .name = xstrdup("Press"), .email = xstrdup("press@post.example")}));
+        model_calendar(1, "home")->is_default = true;
+        model_changed(CH_CALENDAR);
+        CalEvent *e = cal_asked(cal_letter(way ? series : two)), *d = event_letter_day(e, 0);
+        ops_clear();
+        CHECK(d && str_eq(event_me(d)->email, "press@post.example") && !event_same_guest(e, d));
+        if (!way) {
+            CHECK(event_answer_to(e, 2, NULL) && posts_to("Declined: Kiln", "me@post.example") == 1);
+            int sent = 0;
+            for (int i = 0; i < ops.n; i++) sent += ops.v[i]->type == OP_SEND;
+            CHECK((sent == 1 && event_answered()->n_told == 1 && !event_answered()->n && !event_answered()->n_said) || (printf("    %d letters\n", sent), false));
+        } else {
+            CHECK(event_answer_to(d, 1, NULL) && posts_to("Accepted: Kiln", "press@post.example") == 1);
+            CHECK(event_answer_to(e, 1, NULL) && posts_to("Accepted: Kiln", "me@post.example") == 1);
+            const CalEvent *there = event_get(event_find(1, "apart", time_parse_iso("2031-03-05T10:00:00Z")));
+            int press = -1;
+            for (int i = 0; there && i < there->guests.n; i++) if (str_eq(there->guests.v[i].email, "press@post.example")) press = there->guests.v[i].status;
+            CHECK((press == 1 && there->my_status == 1) || (printf("    the day of the other one says %d\n", press), false));
+        }
+        event_free(d), event_free(e);
+        kept_none();
+    }
+    #undef ONE
+    #undef AT_DAY
+    #undef WHO
+}
+static int posts_day(const char *subject, const char *day) { int n = 0; for (int i = 0; i < ops.n; i++) if (ops.v[i]->type == OP_SEND && str_eq(ops.v[i]->draft->subject, subject)) { const bool one = strstr(ops.v[i]->json, "RECURRENCE-ID") != NULL; n += *day ? one && strstr(ops.v[i]->json, day) != NULL : !one; } return n; }
+// Yes to all, no to one day alone, yes to that day after all; and yes or no to all of them, which that day follows. Also in a calendar that nobody may write to, where the day cannot stand by itself:
+// what was said of it is noted
+static bool me_there(const char *email, void *user) { (void)user; return str_ieq(email, "me@post.example"); }
+static void answer_all_days(void) {
+    // A day of its own that has no difference yet is none to Stalwart 1, and a path into it is refused: then the whole of it goes
+    for (int some = 0; some < 2; some++) {
+        Arena a = {0};
+        #define THERE(over) "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:me@post.example\"}}" over "}"
+        const char *on = some ? THERE(",\"recurrenceOverrides\":{\"2031-03-06T10:00:00\":{\"title\":\"x\"}}") : THERE(",\"recurrenceOverrides\":null"), *say = "{\"participationStatus\":\"declined\"}";
+        char *patch = answer_patch_json(json_parse(&a, on, strlen(on)), "2031-03-04T10:00:00", json_parse(&a, say, strlen(say)), me_there, NULL);
+        CHECK(str_eq(patch, some ? "{\"recurrenceOverrides/2031-03-04T10:00:00\":{\"participants/p1/participationStatus\":\"declined\"}}"
+                                 : "{\"recurrenceOverrides\":{\"2031-03-04T10:00:00\":{\"participants/p1/participationStatus\":\"declined\"}}}") || (printf("    %s\n", patch ? patch : "none"), false));
+        #undef THERE
+        free(patch);
+        arena_free(&a);
+    }
+    for (int readonly = 0; readonly < 2; readonly++) {
+        mail_init(false);
+        model_account(1, "me@post.example");
+        vec_push(&account_of(1)->identities, ((Identity){.id = xstrdup("i1"), .name = xstrdup("Me"), .email = xstrdup("me@post.example")}));
+        vec_push(&account_of(1)->identities, ((Identity){.id = xstrdup("i2"), .name = xstrdup("Press"), .email = xstrdup("press@post.example")}));
+        Calendar *c = model_calendar(1, "home");
+        c->is_default = true;
+        model_changed(CH_CALENDAR);
+        const i64 begin = time_parse_iso("2031-03-03T10:00:00Z"), day = begin + 86400, over = begin + 3 * 86400;
+        CalEvent asked = {.title = "Kiln", .uid = "all-days", .start = begin, .end = begin + 3600, .zone = "UTC", .rrule = "FREQ=DAILY;COUNT=5"};
+        vec_push(&asked.guests, ((Guest){.name = "Ana", .email = "ana@else.example", .organizer = true, .status = 1}));
+        vec_push(&asked.guests, ((Guest){.name = "Me", .email = "me@post.example", .status = 1}));
+        const int in = event_save(&asked, 0, 0);
+        event_get(in)->my_status = 1;
+        CalEvent *other = event_copy(event_get(in)); // a day to which another one of us is asked, who has said no
+        set_str(&other->guests.v[1].email, "press@post.example"), other->guests.v[1].status = other->my_status = 2, other->start = over, other->end = over + 3600;
+        const int apart = event_save(other, 1, over);
+        event_free(other);
+        other = event_copy(event_get(in)); // and one to which somebody else has asked us: an answer to all of hers is none to him
+        set_str(&other->guests.v[0].email, "bob@else.example"), other->guests.v[1].status = other->my_status = 2, other->start = begin + 4 * 86400, other->end = other->start + 3600;
+        const int bobs = event_save(other, 1, other->start);
+        event_free(other);
+        c->readonly = readonly;
+        #define DAY_SAYS(x) (readonly ? event_day_said(event_get(in), day) == (x) : event_get(event_find(1, "all-days", day))->my_status == (x))
+        ops_clear();
+        CHECK(event_answer_day(in, day, 2, NULL) && posts_day("Declined: Kiln", "20310304T100000") == 1 && DAY_SAYS(2));
+        ops_clear();
+        CHECK(event_answer_day(in, day, 2, NULL) && event_answered()->n_said == 1 && !op_last(OP_SEND)); // once is enough
+        CHECK(event_answer_day(in, day, 1, NULL) && posts_day("Accepted: Kiln", "20310304T100000") == 1 && DAY_SAYS(1) && outbox_count() == 1); // the no has not left yet, and does not
+        CHECK(event_answer_day(in, day, 2, NULL) && DAY_SAYS(2));
+        ops_clear();
+        CHECK(event_answer(in, 1, NULL) && posts_day("Accepted: Kiln", "20310304T100000") == 1 && !posts_day("Accepted: Kiln", "") && DAY_SAYS(1)); // all of them had a yes but for that day
+        CHECK(!posts_day("Accepted: Kiln", "20310307T100000") && !posts_to("Accepted: Kiln", "bob@else.example") && event_get(bobs)->my_status == 2);
+        CHECK(event_answered()->n_told == 1 && event_answered()->told[0].start == day && !event_answered()->n_said && !event_answered()->n);
+        ops_clear();
+        CHECK(event_answer(in, 1, NULL) && !op_last(OP_SEND) && event_answered()->n_said == 1);
+        CHECK(event_answer(in, 2, NULL) && posts_day("Declined: Kiln", "") == 1 && posts_day("Declined: Kiln", "20310304T100000") == 1 && DAY_SAYS(2) && event_get(in)->my_status == 2);
+        CHECK(event_get(apart)->my_status == 2 && !posts_day("Declined: Kiln", "20310306T100000")); // he has his own word
+        ops_clear();
+        CHECK(event_answer(in, 1, NULL) && !posts_day("Accepted: Kiln", "20310306T100000") && event_get(apart)->my_status == 2);
+        if (readonly) { // the letter is taken back: what the organiser has is not known then, so the next one goes in any case
+            CHECK(event_answer_day(in, day, 2, NULL));
+            CHECK(event_answer_back(event_reply(&(CalEvent){.recurrence = day, .uid = (char *)"all-days", .calendar = c->id, .guests = event_get(in)->guests}).id) && event_day_said(event_get(in), day) == 0);
+            ops_clear();
+            CHECK(event_answer_day(in, day, 1, NULL) && posts_day("Accepted: Kiln", "20310304T100000") == 1);
+        }
+        #undef DAY_SAYS
+        vec_free(&asked.guests);
+        kept_none();
+    }
+}
+// The same a long way ahead, in a series without an end that we may only read: every day that was answered by itself is found, however far it is, and also where there are many
+static void answer_far_days(void) {
+    enum { MANY = 300 };
+    mail_init(false);
+    model_account(1, "me@post.example");
+    Calendar *c = model_calendar(1, "home");
+    c->is_default = true;
+    model_changed(CH_CALENDAR);
+    const i64 begin = time_parse_iso("2031-03-03T10:00:00Z"), far = begin + 5 * 366 * (i64)86400;
+    CalEvent asked = {.title = "Kiln", .uid = "far-days", .start = begin, .end = begin + 3600, .zone = "UTC", .rrule = "FREQ=DAILY"};
+    vec_push(&asked.guests, ((Guest){.name = "Ana", .email = "ana@else.example", .organizer = true, .status = 1}));
+    vec_push(&asked.guests, ((Guest){.name = "Me", .email = "me@post.example", .status = 1}));
+    const int in = event_save(&asked, 0, 0);
+    event_get(in)->my_status = 1;
+    c->readonly = true;
+    CHECK(event_answer_day(in, far, 2, NULL) && event_day_said(event_get(in), far) == 2);
+    ops_clear();
+    double t = now_s();
+    CHECK(event_answer(in, 1, NULL) && posts_to("Accepted: Kiln", "me@post.example") == 1 && event_day_said(event_get(in), far) == 1);
+    const double first = now_s() - t;
+    ops_clear();
+    for (int i = 0; i < MANY; i++) CHECK(event_answer_day(in, far + i * (i64)86400, 2, NULL));
+    t = now_s();
+    for (int i = 0; i < 1000; i++) CHECK(event_day_said(event_get(in), far + i * (i64)86400) == (i < MANY ? 2 : -1)); // a card that is open asks this once in a frame
+    const double ask = now_s() - t;
+    ops_clear();
+    t = now_s();
+    CHECK(event_answer(in, 1, NULL) && posts_to("Accepted: Kiln", "me@post.example") == MANY);
+    printf("  a daily series without an end, five years ahead: one day found and answered in %.1f ms, %d in %.1f ms; asked for one of them: %.3f ms\n", first * 1000, MANY, (now_s() - t) * 1000, ask);
+    vec_free(&asked.guests);
+    kept_none();
+}
+// One click is the word of one guest: a letter with several days, for several addresses of ours and for strangers, and one that is called off
+static void answer_by_whom(void) {
+    for (int series = 0; series < 2; series++) for (int calendars = 0; calendars < 2; calendars++) {
+        mail_init(false);
+        model_account(1, "me@post.example"); model_account(2, "other@post.example");
+        if (calendars) model_calendar(1, "home")->is_default = true, model_calendar(2, "work");
+        model_changed(CH_CALENDAR);
+        static const struct { int day; const char *guest, *more; } DAYS[] = {{4, "me@post.example", ""}, {5, "other@post.example", ""}, {6, "stranger@else.example", ""}, {7, "me@post.example", "STATUS:CANCELLED\r\n"}, {8, "me@post.example", ""}};
+        Buf ics = {0};
+        buf_str(&ics, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nMETHOD:REQUEST\r\n");
+        if (series) buf_str(&ics, "BEGIN:VEVENT\r\nUID:whose\r\nDTSTAMP:20310101T000000Z\r\nSUMMARY:Kiln\r\nDTSTART:20310303T100000Z\r\nDTEND:20310303T110000Z\r\nRRULE:FREQ=DAILY;COUNT=9\r\nORGANIZER:mailto:ana@else.example\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@post.example\r\nEND:VEVENT\r\n");
+        for (int i = 0; i < COUNT(DAYS); i++) buf_fmt(&ics, "BEGIN:VEVENT\r\nUID:whose\r\nDTSTAMP:20310101T000000Z\r\nSUMMARY:Kiln\r\nRECURRENCE-ID:2031030%dT100000Z\r\nDTSTART:2031030%dT150000Z\r\nDTEND:2031030%dT160000Z\r\nORGANIZER:mailto:ana@else.example\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:%s\r\n%sEND:VEVENT\r\n", DAYS[i].day, DAYS[i].day, DAYS[i].day, DAYS[i].guest, DAYS[i].more);
+        buf_str(&ics, "END:VCALENDAR\r\n");
+        CalEvent *e = cal_asked(cal_letter(ics.p));
+        ops_clear();
+        CHECK(event_answer_to(e, 1, NULL) && !event_answered()->n);
+        CHECK(posts_to("Accepted: Kiln", "me@post.example") == (series ? 1 : 2)); // the series, or the 4th and the 8th; not the 5th, nor the 7th, which is off
+        for (int i = 0; i < ops.n; i++) CHECK(ops.v[i]->type != OP_SEND || ops.v[i]->account == 1);
+        CHECK(!posts_to("Accepted: Kiln", "other@post.example"));
+        for (int i = 0; calendars && i < COUNT(DAYS); i++) {
+            const CalEvent *d = event_get(event_find(1, "whose", time_parse_iso("2031-03-04T10:00:00Z") + i * 86400));
+            const Guest *g = NULL;
+            for (int k = 0; d && d->recurrence && k < d->guests.n; k++) if (!d->guests.v[k].organizer) g = &d->guests.v[k];
+            if (series) CHECK(g && str_eq(g->email, DAYS[i].guest) && (d->start == time_parse_iso("2031-03-04T15:00:00Z") + i * 86400)); // the calendar knows all of them
+            CHECK((g ? g->status : 0) == (i == 0 || i == 4) || (printf("    series %d, day %d: %d\n", series, DAYS[i].day, g ? g->status : -1), false));
+        }
+        if (calendars && !series) { // one of them was answered otherwise since: what becomes of each is known, and the card says it
+            CHECK(event_answered()->n_told == 2 && !event_answered()->n_said);
+            event_answer(event_find(1, "whose", time_parse_iso("2031-03-08T10:00:00Z")), 2, NULL);
+            CHECK(event_answer_to(e, 1, NULL) && event_answered()->n_said == 1 && event_answered()->n_told == 1 && !event_answered()->n);
+            CHECK(event_answered()->said[0].start == time_parse_iso("2031-03-04T15:00:00Z") && event_answered()->told[0].start == time_parse_iso("2031-03-08T15:00:00Z"));
+        }
+        const int last = calendars && !series ? event_find(1, "whose", time_parse_iso("2031-03-08T10:00:00Z")) : 0;
+        if (last) { // one of them was moved since: nobody answers for what the letter says of it, and which one that is is said
+            event_get(last)->sequence = 5, event_get(last)->start += 3600, event_get(last)->end += 3600;
+            ops_clear();
+            CHECK(event_answer_to(e, 2, NULL) && posts_to("Declined: Kiln", "me@post.example") == 1 && event_answered()->n == 1 && event_answered()->missed[0].start == time_parse_iso("2031-03-08T15:00:00Z"));
+            CHECK(event_get(last)->my_status == 1);
+        }
+        // The day of the other address, by itself
+        CalEvent *d = NULL;
+        for (int i = 0; (d = event_letter_day(e, i)) && !(event_me(d) && str_eq(event_me(d)->email, "other@post.example")); i++) event_free(d);
+        CHECK(d && !event_same_guest(e, d));
+        ops_clear();
+        if (d) CHECK(event_answer_to(d, 2, NULL) && posts_to("Declined: Kiln", "other@post.example") == 1 && op_last(OP_SEND)->account == 2 && !posts_to("Declined: Kiln", "me@post.example"));
+        if (d) event_free(d);
+        event_free(e);
+        buf_free(&ics);
         kept_none();
     }
 }
@@ -5368,6 +6108,8 @@ static void whose_copy(void) {
         char *z = xcalloc(1, 13 << 20);
         buf_add(&b->data, z, 13 << 20);
         CHECK(!mail_file_aside(&last, 0));
+        b->was = xstrdup("/proc/self/exe"), b->stamp = draft_stamp(b->was); CHECK(mail_file_aside(&last, 1)); // also while it lies where it came from: whoever deletes that has nothing but this
+        b->stamp++; // and is another one by now
         const char *to = mail_file_aside(&last, 1);
         char large[100];
         snprintf(large, sizeof large, "#kept/back/%s/0/", d.letter);
@@ -5377,11 +6119,92 @@ static void whose_copy(void) {
         sealed_rev = 0, all_sealed = true;
         CHECK(!mail_file_aside(&last, 1)); // it is there
         all_sealed = false;
+        // So does one that lies only where it was taken from, by its bytes as they were when it was attached. Another one in its place, as long and of the same time, is not it: neither does it go, nor
+        // does its copy take the name of the first. When the original goes, the copy takes its place
+        const char *at = "/tmp/fosta-model-aside.txt";
+        CHECK(write_file(at, "one", 3, 0600));
+        vec_push(&last.files, ((OutFile){.name = xstrdup("c.txt"), .path = xstrdup(at), .size = 3, .stamp = draft_stamp(at)}));
+        OutFile *c = &last.files.v[2];
+        CHECK(!mail_file_aside(&last, 2) && mail_file_bare(c)); // it has not been read yet
+        last.encrypt = true;
+        draft_attach(&last, 2);
+        COMES(c->sum && c->progress == 1);
+        CHECK((to = mail_file_aside(&last, 2)) && str_eq(c->kept, to));
+        snprintf(large, sizeof large, "%s", c->kept);
+        struct stat was_;
+        Buf got_ = {0};
+        CHECK(!stat(at, &was_) && draft_bytes(c, &got_) && str_eq(got_.p, "one"));
+        buf_free(&got_);
+        CHECK(write_file(at, "two", 3, 0600) && !utimensat(AT_FDCWD, at, (struct timespec[2]){was_.st_atim, was_.st_mtim}, 0));
+        CHECK(!draft_bytes(c, &got_) && str_eq(mail_file_aside(&last, 2), large));
+        c->sum = 0, c->stamp = draft_stamp(at); // attached once more
+        draft_attach(&last, 2);
+        COMES(c->sum && c->progress == 1);
+        CHECK((to = mail_file_aside(&last, 2)) && !str_eq(to, large));
+        // Two files of which the program once thought that they are one: each has its own name, and what an earlier version of the program sealed for one of them is not taken for the other
+        const char *pair[] = {"069059", "133406"};
+        char names[2][100];
+        for (int i = 0; i < 2; i++) {
+            CHECK(write_file(at, pair[i], 6, 0600));
+            c->size = 6, c->sum = 0, c->stamp = draft_stamp(at);
+            draft_attach(&last, 2);
+            COMES(c->sum && c->progress == 1);
+            CHECK((to = mail_file_aside(&last, 2)) && strlen(to) < 80);
+            snprintf(names[i], sizeof *names, "%s", to);
+        }
+        CHECK(!str_eq(names[0], names[1]));
+        CHECK(draft_is(c, pair[1], 6) && !draft_is(c, pair[0], 6));
+        last.encrypt = false;
+        snprintf(large, sizeof large, "%s", c->kept);
+        CHECK(!mail_file_back(&last, 2));
+        unlink(at);
+        CHECK(!mail_file_back(&last, 2) && c->path); // there is no copy either
+        all_sealed = true;
+        c->error = xstrdup("This file cannot be read");
+        CHECK(mail_file_back(&last, 2) && !c->path && !c->error && str_eq(c->blob, large) && c->blob_in == 1 && c->progress == 1);
+        CHECK(!mail_file_aside(&last, 2));
+        all_sealed = false;
         free(z);
         draft_free(&d); draft_free(&back); draft_free(&last); draft_free(&again);
         mail_shutdown(); ops_clear();
         for (int i = 0; i < kept_keys.n; i++) { free(kept_keys.v[i]); free(kept_json.v[i]); }
         kept_keys.n = kept_json.n = 0;
+    }
+}
+// The open copy has a file that the outbox lacks, so the program takes the letter back by itself, and is killed before anybody has read that: the next start says it again, that it was not sent, or that nobody knows
+static const char *hears_now(void) { bool letter; char *t, *last = NULL; while ((t = account_heard(account_get(1), &letter))) free(last), last = t; return last ? last : ""; }
+static void by_itself_and_killed(void) {
+    for (int doubt = 0; doubt < 2; doubt++) {
+        mail_init(false);
+        model_account(1, "me@post.example");
+        Draft d = {.account = 1, .subject = xstrdup("By itself"), .html = xstrdup("<p>x</p>"), .rev = 3}, copy = {0};
+        addr_push(&d.to, NULL, "you@post.example");
+        draft_name(&d);
+        vec_push(&d.files, ((OutFile){.name = xstrdup("a.txt"), .type = xstrdup("text/plain"), .size = 5}));
+        buf_str(&d.files.v[0].data, "paper");
+        draft_copy(&copy, &d);
+        mail_send(&d, 30);
+        if (doubt) model_sent(op_last(OP_SEND)->temp, SENT_DOUBT, "Why.");
+        for (int run = 0; run < 3; run++) {
+            keep_now();
+            char *disk = engine_load_blob("outbox");
+            afresh(disk);
+            free(disk);
+            hears_now();
+            CHECK(mail_unsent(&copy) == (doubt ? 0 : 1) || (printf("    doubt %d, run %d: %d\n", doubt, run, mail_unsent(&copy)), false));
+            CHECK(!mail_posted(&copy));
+            CHECK(!doubt == !strstr(hears_now(), "cannot tell whether it arrived"));
+        }
+        if (doubt) { // it has been read by now
+            spin(2.2);
+            char *disk = engine_load_blob("outbox");
+            afresh(disk);
+            free(disk);
+            hears_now();
+            CHECK(mail_unsent(&copy) == 0 && !mail_posted(&copy) && !*hears_now());
+        }
+        draft_free(&d); draft_free(&copy);
+        kept_none();
     }
 }
 // The disk was full: the later words are in the outbox, and the bytes of the file only in an older copy of the composer's. The letter opens with both, and until it is
@@ -5587,11 +6410,83 @@ static void opens_unsent(void) {
         free(disk);
         CHECK(mail_unsent(&copy) == SAYS[way] || (printf("    way %d: %d\n", way, mail_unsent(&copy)), false));
         // It has been opened, and the disk was too full for a new copy: at the start after that the outbox knows nothing of it any more. That it was taken back is still true (893)
-        if (way == UNDONE) {
+        if (way == UNDONE) { // and when the program had done it, for the open letter had more in it: he has taken nothing back, and is not told so
+            CHECK(str_starts(outbox_at(0).error, "You took this letter back"));
+            disk = engine_load_blob("outbox");
+            const char *at = strstr(disk, "\"undone\":true");
+            Buf its = {0};
+            CHECK(at);
+            if (at) buf_add(&its, disk, (size_t)(at - disk)), buf_str(&its, "\"itself\":true,"), buf_str(&its, at), afresh(its.p);
+            CHECK(outbox_count() == 1 && str_starts(outbox_at(0).error, "Fosta closed before this letter was ready to go"));
+            buf_free(&its);
+            if (at) afresh(disk);
+            free(disk);
             CHECK(!mail_posted(&copy) && !outbox_count() && mail_unsent(&copy) == 0);
             copy.rev++;
             CHECK(mail_unsent(&copy) == -1); // written since, and sent again: of that nobody knows
         }
+        draft_free(&d); draft_free(&copy);
+        kept_none();
+    }
+}
+// After a start the composer's copies are read late, for the disk is slow. What was taken back stands in the outbox meanwhile, and nothing can be done with it there: sent again it would go, and then open as well
+static void copies_late(void) {
+    for (int doubt = 0; doubt < 2; doubt++) {
+        mail_init(false);
+        model_account(1, "me@post.example");
+        Draft d = {.account = 1, .subject = xstrdup("Late"), .html = xstrdup("<p>x</p>"), .rev = 3}, back = {0};
+        addr_push(&d.to, NULL, "you@post.example");
+        draft_name(&d);
+        const int id = mail_send(&d, 30);
+        if (doubt) model_sent(op_last(OP_SEND)->temp, SENT_DOUBT, "Why.");
+        CHECK(mail_unsend(id, &back));
+        draft_free(&back);
+        keep_now();
+        char *disk = engine_load_blob("outbox");
+        afresh(disk);
+        free(disk);
+        outbox_copies_wait("The disk is slow. The letter opens in a moment.");
+        const int it = outbox_at(0).id, was = ops.n;
+        CHECK(outbox_count() == 1 && outbox_at(0).state == 2 && outbox_at(0).rests && !outbox_at(0).again);
+        outbox_retry(it); outbox_let_be(it);
+        CHECK(ops.n == was && outbox_count() == 1 && outbox_at(0).state == 2);
+        CHECK(!mail_unsend(it, &back) && str_starts(mail_unsend_why(), "The disk is slow") && outbox_count() == 1);
+        outbox_copies_wait("Your keyring is locked. Unfinished letters come back when it is open.");
+        CHECK(!mail_unsend(it, &back) && str_starts(mail_unsend_why(), "Your keyring is locked"));
+        outbox_copies_wait(NULL); // there was none of this letter: now it can be
+        CHECK(outbox_count() == 1 && !outbox_at(0).rests && outbox_at(0).again);
+        CHECK(mail_unsend(it, &back) && !outbox_count());
+        draft_free(&back); draft_free(&d);
+        kept_none();
+    }
+}
+// He takes it back, and the program is killed when the outbox has that and the note does not have it yet. The open letter comes back, and at the start after that as well: nobody else has it
+static void note_lags(void) {
+    for (int doubt = 0; doubt < 2; doubt++) {
+        mail_init(false);
+        model_account(1, "me@post.example");
+        Draft d = {.account = 1, .subject = xstrdup("Lags"), .html = xstrdup("<p>x</p>"), .rev = 3}, copy = {0}, back;
+        addr_push(&d.to, NULL, "you@post.example");
+        draft_name(&d);
+        draft_copy(&copy, &d);
+        const int id = mail_send(&d, 30);
+        char key[60];
+        snprintf(key, sizeof key, "op-posted/%s", d.letter);
+        char *sent = engine_load_blob(key);
+        CHECK(sent);
+        if (doubt) model_sent(op_last(OP_SEND)->temp, SENT_DOUBT, "Why.");
+        CHECK(mail_unsend(id, &back));
+        draft_free(&back);
+        keep_now();
+        char *disk = engine_load_blob("outbox");
+        engine_save_blob(key, sent);
+        for (int start = 0; start < 3; start++) {
+            afresh(disk);
+            CHECK(!mail_posted(&copy) || (printf("    doubt %d, start %d\n", doubt, start), false));
+            keep_now();
+            free(disk), disk = engine_load_blob("outbox");
+        }
+        free(disk), free(sent);
         draft_free(&d); draft_free(&copy);
         kept_none();
     }
@@ -5796,7 +6691,7 @@ static void at_once(void) {
     open_->flags = F_DRAFT, set_str(&open_->subject, "Shared"), open_->body = BODY_READY;
     model_email_ready(open_, false);
     Draft theirs = {.account = model_account(2, "work@post.example")->id, .draft_email = open_->id};
-    vec_push(&theirs.files, ((OutFile){.name = xstrdup("a.txt"), .path = xstrdup("/etc/hostname")}));
+    vec_push(&theirs.files, ((OutFile){.name = xstrdup("a.txt"), .path = xstrdup("/etc/hostname"), .stamp = draft_stamp("/etc/hostname")}));
     draft_attach(&theirs, 0); // read by a thread, so it has not gone yet
     stopped_in = 0;
     CHECK(draft_take_back(&theirs) && op_last(OP_WITHDRAW)->account == 1 && stopped_in == theirs.account && brought());
@@ -5806,10 +6701,10 @@ static void at_once(void) {
     // One right after the other, while the thread is just about to end: none is forgotten. And when there is no thread to be had it is done all the same (545)
     int missed = 0;
     for (int i = 0; i < 400; i++) {
-        draft_take_back_mark(1, "0123456789abcdef01234567");
+        draft_take_back_mark(NULL, 1, "0123456789abcdef01234567");
         usleep((unsigned)i % 60);
         to_disk = 0;
-        draft_take_back_mark(1, "0123456789abcdef01234568");
+        draft_take_back_mark(NULL, 1, "0123456789abcdef01234568");
         for (int k = 0; k < 500 && !to_disk; k++) usleep(200);
         missed += !to_disk;
     }
@@ -5817,9 +6712,23 @@ static void at_once(void) {
     usleep(20000);
     to_disk = 0;
     no_threads = true;
-    draft_take_back_mark(1, "0123456789abcdef01234567");
+    draft_take_back_mark(NULL, 1, "0123456789abcdef01234567");
+    CHECK(!to_disk && !mail_certain(mail_certain_when())); // no thread is to be had: the window does not wait for the disk in its place, and nothing is called certain
     no_threads = false;
-    CHECK(to_disk == 1);
+    COMES(to_disk); // it begins as soon as there is one
+    // Whoever asks is told when what was done before is there for certain: not while the disk hangs, nor when it takes nothing, and then it is tried again
+    disk_hangs = true;
+    u64 when = mail_certain_when();
+    for (int k = 0; k < 20; k++) { usleep(2000); CHECK(!mail_certain(when)); }
+    const u64 later = mail_certain_when();
+    no_room_now = true;
+    disk_hangs = false;
+    for (int k = 0; k < 500 && !mail_certain(later); k++) usleep(2000);
+    CHECK(mail_certain(when) < 0 && mail_certain(later) < 0);
+    no_room_now = false;
+    for (int k = 0; k < 500 && mail_certain(later) != 1; k++) usleep(2000);
+    CHECK(mail_certain(when) == 1 && mail_certain(later) == 1);
+    usleep(20000), to_disk = 0;
     draft_free(&d); draft_free(&back); draft_free(&e);
     mail_shutdown();
     ops_clear();
@@ -6282,6 +7191,8 @@ static void photos_asked(void) {
     mail_init(false);
     model_account(1, "me@post.example");
     Contact *c = model_contact(1, "c1"), t;
+    AddressBook *book = model_book(1, "b1");
+    c->book = book->id;
     set_str(&c->name, "Nino");
     c->photo_there = true; // the server has one, and it is still on its way
     int id = c->id;
@@ -6289,7 +7200,8 @@ static void photos_asked(void) {
     CHECK(strstr(asked(), "Tea") && !strstr(asked(), "media"));
     c = contact_get(id);
     c->photo = one_tone(0x112233); // here it is
-    their_photo = ((Image *)c->photo)->id;
+    their_photo = ((Image *)c->photo)->id, says_where = true;
+    ((Image *)c->photo)->kept = xstrdup("1/me@post.example/x\n"), ((Image *)c->photo)->of = id;
     ops_clear(); act_undo(NULL, 0); // of a time when it was not here yet
     CHECK(strstr(asked(), "notes") && !strstr(asked(), "media") && contact_get(id)->photo && contact_get(id)->photo_there);
     ops_clear(); act_redo(NULL, 0);
@@ -6304,12 +7216,21 @@ static void photos_asked(void) {
     CHECK(strstr(asked(), "\"media/*\":{") && strstr(asked(), "data:image/gif;base64,R0lGODlhLCBub3Qgb3Vycw=="));
     t = *contact_get(id); t.photo = NULL; ops_clear(); contact_save(&t);
     CHECK(strstr(asked(), "\"media/*\":null") && !contact_get(id)->photo && !contact_get(id)->photo_there);
-    ops_clear(); act_undo(NULL, 0); act_undo(NULL, 0);
+    book->shared = true; // others read that book by now: then the place does not go there, also not by Undo
+    ops_clear(); act_undo(NULL, 0);
+    CHECK(strstr(asked(), "image/gif;base64,R0lGODlhLCB3aXRob3V0IHRoZSBwbGFjZQ"));
+    book->shared = false;
+    act_undo(NULL, 0);
     contact_delete(id); ops_clear(); act_undo(NULL, 0); // made again, with its photo
     CHECK(strstr(asked(), "\"media\":{\"photo\":{") && strstr(asked(), "image/gif") && strstr(asked(), "uid"));
+    CHECK(!strstr(asked(), "d2l0aG91dCB0aGUgcGxhY2U"));
+    // The same picture goes to somebody else of this account, as when two are made one: he may stand in a book that others read, so it goes without the place
+    t = (Contact){.name = "Another", .account = 1, .photo = contact_get(id)->photo}; ops_clear(); contact_save(&t);
+    CHECK(strstr(asked(), "image/gif;base64,R0lGODlhLCB3aXRob3V0IHRoZSBwbGFjZQ"));
     t = (Contact){.name = "New", .account = 1, .photo = one_tone(0x00AA00)}; t.photo_there = false; ops_clear(); contact_save(&t);
     CHECK(strstr(asked(), "\"media\":{\"photo\":{") && strstr(asked(), "image/jpeg"));
-    ((Image *)t.photo)->opaque = false; // it can be seen through: no JPEG
+    image_free(t.photo);
+    t.photo = one_tone(0x00AA00), ((Image *)t.photo)->opaque = false; // another one, which can be seen through: no JPEG
     t.name = "Clear"; ops_clear(); contact_save(&t);
     CHECK(strstr(asked(), "data:image/png;base64,iVBORw0KGgo"));
     image_free(t.photo);
@@ -6326,7 +7247,7 @@ static void photos_asked(void) {
     CHECK(now && now->len == 1 && str_eq(json_str(json_get(now, "photo"), "blobId"), "new"));
     CHECK(!json_get(jmap_json_patched(&a, J2("{\"id\":\"c\"}"), J2("{\"media/*\":null}")), "media"));
     arena_free(&a);
-    their_photo = 0;
+    their_photo = 0, says_where = false;
     mail_shutdown();
     ops_clear();
 }
@@ -6337,7 +7258,7 @@ static void no_number(void) {
     int box[2] = {real_box("Mb1", "Inbox", ROLE_INBOX), 0}, v[2][3];
     Mailbox *b = model_box(3, "Mb9");
     set_str(&b->name, "Every");
-    b->may_seen = true;
+    b->may_seen = b->may_keywords = true;
     box[1] = b->id;
     for (int k = 0; k < 2; k++) for (int i = 0; i < 3; i++) {
         char jid[20], thread[20];
@@ -6353,6 +7274,155 @@ static void no_number(void) {
     CHECK(str_eq(act_last(), "Marked as read") && email_get(v[1][2])->flags & F_SEEN);
     act_flag(v[1], 3, F_SEEN, false);
     CHECK(str_eq(act_last(), "Marked as unread"));
+    // The other marks as well: the server refuses them for the same letters
+    static const struct { u32 flag; const char *on, *off; } MARKS[] = {{F_STAR, "Starred the letters", "Removed the star from the letters"}, {F_PINNED, "Pinned the letters", "Unpinned the letters"},
+                                                                      {F_IMPORTANT, "Marked the letters as important", "Marked the letters as not important"}};
+    for (int i = 0; i < COUNT(MARKS); i++) for (int on = 1; on >= 0; on--) {
+        act_flag(v[1], 1, MARKS[i].flag, on); // of one alone it is said that it is one
+        CHECK(strstr(act_last(), "1 "));
+        act_flag(v[1], 3, MARKS[i].flag, on);
+        CHECK(str_eq(act_last(), on ? MARKS[i].on : MARKS[i].off));
+        CHECK(!(email_get(v[1][2])->flags & MARKS[i].flag) == !on);
+        act_flag(v[0], 3, MARKS[i].flag, on); // one's own are counted
+        CHECK(strstr(act_last(), "3"));
+    }
+    const int label = label_create("Trip", 0);
+    act_label(v[0], 3, label, true);
+    CHECK(strstr(act_last(), "3"));
+    act_label(v[1], 3, label, true);
+    CHECK(str_eq(act_last(), "Added the label Trip to the letters"));
+    mail_shutdown();
+    ops_clear();
+}
+// The index beside the window: while letters wait to be read a search names those that it knows, and no others; and a letter whose words have changed answers to the new ones only
+static int differs(const char *q) { // the index against the letters themselves
+    SNode *s = search_parse(q);
+    u64 *bits = xcalloc((size_t)m.n_em / 64 + 1, sizeof *bits);
+    int wrong = 0;
+    const bool all_in = search_run(s, bits);
+    for (int e = 1; e < m.n_em; e++) if (email_live(e)) { const bool is = bits[e >> 6] >> (e & 63) & 1; wrong += all_in ? is != search_one(s, e) : is && !search_one(s, e); }
+    search_free(s);
+    free(bits);
+    return wrong;
+}
+static void index_beside(void) {
+    enum { N = 9000 };
+    static const char *const ASK[] = {"kiln", "-kiln", "winter OR kiln", "\"kiln fire\"", "winter -\"fire word1\"", "ki"};
+    mail_init(false);
+    model_account(1, "me@post.example");
+    const int in = real_box("Mb1", "Inbox", ROLE_INBOX);
+    for (int i = 0; i < N; i++) {
+        char jid[24], thread[24];
+        snprintf(jid, sizeof jid, "E%d", i); snprintf(thread, sizeof thread, "T%d", i);
+        Email *e = model_email(1, jid, thread);
+        e->subject = xstrdup(i % 3 ? "The kiln fire" : "A winter word");
+        e->date = e->sent = 1000000 + i;
+        vec_push(&e->boxes, in);
+        model_email_ready(e, false);
+    }
+    Query q = {.box = in, .search = "kiln"};
+    const int first = list_count(&q);
+    CHECK(search_behind() && first > 500 && first < N / 3 * 2 && mail_list(&q).searching); // a part of them is there with the first letter typed
+    for (int i = 0; i < COUNT(ASK); i++) CHECK(!differs(ASK[i]));
+    for (int i = 0; i < 4000 && search_behind(); i++) loop_step(.002);
+    CHECK(!search_behind() && list_count(&q) == N / 3 * 2);
+    for (int i = 0; i < COUNT(ASK); i++) CHECK(!differs(ASK[i]));
+    // Long texts that are another one each time: more words of nobody than of somebody, which are swept out in pieces
+    enum { BIG = 60, WORDS = 9000 };
+    u32 r = 77;
+    for (int round = 0; round < 6; round++) {
+        for (int i = 1; i <= BIG; i++) {
+            if (round && i % 5 == round % 5) continue;
+            Buf b = {0};
+            for (int k = 0; k < WORDS; k++) { r = r * 1103515245u + 12345u; buf_fmt(&b, "%s%d ", k % 40 ? "word" : "fire ", (int)(r >> 16) % 3000); if (k == 5000) buf_fmt(&b, "round%d of <b>%d</b> ", round, i); }
+            Email *e = m.em[i];
+            char **text = i % 2 ? &e->text : &e->html;
+            free(*text);
+            *text = b.p;
+            search_index(e);
+        }
+        search_finish();
+        for (int turn = 0; turn < 40; turn++) {
+            char a[80];
+            snprintf(a, sizeof a, turn % 4 == 0 ? "word%d" : turn % 4 == 1 ? "\"fire word%d\"" : turn % 4 == 2 ? "-word%d word7" : "\"round%d of\"", turn % 4 == 3 ? turn / 4 % 6 : turn * 71 % 3000);
+            CHECK(!differs(a));
+            loop_step(.001);
+        }
+        int is = 0;
+        char a[40];
+        snprintf(a, sizeof a, "\"round%d of\"", round);
+        SNode *s = search_parse(a);
+        for (int i = 1; i <= BIG; i++) is += search_one(s, i); // the text itself: those that are changed in this round, and nobody else
+        search_free(s);
+        CHECK(is == (round ? BIG - BIG / 5 : BIG));
+    }
+    // The numbers of the index come to their end: nobody is found in another one's place, before that and after it
+    extern int search_numbers;
+    const int numbers = search_numbers;
+    search_numbers = N + 700;
+    for (int i = 0; i < 2000; i++) {
+        Email *e = m.em[1 + i % 300];
+        free(e->text);
+        e->text = xmalloc(60);
+        snprintf(e->text, 60, "turn%d only%d", i, e->id);
+        search_index(e);
+        if (i % 97) continue;
+        char a[40];
+        snprintf(a, sizeof a, "turn%d", i); CHECK(!differs(a));
+        snprintf(a, sizeof a, "only%d", e->id); CHECK(!differs(a) && !differs("kiln"));
+    }
+    search_finish();
+    for (int i = 0; i < 300; i += 7) { char a[40]; snprintf(a, sizeof a, "turn%d", 1700 + i); CHECK(!differs(a)); Query one = {.search = a}; CHECK(list_count(&one) == 1); }
+    search_numbers = numbers;
+    // Letters of which nothing is kept take their time all the same: of 40 with 1 MB of blanks only the first ones are read with the letter typed
+    search_finish();
+    for (int i = 1; i <= 40; i++) { Email *e = m.em[i]; free(e->text); e->text = xmalloc((1 << 20) + 9); memset(e->text, ' ', 1 << 20); snprintf(e->text + (1 << 20), 9, "end%d", i); search_index(e); }
+    SNode *s = search_parse("end39");
+    u64 *bits = xcalloc((size_t)m.n_em / 64 + 1, sizeof *bits);
+    CHECK(!search_run(s, bits) && search_behind());
+    search_finish();
+    CHECK(search_run(s, bits) && bits[39 >> 6] >> 39 & 1);
+    // And so do subjects, names of files and addresses, whatever the letter itself says: 1 MB of each
+    for (int way = 0; way < 4; way++) {
+        for (int i = 1; i <= 40; i++) {
+            Email *e = m.em[i];
+            char *big = xmalloc((1 << 20) + 20);
+            memset(big, ' ', 1 << 20), snprintf(big + (1 << 20), 20, "way%dend%d", way, i);
+            free(e->text), e->text = xstrdup("-");
+            if (way == 0) free(e->subject), e->subject = big;
+            else if (way == 1) vec_push(&e->files, ((Attachment){.name = big}));
+            else vec_push(way == 2 ? &e->cc : &e->to, ((Addr){way == 2 ? big : xstrdup("x"), way == 2 ? xstrdup("x@y.example") : big}));
+            search_index(e);
+        }
+        char last[20];
+        snprintf(last, sizeof last, "way%dend39", way);
+        SNode *w = search_parse(last);
+        CHECK((!search_run(w, bits) && search_behind()) || (printf("    way %d: all at once\n", way), false));
+        search_finish();
+        search_free(w);
+    }
+    // And the name that an address has in the contacts: it is read with each letter from there
+    Contact many_ = {.name = xmalloc((1 << 20) + 9), .account = account_at(0)->id};
+    memset(many_.name, 'n', (1 << 20) + 8), many_.name[(1 << 20) + 8] = 0;
+    vec_push(&many_.emails, ((Field){xstrdup(""), xstrdup("known@y.example")}));
+    contact_save(&many_);
+    for (int i = 1; i <= 40; i++) {
+        Email *e = m.em[i];
+        for (int k = 0; k < e->from.n; k++) free(e->from.v[k].name), free(e->from.v[k].email);
+        e->from.n = 0;
+        vec_push(&e->from, ((Addr){xstrdup("x"), xstrdup("known@y.example")}));
+        free(e->subject), e->subject = xstrdup(i == 39 ? "knownend39" : "short");
+        for (int k = 0; k < e->files.n; k++) free(e->files.v[k].name), e->files.v[k].name = NULL;
+        for (int k = 0; k < e->cc.n; k++) free(e->cc.v[k].name), e->cc.v[k].name = NULL;
+        for (int k = 0; k < e->to.n; k++) free(e->to.v[k].email), e->to.v[k].email = xstrdup("y@y.example");
+        search_index(e);
+    }
+    SNode *known = search_parse("knownend39");
+    CHECK(!search_run(known, bits) && search_behind());
+    search_finish();
+    search_free(known);
+    free(many_.name), free(many_.emails.v[0].label), free(many_.emails.v[0].value), vec_free(&many_.emails);
+    search_free(s), free(bits);
     mail_shutdown();
     ops_clear();
 }
@@ -6674,6 +7744,14 @@ static void draft_goes(void) {
     CHECK(ops.n == 1 && o && o->draft_id == was && o->n == 1 && str_eq(o->jids[0], "D1") && !email_get(email) && !act_last() && !act_undo(NULL, 0));
     spin(1.3);
     CHECK(ops.n == 1);
+    // Sent: that the letter is over is written down before the order to send it. Else a program that is killed between the two would leave its open draft for good
+    Draft z = {.account = 1, .subject = xstrdup("Over"), .html = xstrdup("x")};
+    draft_name(&z);
+    vec_push(&z.to, ((Addr){NULL, xstrdup("beka@post.example")}));
+    rev_kept_ = 0;
+    CHECK(mail_send(&z, 60) && str_eq(letter_kept_, z.letter) && rev_kept_ == 0x7fffffff);
+    CHECK(mail_unsend(outbox_at(outbox_count() - 1).id, NULL));
+    draft_free(&z);
     // A letter that was never saved: nobody has to look for it
     Draft n = {.account = 1, .subject = xstrdup("New"), .html = xstrdup("x")};
     draft_name(&n);
@@ -6703,7 +7781,23 @@ static void draft_goes(void) {
     withdrawing = true;
     k.encrypt = true;
     CHECK(!draft_was_sealed(M));
+    // What lies only there is named in the order, once, and the letter knows from now on where it will be; what lies where it was taken from as well: it can be written to at any time. With where that is, and its hash
+    const int had_files = k.files.n;
+    struct stat exe_ = {0};
+    stat("/proc/self/exe", &exe_);
+    draft_name(&k);
+    vec_push(&k.files, ((OutFile){.name = xstrdup("only there.pdf"), .type = xstrdup("application/pdf"), .size = 70, .blob = xstrdup("G-only"), .progress = 1}));
+    vec_push(&k.files, ((OutFile){.name = xstrdup("here"), .type = xstrdup("text/plain"), .size = exe_.st_size, .blob = xstrdup("G-here"), .path = xstrdup("/proc/self/exe"), .sum = 77, .progress = 1}));
+    vec_push(&k.files, ((OutFile){.name = xstrdup("empty.txt"), .type = xstrdup("text/plain"), .blob = xstrdup("G-empty"), .progress = 1})); // a file as well
     int number = draft_take_back(&k);
+    {
+        const Op *w = op_last(OP_WITHDRAW);
+        int only = 0;
+        for (int i = 0; i < w->n_remove; i++) { only += strstr(w->remove[i], "\t70\tG-only\t\t0\t\tonly there.pdf") != NULL; only += 10 * (strstr(w->remove[i], "\tG-here\t\t77\t/proc/self/exe\there") != NULL); }
+        CHECK(only == 11 && str_starts(k.files.v[had_files].kept, "#kept/back/") && str_eq(k.files.v[had_files].blob, "G-only") && str_starts(k.files.v[had_files + 1].kept, "#kept/back/"));
+        CHECK(w->n_remove == 4 && strstr(w->remove[3], "\t0\tG-empty\t\t0\t\tempty.txt") && *w->remove[0] == '+' && str_starts(w->remove[0] + 1, k.letter)); // and that the letter goes on
+        for (int i = 0; i < w->n_remove; i++) if (strstr(w->remove[i], "only there")) CHECK(str_starts(w->remove[i], k.files.v[had_files].kept + strlen("#kept/")) && w->remove[i][strlen(k.files.v[had_files].kept) - strlen("#kept/")] == '\t');
+    }
     CHECK(draft_was_sealed(M) && !draft_was_sealed(k.mark) && !draft_was_sealed(NULL));
     o = op_last(OP_WITHDRAW);
     CHECK(o && str_eq(o->name, M) && o->n == 1 && str_eq(o->jids[0], "K1") && o->temp == number && !email_get(in[1]) && !str_eq(k.mark, M) && !k.id && !k.draft_email);
@@ -6803,7 +7897,7 @@ static void draft_goes(void) {
         draft_save(&k); // and the next version says the name that this one has
         CHECK(str_eq(k.files.v[0].blob, again ? "p2-4" : "p1-4"));
         OutFile *f = &k.files.v[0];
-        free(f->name), free(f->type), free(f->blob), buf_free(&f->data);
+        free(f->name), free(f->type), free(f->blob), free(f->mark), buf_free(&f->data);
         k.files.n = 0;
         draft_save(&k);
         model_draft_files(1, k.id, (const char *const[]){again ? "p2-4" : "p1-4", "late"}, 2); // the news of the version before comes only now
@@ -6983,7 +8077,8 @@ static void late_for_another(void) {
     const int asked = of_account(1, 0), want[] = {of_account(1, 5), of_account(1, 6), of_account(1, 7)};
     CHECK(mail_export((int[]){asked, of_account(2, 0)}, 2, a, true, err));
     account_remove(2);
-    CHECK(!exports_busy() && access(a, F_OK));
+    COMES(!exports_busy());
+    CHECK(access(a, F_OK));
     CHECK(mail_export(want, 3, b, true, err));
     spin(1);
     Buf t = {0};
@@ -7147,6 +8242,7 @@ static CalEvent *meeting(const char *uid, i64 start, const char *zone, const cha
     return e;
 }
 static void calendar_afresh(void) {
+    engine_save_blob("days-out", "{}"); // another world: its days are not those of the one before
     mail_init(false);
     model_account(1, "me@post.example"); model_account(2, "work@post.example");
     model_calendar(1, "C1"); model_calendar(1, "C2"); model_calendar(2, "C9");
@@ -8066,6 +9162,12 @@ static void undo_among_others(void) {
 static char *served_there(const char *kind, const char *jid) { const int at = str_eq(kind, "CalendarEvent") ? served_at(jid) : -1; return at < 0 ? NULL : xstrdup(served[at].json); }
 static const char *served_json(int id) { const int at = served_at(served_as(id)); return at < 0 ? "" : served[at].json; }
 static int said_of(int id, const char *who) { const CalEvent *e = event_get(id); for (int i = 0; e && i < e->guests.n; i++) if (str_eq(e->guests.v[i].email, who)) return e->guests.v[i].status; return -1; }
+static const Json *day_there(Arena *a, const Json *event) { // as a patch that writes it
+    Json *day = arena_alloc(a, sizeof *day), *out = arena_alloc(a, sizeof *out);
+    *day = *json_get(json_get(event, "recurrenceOverrides"), "D"), day->key = (char *)"recurrenceOverrides/D", day->next = NULL;
+    *out = (Json){.type = J_OBJ, .child = day, .len = 1};
+    return out;
+}
 static void beside_the_shown(void) {
     int id;
     CalEvent *e;
@@ -8260,6 +9362,15 @@ static void beside_the_shown(void) {
         e = event_copy(event_get(event_find(1, "u1", there("2031-03-05 9:00")))); e->start += 3600; e->end += 3600; CHECK(event_save_hears(e, 0, 0) == (k ? HEARS_GUESTS : HEARS_NOBODY)); event_free(e);
         mail_shutdown();
     }
+    // Nor that this day goes, and comes back (seed 7006). Of any other they hear, both times
+    for (int k = 0; k < 2; k++) {
+        both_afresh(); id = meet("u1", "2031-03-04 9:00", "FREQ=DAILY;COUNT=4", true); const i64 at = there("2031-03-05 9:00");
+        e = day_of(id, "2031-03-05 9:00"); for (int i = e->guests.n; i-- > 0;) if (!e->guests.v[i].organizer) { free(e->guests.v[i].name); free(e->guests.v[i].email); vec_del(&e->guests, i); } event_save(e, 1, at); event_free(e); CHECK(agree("a day without him"));
+        id = event_find_uid("u1"); const i64 goes = k ? there("2031-03-06 9:00") : at; const int day = event_find(1, "u1", goes);
+        const Hears want = k ? HEARS_GUESTS : HEARS_NOBODY;
+        CHECK(event_delete_hears(k ? id : day, 1, goes) == want); event_delete(k ? id : day, 1, goes); CHECK(loud() == k); CHECK(agree("a day goes"));
+        CHECK(act_hears(true, NULL) == want); act_undo(NULL, 0); CHECK(loud() == k); CHECK(agree("and is back")); CHECK(event_find(1, "u1", at) != id); mail_shutdown();
+    }
     // 1085: "This and later ones" on the first day that is left means all of them. No series without a day stays behind, of which its guests would never hear that it is over
     both_afresh(); id = meet("u1", "2031-03-04 9:00", "FREQ=DAILY;COUNT=4", true); event_delete(id, 1, there("2031-03-04 9:00")); CHECK(agree("the first day goes"));
     changed_to(day_of(id, "2031-03-05 9:00"), "2031-03-05 12:00", NULL, 2, "2031-03-05 9:00"); CHECK(agree("all that is left")); CHECK(served_n == 1 && event_find_uid("u1") == id); mail_shutdown();
@@ -8287,6 +9398,14 @@ static void beside_the_shown(void) {
         const int back = event_find(1, "u1", at); CHECK(back != id && event_get(back)->start == at && !event_get(back)->place == !event_get(id)->place && !said_of(back, "guest@else.example")); // a no would be the last that he hears
         mail_shutdown();
     }
+    // Yes to all of them, before one of them moves or while it is elsewhere: when Undo brings that day back, the yes counts for its old hour only if it was given to that (seed 3118)
+    for (int k = 0; k < 2; k++) {
+        both_afresh(); id = meet("u1", "2031-03-04 9:00", "FREQ=DAILY;COUNT=4", true); const i64 at = there("2031-03-05 9:00");
+        if (!k) elsewhere(served_as(id), "{\"participants/p2/participationStatus\":\"accepted\"}");
+        changed_to(day_of(id, "2031-03-05 9:00"), "2031-03-05 12:00", NULL, 1, "2031-03-05 9:00"); CHECK(loud()); CHECK(agree("a day moves")); CHECK(!said_of(event_find(1, "u1", at), "guest@else.example"));
+        if (k) elsewhere(served_as(id), "{\"participants/p2/participationStatus\":\"accepted\"}");
+        CHECK(said_of(id, "guest@else.example") == 1); act_undo(NULL, 0); CHECK(loud()); CHECK(agree("Undo of that")); CHECK(said_of(event_find(1, "u1", at), "guest@else.example") == !k && event_get(event_find(1, "u1", at))->start == at); mail_shutdown();
+    }
     // 1088: somebody is asked to one day, then to all of them, and Undo: he goes from all first, that day too, and is asked to it after that, under a higher number. Who has said no in between has no letter coming that calls it off
     for (int k = 0; k < 2; k++) {
         both_afresh(); id = meet("u1", "2031-03-04 9:00", "FREQ=DAILY;COUNT=4", true);
@@ -8313,6 +9432,49 @@ static void beside_the_shown(void) {
     e = event_copy(event_get(event_find(1, "u1", there("2031-03-05 9:00")))); vec_push(&e->guests, ((Guest){.name = xstrdup(""), .email = xstrdup("new@else.example")})); event_organise(e);
     CHECK(event_save_hears(e, 0, 0) == HEARS_GUESTS); event_save(e, 0, 0); event_free(e); CHECK(loud()); CHECK(agree("somebody is asked to it")); CHECK(event_get(id)->guests.n == 1 && event_get(id)->guests.v[0].organizer && said_of(event_find(1, "u1", there("2031-03-05 9:00")), "new@else.example") == 0);
     CHECK(act_hears(true, NULL) == HEARS_GUESTS); act_undo(NULL, 0); CHECK(loud()); CHECK(agree("and Undo")); mail_shutdown();
+    // 1095: the only guest has said no to one day, and that day goes. Stalwart 1, whose events have a "version", writes to nobody about it, 0.15 does. The order is given aloud either way: he may have said yes since
+    for (int k = 0; k < 2; k++) {
+        both_afresh(); id = meet("u1", "2031-03-04 9:00", "FREQ=DAILY;COUNT=4", true); const i64 at = there("2031-03-05 9:00");
+        elsewhere(served_as(id), k ? "{\"version\":\"2.0\",\"recurrenceOverrides\":{\"2031-03-05T09:00:00\":{\"participants/p2/participationStatus\":\"declined\"}}}" : "{\"recurrenceOverrides\":{\"2031-03-05T09:00:00\":{\"participants/p2/participationStatus\":\"declined\"}}}");
+        CHECK(event_delete_hears(id, 1, at) == (k ? HEARS_NOBODY : HEARS_GUESTS) && event_delete_hears(id, 1, at + 86400) == HEARS_GUESTS && event_delete_hears(id, 0, 0) == HEARS_GUESTS && event_delete_hears(id, 2, at) == HEARS_GUESTS);
+        event_delete(id, 1, at); CHECK(loud()); CHECK(agree("the day that he does not come to goes")); CHECK(act_hears(true, NULL) == HEARS_GUESTS); mail_shutdown();
+    }
+    // 702: a link and a zone are news
+    both_afresh(); id = meet("u1", "2031-03-04 9:00", NULL, true); e = event_copy(event_get(id)); set_str(&e->url, "https://meet.example/a"); CHECK(event_save_hears(e, 0, 0) == HEARS_GUESTS); event_save(e, 0, 0); event_free(e); CHECK(loud()); CHECK(agree("a link"));
+    e = event_copy(event_get(id)); set_str(&e->zone, "Europe/London"); CHECK(event_save_hears(e, 0, 0) == HEARS_GUESTS); event_save(e, 0, 0); event_free(e); CHECK(loud()); CHECK(agree("a zone")); CHECK(act_hears(true, NULL) == HEARS_GUESTS); mail_shutdown();
+    // A day that we deleted from somebody else's series stays deleted when he sends the next version, which brings it back at both kinds of Stalwart: also after a new start, and "this and later ones". Not
+    // when that day has moved, nor when it is back without a newer version (Undo at another computer), nor after our own Undo
+    for (int k = 0; k < 7; k++) {
+        both_afresh(); id = meet("u1", "2031-03-04 9:00", "FREQ=DAILY;COUNT=5", false); const i64 at = there("2031-03-06 9:00");
+        event_delete(id, k == 5 ? 2 : 1, at); CHECK(agree("a day goes"));
+        if (k == 4) { act_undo(NULL, 0); CHECK(agree("Undo")); }
+        if (k == 6) { act_undo(NULL, 0); act_redo(NULL, 0); CHECK(agree("Undo and Redo")); }
+        if (k == 1) { keep_now(); JW w = {0}; jw_obj(&w); days_out_save(&w); jw_end_obj(&w); Arena a = {0}; days_out_account_gone("me@post.example"); days_out_load(json_parse(&a, w.b.p, w.b.n)); arena_free(&a); buf_free(&w.b); }
+        elsewhere(served_as(id), k == 2 ? "{\"title\":\"T9\",\"sequence\":3,\"recurrenceOverrides\":{\"2031-03-06T09:00:00\":{\"start\":\"2031-03-06T12:00:00\"}}}" : k == 3 ? "{\"recurrenceOverrides\":null}"
+                                 : "{\"locations\":{\"1\":{\"name\":\"Attic\"}},\"sequence\":3,\"recurrenceOverrides\":null,\"recurrenceRule\":{\"@type\":\"RecurrenceRule\",\"frequency\":\"daily\",\"count\":5}}");
+        model_changed(CH_CALENDAR);
+        const bool out = k != 2 && k != 3 && k != 4;
+        CHECK((ops.n > 0) == out && !loud()); CHECK(agree("the next version"));
+        i64 t[8]; const int n = rrule_expand(event_get(id), 0, INT64_C(1) << 40, t, 8); int there_ = 0; for (int i = 0; i < n; i++) there_ += t[i] == at || (k == 5 && t[i] > at);
+        CHECK(there_ == (out ? 0 : 1)); if (k != 3 && k != 2) SAME(event_get(id)->place, "Attic"); CHECK(!act_last() || !strstr(act_last(), "Attic"));
+        elsewhere(served_as(id), "{\"title\":\"T8\",\"sequence\":4}"); model_changed(CH_CALENDAR); CHECK(!ops.n); mail_shutdown();
+    }
+    // "This and later ones" far out is one line, and holds as well
+    { both_afresh(); id = meet("u1", "2031-03-04 9:00", "FREQ=DAILY;COUNT=3000", false); const i64 at = there("2031-03-04 9:00") + 1500 * (i64)86400; event_delete(id, 2, at); CHECK(agree("the later ones go"));
+      elsewhere(served_as(id), "{\"title\":\"T9\",\"sequence\":3,\"recurrenceOverrides\":null,\"recurrenceRule\":{\"@type\":\"RecurrenceRule\",\"frequency\":\"daily\",\"count\":3000}}"); model_changed(CH_CALENDAR); CHECK(ops.n && !loud()); CHECK(agree("the next version"));
+      i64 t[2]; CHECK(!rrule_expand(event_get(id), at, at + 2000 * (i64)86400, t, 2) && rrule_expand(event_get(id), at - 86400, at, t, 2) == 1); SAME(event_get(id)->title, "T9"); mail_shutdown(); }
+    // None of them is dropped for another as long as it lies ahead, however many there are
+    { Buf b = {0}; Arena a = {0}; both_afresh(); id = meet("u1", "2031-03-04 9:00", "FREQ=DAILY;COUNT=5", false); buf_str(&b, "{\"days\":["); for (int i = 0; i < 2100; i++) buf_fmt(&b, "%s{\"who\":\"me@post.example\",\"uid\":\"o%d\",\"day\":1930000000,\"start\":1930000000,\"end\":1930003600,\"sequence\":1}", i ? "," : "", i);
+      buf_str(&b, "]}"); days_out_load(json_parse(&a, b.p, b.n)); event_delete(id, 1, there("2031-03-06 9:00")); JW w = {0}; jw_obj(&w); days_out_save(&w); jw_end_obj(&w); CHECK(strstr(w.b.p, "\"o0\"") && strstr(w.b.p, "\"o2099\"") && strstr(w.b.p, "\"u1\"")); buf_free(&w.b); buf_free(&b); arena_free(&a); mail_shutdown(); }
+    // Stalwart 1 names an organiser by itself where nobody was asked: he is left out, until something was counted that we did not do without a word
+    static const struct { const char *more, *key, *sequence; int guests; } ALONE[] = {{"", "ea084731-8443-58f6-ae6f-eff0847058a3", "", 1}, {",\"scheduleAgent\":\"none\"", "ea084731-8443-58f6-ae6f-eff0847058a3", ",\"sequence\":4", 1},
+        {"", "ea084731-8443-58f6-ae6f-eff0847058a3", ",\"sequence\":1", 2}, {",\"participationStatus\":\"accepted\"", "ea084731-8443-58f6-ae6f-eff0847058a3", "", 2}, {"", "p1", "", 2}};
+    for (int i = 0; i < COUNT(ALONE); i++) {
+        char text[900];
+        snprintf(text, sizeof text, "{\"version\":\"2.0\",\"start\":\"2031-03-04T09:00:00\",\"organizerCalendarAddress\":\"mailto:me@post.example\"%s,\"participants\":{\"p2\":{\"calendarAddress\":\"mailto:a@x.example\",\"roles\":{\"attendee\":true}},\"%s\":{\"calendarAddress\":\"mailto:me@post.example\",\"roles\":{\"owner\":true}%s}}}", ALONE[i].sequence, ALONE[i].key, ALONE[i].more);
+        Arena a = {0}; CalEvent x = {0};
+        CHECK(jmap_event_from_json(json_parse(&a, text, strlen(text)), &x, NULL, NULL) && x.guests.n == ALONE[i].guests); event_clear(&x); arena_free(&a);
+    }
     // 1089: the server has called it off, and says neither when nor under which number. The letter that asked to it is no news any more
     both_afresh(); id = meet("u1", "2031-03-04 9:00", NULL, false); elsewhere(served_as(id), "{\"status\":\"cancelled\",\"sequence\":null,\"updated\":\"2026-01-01T10:00:00Z\"}");
     e = event_copy(event_get(id)); e->id = 0; e->cancelled = false; e->sequence = 2; e->stamp = there("2026-01-01 11:00"); CHECK(event_version(e) == -1 && !event_answer_to(e, 1, NULL)); e->stamp += 60; CHECK(event_version(e) == 1); event_free(e); mail_shutdown();
@@ -8335,6 +9497,29 @@ static void beside_the_shown(void) {
     }
     // 948: an order that has waited is fitted to what the server has by then, not to what we had
     static const struct { const char *was, *now, *patch, *want; } FIT[] = {
+        // All of them move at one computer, and at another a day changes: it goes along under its new name, whichever comes first (seed 3103)
+        {"{\"start\":\"2031-03-04T09:00:00\",\"title\":\"A\",\"recurrenceOverrides\":{\"2031-03-06T09:00:00\":{\"title\":\"X\"}}}", "{\"start\":\"2031-03-04T11:00:00\",\"title\":\"A\",\"recurrenceOverrides\":{\"2031-03-06T11:00:00\":{\"title\":\"X\"}}}", "{\"recurrenceOverrides/2031-03-05T09:00:00\":{\"start\":\"2031-03-05T09:00:00\",\"title\":\"B\"},\"recurrenceOverrides/2031-03-06T09:00:00/title\":\"Y\",\"title\":\"C\"}", "{\"recurrenceOverrides/2031-03-05T11:00:00\":{\"start\":\"2031-03-05T11:00:00\",\"title\":\"B\"},\"recurrenceOverrides/2031-03-06T11:00:00/title\":\"Y\",\"title\":\"C\"}"},
+        {"{\"start\":\"2031-03-04T09:00:00\",\"title\":\"A\"}", "{\"start\":\"2031-03-04T11:00:00\",\"title\":\"A\"}", "{\"recurrenceOverrides/2031-03-05T09:00:00\":{\"excluded\":true}}", "{\"recurrenceOverrides\":{\"2031-03-05T11:00:00\":{\"excluded\":true}}}"},
+        {"{\"start\":\"2031-03-04T09:00:00\",\"title\":\"A\"}", "{\"start\":\"2031-03-04T11:00:00\",\"title\":\"A\"}", "{\"recurrenceOverrides/2031-03-05T09:00:00\":{\"start\":\"2031-03-05T15:00:00\"}}", "{\"recurrenceOverrides\":{\"2031-03-05T11:00:00\":{\"start\":\"2031-03-05T15:00:00\"}}}"},
+        {"{\"start\":\"2031-03-04T09:00:00\",\"title\":\"A\"}", "{\"start\":\"2031-03-04T09:00:00\",\"title\":\"A\",\"recurrenceOverrides\":{\"2031-03-05T09:00:00\":{\"start\":\"2031-03-05T09:00:00\",\"title\":\"B\"},\"2031-03-06T09:00:00\":{\"excluded\":true}}}", "{\"start\":\"2031-03-04T11:00:00\",\"title\":\"C\"}", "{\"start\":\"2031-03-04T11:00:00\",\"title\":\"C\",\"recurrenceOverrides/2031-03-05T09:00:00\":null,\"recurrenceOverrides/2031-03-05T11:00:00\":{\"start\":\"2031-03-05T11:00:00\",\"title\":\"B\"},\"recurrenceOverrides/2031-03-06T09:00:00\":null,\"recurrenceOverrides/2031-03-06T11:00:00\":{\"excluded\":true}}"},
+        {"{\"start\":\"2031-03-04T09:00:00\",\"title\":\"A\",\"recurrenceOverrides\":{\"2031-03-05T09:00:00\":{\"title\":\"B\"}}}", "{\"start\":\"2031-03-04T09:00:00\",\"title\":\"A\",\"recurrenceOverrides\":{\"2031-03-05T09:00:00\":{\"title\":\"B\"}}}", "{\"start\":\"2031-03-04T11:00:00\",\"recurrenceOverrides/2031-03-05T09:00:00\":null}", "{\"start\":\"2031-03-04T11:00:00\",\"recurrenceOverrides/2031-03-05T09:00:00\":null}"},
+        {"{\"start\":\"2031-03-04T09:00:00\",\"title\":\"A\"}", "{\"start\":\"2031-03-04T09:00:00\",\"title\":\"A\",\"recurrenceOverrides\":{\"2031-03-05T09:00:00\":{\"title\":\"B\"}}}", "{\"title\":\"C\"}", "{\"title\":\"C\"}"},
+        {"{\"start\":\"2031-03-04T09:00:00\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}}}", "{\"start\":\"2031-03-04T09:00:00\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}},\"recurrenceOverrides\":{\"2031-03-05T09:00:00\":{\"start\":\"2031-03-05T09:00:00\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"},\"p4\":{\"calendarAddress\":\"mailto:d@x\"}}}}}", "{\"start\":\"2031-03-04T11:00:00\",\"participants/p2\":null}", "{\"start\":\"2031-03-04T11:00:00\",\"participants/p2\":null,\"recurrenceOverrides/2031-03-05T09:00:00\":null,\"recurrenceOverrides/2031-03-05T11:00:00\":{\"start\":\"2031-03-05T11:00:00\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"},\"p4\":{\"calendarAddress\":\"mailto:d@x\"}}}}"},
+        // Stalwart 1 writes the guests of a day in another form than they came in: nobody is on it again for that (seed 7023)
+        {"{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}},\"recurrenceOverrides\":{\"D\":{\"title\":\"X\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}}}}}", "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}},\"recurrenceOverrides\":{\"D\":{\"title\":\"X\",\"participants/p2\":null}}}", "{\"recurrenceOverrides/D\":{\"title\":\"Y\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}}}}", "{\"recurrenceOverrides/D\":{\"title\":\"Y\",\"participants/p2\":null}}"},
+        {"{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}},\"recurrenceOverrides\":{\"D\":{\"title\":\"X\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}}}}}", "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}},\"recurrenceOverrides\":{\"D\":{\"title\":\"X\",\"participants/p2\":null}}}", "{\"recurrenceOverrides/D\":{\"title\":\"X\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}}}}", "{\"recurrenceOverrides/D\":{\"title\":\"X\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}}}}"},
+        // "Until then" goes along as well
+        {"{\"start\":\"2031-03-04T09:00:00\"}", "{\"start\":\"2031-03-05T09:00:00\"}", "{\"title\":\"B\",\"recurrenceRule\":{\"frequency\":\"daily\",\"until\":\"2031-03-05T08:59:59\"}}", "{\"title\":\"B\",\"recurrenceRule\":{\"frequency\":\"daily\",\"until\":\"2031-03-06T08:59:59\"}}"},
+        {"{\"start\":\"2031-03-04T09:00:00\"}", "{\"start\":\"2031-03-04T09:00:00\"}", "{\"recurrenceRule\":{\"frequency\":\"daily\",\"until\":\"2031-03-05T08:59:59\"}}", "{\"recurrenceRule\":{\"frequency\":\"daily\",\"until\":\"2031-03-05T08:59:59\"}}"},
+        {"{\"start\":\"2031-03-04T09:00:00\"}", "{\"start\":\"2031-03-05T09:00:00\"}", "{\"start\":\"2031-03-04T10:00:00\",\"recurrenceRule\":{\"frequency\":\"daily\",\"until\":\"2031-03-05T09:59:59\"}}", "{\"start\":\"2031-03-04T10:00:00\",\"recurrenceRule\":{\"frequency\":\"daily\",\"until\":\"2031-03-05T09:59:59\"}}"},
+        {"{\"start\":\"2031-03-04T09:00:00\"}", "{\"start\":\"2031-03-04T09:00:00\",\"recurrenceRule\":{\"frequency\":\"daily\",\"until\":\"2031-03-05T08:59:59\"}}", "{\"start\":\"2031-03-05T09:00:00\"}", "{\"start\":\"2031-03-05T09:00:00\",\"recurrenceRule\":{\"frequency\":\"daily\",\"until\":\"2031-03-06T08:59:59\"}}"},
+        {"{\"start\":\"2031-03-04T09:00:00\",\"recurrenceRule\":{\"frequency\":\"daily\",\"until\":\"2031-03-05T08:59:59\"}}", "{\"start\":\"2031-03-04T09:00:00\",\"recurrenceRule\":{\"frequency\":\"daily\",\"until\":\"2031-03-05T08:59:59\"}}", "{\"start\":\"2031-03-05T09:00:00\"}", "{\"start\":\"2031-03-05T09:00:00\"}"},
+        // one takes a guest off all of them, the other gives a day a list of its own: he is off that one too, unless who took him off left him there (seed 3104)
+        {"{\"title\":\"A\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}},\"recurrenceOverrides\":{\"E\":{\"title\":\"C\"}}}", "{\"title\":\"A\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}},\"recurrenceOverrides\":{\"E\":{\"title\":\"C\"},\"D\":{\"start\":\"T\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}}}}}", "{\"participants/p2\":null}", "{\"participants/p2\":null,\"recurrenceOverrides/D\":{\"start\":\"T\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}}}}"},
+        {"{\"title\":\"A\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}},\"recurrenceOverrides\":{\"E\":{\"title\":\"C\"}}}", "{\"title\":\"A\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}},\"recurrenceOverrides\":{\"E\":{\"title\":\"C\"}}}", "{\"recurrenceOverrides/D\":{\"start\":\"T\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}}}}", "{\"recurrenceOverrides/D\":{\"start\":\"T\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}}}}"},
+        {"{\"title\":\"A\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}}}", "{\"title\":\"A\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}}}", "{\"recurrenceOverrides/D\":{\"start\":\"T\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}}}}", "{\"recurrenceOverrides\":{\"D\":{\"start\":\"T\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}}}}}"},
+        {"{\"title\":\"A\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}},\"recurrenceOverrides\":{\"E\":{\"title\":\"C\"}}}", "{\"title\":\"A\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}},\"recurrenceOverrides\":{\"E\":{\"title\":\"C\"},\"D\":{\"start\":\"T\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}}}}}", "{\"participants/p2\":null,\"recurrenceOverrides/D\":{\"start\":\"T\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}}}}", "{\"participants/p2\":null,\"recurrenceOverrides/D\":{\"start\":\"T\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}}}}"},
+        {"{\"title\":\"A\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}},\"recurrenceOverrides\":{\"E\":{\"title\":\"C\"}}}", "{\"title\":\"A\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}},\"recurrenceOverrides\":{\"E\":{\"title\":\"C\"},\"D\":{\"start\":\"T\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}}}}}", "{\"recurrenceOverrides/D/title\":\"B\"}", "{\"recurrenceOverrides/D/title\":\"B\"}"},
 #define WHO(k, who, st) "\"" k "\":{\"calendarAddress\":\"mailto:" who "\",\"participationStatus\":\"" st "\"}"
         // The list has been written anew, with other names in it: the one who is meant is found by the address
         {"{\"participants\":{" WHO("p1", "me@x", "accepted") "," WHO("p2", "a@x", "accepted") "," WHO("p3", "b@x", "accepted") "}}", "{\"participants\":{" WHO("p1", "me@x", "accepted") "," WHO("p2", "b@x", "accepted") "," WHO("p3", "a@x", "accepted") "}}",
@@ -8363,7 +9548,8 @@ static void beside_the_shown(void) {
         {NOW_IS("\"2031-03-05T09:00:00\":{}"), "{\"title\":\"B\"}", "{\"title\":\"B\",\"recurrenceOverrides/2031-03-05T09:00:00/freeBusyStatus\":\"busy\"}"},
         {NOW_IS("\"2031-03-05T09:00:00\":{\"title\":\"B\"}"), "{\"title\":\"B\"}", "{\"title\":\"B\",\"recurrenceOverrides/2031-03-05T09:00:00/freeBusyStatus\":\"busy\"}"},
         {NOW_IS("\"2031-03-05T09:00:00\":{}"), "{\"recurrenceOverrides/2031-03-05T09:00:00\":{\"excluded\":true}}", "{\"recurrenceOverrides/2031-03-05T09:00:00\":{\"excluded\":true}}"},
-        {NOW_IS("\"2031-03-05T09:00:00\":{\"title\":\"C\"}"), "{\"recurrenceOverrides/2031-03-05T09:00:00\":{\"title\":\"A\"}}", "{\"recurrenceOverrides/2031-03-05T09:00:00\":{\"freeBusyStatus\":\"busy\"}}"},
+        {NOW_IS("\"2031-03-05T09:00:00\":{\"title\":\"C\"}"), "{\"recurrenceOverrides/2031-03-05T09:00:00\":{\"title\":\"A\"}}", "{\"recurrenceOverrides/2031-03-05T09:00:00\":{\"title\":\"A\",\"freeBusyStatus\":\"busy\"}}"}, // 0.15 takes nothing from the series
+        {"{\"version\":\"2.0\",\"start\":\"2031-03-04T09:00:00\",\"title\":\"A\",\"recurrenceRule\":{\"frequency\":\"daily\",\"count\":4},\"recurrenceOverrides\":{\"2031-03-05T09:00:00\":{\"title\":\"C\"}}}", "{\"recurrenceOverrides/2031-03-05T09:00:00\":{\"title\":\"A\"}}", "{\"recurrenceOverrides/2031-03-05T09:00:00\":{\"freeBusyStatus\":\"busy\"}}"},
         {NOW_IS("\"2031-03-05T10:00:00\":{},\"2031-03-06T09:00:00\":{\"freeBusyStatus\":\"busy\"},\"2031-03-07T09:00:00\":{\"title\":\"C\"}"), "{\"title\":\"B\"}", "{\"title\":\"B\"}"}};
 #undef NOW_IS
     for (int i = 0; i < COUNT(STAY); i++) {
@@ -8373,26 +9559,187 @@ static void beside_the_shown(void) {
         SAME(b.p, STAY[i].want);
         buf_free(&b); arena_free(&a);
     }
-    // 1105: a changed day says all of itself, and what is the same as in the series follows it; and something changes in the series that says nothing, unless the letter would tell somebody of days that are not his
-    static const struct { const char *now, *patch, *want; } DAY[] = {
-#define NOW_IS(more, days) "{\"title\":\"A\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}}" more ",\"recurrenceOverrides\":{" days "}}"
-#define ALL "\"title\":\"A\",\"duration\":\"PT1H\""
-        {NOW_IS("", ""), "{\"recurrenceOverrides/D\":{\"start\":\"T\"}}", "{\"recurrenceOverrides/D\":{\"start\":\"T\"," ALL ",\"locations\":{\"1\":{\"name\":\"Hall\"}}},\"status\":\"confirmed\"}"},
-        {NOW_IS(",\"status\":\"confirmed\"", ""), "{\"calendarIds\":{\"C\":true},\"recurrenceOverrides\":{\"D\":{\"locations/1/name\":\"Attic\"},\"E\":{\"excluded\":true},\"F\":{}}}", "{\"calendarIds\":{\"C\":true},\"recurrenceOverrides\":{\"D\":{\"locations/1/name\":\"Attic\"," ALL "},\"E\":{\"excluded\":true},\"F\":{}},\"status\":null}"},
-        {NOW_IS(",\"version\":\"2.0\"", ""), "{\"recurrenceOverrides/D\":{\"start\":\"T\"}}", "{\"recurrenceOverrides/D\":{\"start\":\"T\"}}"},
-        {NOW_IS("", ""), "{\"recurrenceOverrides/D\":{\"excluded\":true}}", "{\"recurrenceOverrides/D\":{\"excluded\":true}}"},
-        {NOW_IS("", "\"D\":{\"title\":\"A\"},\"E\":{\"title\":\"C\"},\"F\":{\"title\":\"A\"}"), "{\"title\":\"B\",\"recurrenceOverrides/F/title\":\"A\"}", "{\"title\":\"B\",\"recurrenceOverrides/F/title\":\"A\",\"recurrenceOverrides/D/title\":\"B\"}"},
-        {NOW_IS("", ""), "{\"recurrenceOverrides/D\":{" ALL ",\"locations\":null,\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}}}}", "{\"recurrenceOverrides/D\":{" ALL ",\"locations\":null,\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}}}}"},
-        {NOW_IS("", ""), "{\"recurrenceOverrides/D\":{" ALL ",\"locations\":null,\"participants\":{}}}", "{\"recurrenceOverrides/D\":{" ALL ",\"locations\":null,\"participants\":{}}}"}};
-#undef NOW_IS
-#undef ALL
-    for (int i = 0; i < COUNT(DAY); i++) {
+    // What is sent in place of a change of a meeting. WHOLE (1105): for Stalwart 0.15 a changed day says all of itself under the last number, what is the same as in the series follows it, and the
+    // series counts on. STAND: before that the day stands for itself without a word, unless the series changes too. LINK (702): with a link or a zone something else changes that says nothing. LEFT
+    // (1087, seed 3006): who is asked to a day only that gets another name is told first. HEALED (1108): the guests whom the server has lost on a day that one of them has answered for. SINGLE: who
+    // is asked to one day only is not told of all of them: the patch, what goes before it and what after it. ASKED_AGAIN, KEPT (988): what came of several changes that have waited
+    enum { WHOLE, QUIET, STAND, LINK, LEFT, HEALED, SINGLE, ASKED_AGAIN, KEPT, ASKS, THERE, FIRST, BACK_ON, OFF, NEWS };
+    static const struct { int what; const char *now, *patch, *want; } TOLD[] = {
+        {WHOLE, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{}}", "{\"recurrenceOverrides/D\":{\"start\":\"T\"}}", "{\"recurrenceOverrides/D\":{\"start\":\"T\",\"title\":\"A\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"sequence\":3},\"sequence\":4}"},
+        {WHOLE, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{\"X\":{\"sequence\":7}}}", "{\"calendarIds\":{\"C\":true},\"recurrenceOverrides\":{\"D\":{\"locations/1/name\":\"Attic\"},\"E\":{\"excluded\":true},\"F\":{}}}", "{\"calendarIds\":{\"C\":true},\"recurrenceOverrides\":{\"D\":{\"locations/1/name\":\"Attic\",\"title\":\"A\",\"duration\":\"PT1H\",\"sequence\":7},\"E\":{\"excluded\":true},\"F\":{}},\"sequence\":8}"},
+        {WHOLE, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"version\":\"2.0\",\"recurrenceOverrides\":{}}", "{\"recurrenceOverrides/D\":{\"start\":\"T\"}}", "{\"recurrenceOverrides/D\":{\"start\":\"T\"}}"},
+        {WHOLE, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{\"D\":{\"title\":\"A\"},\"E\":{\"title\":\"C\"},\"F\":{\"title\":\"A\"}}}", "{\"title\":\"B\",\"recurrenceOverrides/F/title\":\"A\"}", "{\"title\":\"B\",\"recurrenceOverrides/F/title\":\"A\",\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"title\":\"B\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"sequence\":3},\"recurrenceOverrides/E\":{\"title\":\"C\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"sequence\":3},\"sequence\":4}"},
+        {WHOLE, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{\"D\":{\"start\":\"T\"},\"E\":{},\"F\":{\"excluded\":true}}}", "{\"participants/p2\":{\"calendarAddress\":\"mailto:b@x\"}}", "{\"participants/p2\":{\"calendarAddress\":\"mailto:b@x\"},\"recurrenceOverrides/D\":{\"start\":\"T\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}},\"title\":\"A\",\"duration\":\"PT1H\",\"sequence\":3},\"sequence\":4}"},
+        {QUIET, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{\"D\":{\"title\":\"A\"}}}", "{\"title\":\"B\"}", "{\"title\":\"B\",\"recurrenceOverrides/D/title\":\"B\"}"},
+        {STAND, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3}", "{\"recurrenceOverrides\":{\"D\":{\"start\":\"T\"}}}", "{\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"title\":\"A\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}}}}}"},
+        {STAND, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{\"E\":{\"title\":\"C\",\"sequence\":5}}}", "{\"recurrenceOverrides/D\":{\"start\":\"T\"}}", "{\"recurrenceOverrides/D\":{\"start\":\"D\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":5,\"title\":\"A\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}}}}"},
+        {STAND, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{\"D\":{\"title\":\"C\",\"sequence\":5}}}", "{\"calendarIds\":{\"C\":true},\"recurrenceOverrides/D\":{\"start\":\"T\"}}", "{\"recurrenceOverrides/D\":{\"title\":\"C\",\"sequence\":5,\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}}}}"},
+        {STAND, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{\"D\":{\"title\":\"C\"}}}", "{\"title\":\"B\",\"recurrenceOverrides/D\":{\"start\":\"T\"}}", NULL},
+        {STAND, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{\"D\":{\"excluded\":true}}}", "{\"recurrenceOverrides/D\":{\"start\":\"T\"}}", NULL},
+        {STAND, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{}}", "{\"recurrenceOverrides/D\":{\"excluded\":true}}", NULL},
+        {STAND, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"version\":\"2.0\",\"recurrenceOverrides\":{}}", "{\"recurrenceOverrides/D\":{\"start\":\"T\"}}", NULL},
+        {LINK, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3}", "{\"links\":{\"1\":{\"href\":\"h\"}}}", "{\"links\":{\"1\":{\"href\":\"h\"}},\"status\":\"confirmed\"}"},
+        {LINK, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"status\":\"confirmed\"}", "{\"timeZone\":\"Z\"}", "{\"timeZone\":\"Z\",\"status\":null}"},
+        {LINK, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"status\":\"tentative\"}", "{\"timeZone\":\"Z\"}", "{\"timeZone\":\"Z\"}"},
+        {LINK, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3}", "{\"title\":\"B\"}", "{\"title\":\"B\"}"},
+        {LINK, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{\"D\":{\"links\":{\"1\":{\"href\":\"h\"}}}}}", "{\"recurrenceOverrides/D\":{\"links\":{\"1\":{\"href\":\"i\"}}}}", "{\"recurrenceOverrides/D\":{\"links\":{\"1\":{\"href\":\"i\"}},\"status\":\"confirmed\"}}"},
+        {LINK, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{\"D\":{\"links\":{\"1\":{\"href\":\"h\"}},\"status\":\"confirmed\"}}}", "{\"recurrenceOverrides/D\":{\"links\":{\"1\":{\"href\":\"i\"}}}}", "{\"recurrenceOverrides/D\":{\"links\":{\"1\":{\"href\":\"i\"}}}}"},
+        {LINK, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{\"D\":{\"links\":{\"1\":{\"href\":\"h\"}}}}}", "{\"recurrenceOverrides/D\":{\"title\":\"B\",\"links\":{\"1\":{\"href\":\"h\"}}}}", "{\"recurrenceOverrides/D\":{\"title\":\"B\",\"links\":{\"1\":{\"href\":\"h\"}}}}"},
+        {LEFT, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"needs-action\"}},\"title\":\"C\"}}}", "{\"start\":\"T\",\"recurrenceOverrides/D\":null,\"recurrenceOverrides/E\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"needs-action\"}},\"title\":\"C\"}}", "{\"recurrenceOverrides/D\":{\"title\":\"C\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}}}}"},
+        {LEFT, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"declined\"}}}}}", "{\"start\":\"T\",\"recurrenceOverrides/D\":null}", NULL},
+        {LEFT, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"needs-action\"}},\"title\":\"C\"}}}", "{\"title\":\"T\"}", NULL},
+        {LEFT, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"needs-action\"}},\"title\":\"C\"}}}", "{\"start\":\"T\",\"recurrenceOverrides/E\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"needs-action\"}},\"title\":\"C\"}}", NULL},
+        {HEALED, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"needs-action\"}},\"sequence\":3,\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"u\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"},\"v\":{\"calendarAddress\":\"mailto:a@x\"}},\"updated\":\"U\"}}}", "{}", "{\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"needs-action\"}},\"start\":\"D\",\"title\":\"A\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}}}}"},
+        {HEALED, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}},\"sequence\":3,\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"u\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"},\"v\":{\"calendarAddress\":\"mailto:a@x\"}}}}}", "{}", NULL},
+        {HEALED, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}},\"sequence\":3,\"isOrigin\":false,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"u\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"},\"v\":{\"calendarAddress\":\"mailto:a@x\"}},\"updated\":\"U\"}}}", "{}", NULL},
+        {HEALED, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}},\"sequence\":3,\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"u\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"},\"v\":{\"calendarAddress\":\"mailto:a@x\"}},\"updated\":\"U\"}}}", "{}", "{\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"}},\"start\":\"D\",\"title\":\"A\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}}}}"}, // nobody is lost, and the day says no time of its own (seed 7006)
+        // and an answer to all of them reaches a day that said the same, at the same time (seed 3104)
+        {HEALED, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"tentative\"}},\"sequence\":3,\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"title\":\"C\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"declined\"}}}}}", "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"declined\"}},\"sequence\":3,\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"title\":\"C\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"declined\"}}}}}", "{\"recurrenceOverrides/D\":{\"start\":\"D\",\"title\":\"C\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"tentative\"}},\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}}}}"},
+        {HEALED, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"tentative\"}},\"sequence\":3,\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"title\":\"C\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"}}}}}", "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"declined\"}},\"sequence\":3,\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"title\":\"C\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"}}}}}", NULL},
+        {HEALED, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"}},\"sequence\":3,\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"start\":\"T\",\"title\":\"C\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}}}}}", "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}},\"sequence\":3,\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"start\":\"T\",\"title\":\"C\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}}}}}", NULL},
+        {HEALED, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}},\"sequence\":3,\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"title\":\"C\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"}}}}}", "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"}},\"sequence\":3,\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"title\":\"C\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"}}}}}", NULL},
+        {HEALED, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"tentative\"}},\"sequence\":3,\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"title\":\"C\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"declined\"}}}},\"version\":\"2.0\"}", "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"declined\"}},\"sequence\":3,\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"title\":\"C\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"declined\"}}}}}", NULL},
+        {HEALED, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\",\"roles\":{\"owner\":true,\"attendee\":true}},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"},\"o\":{\"calendarAddress\":\"mailto:a@x\"}},\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\",\"roles\":{\"owner\":true,\"attendee\":true}},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"},\"o\":{\"calendarAddress\":\"mailto:a@x\"}}}}}", "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\",\"roles\":{\"owner\":true,\"attendee\":true}},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"},\"o\":{\"calendarAddress\":\"mailto:a@x\"}},\"isOrigin\":true}", NULL}, // the organiser, twice: he has not just answered
+        // Stalwart 1: a late answer brings a guest back to a day that he was taken off (seed 7023). Not who was asked again, nor somebody else
+        {HEALED, "{\"title\":\"A\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}},\"version\":\"2.0\",\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"participants/p2\":{\"calendarAddress\":\"mailto:c@x\",\"roles\":{\"attendee\":true}},\"participants/p3\":null,\"participants/u\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"}}}}", "{}", "{\"recurrenceOverrides/D\":{\"participants/p2\":{\"calendarAddress\":\"mailto:c@x\",\"roles\":{\"attendee\":true}},\"participants/p3\":null}}"},
+        {HEALED, "{\"title\":\"A\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}},\"version\":\"2.0\",\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"participants/p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"},\"participants/p3\":null}}}", "{}", NULL},
+        {HEALED, "{\"title\":\"A\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:b@x\"}},\"version\":\"2.0\",\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"participants/u\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"},\"participants/p3\":null,\"title\":\"C\"}}}", "{}", "{\"recurrenceOverrides/D\":{\"participants/p3\":null,\"title\":\"C\"}}"},
+        {HEALED, "{\"title\":\"A\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:b@x\"}},\"version\":\"2.0\",\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"participants/u\":{\"calendarAddress\":\"mailto:b@x\",\"roles\":{\"attendee\":true}},\"participants/p3\":null,\"title\":\"C\"}}}", "{}", NULL},
+        {HEALED, "{\"title\":\"A\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:b@x\"}},\"version\":\"2.0\",\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"participants/u\":{\"calendarAddress\":\"mailto:c@x\"},\"participants/p3\":null,\"title\":\"C\"}}}", "{}", NULL},
+        {HEALED, "{\"title\":\"A\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:b@x\"}},\"version\":\"2.0\",\"isOrigin\":false,\"recurrenceOverrides\":{\"D\":{\"participants/u\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"},\"participants/p3\":null,\"title\":\"C\"}}}", "{}", NULL},
+        // Who was taken off his day for a moment is asked to it again, though he stood there here all the time (seed 3118): the order, against what the server has on that day
+        {ASKS, "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"recurrenceOverrides\":{\"D\":{\"start\":\"T\"}}}", "{\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}}}}", "{\"recurrenceOverrides/D\":{\"start\":\"T\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}}}}"},
+        {ASKS, "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}},\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}}}}}", "{\"recurrenceOverrides/D\":{\"title\":\"C\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}}}}", "{\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}}}}"},
+        {ASKS, "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}},\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:b@x\"}}}}}", "{\"recurrenceOverrides/D\":{\"title\":\"C\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}}}}", "{\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:b@x\"},\"f9dc2860c\":{\"calendarAddress\":\"mailto:c@x\"}}}}"},
+        {ASKS, "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}},\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}}}}}", "{\"recurrenceOverrides/D\":{\"title\":\"C\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}}}}", "{\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}}}}"},
+        // An order whose answer was lost: is it done there? Nobody is told of it twice
+        {THERE, "{\"title\":\"A\",\"start\":\"2031-03-04T09:00:00\",\"duration\":\"PT1H\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}}}", "{\"freeBusyStatus\":\"free\"}", NULL},
+        {THERE, "{\"title\":\"A\",\"start\":\"2031-03-04T09:00:00\",\"duration\":\"PT1H\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"freeBusyStatus\":\"free\"}", "{\"start\":\"2031-03-04T09:00:00\",\"freeBusyStatus\":\"free\"}", "{\"start\":\"2031-03-04T09:00:00\",\"freeBusyStatus\":\"free\"}"},
+        {THERE, "{\"title\":\"A\",\"start\":\"2031-03-04T09:00:00\",\"duration\":\"PT1H\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}}}", "{\"alerts\":{\"1\":{}}}", NULL},
+        {THERE, "{\"title\":\"A\",\"start\":\"2031-03-04T09:00:00\",\"duration\":\"PT1H\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"needs-action\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}},\"sequence\":3,\"recurrenceRule\":{\"frequency\":\"daily\",\"count\":4},\"recurrenceOverrides\":{\"2031-03-05T09:00:00\":{\"start\":\"2031-03-05T11:00:00\",\"title\":\"A\",\"duration\":\"PT1H\",\"participants\":{\"x\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"needs-action\"},\"y\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"}},\"sequence\":4,\"status\":\"confirmed\"}}}", "{\"recurrenceOverrides/2031-03-05T09:00:00\":{\"start\":\"2031-03-05T11:00:00\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"needs-action\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}}}}", "{\"recurrenceOverrides/2031-03-05T09:00:00\":{\"start\":\"2031-03-05T11:00:00\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"needs-action\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}}}}"},
+        {THERE, "{\"title\":\"A\",\"start\":\"2031-03-04T09:00:00\",\"duration\":\"PT1H\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"needs-action\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}},\"sequence\":3,\"recurrenceRule\":{\"frequency\":\"daily\",\"count\":4}}", "{\"recurrenceOverrides\":{\"2031-03-05T09:00:00\":{\"start\":\"2031-03-05T11:00:00\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"needs-action\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}}}}}", NULL},
+        {THERE, "{\"title\":\"B\",\"start\":\"2031-03-04T09:00:00\",\"duration\":\"PT1H\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"needs-action\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}},\"sequence\":4,\"recurrenceRule\":{\"frequency\":\"daily\",\"count\":4}}", "{\"title\":\"B\"}", "{\"title\":\"B\"}"},
+        {THERE, "{\"title\":\"A\",\"start\":\"2031-03-04T09:00:00\",\"duration\":\"PT1H\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"needs-action\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}},\"sequence\":3,\"recurrenceRule\":{\"frequency\":\"daily\",\"count\":4}}", "{\"title\":\"B\"}", NULL},
+        {THERE, "{\"title\":\"A\",\"start\":\"2031-03-04T09:00:00\",\"duration\":\"PT1H\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"needs-action\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}},\"sequence\":3,\"recurrenceRule\":{\"frequency\":\"daily\",\"count\":4},\"recurrenceOverrides\":{\"2031-03-05T09:00:00\":{\"excluded\":true}}}", "{\"recurrenceOverrides/2031-03-05T09:00:00\":{\"excluded\":true}}", "{\"recurrenceOverrides/2031-03-05T09:00:00\":{\"excluded\":true}}"},
+        {THERE, "{\"title\":\"A\",\"start\":\"2031-03-04T09:00:00\",\"duration\":\"PT1H\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"needs-action\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}},\"sequence\":3,\"recurrenceRule\":{\"frequency\":\"daily\",\"count\":4},\"recurrenceOverrides\":{\"2031-03-05T09:00:00\":{\"start\":\"2031-03-05T11:00:00\",\"title\":\"A\",\"duration\":\"PT1H\",\"participants\":{\"x\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"needs-action\"},\"y\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"}},\"sequence\":4,\"status\":\"confirmed\"}}}", "{\"recurrenceOverrides/2031-03-05T09:00:00\":null}", NULL},
+        {THERE, "{\"title\":\"A\",\"start\":\"2031-03-04T09:00:00\",\"duration\":\"PT1H\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"needs-action\"}},\"sequence\":3,\"recurrenceRule\":{\"frequency\":\"daily\",\"count\":4}}", "{\"participants/p2\":null}", "{\"participants/p2\":null}"},
+        {THERE, "{\"title\":\"A\",\"start\":\"2031-03-04T09:00:00\",\"duration\":\"PT1H\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"needs-action\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}},\"sequence\":3,\"recurrenceRule\":{\"frequency\":\"daily\",\"count\":4}}", "{\"participants/f1\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"needs-action\"}}", NULL},
+        {THERE, "{\"title\":\"A\",\"start\":\"2031-03-04T10:00:00\",\"duration\":\"PT1H\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"needs-action\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}},\"sequence\":3,\"recurrenceRule\":{\"frequency\":\"daily\",\"count\":4}}", "{\"start\":\"2031-03-04T10:00:00\"}", "{\"start\":\"2031-03-04T10:00:00\"}"},
+        {THERE, "{\"title\":\"A\",\"start\":\"2031-03-04T09:00:00\",\"duration\":\"PT1H\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"needs-action\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}},\"sequence\":3,\"recurrenceRule\":{\"frequency\":\"daily\",\"count\":4}}", "{\"start\":\"2031-03-04T10:00:00\"}", NULL},
+        // The first who is ever asked, and to one day only: the organiser goes from the series for that moment, and Stalwart 0.15 writes of that day alone
+        {FIRST, "{\"title\":\"A\",\"start\":\"S\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"roles\":{\"owner\":true,\"attendee\":true}}},\"organizerCalendarAddress\":\"mailto:a@x\",\"recurrenceOverrides\":{\"D\":{\"start\":\"T\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"roles\":{\"owner\":true,\"attendee\":true}}},\"organizerCalendarAddress\":\"mailto:a@x\"},\"E\":{\"start\":\"U\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"roles\":{\"owner\":true,\"attendee\":true}}},\"organizerCalendarAddress\":\"mailto:a@x\"}}}", "{\"recurrenceOverrides/D\":{\"start\":\"T\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"roles\":{\"owner\":true,\"attendee\":true}},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}}}}", "{\"participants\":null,\"organizerCalendarAddress\":null,\"recurrenceOverrides/D\":{\"start\":\"T\"},\"recurrenceOverrides/E\":{\"start\":\"U\"}}"},
+        {FIRST, "{\"title\":\"A\",\"start\":\"S\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"roles\":{\"owner\":true,\"attendee\":true}}},\"organizerCalendarAddress\":\"mailto:a@x\"}", "{\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"roles\":{\"owner\":true,\"attendee\":true}},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}}}}}", "{\"participants\":null,\"organizerCalendarAddress\":null}"},
+        {FIRST, "{\"title\":\"A\",\"start\":\"S\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"roles\":{\"owner\":true,\"attendee\":true}}},\"organizerCalendarAddress\":\"mailto:a@x\",\"version\":\"2.0\"}", "{\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"roles\":{\"owner\":true,\"attendee\":true}},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}}}}}", NULL},
+        {FIRST, "{\"title\":\"A\",\"start\":\"S\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"roles\":{\"owner\":true,\"attendee\":true}},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}},\"organizerCalendarAddress\":\"mailto:a@x\"}", "{\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"roles\":{\"owner\":true,\"attendee\":true}},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}}}}}", NULL},
+        {FIRST, "{\"title\":\"A\",\"start\":\"S\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"roles\":{\"owner\":true,\"attendee\":true}}},\"organizerCalendarAddress\":\"mailto:a@x\",\"recurrenceOverrides\":{\"E\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"roles\":{\"owner\":true,\"attendee\":true}},\"p3\":{\"calendarAddress\":\"mailto:c@x\"}}}}}", "{\"recurrenceOverrides/D\":{\"start\":\"D\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"roles\":{\"owner\":true,\"attendee\":true}},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}}}}", NULL},
+        {FIRST, "{\"title\":\"A\",\"start\":\"S\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"roles\":{\"owner\":true,\"attendee\":true}}},\"organizerCalendarAddress\":\"mailto:a@x\"}", "{\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"roles\":{\"owner\":true,\"attendee\":true}},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}}}},\"title\":\"B\"}", NULL},
+        {FIRST, "{\"title\":\"A\",\"start\":\"S\"}", "{\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"roles\":{\"owner\":true,\"attendee\":true}},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}}}}}", NULL},
+        {FIRST, "{\"title\":\"A\",\"start\":\"S\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"roles\":{\"owner\":true,\"attendee\":true}}},\"organizerCalendarAddress\":\"mailto:a@x\"}", "{\"recurrenceOverrides\":{\"D\":{\"start\":\"T\"}}}", NULL},
+        {HEALED, "{\"title\":\"T\",\"start\":\"S\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\"},\"b\":{\"calendarAddress\":\"mailto:b@x\"}},\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"c\":{\"calendarAddress\":\"mailto:c@x\"}},\"updated\":\"U\"}}}", "{\"title\":\"T\",\"start\":\"S\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\"},\"b\":{\"calendarAddress\":\"mailto:b@x\"}},\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\"},\"c\":{\"calendarAddress\":\"mailto:c@x\"}}}}}", NULL}, // B was taken off that day, C asked to it alone, and A answers: it had guests of its own
+        {HEALED, "{\"title\":\"T\",\"start\":\"S\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\"},\"b\":{\"calendarAddress\":\"mailto:b@x\"}},\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"c\":{\"calendarAddress\":\"mailto:c@x\"}},\"updated\":\"U\"}}}", "{}", NULL}, // the same, and it was not seen before
+        {HEALED, "{\"title\":\"T\",\"start\":\"S\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\"},\"b\":{\"calendarAddress\":\"mailto:b@x\"}},\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"}},\"updated\":\"U\"}}}", "{\"title\":\"T\",\"start\":\"S\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\"},\"b\":{\"calendarAddress\":\"mailto:b@x\"}},\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\"}}}}}", NULL}, // the same, without C
+        {HEALED, "{\"title\":\"T\",\"start\":\"S\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\"},\"b\":{\"calendarAddress\":\"mailto:b@x\"}},\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"}},\"updated\":\"U\"}}}", "{}", NULL}, // with a time
+        {HEALED, "{\"title\":\"T\",\"start\":\"S\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\"},\"b\":{\"calendarAddress\":\"mailto:b@x\"}},\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"a\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"}},\"updated\":\"U\"}}}", "{\"title\":\"T\",\"start\":\"S\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\"},\"b\":{\"calendarAddress\":\"mailto:b@x\"}},\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"a\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"}},\"updated\":\"U\"}}}", "{\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"b\":{\"calendarAddress\":\"mailto:b@x\"}},\"start\":\"D\",\"title\":\"T\"}}"}, // seen like that already, by a run that ended then
+        // Who was taken out for a moment is added to what is there then; nobody and nothing of another computer's goes for it
+        {BACK_ON, "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"}},\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"}}}}}", "{\"recurrenceOverrides/D\":{\"participants\":{\"c\":{\"calendarAddress\":\"mailto:c@x\"}}}}", "{\"recurrenceOverrides/D/participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"c\":{\"calendarAddress\":\"mailto:c@x\"}}}"},
+        {BACK_ON, "{\"participants\":{\"x\":{\"calendarAddress\":\"mailto:b@x\"}}}", "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"}},\"organizerCalendarAddress\":\"mailto:o@x\"}", "{\"participants\":{\"x\":{\"calendarAddress\":\"mailto:b@x\"},\"p1\":{\"calendarAddress\":\"mailto:o@x\"}},\"organizerCalendarAddress\":\"mailto:o@x\"}"},
+        {BACK_ON, "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:b@x\"}}}", "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"}}}", "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:b@x\"},\"b0\":{\"calendarAddress\":\"mailto:o@x\"}}}"},
+        {BACK_ON, "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"}},\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"z\":{\"calendarAddress\":\"mailto:c@x\"}}}}}", "{\"recurrenceOverrides/D\":{\"participants\":{\"c\":{\"calendarAddress\":\"mailto:c@x\"}}}}", NULL},
+        {BACK_ON, "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"}},\"recurrenceOverrides\":{\"D\":{\"excluded\":true}}}", "{\"recurrenceOverrides/D\":{\"participants\":{\"c\":{\"calendarAddress\":\"mailto:c@x\"}}}}", NULL},
+        {BACK_ON, "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"}}}", "{\"recurrenceOverrides/D\":{\"participants\":{\"c\":{\"calendarAddress\":\"mailto:c@x\"}}}}", NULL},
+        {BACK_ON, "{\"recurrenceOverrides\":{\"D\":{\"start\":\"D\"}}}", "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"}},\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"}},\"organizerCalendarAddress\":\"mailto:o@x\"}}", "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"}},\"recurrenceOverrides/D/participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"}},\"recurrenceOverrides/D/organizerCalendarAddress\":\"mailto:o@x\"}"},
+        {OFF, "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"}},\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"c\":{\"calendarAddress\":\"mailto:c@x\"}}}}}", "{\"recurrenceOverrides/D\":{\"participants\":{\"c\":{\"calendarAddress\":\"mailto:c@x\"}}}}", "{\"recurrenceOverrides/D/participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"}}}"},
+        {OFF, "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"}},\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"}}}}}", "{\"recurrenceOverrides/D\":{\"participants\":{\"c\":{\"calendarAddress\":\"mailto:c@x\"}}}}", NULL},
+        {OFF, "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"c\":{\"calendarAddress\":\"mailto:c@x\"}},\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"c\":{\"calendarAddress\":\"mailto:c@x\"}}}}}", "{\"recurrenceOverrides/D\":{\"participants\":{\"c\":{\"calendarAddress\":\"mailto:c@x\"}}}}", NULL},
+        {NEWS, "{\"version\":\"2.0\",\"start\":\"2031-03-04T09:00:00\",\"participants\":{\"ea084731-8443-58f6-ae6f-eff0847058a3\":{\"calendarAddress\":\"mailto:a@x\",\"roles\":{\"owner\":true}},\"p2\":{\"calendarAddress\":\"mailto:b@x\"}},\"organizerCalendarAddress\":\"mailto:a@x\"}", "{\"participants/p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}}", NULL}, // guests whom nobody has asked, and now they are
+        {NEWS, "{\"start\":\"2031-03-04T09:00:00\",\"participants\":{\"p2\":{\"calendarAddress\":\"mailto:b@x\"}}}", "{\"organizerCalendarAddress\":\"mailto:a@x\"}", NULL},
+        {NEWS, "{\"title\":\"A\",\"start\":\"2031-03-04T09:00:00\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"declined\"}}}", "{\"title\":\"A\"}", "{\"title\":\"A\"}"},
+        {NEWS, "{\"title\":\"A\",\"start\":\"2031-03-04T09:00:00\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"declined\"}}}", "{\"participants/p2/participationStatus\":\"needs-action\"}", NULL},
+        {NEWS, "{\"title\":\"A\",\"start\":\"2031-03-04T09:00:00\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"declined\"}}}", "{\"title\":\"B\"}", NULL},
+        {NEWS, "{\"title\":\"A\",\"start\":\"2031-03-04T09:00:00\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"declined\"}}}", "{\"recurrenceOverrides/D\":{\"start\":\"D\",\"participants\":{\"x\":{\"calendarAddress\":\"mailto:a@x\"},\"y\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"declined\"}}}}", "{\"recurrenceOverrides/D\":{\"start\":\"D\",\"participants\":{\"x\":{\"calendarAddress\":\"mailto:a@x\"},\"y\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"declined\"}}}}"},
+        {NEWS, "{\"title\":\"A\",\"start\":\"2031-03-04T09:00:00\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"declined\"}}}", "{\"recurrenceOverrides/D\":{\"start\":\"D\",\"participants\":{\"x\":{\"calendarAddress\":\"mailto:a@x\"},\"y\":{\"calendarAddress\":\"mailto:b@x\"}}}}", NULL},
+        {NEWS, "{\"title\":\"A\",\"start\":\"2031-03-04T09:00:00\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"declined\"}}}", "{\"recurrenceOverrides/D\":{\"start\":\"D\",\"participants\":{\"x\":{\"calendarAddress\":\"mailto:a@x\"}}}}", NULL},
+        {SINGLE, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"needs-action\"}},\"start\":\"D\"}}}", "{\"title\":\"B\"}", "[{\"title\":\"B\"},{\"recurrenceOverrides/D\":{\"start\":\"D\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}}}},{\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"needs-action\"}},\"start\":\"D\",\"title\":\"B\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}}}}]"},
+        {SINGLE, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{}}", "{\"title\":\"B\",\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"needs-action\"}},\"start\":\"D\"}}", "[{\"title\":\"B\",\"recurrenceOverrides/D\":{\"start\":\"D\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}}}},null,{\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"needs-action\"}},\"start\":\"D\",\"title\":\"B\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}}}}]"},
+        {SINGLE, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{}}", "{\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"needs-action\"}},\"start\":\"D\"}}", NULL},
+        {SINGLE, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"needs-action\"}},\"start\":\"D\"}}}", "{\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}}},\"title\":\"B\"}", NULL},
+        {SINGLE, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"version\":\"2.0\",\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"needs-action\"}},\"start\":\"D\"}}}", "{\"title\":\"B\"}", NULL},
+        {SINGLE, NULL, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"needs-action\"}},\"start\":\"D\"}}}", "[{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}},\"sequence\":3,\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"}}}}},null,{\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p3\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"needs-action\"}},\"start\":\"D\",\"title\":\"A\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}}}}]"},
+        {ASKED_AGAIN, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}},\"sequence\":3}", "{\"participants/p2\":null,\"participants/f1\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}}", "{\"participants/p2/participationStatus\":\"needs-action\"}"},
+        {ASKED_AGAIN, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}},\"sequence\":3}", "{\"participants/p2\":null,\"participants/f1\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"needs-action\"}}", "{\"participants/p2\":null,\"participants/f1\":{\"calendarAddress\":\"mailto:c@x\",\"participationStatus\":\"needs-action\"}}"},
+        {KEPT, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"}},\"version\":\"2.0\",\"calendarIds\":{\"b\":true}}", "{\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"freeBusyStatus\":\"busy\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}}}},\"calendarIds\":{\"b\":true}}", "{\"calendarIds\":{\"b\":true}}"},
+        {KEPT, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"}},\"version\":\"2.0\",\"calendarIds\":{\"b\":true}}", "{\"recurrenceOverrides\":{\"D\":{\"start\":\"D\",\"freeBusyStatus\":\"busy\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}}},\"E\":{\"start\":\"T\",\"freeBusyStatus\":\"busy\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}}},\"F\":{\"excluded\":true}}}", "{\"recurrenceOverrides\":{\"E\":{\"start\":\"T\",\"freeBusyStatus\":\"busy\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}}},\"F\":{\"excluded\":true}}}"},
+        {KEPT, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"}},\"sequence\":3}", "{\"start\":\"S\",\"title\":\"B\",\"participants/p2/participationStatus\":\"needs-action\"}", "{\"start\":\"S\",\"title\":\"B\"}"},
+        {KEPT, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"}},\"sequence\":3}", "{\"start\":\"T\",\"participants/p2/participationStatus\":\"needs-action\"}", "{\"start\":\"T\",\"participants/p2/participationStatus\":\"needs-action\"}"},
+        {KEPT, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"}},\"sequence\":3,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"}},\"title\":\"C\"}}}", "{\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}},\"title\":\"C\",\"start\":\"D\"},\"recurrenceOverrides/E\":null}", "{}"},
+        {KEPT, "{\"title\":\"A\",\"start\":\"S\",\"duration\":\"PT1H\",\"locations\":{\"1\":{\"name\":\"Hall\"}},\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"}},\"sequence\":3,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\",\"participationStatus\":\"accepted\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"accepted\"}},\"title\":\"C\"}}}", "{\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}},\"title\":\"C\",\"start\":\"T\"}}", "{\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:a@x\"},\"p2\":{\"calendarAddress\":\"mailto:b@x\",\"participationStatus\":\"needs-action\"}},\"title\":\"C\",\"start\":\"T\"}}"}};
+    for (int i = 0; i < COUNT(TOLD); i++) {
         Arena a = {0};
         Buf b = {0};
-        json_write(jmap_days_whole(&a, json_parse(&a, DAY[i].now, strlen(DAY[i].now)), json_parse(&a, DAY[i].patch, strlen(DAY[i].patch)), true), &b);
-        SAME(b.p, DAY[i].want);
+        const Json *now = TOLD[i].now ? json_parse(&a, TOLD[i].now, strlen(TOLD[i].now)) : NULL, *patch = json_parse(&a, TOLD[i].patch, strlen(TOLD[i].patch));
+        Json *before = NULL, *after = NULL;
+        const Json *is = TOLD[i].what == WHOLE || TOLD[i].what == QUIET ? jmap_days_whole(&a, now, patch, TOLD[i].what == WHOLE) : TOLD[i].what == STAND ? jmap_days_stand(&a, now, patch) : TOLD[i].what == LINK ? jmap_link_told(&a, now, patch)
+                       : TOLD[i].what == LEFT ? jmap_day_left(&a, now, patch) : TOLD[i].what == HEALED ? jmap_days_healed(&a, patch, now) : TOLD[i].what == SINGLE ? jmap_days_single(&a, now, patch, &before, &after)
+                       : TOLD[i].what == ASKED_AGAIN ? jmap_guest_again(&a, now, patch) : TOLD[i].what == NEWS ? (jmap_nothing_new(&a, now, patch) ? patch : NULL) : TOLD[i].what == BACK_ON ? jmap_back_patch(&a, now, patch) : TOLD[i].what == OFF ? jmap_off_again(&a, now, patch) : TOLD[i].what == FIRST ? jmap_days_first(&a, now, patch, &after) : TOLD[i].what == THERE ? (jmap_order_there(&a, now, patch) ? patch : NULL) : TOLD[i].what == ASKS ? jmap_day_asked(&a, now, patch, day_there(&a, now)) : jmap_answers_kept(&a, now, patch);
+        if (is && TOLD[i].what == SINGLE) { buf_str(&b, "["); json_write(is, &b); buf_str(&b, ","); if (before) json_write(before, &b); else buf_str(&b, "null"); buf_str(&b, ","); json_write(after, &b); buf_str(&b, "]"); }
+        else if (is) json_write(is, &b);
+        if (!TOLD[i].want) { CHECK(!is); if (is) printf("  told %d: %s\n", i, b.p); } else { SAME(b.p ? b.p : "", TOLD[i].want); }
         buf_free(&b); arena_free(&a);
     }
+    // A day of somebody else's series that we were taken off is none of ours (seed 53010)
+    static const struct { const char *is, *want; } MINE[] = {
+        {"{\"participants\":{\"o\":{\"calendarAddress\":\"mailto:a@x\"},\"m\":{\"calendarAddress\":\"mailto:me@x\"}},\"isOrigin\":false,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"o\":{\"calendarAddress\":\"mailto:a@x\"}}}}}", "{\"participants\":{\"o\":{\"calendarAddress\":\"mailto:a@x\"},\"m\":{\"calendarAddress\":\"mailto:me@x\"}},\"isOrigin\":false,\"recurrenceOverrides\":{\"D\":{\"excluded\":true}}}"},
+        {"{\"participants\":{\"o\":{\"calendarAddress\":\"mailto:a@x\"},\"m\":{\"calendarAddress\":\"mailto:me@x\"}},\"isOrigin\":false,\"recurrenceOverrides\":{\"D\":{\"participants/m\":null}}}", "{\"participants\":{\"o\":{\"calendarAddress\":\"mailto:a@x\"},\"m\":{\"calendarAddress\":\"mailto:me@x\"}},\"isOrigin\":false,\"recurrenceOverrides\":{\"D\":{\"excluded\":true}}}"},
+        {"{\"participants\":{\"o\":{\"calendarAddress\":\"mailto:a@x\"},\"m\":{\"calendarAddress\":\"mailto:me@x\"}},\"isOrigin\":false,\"recurrenceOverrides\":{\"D\":{\"title\":\"B\"}}}", "{\"participants\":{\"o\":{\"calendarAddress\":\"mailto:a@x\"},\"m\":{\"calendarAddress\":\"mailto:me@x\"}},\"isOrigin\":false,\"recurrenceOverrides\":{\"D\":{\"title\":\"B\"}}}"},
+        {"{\"participants\":{\"o\":{\"calendarAddress\":\"mailto:a@x\"},\"m\":{\"calendarAddress\":\"mailto:me@x\"}},\"isOrigin\":false,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"x\":{\"calendarAddress\":\"mailto:me@x\"}}}}}", "{\"participants\":{\"o\":{\"calendarAddress\":\"mailto:a@x\"},\"m\":{\"calendarAddress\":\"mailto:me@x\"}},\"isOrigin\":false,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"x\":{\"calendarAddress\":\"mailto:me@x\"}}}}}"},
+        {"{\"participants\":{\"o\":{\"calendarAddress\":\"mailto:a@x\"},\"m\":{\"calendarAddress\":\"mailto:me@x\"}},\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"o\":{\"calendarAddress\":\"mailto:a@x\"}}}}}", "{\"participants\":{\"o\":{\"calendarAddress\":\"mailto:a@x\"},\"m\":{\"calendarAddress\":\"mailto:me@x\"}},\"isOrigin\":true,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"o\":{\"calendarAddress\":\"mailto:a@x\"}}}}}"},
+        {"{\"participants\":{\"o\":{\"calendarAddress\":\"mailto:a@x\"}},\"isOrigin\":false,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"o\":{\"calendarAddress\":\"mailto:a@x\"}}}}}", "{\"participants\":{\"o\":{\"calendarAddress\":\"mailto:a@x\"}},\"isOrigin\":false,\"recurrenceOverrides\":{\"D\":{\"participants\":{\"o\":{\"calendarAddress\":\"mailto:a@x\"}}}}}"},
+    };
+    for (int i = 0; i < COUNT(MINE); i++) { Arena a = {0}; Buf b = {0}; json_write(jmap_days_mine(&a, json_parse(&a, MINE[i].is, strlen(MINE[i].is)), its_name, (void *)"me@x"), &b); SAME(b.p, MINE[i].want); buf_free(&b); arena_free(&a); }
+    // Who would be asked by an order and is in no day of it when all that waits is done is not asked at all
+    static const struct { const char *patch, *end, *want; } LAST[] = {
+        {"{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\"},\"b\":{\"calendarAddress\":\"mailto:b@x\"}},\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"b\":{\"calendarAddress\":\"mailto:b@x\"}}}}", "{\"title\":\"T\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\"}}}", "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\"}},\"recurrenceOverrides/D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"}}}}"},
+        {"{\"participants/b\":{\"calendarAddress\":\"mailto:b@x\"},\"title\":\"N\"}", "{\"title\":\"T\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\"}}}", "{\"title\":\"N\"}"},
+        {"{\"participants/a\":{\"calendarAddress\":\"mailto:a@x\"}}", "{\"title\":\"T\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\"}}}", NULL},
+        {"{\"participants/b\":{\"calendarAddress\":\"mailto:b@x\"}}", "{\"title\":\"T\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\"}},\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"b\":{\"calendarAddress\":\"mailto:b@x\"}}}}}", NULL},
+        {"{\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"b\":{\"calendarAddress\":\"mailto:b@x\"}},\"title\":\"X\"},\"E\":{\"excluded\":true}}}", "{\"title\":\"T\",\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"},\"a\":{\"calendarAddress\":\"mailto:a@x\"}}}", "{\"recurrenceOverrides\":{\"D\":{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"}},\"title\":\"X\"},\"E\":{\"excluded\":true}}}"},
+    };
+    static const char WAS[] = "{\"participants\":{\"p1\":{\"calendarAddress\":\"mailto:o@x\"}}}";
+    for (int i = 0; i < COUNT(LAST); i++) {
+        Arena a = {0};
+        Buf b = {0};
+        const Json *was = json_parse(&a, WAS, strlen(WAS)), *less = jmap_guests_last(&a, was, json_parse(&a, LAST[i].patch, strlen(LAST[i].patch)), json_parse(&a, LAST[i].end, strlen(LAST[i].end)));
+        CHECK(was && !less == !LAST[i].want);
+        if (less) { json_write(less, &b); SAME(b.p, LAST[i].want); }
+        buf_free(&b); arena_free(&a);
+    }
+    // A server may send a list, or a word, where names belong: nothing of that is read, and nothing falls over it
+    static const char *const ODD[] = {"[{\"participants\":{}}]", "[]", "[null]", "\"x\"", "7", "true", "null", "{\"D\":[{}]}", "{\"D\":7}", "{\"D\":{\"participants\":[{\"calendarAddress\":\"mailto:me@x\"}]}}", "{\"D\":{\"participants\":{\"a\":[1]}}}", "{\"\":{}}"};
+    static const char TO[] = "{\"start\":\"2031-03-04T10:00:00\",\"participants/p1\":null,\"recurrenceOverrides/D\":{\"title\":\"B\"}}";
+    for (int i = 0; i < COUNT(ODD) * COUNT(ODD); i++) {
+        Arena a = {0};
+        char text[700];
+        snprintf(text, sizeof text, "{\"start\":\"2031-03-04T09:00:00\",\"isOrigin\":%s,\"participants\":%s,\"recurrenceOverrides\":%s}", i % 2 ? "true" : "false", i / COUNT(ODD) ? ODD[i / COUNT(ODD)] : "{\"p1\":{\"calendarAddress\":\"mailto:me@x\"}}", ODD[i % COUNT(ODD)]);
+        const Json *raw = json_parse(&a, text, strlen(text)), *to = json_parse(&a, TO, strlen(TO)), *order;
+        CHECK(raw && to);
+        for (int k = 0; k < 2; k++) {
+            const Json *ev = k ? jmap_event_sound(&a, raw) : raw;
+            Json **days, *x = NULL, *y = NULL;
+            const char **ids;
+            CalEvent c = {0};
+            jmap_event_from_json(ev, &c, its_name, (void *)"me@x"); event_clear(&c);
+            jmap_event_exceptions(&a, ev, &days, &ids); jmap_days_mine(&a, ev, its_name, (void *)"me@x"); jmap_days_healed(&a, raw, ev); order = jmap_event_fitted(&a, raw, ev, to);
+            jmap_days_stand(&a, ev, order); jmap_days_single(&a, ev, order, &x, &y); jmap_days_first(&a, ev, order, &x); jmap_days_whole(&a, ev, order, true); jmap_days_stay(&a, ev, order); jmap_day_left(&a, ev, order); jmap_answers_kept(&a, ev, order); jmap_order_there(&a, ev, order);
+            jmap_link_told(&a, ev, order); jmap_guest_again(&a, ev, order); jmap_day_asked(&a, ev, to, order); jmap_back_patch(&a, ev, raw); jmap_off_again(&a, ev, raw); jmap_back_joined(&a, ev, raw); jmap_guests_off(&a, ev, raw); jmap_unasked_kept(&a, ev, order, true); free(answer_patch_json(ev, "D", to, its_name, (void *)"me@x"));
+        }
+        arena_free(&a);
+    }
+    // An answer counts for the time that it was given to: in the calendar, or in the letter where that is newer. Where the event lies elsewhere by now nobody has answered
+    static const char MEANT[] = "{\"start\":\"2031-03-04T09:00:00\",\"timeZone\":\"Etc/UTC\",\"duration\":\"PT1H\",\"recurrenceRule\":{\"frequency\":\"daily\",\"count\":4},\"recurrenceOverrides\":{\"2031-03-05T09:00:00\":{\"start\":\"2031-03-05T12:00:00\"}}}";
+    const i64 nine = time_parse_iso("2031-03-04T09:00:00Z"), noon = time_parse_iso("2031-03-05T12:00:00Z"), hour = 3600, whole_day = 86400;
+    const struct { const char *day; i64 seen[4]; bool is; } SEEN[] = {{NULL, {0}, true}, {NULL, {nine, nine + hour}, true}, {NULL, {nine, nine + 2 * hour}, false}, {NULL, {nine - hour, nine}, false}, {NULL, {nine - hour, nine, nine, nine + hour}, true}, {"2031-03-05T09:00:00", {noon, noon + hour}, true},
+        {"2031-03-05T09:00:00", {nine + whole_day, nine + whole_day + hour}, false}, {"2031-03-06T09:00:00", {nine + 2 * whole_day, nine + 2 * whole_day + hour}, true}, {"2031-03-06T09:00:00", {nine, nine + hour}, false}};
+    for (int i = 0; i < COUNT(SEEN); i++) { Arena a = {0}; CHECK(jmap_answer_meant(&a, json_parse(&a, MEANT, strlen(MEANT)), SEEN[i].day, SEEN[i].seen) == SEEN[i].is || (printf("  seen %d\n", i), false)); arena_free(&a); }
     object_there = NULL; served_clear();
 }
 // Random stories of that, against a plain list of what there is
@@ -8687,6 +10034,33 @@ static void other_account(void) {
     act_move(&hid, 1, shelf);
     model_put_made("LetterThere", op_last(OP_BRING)->temp, "h9");
     CHECK(!email_get(hid) && model_find(2, "h9") == there && lies_only(there, 2, shelf));
+    // Undo: the one that was there stays, and a copy of it goes to where the moved one came from. Nothing is "no longer there"
+    ops_clear();
+    NotBack lost = act_lost(true);
+    CHECK(!lost.gone && !lost.all && !lost.stay && !lost.moved);
+    act_undo(NULL, 0);
+    o = op_last(OP_BRING);
+    CHECK(ops.n == 1 && o && o->copy && o->account == 1 && o->from == 2 && lies_only(there, 2, shelf) && email_get(hid) && lies_only(email_get(hid), 1, in));
+    if (o) { SAME(o->from_jid, "h9"); SAME(o->add[0], "Mi"); model_put_made("Letter", o->temp, "h2"); }
+    CHECK(model_find(1, "h2") == email_get(hid));
+    // Again, and a star that was given on the way: its Undo is about the one that lies there
+    ops_clear();
+    act_redo(NULL, 0);
+    act_flag(&hid, 1, F_STAR, true);
+    o = op_last(OP_BRING);
+    if (o) model_put_made("LetterThere", o->temp, "h9");
+    act_flag(&(int){there->id}, 1, F_STAR, true);
+    ops_clear();
+    act_undo(NULL, 0); // of the second star
+    CHECK(!(there->flags & F_STAR) && ops.n == 1);
+    // A copy that found it there: nothing was made, and nothing is taken back or deleted
+    ops_clear();
+    act_copy(&(int){letter_in(1, "h3", "th3", in, F_SEEN)->id}, 1, shelf);
+    letter_in(2, "h8", "th8", shelf, F_SEEN);
+    model_put_made("LetterThere", op_last(OP_BRING)->temp, "h8");
+    ops_clear();
+    act_undo(NULL, 0);
+    CHECK(!ops.n && email_get(model_find(2, "h8")->id) && lies_only(model_find(2, "h8"), 2, shelf));
     ops_clear();
     // An archive of another account is meant when it is chosen; trash and spam each account has for itself; a draft stays
     const int d = letter_in(1, "d1", "td", in, F_DRAFT)->id, k = letter_in(1, "k1", "tk", in, F_JUNK)->id;
@@ -8724,7 +10098,10 @@ int main(int argc, char **argv) {
     setenv("TZ", "Asia/Tbilisi", 1);
     setvbuf(stdout, NULL, _IOLBF, 0);
     loop_init();
+    if (argc > 1 && str_eq(argv[1], "hung")) { mail_init(true); hung(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
+    if (argc > 1 && str_eq(argv[1], "answers")) { answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "other")) { other_account(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
+    if (argc > 1 && str_eq(argv[1], "index")) { index_beside(); no_number(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "mbox")) { brought_back(); mbox_marks(); mbox_there(); mbox_waits(); mbox_strange(); mbox_round(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "calendars")) { nobody_is_told(); out_of_files(); out_of_letters(); said_in_letters(); cal_dues(); whole_calendars(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     for (int i = 0; i < 2; i++) { mail_init(true); mail_shutdown(); } // more than once
@@ -8773,9 +10150,9 @@ int main(int argc, char **argv) {
     words_first();
     waiting_letters();
     account_leaves(); nobody_is_told(); undo_among_others(); beside_the_shown(); undo_stories(); out_of_files(); out_of_letters(); said_in_letters(); cal_dues(); series_changed(); days_asked_for(); who_hears(); since_then(); stories(); whole_calendars();
-    own_order();
+    own_order(); copies_late();
     sealed_letters(); one_line_each(); answers_as_oneself(); whom_it_goes_to(); preferred_address(); bodies(); only_here();
-    numbers(); order_gone(); still_held(); doubt_without_order(); answer_again(); answer_back(); import_cut_off(); undone_and_dead(); undone_and_its_file(); whose_copy(); undone_by_order(); no_second_try(); not_to_all(); no_sent_there(); joined_again(); in_the_calendar(); not_read_yet(); order_lost(); opens_unsent(); let_be_and_back(); one_letter(); refused_after_doubt(); taken_back_twice(); at_once(); files_with_it(); brought_back(); mbox_marks(); mbox_there(); mbox_waits(); mbox_strange(); mbox_round(); no_archive(); photos_asked(); no_number(); two_lunches(); let_be_and_moved(); draft_told_again(); draft_goes();
+    numbers(); saved_version(); out_while_read(); note_lags(); index_beside(); order_gone(); still_held(); doubt_without_order(); answer_again(); answer_back(); answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); import_cut_off(); undone_and_dead(); undone_and_its_file(); note_of_before(); whose_copy(); undone_by_order(); no_second_try(); not_to_all(); no_sent_there(); joined_again(); in_the_calendar(); not_read_yet(); order_lost(); opens_unsent(); by_itself_and_killed(); let_be_and_back(); one_letter(); refused_after_doubt(); taken_back_twice(); at_once(); files_with_it(); brought_back(); mbox_marks(); mbox_there(); mbox_waits(); mbox_strange(); mbox_round(); no_archive(); photos_asked(); no_number(); two_lunches(); let_be_and_moved(); draft_told_again(); draft_goes();
     large();
     address_book();
     vec_free(&whole); vec_free(&up); vec_free(&ops); vec_free(&kept_keys); vec_free(&kept_json);

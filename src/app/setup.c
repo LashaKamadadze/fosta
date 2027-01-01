@@ -5,6 +5,7 @@
 #include "app/compose.h"
 #include "app/prefs.h"
 #include "app/shell.h"
+#include "net/net.h"
 #include "base/loop.h"
 #include "crypto/crypto.h"
 #include <math.h>
@@ -374,6 +375,16 @@ static void by_hand(void) {
     set(&su.server, NULL);
     go(ST_SECRET);
 }
+static bool go_alone(float x, float w, bool say, float *y) { // nothing else helps while the desktop is silent
+    UI *ui = app.ui;
+    if (!proxy_unsure()) return false;
+    if (say) *y += para(x, *y, w, T_SMALL, ui->t->text, tr("Your desktop does not say whether there is a proxy. Fosta waits, so that nothing goes past one.")) + 12;
+    const char *alone = tr("Connect without one");
+    const bool yes = ui_button(ui, ID("setup-alone"), rect(x, *y, ui_button_width(ui, IC_NONE, alone, 0), 36), IC_NONE, alone, 0);
+    *y += 48;
+    if (yes) http_without_proxy();
+    return yes;
+}
 static float stage_address(float x, float y, float w) {
     UI *ui = app.ui;
     address_line(x, w, &y, true);
@@ -388,6 +399,7 @@ static float stage_address(float x, float y, float w) {
     } else if (su.said[0]) { y += 4; trouble(su.said, x, w, &y); }
     else y += para(x, y, w, T_SMALL, su.error ? ui->t->danger : ui->t->text2, su.error ? tr(su.error) : tr("The address you write mail with.")) + 20;
     float bw = 0;
+    if (go_alone(x, w, busy, &y) && !busy) look();
     if (!busy && primary("setup-next", su.said[0] ? tr("Try again") : tr("Continue"), x, y, &bw)) {
         if (addr_valid(text(&su.email))) look();
         else { su.error = "An address looks like this: name@example.com."; su.tidy = true; }
@@ -403,7 +415,7 @@ static float stage_address(float x, float y, float w) {
         if (busy) { probe_drop(); su.tidy = true; }
         else leave();
     }
-    if (busy && now_s() - su.step_since > 6) go(ST_SECRET); // slow: nobody has to wait for it, it goes on behind
+    if (busy && !proxy_unsure() && now_s() - su.step_since > 6) go(ST_SECRET); // slow: nobody has to wait for it, it goes on behind
     return y + 36;
 }
 static float stage_secret(float x, float y, float w) {
@@ -412,6 +424,7 @@ static float stage_secret(float x, float y, float w) {
     address_line(x, w, &y, false);
     y += 4;
     if (su.said[0]) trouble(su.said, x, w, &y);
+    go_alone(x, w, !su.said[0], &y);
     bool enter = false;
     int way = page_way();
     if (su.tidy) {
@@ -490,7 +503,7 @@ static float stage_secret(float x, float y, float w) {
 }
 // A server that takes the call and says nothing: the wait can be long, and nobody should have to wonder
 static void silence(float x, float w, float *y) {
-    if (!su.probe || su.probe->done || now_s() - su.step_since < 10) return;
+    if (!su.probe || su.probe->done || now_s() - su.step_since < 10 || proxy_unsure()) return; // then it is not the server
     UI *ui = app.ui;
     const char *at = strrchr(text(&su.email), '@'), *where = server() ? server() : su.found[0] ? su.found : at ? at + 1 : "";
     const char *line = arena_printf(&ui->frame, tr("%s does not answer yet."), where);
@@ -520,6 +533,7 @@ static float stage_work(float x, float y, float w) {
         if (now) silence(x + 30, w - 30, &y);
     }
     y += 20;
+    go_alone(x, w, true, &y);
     const char *stop = tr("Cancel");
     if (ui_button(ui, ID("setup-stop"), rect(x, y, ui_button_width(ui, IC_NONE, stop, 0), 36), IC_NONE, stop, 0) || ui_key(ui, KEY_ESC, 0)) { probe_drop(); go(ST_SECRET); return y + 36; }
     ui_repaint_in(ui, .1);
@@ -544,6 +558,7 @@ static float stage_page(float x, float y, float w) {
     if (!p || !p->visit[0]) {
         waiting(x, w, &y, p && p->step >= 2 ? tr("Signing in") : tr("Asking the server for its sign-in page"));
         silence(x + 24, w - 24, &y);
+        go_alone(x, w, true, &y);
     }
     else if (!p->code[0]) {
         y += para(x, y, w, T_BODY, ui->t->text, tr("The sign-in page is open in your browser. When you have signed in there, Fosta goes on by itself.")) + 16;
@@ -562,7 +577,7 @@ static float stage_page(float x, float y, float w) {
         ui_text(ui, rect(x + 20, y, box.w - 68, ch), T_HERO, ui->t->text, -1, p->code);
         ui_access(ui, ID("setup-code"), rect(x + 20, y, box.w - 68, ch), "label", p->code, NULL);
         if (ui_icon_button(ui, ID("setup-copy"), rect(x + box.w - 44, y + (ch - 32) / 2, 32, 32), IC_COPY, tr("Copy the code"), BTN_QUIET)) {
-            clip_set(&(ClipItem){"text/plain;charset=utf-8", p->code, strlen(p->code)}, 1);
+            clip_set((ClipItem[]){{"text/plain;charset=utf-8", p->code, strlen(p->code)}, CLIP_SECRET}, 2);
             ui_toast(ui, tr("Copied"), NULL, NULL, NULL);
         }
         y += ch + 12;

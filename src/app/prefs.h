@@ -109,19 +109,19 @@ bool pref_form(const char *go, bool can, bool *cancelled); // the buttons under 
 void pref_wipe(Buf *b);                   // of a password
 
 // prefs_secrets.c
-typedef struct { bool known, busy, movable; SecretStore store; SecretGuard guard; char why[768]; } Keeping;
+typedef struct { bool known, busy, movable, stuck, gone; SecretStore store; SecretGuard guard; char why[768]; } Keeping;
 const Keeping *keeping(void);             // asks in the background at first; repaints when it is known
 void keeping_move(void);
 const char *keeping_text(void);           // about one password, for the welcome; "" until known
 void keeping_section(void);
 // lock.c
 bool lock_check(const char *pass);
-bool lock_set(const char *pass);          // NULL or "" takes it away
+void lock_set(const char *pass, FileDone done, void *user); // NULL or "" takes it away. It holds from now on, and after the next start when done says so (file_later)
 // prefs.c
 bool wipe_running(bool nobody);         // "Delete everything" is at work, and ends the program itself
 // Letters, contacts and calendars of another program
 void bring_choose(void);                 // a dialog for the files, then the next one
-void bring_over(char **paths, int n);   // .ics, .vcf, .csv, .ldif, .eml, and mbox whatever its name: into a mailbox named like it; says what became of it
+void bring_over(char **paths, int n);   // .ics, .vcf, .csv, .ldif, .eml, .msg, and mbox whatever its name: into a mailbox named like it; says what became of it
 void import_row(void);
 void export_to(const char *folder, void *user); // everything, each mailbox and calendar into a file of its own
 // setup.c

@@ -91,6 +91,7 @@ int conn_fill(Conn *c) {
     char data[32768];
     union { struct cmsghdr h; char room[CMSG_SPACE(253 * sizeof(int))]; } ctl;
     int got = 0;
+    size_t most = 0;
     // A megabyte at a time, so that a flood does not keep the loop here
     for (size_t total = 0; !c->broken && total < 1 << 20;) {
         struct iovec io = {data, sizeof data};
@@ -110,14 +111,16 @@ int conn_fill(Conn *c) {
         if (h.msg_flags & MSG_CTRUNC || c->in_fds.n > MAX_QUEUED_FDS) c->broken = true;
         buf_add(&c->in, data, (size_t)n);
         total += (size_t)n;
+        most = MAX(most, (size_t)n);
         got = 1;
     }
+    explicit_bzero(data, most);
+    regs_wipe();
     return c->broken && !got ? -1 : got;
 }
 static void out_free(struct Outgoing *o) {
     for (int i = 0; i < o->nfds; i++) close(o->fds[i]);
     free(o->fds);
-    if (o->b.p) explicit_bzero(o->b.p, o->b.cap);
     buf_free(&o->b);
 }
 static ssize_t send_some(Conn *c, struct Outgoing *o) {
@@ -154,7 +157,7 @@ int conn_flush(Conn *c) {
     return c->broken ? -1 : !c->out.n;
 }
 u32 conn_send(Conn *c, Msg *m) {
-    struct Outgoing o = {0};
+    struct Outgoing o = {.b.secret = true};
     u32 serial = c->serial + 1 ? c->serial + 1 : 1; // never 0
     bool ok = !c->broken && (!m->nfds || c->fds_ok) && msg_encode(m, serial, &o.b);
     if (ok && c->out_bytes + o.b.n > MAX_QUEUED_OUT) c->broken = true, ok = false;
@@ -235,6 +238,7 @@ static Conn *open_one(const char *s, const char *end, double until) {
     if (fd < 0) return NULL;
     address_value(s, end, "guid", guid, sizeof guid);
     Conn *c = xcalloc(1, sizeof *c);
+    c->in.secret = true; // it may be: a keyring's answer
     c->fd = fd;
     Msg *r = NULL;
     const char *name;
@@ -264,7 +268,6 @@ void conn_close(Conn *c) {
     for (int i = 0; i < c->out.n; i++) out_free(&c->out.v[i]);
     vec_free(&c->in_fds);
     vec_free(&c->out);
-    if (c->in.p) explicit_bzero(c->in.p, c->in.cap); // may have held a secret
     buf_free(&c->in);
     free(c->name);
     free(c);

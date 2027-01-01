@@ -439,7 +439,26 @@ static double told_wide(const Way *w, const u8 *b, size_t n, const char *p, size
     }
     return sum;
 }
-const char *charset_guess(const void *data, size_t n, bool others, bool *sure) {
+const char *charset_way(int i) { return i >= 0 && i < COUNT(ways) ? ways[i].set : NULL; }
+_Static_assert(COUNT(ways) < 32);
+void charset_words_add(CharsetWords *w, const char *p, size_t n) { // each once: a name stands in N and in FN, a street in twenty cards, and that says it no better
+    enum { ENOUGH = 1 << 15 };
+    if (str_eq(charset_likely(p, n), "utf-8")) { for (size_t i = 0; i < n && !w->others; i++) w->others = (u8)p[i] >= 0x80; return; }
+    for (size_t at = 0, k; at < n && w->all.n < ENOUGH; at += k + 1) { // what parts them is no second byte of any set
+        for (k = 0; at + k < n && !strchr(" ,;\t\"\r\n", p[at + k]); k++) {}
+        const u64 h = hash_bytes(p + at, k, 1);
+        bool known = !k || str_eq(charset_likely(p + at, k), "utf-8");
+        for (int i = 0; i < w->seen.n && !known; i++) known = w->seen.v[i] == h;
+        if (!known) vec_push(&w->seen, h), buf_add(&w->all, p + at, k), buf_ch(&w->all, '\n');
+    }
+}
+const char *charset_of_words(CharsetWords *w, u32 only, bool *sure) {
+    *sure = true;
+    const char *is = w->all.n ? charset_guess(w->all.p, w->all.n, w->others, only, sure) : "utf-8";
+    buf_free(&w->all), vec_free(&w->seen);
+    return is;
+}
+const char *charset_guess(const void *data, size_t n, bool others, u32 only, bool *sure) {
     enum { MOST = 1 << 15, FAR = 3 }; // far: some fifty times as likely as the next
     Buf best = {0};
     const char *name = "cp1252", *p = data;
@@ -458,6 +477,7 @@ const char *charset_guess(const void *data, size_t n, bool others, bool *sure) {
     if (memmem(p, n, "\x1B$", 2)) return "iso-2022-jp";
     for (int i = 0; i < COUNT(ways); i++) {
         const Way *w = &ways[i];
+        if (only && !(only & 1u << i)) continue;
         Buf t = {0};
         charset_to_utf8(w->set, p, n, &t);
         double is = -INFINITY;

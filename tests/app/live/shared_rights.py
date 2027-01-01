@@ -108,6 +108,7 @@ def taken_back():
     # 465: 1.3.2 refuses some of them, and nobody can know that before; so no number is said
     a.do('click "Every" treeitem', "wait 400", "cmd mark-all-read", "wait 200"); a.shot("rights-back-all-read"); check(a.tell('expect "Marked as read" alert')[0], "all marked as read: said without a number"); a.quiet(20); time.sleep(1.5)
     wrong = {s: ("$seen" in ana.keywords(s), "seen" in a.email(s)["flags"]) for s in runs + ["Also inside"] if ("$seen" in ana.keywords(s)) != ("seen" in a.email(s)["flags"])}; check(not wrong and all("$seen" in ana.keywords(s) for s in runs), "and here they are as there", wrong)
+    a.do('click "Every" treeitem', "wait 300", "cmd select-all", "wait 300", "cmd star", "wait 200"); a.shot("rights-back-all-star"); a.quiet(20); a.do("cmd undo", "wait 200"); check(a.tell('expect "Undone: Starred the letters" alert')[0] or a.tell('expect "Undone: Removed the star from the letters" alert')[0], "nor for a star on all of them"); a.quiet(20); time.sleep(1)
     seen = a.model("none"); hers = next(x["email"] for x in seen["accounts"] if x["id"] == next(q["account"] for q in seen["boxes"] if q["name"] == "Every"))
     # 439: done just after it was taken back
     share("Every", None)

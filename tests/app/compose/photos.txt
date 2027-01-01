@@ -11,12 +11,12 @@ click "Letter"
 type One photo from yesterday.
 drop "Send" TMP/walk.jpg
 expect "walk.jpg" file
-expect "The location was removed from one photo."
+expect "One photo goes without its location and camera details."
 wait 200
 shot TMP/photos.png
 drop "Send" TMP/plain.jpg
 expect "plain.jpg" file
-expect "The location was removed from one photo."
+expect "2 photos go without their location and camera details."
 click "Send"
 wait 11500
 click "Sent" treeitem
@@ -36,12 +36,12 @@ type With its place
 click "Letter"
 type One photo from yesterday, and where it was.
 drop "Send" TMP/walk.jpg
-expect "The location was removed from one photo."
-click "Put it back"
+expect "One photo goes without its location and camera details."
+click "Put them back"
 expect "One photo shows where it was taken."
 click "Remove the location"
-expect "The location was removed from one photo."
-click "Put it back"
+expect "One photo goes without its location and camera details."
+click "Put them back"
 expect "One photo shows where it was taken."
 click "Send"
 wait 11500
@@ -62,12 +62,75 @@ click "Throw away"
 cmd compose
 wait 300
 drop "Letter" TMP/walk.jpg
-expect "The location was removed from one photo."
+expect "One photo goes without its location and camera details."
 click "Throw away"
+# A photo that says nothing of a place: what is said is what was left out
+cmd compose
+wait 300
+drop "Send" TMP/plain.jpg
+expect "Details such as date and camera were left out of one photo."
+shot TMP/details.png
+click "Put them back"
+absent "Details such as date and camera were left out of one photo."
+never "One photo shows where it was taken."
+drop "Send" TMP/walk.jpg
+expect "One photo goes without its location and camera details."
+click "Throw away"
+# A video, and a picture in formatted text from the clipboard, which is no file that anybody has chosen
+cmd compose
+expect "To" text
+drop "Send" TMP/walk.mp4
+expect "walk.mp4" file
+expect "One video goes without its location and camera details."
+drop "Send" TMP/walk.jpg
+expect "2 photos and videos go without their location and camera details."
+click "Throw away"
+cmd compose
+expect "To" text
+type nino.beridze@post.example
+key enter
+click "Subject" text
+type Pasted
+click "Letter"
+clip text/html TMP/pasted.html
+key ctrl+v
+expect "One photo goes without its location and camera details."
+click "Send"
+expect "Sent to" alert
+click "Sent" treeitem
+click "To Nino Beridze, Pasted" listitem
+source TMP/pasted.eml
+key esc
+# What came with a letter goes without it as well when it is passed on. It is said, and can be put back
+drop "Inbox" treeitem TMP/came.eml
+expect "Imported 1 letter into Inbox" alert
+cmd go-inbox
+click "Lia Example, Two pictures" listitem
+expect "came.jpg" button
+cmd forward
+expect "came.jpg" file
+expect "3 photos go without their location and camera details."
+shot TMP/passed.png
+click "Put them back"
+expect "2 photos show where they were taken."
+click "Remove the location"
+expect "2 photos go without their location and camera details."
+click "Throw away"
+cmd forward
+expect "3 photos go without their location and camera details."
+click "To" text
+type nino.beridze@post.example
+key enter
+click "Send"
+expect "Sent to" alert
+click "Sent" treeitem
+click "To Nino Beridze, Fwd: Two pictures" listitem
+source TMP/passed.eml
+key esc
 # Turned off nothing is looked at
 cmd settings
 click "Writing" tab
-click "Remove the location from attached photos" switch
+click "Remove the location and camera details from attached photos and videos" switch
 key esc
 cmd compose
 wait 300

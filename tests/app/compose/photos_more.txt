@@ -1,0 +1,73 @@
+# A signature lies beside the photo, so it stays as it is until the person says otherwise. Then that holds, whatever is attached later
+cmd compose
+expect "To" text
+type nino.beridze@post.example
+key enter
+click "Subject" text
+type Signed and taken out
+drop "Send" TMP/walk.jpg.asc
+drop "Send" TMP/walk.jpg
+move 300 300
+expect "One photo shows where it was taken."
+click "Remove the location"
+expect "One photo goes without its location and camera details."
+drop "Send" TMP/plain.jpg
+move 300 300
+expect "2 photos go without their location and camera details."
+move 300 300
+click "Send"
+expect "Sent to" alert
+click "Sent" treeitem
+click "To Nino Beridze, Signed and taken out" listitem
+source TMP/beside.eml
+key esc
+# Pasted text may bring pictures of any kind, and in any writing: they go out of the text, and the place out of them
+cmd compose
+expect "To" text
+type nino.beridze@post.example
+key enter
+click "Subject" text
+type Pasted kinds
+click "Letter"
+clip text/html TMP/kinds.html
+key ctrl+v
+expect "4 photos go without their location and camera details."
+move 300 300
+click "Send"
+expect "Sent to" alert
+click "Sent" treeitem
+click "To Nino Beridze, Pasted kinds" listitem
+source TMP/kinds.eml
+key esc
+# A photo that came as "scan.bin", application/octet-stream. Who sends at once waits for the look at it, and it goes without its place
+drop "Inbox" treeitem TMP/bin.eml
+expect "Imported 1 letter into Inbox" alert
+cmd go-inbox
+click "Lia Example, A scan" listitem
+expect "scan.bin" button
+cmd forward
+type a@b.example
+key enter ctrl+enter
+expect "Sent to" alert
+click "Sent" treeitem
+click "To a@b.example, Fwd: A scan" listitem
+source TMP/bin_out.eml
+key esc
+# What cannot be read to its end is not called gone
+cmd compose
+expect "To" text
+type nino.beridze@post.example
+key enter
+click "Subject" text
+type Cut off
+drop "Send" TMP/cut.png
+move 300 300
+expect "One file could not be checked for a location."
+key ctrl+enter
+expect "One file could not be checked for a location." label
+click "Keep writing"
+absent "One file could not be checked for a location." label
+# Who has read the question once is not asked again
+key ctrl+enter
+expect "Sent to" alert
+quit

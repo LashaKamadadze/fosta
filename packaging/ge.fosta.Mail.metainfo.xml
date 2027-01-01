@@ -17,8 +17,8 @@
     <ul>
       <li>Conversations, search as you type, snooze, labels and rules</li>
       <li xml:lang="ka">მიმოწერები, ძებნა აკრეფისთანავე, გადადება, ჭდეები და წესები</li>
-      <li>A letter can run nothing, and loads nothing from outside without your permission</li>
-      <li xml:lang="ka">წერილი ვერაფერს გაუშვებს და თქვენი ნებართვის გარეშე გარედან ვერაფერს ჩატვირთავს</li>
+      <li>A letter can run nothing, and its pictures are not fetched from outside without your permission</li>
+      <li xml:lang="ka">წერილი ვერაფერს გაუშვებს და მისი სურათები თქვენი ნებართვის გარეშე გარედან არ ჩაიტვირთება</li>
       <li>Calendar with invitations, and contacts</li>
       <li xml:lang="ka">კალენდარი მოსაწვევებით და კონტაქტები</li>
       <li>Everything reachable from the keyboard</li>
@@ -37,6 +37,7 @@
     <binary>fosta</binary>
     <mediatype>x-scheme-handler/mailto</mediatype>
     <mediatype>message/rfc822</mediatype>
+    <mediatype>application/vnd.ms-outlook</mediatype>
     <mediatype>text/calendar</mediatype>
     <mediatype>text/vcard</mediatype>
   </provides>

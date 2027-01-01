@@ -1,6 +1,7 @@
 // The settings dialog: its frame, the search, the rows, and the simple pages.
 #include "draw/image_box.h"
 #include "app/prefs.h"
+#include "app/shell.h"
 #include "app/reader.h"
 #include "app/compose.h"
 #include "app/calendar.h"
@@ -335,7 +336,7 @@ void pref_frame(Rect r, bool focused) { // as ui_field has it: on a light ground
     else dl_border(app.ui->d, r, app.ui->t->line, 6, 1);
 }
 // ── A small rich text field ─────────────────────────────────────
-static struct { Editor *e; bool shown; int asked; } picture; // the field that gets the picture, as long as it is showing
+static struct { u64 e; bool shown; int asked; } picture; // the field that gets the picture, as long as it is showing: its editor_number, for it may be gone before the frame is over
 typedef struct { int asked; Buf file; Image *im; } PictureJob;
 static void picture_read(void *user) { // on a worker: a large one takes its time
     PictureJob *j = user;
@@ -343,8 +344,9 @@ static void picture_read(void *user) { // on a worker: a large one takes its tim
 }
 static void picture_ready(void *user) {
     PictureJob *j = user;
-    if (j->asked == picture.asked && picture.e && app.ui) { // the field may be another one by now
-        if (j->im) editor_insert_image(picture.e, NULL, j->im, MIN(j->im->w, 320));
+    Editor *e = editor_numbered(picture.e);
+    if (j->asked == picture.asked && e && app.ui) { // the field may be another one by now
+        if (j->im) editor_insert_image(e, NULL, j->im, MIN(j->im->w, 320));
         else ui_toast(app.ui, tr("This picture could not be read. Choose a JPEG, PNG or WebP file."), NULL, NULL, NULL);
         ui_repaint(app.ui);
     }
@@ -359,12 +361,12 @@ static void picture_put(const void *p, size_t n) {
     work_post(picture_read, picture_ready, j);
 }
 static void picture_picked(char **paths, int n, void *user) {
-    if ((int)(intptr_t)user != picture.asked || !picture.e || !app.ui || !files_given(n)) return;
+    if ((int)(intptr_t)user != picture.asked || !editor_numbered(picture.e) || !app.ui || !files_given(n)) return;
     Map m = map_file(paths[0]);
     picture_put(m.p, m.p ? m.n : 0);
     if (m.p) unmap(m);
 }
-static void picture_drop(Rect r, Editor *e) {
+static void picture_on(Rect r, Editor *e) {
     UI *ui = app.ui;
     if (ui_drag_over(ui, r, "text/uri-list") || ui_drag_over(ui, r, "image/*")) ui_frame(ui, r, 6, 2);
     size_t n;
@@ -372,14 +374,19 @@ static void picture_drop(Rect r, Editor *e) {
     if (data) {
         char **paths;
         int k = uri_list_paths(data, n, &paths);
-        picture.e = e;
+        picture.e = editor_number(e), picture.shown = true; // from now on: this frame has passed the place where it is noted
         if (k) picture_picked(paths, 1, (void *)(intptr_t)++picture.asked);
         for (int i = 0; i < k; i++) free(paths[i]);
         free(paths);
-    } else if ((data = ui_drop(ui, r, "image/*", &n))) picture.e = e, picture_put(data, n);
+    } else if ((data = ui_drop(ui, r, "image/*", &n))) picture.e = editor_number(e), picture.shown = true, picture_put(data, n);
+}
+static void picture_drop(Rect r, Editor *e) {
+    ui_drop_for(app.ui, 4ull << 60 | editor_number(e));
+    picture_on(r, e);
+    ui_drop_for(app.ui, 0);
 }
 static void picture_forget(void) { // after a frame: its field went away, and the editor with it
-    if (!picture.shown) picture.e = NULL;
+    if (!picture.shown) picture.e = 0;
     picture.shown = false;
 }
 bool pref_rich(Id id, Editor *e, float min_h, const char *name, const char *placeholder) {
@@ -414,10 +421,10 @@ bool pref_rich(Id id, Editor *e, float min_h, const char *name, const char *plac
     }
     x += 30;
     if (ui_icon_button(ui, ID("picture"), rect(x, bar.y, 28, 28), IC_IMAGE, tr("Picture"), BTN_QUIET | BTN_SMALL)) {
-        picture.e = e;
+        picture.e = editor_number(e);
         portal_open_files(false, picture_picked, (void *)(intptr_t)++picture.asked);
     }
-    if (picture.e == e) picture.shown = true;
+    if (picture.e == editor_number(e)) picture.shown = true;
     x += 30;
     if (ui_icon_button(ui, ID("bullets"), rect(x, bar.y, 28, 28), IC_LIST_BULLET, tr("List"), BTN_QUIET | BTN_SMALL | (editor_para(e).kind == P_BULLET ? BTN_ON : 0)))
         editor_set_para(e, P_BULLET);
@@ -819,7 +826,7 @@ static void page_writing(void) {
         settings_changed();
     }
     pref_toggle("Format as you type", "**Bold**, # for a heading and - for a list become formatting as you write.", "markdown", &cfg.markdown);
-    pref_toggle("Remove the location from attached photos", "Cameras and phones write down where a photo was taken. The picture itself stays as it is, and you can put the location back in the letter.", "gps exif place privacy metadata picture", &cfg.photo_place);
+    pref_toggle("Remove the location and camera details from attached photos and videos", "Only what shows the picture is sent: not where or when it was taken, with which camera or by whom. You can put it all back in the letter. Where it cannot be removed, as from raw photos, that is said there. Other files and attached letters are not looked into.", "gps exif iptc place city privacy metadata picture film", &cfg.photo_place);
     pref_section("Spelling", NULL);
     pref_toggle("Check spelling", NULL, "dictionary", &cfg.spell);
     static char found[64][16];
@@ -909,7 +916,7 @@ static void page_notify(void) {
 }
 
 // ── About ───────────────────────────────────────────────────────
-static struct { int left, total, missing, before; double until; bool ok; char err[768], dir[1024]; bool ask_wipe; } data; // missing: letters that are only on the server; before: so many were when it was looked last; until: how long more of them are waited for
+static struct { int left, total, missing, before; double until; bool ok; char err[768], broke[256], dir[1024]; bool ask_wipe; } data; // missing: letters that are only on the server; before: so many were when it was looked last; until: how long more of them are waited for
 static Vec(char *) export_names; // of the files of this export, as a file system sees them that does not tell large letters from small ones
 static void export_look(void *user);
 static void export_said(bool ok, int letters, const char *err);
@@ -940,6 +947,12 @@ static void export_box_name(const Mailbox *b, Buf *out, int deep) { // "Projects
     buf_str(out, b->name);
 }
 static int export_missing(void) { int n = 0; for (int i = 0; i < box_count(); i++) n += mail_missing(box_at(i)->id); return n; }
+static void beside_done(void *user, bool ok, const char *err) { // the contacts, or a calendar
+    (void)user;
+    if (!ok && !*data.broke) snprintf(data.broke, sizeof data.broke, "%s", err);
+    else if (ok && *err) snprintf(data.err, sizeof data.err, "%s", err); // what is missing in it
+}
+static void book_done(bool ok, const char *err, void *user) { beside_done(user, ok, err); }
 static void export_write(void) {
     char file[1200], err[768] = "";
     bool ok = true;
@@ -965,9 +978,9 @@ static void export_write(void) {
             free(ids);
         }
     }
-    data.err[0] = 0;
+    data.err[0] = data.broke[0] = 0;
     export_file("contacts", "vcf", file);
-    if (ok && contact_count() && (ok = contacts_export(file, err))) snprintf(data.err, sizeof data.err, "%s", err), err[0] = 0; // what is missing in it
+    if (ok && contact_count()) contacts_export_then(file, book_done, NULL);
     for (int i = 0; i < cal_count() && ok; i++) {
         const Calendar *c = cal_at(i);
         const Account *a = account_get(c->account);
@@ -976,12 +989,13 @@ static void export_write(void) {
         buf_str(&name, c->name);
         export_file(name.p, "ics", file);
         buf_free(&name);
-        ok = cal_export(c->id, file, err);
+        cal_export(c->id, file, beside_done, NULL);
     }
     for (int i = 0; i < export_names.n; i++) free(export_names.v[i]);
     vec_free(&export_names);
     data.total = letters;
-    if (ok && exports_busy()) { // the letters come from the server, one after the other
+    saving_watch();
+    if (ok && (exports_busy() || loop_asides())) { // the letters come from the server, one after the other
         if (app.ui) ui_toast(app.ui, tr("Exporting your letters. This can take a while."), NULL, NULL, NULL);
         loop_timer(.3, export_look, NULL);
         return;
@@ -1002,6 +1016,7 @@ static void export_gather(void *user) {
         return;
     }
     exports_gather(false);
+    if (exports_busy()) { exports_gather(true); loop_timer(.3, export_gather, &data); return; } // somebody has begun another one meanwhile
     export_write();
 }
 void export_to(const char *path, void *user) {
@@ -1011,8 +1026,9 @@ void export_to(const char *path, void *user) {
     export_gather(NULL);
 }
 static void export_look(void *user) {
-    if (exports_busy()) { loop_timer(.3, export_look, user); return; }
-    if (exports_bad() == data.left) export_said(true, data.total, ""); // else the account says what is missing
+    if (exports_busy() || loop_asides()) { loop_timer(.3, export_look, user); return; }
+    if (*data.broke) export_said(false, data.total, data.broke);
+    else if (exports_bad() == data.left) export_said(true, data.total, ""); // else the account says what is missing
 }
 static void export_said(bool ok, int letters, const char *err) {
     char text[1000];
@@ -1086,19 +1102,25 @@ static void bring_wait(void *user) {
     free(b->paths[0]); free(b->paths); free(b);
 }
 static void bring_read(char **paths, int n, void *user) {
-    (void)user;
+    const int account = (int)(intptr_t)user; // the one that was looked at when it was asked for
     char err[256] = "";
     int good = 0, fresh = 0, newer = 0, known = 0;
     bool people = false;
     contacts_brought(NULL, 0);
     brought_begin();
-    for (int i = 0; i < n; i++) {
+    Buf bad = {0};
+    for (int i = 0, was = 0; i <= n; i++) {
+        if (i && good == was) file_not_in(&bad, n, paths[i - 1], err[0] ? err : tr("This file could not be read."));
+        if (i == n) break;
+        was = good;
+        *err = 0;
         const char *p = paths[i];
-        if (str_ends(p, ".ics")) { if (cal_import(p, 0, err)) good++, cal_brought(&fresh, &newer, &known); continue; }
+        if (str_ends(p, ".ics")) { if (cal_import(p, files_calendar(), err)) good++, cal_brought(&fresh, &newer, &known); continue; }
         if (contacts_file(p)) { if (contacts_bring(p, err)) good++, people = true; continue; }
         bool many = many_letters(p);
-        if (!many && !str_ends(p, ".eml") && !one_letter(p) && !access(p, R_OK)) { snprintf(err, sizeof err, "%s", tr("There is no letter in this file.")); continue; }
-        Account *a = bring_to();
+        if (!many && !str_ends(p, ".eml") && !str_ends(p, ".msg") && !one_letter(p) && !access(p, R_OK)) { snprintf(err, sizeof err, "%s", tr("There is no letter in this file.")); continue; }
+        Account *a = account > 0 ? account_get(account) : NULL;
+        if (account > 0 && !a) { snprintf(err, sizeof err, "%s", tr("This account is no longer here.")); continue; }
         if (!a) { snprintf(err, sizeof err, "%s", tr("Add an account first: the letters need a place on a server.")); continue; }
         Mailbox *inbox = box_role(a->id, ROLE_INBOX);
         int box = many ? box_like(a, p) : inbox ? inbox->id : 0;
@@ -1111,21 +1133,22 @@ static void bring_read(char **paths, int n, void *user) {
             good++;
         } else good += bring_letters(p, box, err);
     }
-    if (!app.ui) return;
+    if (!app.ui) { buf_free(&bad); return; }
     // Each kind says for itself what came, and what was left out
     char said[400];
     contacts_brought(said, sizeof said);
     if (people) ui_toast(app.ui, said, NULL, NULL, NULL);
     if (fresh + newer + known) events_said(fresh, newer, known, said, sizeof said), ui_toast(app.ui, said, NULL, NULL, NULL);
     if (brought.box) brought_say();
-    if (good < n) shell_error(err[0] ? err : tr("This file could not be read."));
+    if (bad.n) shell_error(bad.p);
+    buf_free(&bad);
 }
-void bring_over(char **paths, int n) { files_read(paths, n, bring_read, NULL); }
+void bring_over(char **paths, int n) { files_read(paths, n, bring_read, (void *)(intptr_t)(bring_to() ? bring_to()->id : 0)); }
 static void import_files(char **paths, int n, void *user) { (void)user; if (files_given(n)) bring_over(paths, n); }
 void bring_choose(void) { portal_open_files(true, import_files, NULL); }
 void import_row(void) {
     float top = pf.y;
-    if (pref_button("Import from another program", "From Thunderbird and others: letters as .mbox or .eml, contacts as .vcf, .csv or .ldif, calendars as .ics. An .mbox file gets a mailbox of its own.",
+    if (pref_button("Import from another program", "From Thunderbird and others: letters as .mbox, .eml or .msg, contacts as .vcf, .csv or .ldif, calendars as .ics. An .mbox file gets a mailbox of its own.",
                     "thunderbird outlook gmail apple mail mbox eml vcard vcf csv ldif ics address book bring over move migrate old letters", IC_DOWNLOAD, "Choose files", 0)) bring_choose();
     pref_drop(top, import_files);
 }
@@ -1189,8 +1212,8 @@ static void wipe_step(void *user) {
         if (wipe.left) snprintf(spared[0], sizeof spared[0], "%.1100s/accounts.json", dir_data());
         snprintf(spared[1], sizeof spared[1], "%.1100s/secrets/where", dir_data()); // in which keyring to look, also for the keys: without it one that is not running would count as having nothing (802)
         compose_let_go();
-        lock_set(NULL);
         settings_forget();
+        mail_files_drop(); // else a file would be there again after its folder
         remove_tree(dir_cache());
         remove_tree(dir_data());
         remove_tree(dir_config());
@@ -1393,11 +1416,12 @@ void view_settings(void) {
     UI *ui = app.ui;
     if (app.settings_open && !st.was_open) st.focus_search = false, st.opened = true, st.page = app.settings_page;
     if (!app.settings_open && st.was_open) { prefs_leave(); settings_save(); }
-    if (!app.settings_open) picture.e = NULL;
+    if (!app.settings_open) picture.e = 0;
     st.was_open = app.settings_open;
     float w = MIN(960, ui->w - 32), h = MIN(720, ui->h - 32);
     Rect body;
     if (!ui_modal_begin(ui, ID("settings"), &app.settings_open, w, h, &body)) return;
+    ui_access(ui, ID("settings"), body, "dialog", tr("Settings"), NULL);
     app.settings_page = CLAMP(app.settings_page, 0, PAGE_COUNT - 1);
     if (st.page != app.settings_page) { prefs_leave(); st.page = app.settings_page; }
     bool narrow = w < 700, searching = st.search.n > 0;

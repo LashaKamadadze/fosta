@@ -52,7 +52,7 @@ static bool pe_put(const char *addr, const void *p, size_t n) { if (p) return wr
 static bool pe_late(const char *addr, const void *p, size_t n) { (void)addr, (void)p, (void)n; return true; } // it is always open
 static bool pe_waits(int i, Buf *out) { (void)i, (void)out; return false; }
 int main(int argc, char **v) {
-    pgp_autocrypt_store(&(PeerStore){pe_open, pe_get, pe_put, pe_open, pe_open, pe_late, pe_waits});
+    pgp_autocrypt_store(&(PeerStore){pe_open, pe_get, pe_put, pe_open, pe_open, pe_open, pe_late, pe_waits});
     const char *cmd = argc > 1 ? v[1] : "", *pass = NULL;
     char err[CRYPT_ERR] = "";
     Buf in = {0}, out = {0};

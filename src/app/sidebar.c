@@ -450,7 +450,28 @@ static void drop_said(const int *v, int n, const Mailbox *b, const char *before,
     else if (!more) deed_said(before); // why nothing was done
     if (strange) ui_toast(app.ui, drafts_stay_text(), NULL, NULL, NULL);
 }
-static void take_drop(const Item *it, Rect r) {
+// What was let go of over a mailbox when nobody can tell whether Ctrl was down: then it is asked, and until then nothing happens
+#define WHICH (hash_str("move or copy") >> 2 | 1)
+static struct { int *v, n, box, from; } asked;
+static void ask_which(const int *v, int n, int box) {
+    free(asked.v);
+    asked.v = memcpy(xmalloc((size_t)n * sizeof *v), v, (size_t)n * sizeof *v), asked.n = n, asked.box = box, asked.from = mailbox_meant();
+    ui_menu_open(app.ui, WHICH, app.ui->mx, app.ui->my);
+}
+static void which_menu(void) {
+    const Mailbox *b = box_get(asked.box);
+    if (!b || !ui_menu_is_open(app.ui, WHICH)) return;
+    const MenuItem m[] = {{.label = box_title(b->id)}, {.label = tr("Move to a mailbox"), .icon = IC_FOLDER, .id = 1}, {.label = tr("Copy to a mailbox"), .icon = IC_COPY, .id = 2}};
+    const int got = ui_menu(app.ui, WHICH, m, COUNT(m), false);
+    if (!got) return;
+    const char *before = act_last();
+    act_left_alone();
+    if (got == 2) act_copy(asked.v, asked.n, b->id);
+    else if (b->role == ROLE_ARCHIVE) act_archive_from(asked.v, asked.n, asked.from);
+    else act_move_from(asked.v, asked.n, b->id, asked.from);
+    drop_said(asked.v, asked.n, b, before, false);
+}
+static void drop_on(const Item *it, Rect r) {
     UI *ui = app.ui;
     size_t bytes;
     Mailbox *b = it->kind == IT_BOX && it->id > 0 ? box_get(it->id) : NULL;
@@ -494,6 +515,9 @@ static void take_drop(const Item *it, Rect r) {
     const int *v = takes ? ui_drop(ui, r, "emails", &bytes) : NULL;
     if (v && bytes >= sizeof(int)) {
         int n = (int)(bytes / sizeof(int));
+        const bool unsure = b && it->kind == IT_BOX && ui_drop_unsure(ui) && !(lent && !lent->may_remove); // also when Ctrl was down at the beginning; out of one where nothing can be taken away it is a copy in any case
+        if (unsure && (b->role == ROLE_TRASH || b->role == ROLE_JUNK)) return; // with Ctrl nothing goes there
+        if (unsure) { ask_which(v, n, b->id); return; }
         const char *before = act_last();
         act_left_alone();
         if (it->kind == IT_LABEL) act_label(v, n, it->id, true);
@@ -506,6 +530,11 @@ static void take_drop(const Item *it, Rect r) {
         drop_said(v, n, b, before, b && b->role == ROLE_TRASH); // that one has said more
     }
     if (b && b->role == ROLE_NONE) box_drop(it, b, r);
+}
+static void take_drop(const Item *it, Rect r) {
+    ui_drop_for(app.ui, (u64)it->kind << 32 | (u32)it->id);
+    drop_on(it, r);
+    ui_drop_for(app.ui, 0);
 }
 static bool item_current(const Item *it) {
     if (app.view != VIEW_MAIL || app.search[0]) return false;
@@ -620,7 +649,8 @@ void view_sidebar(Rect r) {
     const char *label = app.view == VIEW_CALENDAR ? tr("New event") : app.view == VIEW_CONTACTS ? tr("New contact") : tr("New letter");
     Icon icon = app.view == VIEW_CALENDAR || app.view == VIEW_CONTACTS ? IC_PLUS : IC_COMPOSE;
     Rect button = rect(bar.x + 12, bar.y + 8, bar.w - 24, 36);
-    if (ui_button(ui, ID("compose"), button, icon, label, app.view == VIEW_CONTACTS ? BTN_PLAIN : BTN_PRIMARY)) cmd_run(CMD_COMPOSE); // a contact has its own yellow button
+    const bool kept = app.view == VIEW_CALENDAR ? calendars_kept() : app.view != VIEW_CONTACTS || contacts_kept(); // else what is written would be lost
+    if (kept && ui_button(ui, ID("compose"), button, icon, label, app.view == VIEW_CONTACTS ? BTN_PLAIN : BTN_PRIMARY)) cmd_run(CMD_COMPOSE); // a contact has its own yellow button
 
     Rect foot = cut_bottom(&r, 48);
     if (has_quota()) storage(cut_bottom(&r, 44));
@@ -636,6 +666,7 @@ void view_sidebar(Rect r) {
         return;
     }
     collect();
+    which_menu();
     item_menu(); // before the rows: the press that opens it must not reach it
     float h = 0;
     for (int i = 0; i < items.n; i++) h += ITEM_H + (items.v[i].gap ? 12 : 0);

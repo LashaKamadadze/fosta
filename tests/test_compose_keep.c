@@ -12,6 +12,7 @@ static bool sync_seen(const char *path) { const size_t n = strlen(path); names_s
 #include <signal.h>
 #include <stdatomic.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 App app;
 static int checks, failed;
@@ -23,14 +24,17 @@ static SecretStatus says = SECRET_ABSENT; // when there is nothing, or it is shu
 static bool shut;
 static atomic_bool slow; // it is asking for its password
 static int asked, sets;
-char *secret_read(const char *a, const char *kind, SecretStatus *st) { (void)a, (void)kind; asked++; while (slow) usleep(1000); if (!shut && held) { *st = SECRET_READ; return xstrdup(held); } *st = shut ? SECRET_LATER : says; return NULL; }
+static atomic_int key_slow; static atomic_bool key_asked; // ms, until the keyring answers
+char *secret_read(const char *a, const char *kind, SecretStatus *st) { if (key_slow) atomic_store(&key_asked, true), usleep((unsigned)key_slow * 1000); (void)a, (void)kind; asked++; while (slow) usleep(1000); if (!shut && held) { *st = SECRET_READ; return xstrdup(held); } *st = shut ? SECRET_LATER : says; return NULL; }
 static SecretStore store = SECRET_SERVICE; // SECRET_FILE: the secrets lie on the same disk
 SecretStore secret_store(void) { return store; }
 static LoopFn on_keyring; static void *on_keyring_user;
 void sys_on_keyring(LoopFn fn, void *user) { on_keyring = fn, on_keyring_user = user; }
 bool secret_set(const char *a, const char *kind, const char *v) { (void)a, (void)kind; if (shut) return false; sets++; free(held); held = xstrdup(v); return true; }
+void secret_del(const char *a, const char *kind) { (void)a, (void)kind; free(held); held = NULL; }
+bool secret_make(const char *a, const char *kind, const char *v, char **stands) { *stands = NULL; if (held) v = held; char *mine = xstrdup(v); const bool ok = secret_set(a, kind, mine); if (ok) *stands = xstrdup(held); free(mine); return ok; }
 const char *tr(const char *s) { return s; }
-static char said[300]; static void (*said_fn)(void *);
+static char said[600]; static void (*said_fn)(void *);
 void ui_toast(UI *ui, const char *text, const char *action, void (*fn)(void *), void *user) { (void)ui, (void)action, (void)user; snprintf(said, sizeof said, "%s", text); said_fn = fn; }
 void ui_repaint(UI *ui) { (void)ui; }
 void ui_repaint_in(UI *ui, double seconds) { (void)ui, (void)seconds; }
@@ -52,6 +56,7 @@ Id ui_id(UI *ui, const char *fmt, ...) { (void)ui, (void)fmt; return 1; }
 Event *ui_events(UI *ui, int *n) { (void)ui; *n = 0; return NULL; }
 void ui_toast_drop(UI *ui, void (*fn)(void *)) { (void)ui, (void)fn; }
 void ui_toast_drop_one(UI *ui, void (*fn)(void *), const void *user) { (void)ui, (void)fn, (void)user; }
+bool ui_toast_fits(UI *ui, const char *text, const char *action) { (void)ui, (void)text, (void)action; return true; }
 void ui_toast_for(UI *ui, const char *text, const char *action, double seconds, void (*fn)(void *), void *user) { (void)seconds; ui_toast(ui, text, action, fn, user); }
 FormBack event_form_back(const Json *o, bool late, const char **say) { (void)o, (void)late, (void)say; return FORM_NOTHING; }
 FormBack contact_form_back(const Json *o, bool late, const char **say) { (void)o, (void)late, (void)say; return FORM_NOTHING; }
@@ -60,6 +65,8 @@ void compose_redraw(Composer *c) { (void)c; }
 static bool loaded; static Account account = {.id = 1, .state = ACC_CONNECTING};
 static Email mails[] = {{0}, {.id = 1, .account = 1, .jid = "asked"}, {.id = 2, .account = 1, .jid = "draft-2"}};
 Email *email_get(int id) { return id > 0 && id < COUNT(mails) ? &mails[id] : NULL; }
+char *mail_name(const Email *e) { return xstrdup(e->jid); }
+char *mail_name_read(int acc, const char *name) { (void)acc; return name ? xstrdup(name) : NULL; }
 int email_find(int acc, const char *jid) { for (int i = 1; i < COUNT(mails) && loaded; i++) if (mails[i].account == acc && str_eq(mails[i].jid, jid)) return i; return 0; }
 static int newest, orders; // what draft_find gives; how often open versions were asked away
 static int again, again_time;
@@ -70,16 +77,32 @@ int draft_find(int account_, const char *mark) { (void)account_; return loaded &
 void open_take_back(Composer *c) { orders++; c->d.draft_email = c->d.id = 0; free(c->links[LINK_SAVED]); c->links[LINK_SAVED] = NULL; }
 Account *account_get(int id) { return id == 1 ? &account : NULL; }
 Composer *compose_by_num(int num) { for (int i = 0; i < app.composers.n; i++) if (app.composers.v[i]->num == num) return app.composers.v[i]; return NULL; }
+static const char *opening; // the letter that was taken back and waits for the disk
+bool sent_opens(const Draft *d) { return opening && str_eq(d->letter, opening); }
+static UNUSED int fetched_home; UNUSED void files_home(Composer *c) { (void)c; fetched_home++; }
+void draft_file_out(Draft *d, int i) { OutFile *f = &d->files.v[i]; free(f->name), free(f->type), free(f->blob), free(f->mark); vec_del(&d->files, i); }
 void draft_free(Draft *d) { free(d->subject), free(d->mark), free(d->html), free(d->text); *d = (Draft){0}; }
 void taking_add(Composer *c, int number, const char *mark, int in) { if (number) { vec_push(&c->taking, number); vec_push(&c->was, ((Was){xstrdup(mark), in})); } }
 static char withdrawn[200]; // the marks that were asked away
-int draft_take_back_mark(int in, const char *mark) { size_t n = strlen(withdrawn); snprintf(withdrawn + n, sizeof withdrawn - n, "%s@%d ", mark, in); return 1; }
+static UNUSED char kept_letter[17]; static UNUSED int kept_rev;
+void mail_letter_kept(const char *letter, int rev) { snprintf(kept_letter, sizeof kept_letter, "%s", letter); kept_rev = rev; }
+int draft_take_back_mark(Draft *d, int in, const char *mark) { (void)d; size_t n = strlen(withdrawn); snprintf(withdrawn + n, sizeof withdrawn - n, "%s@%d ", mark, in); return 1; }
 // The outbox: is what was ordered written, is it certain, has the last run been read, and which letters does it have
 static bool written = true, has_read = true;
 static atomic_bool certain = true;
 static atomic_int syncs;
+static int whole_disk = 1; // what mail_certain says
+static const char *copies_waited; void outbox_copies_wait(const char *why) { copies_waited = why; }
+u64 mail_certain_when(void) { return 1; }
+int mail_certain(u64 when) { (void)when; return whole_disk; }
 static const char *posted;
 static char *whole;
+static int saved_rev;
+static const char *saved_letter; static char older_letter[17]; // whose it is; NULL: of any
+UNUSED int draft_saved_rev(const char *l) { return *l && (!saved_letter || str_eq(l, saved_letter)) ? saved_rev : 0; }
+UNUSED char *draft_saved_mark(const char *l) { (void)l; return NULL; }
+static bool newest_here; // it waits in our own queue
+UNUSED bool draft_waits_here(int a_, const char *mark_, Draft *out) { (void)a_; (void)mark_; if (!newest_here) return false; *out = (Draft){.account = 1, .mark = xstrdup("m1"), .subject = xstrdup("Newest"), .html = xstrdup("<p>the newest words</p>")}; return true; }
 bool mail_kept(void) { return written; }
 bool mail_to_disk(void) { syncs++; return certain; }
 bool mail_read(void) { return has_read; }
@@ -94,14 +117,17 @@ static atomic_bool aside_full;
 static atomic_int asides_put_; // how often one was written
 const char *mail_file_aside(Draft *d, int i) {
     OutFile *f = &d->files.v[i];
+    if (f->path) { if (!f->kept) f->kept = xstrdup("#kept/back/path/0/2"); return str_eq(aside_there, f->kept) ? NULL : f->kept; }
     if (f->data.n <= DRAFT_DATA || f->path || f->blob) return NULL;
     if (!f->kept) f->kept = xstrdup("#kept/back/large/0/1");
     return str_eq(aside_there, f->kept) ? NULL : f->kept;
 }
+void file_unread(const char *path, char err[256]) { (void)path; snprintf(err, 256, "gone"); }
+bool mail_file_bare(const OutFile *f) { return f->path && !f->data.n && !f->blob && !(f->kept && str_eq(aside_there, f->kept)); }
 bool mail_aside_put(const char *name, const void *p, size_t n) {
     (void)p;
     if (aside_full) { errno = ENOSPC; return false; }
-    CHECK(n > DRAFT_DATA);
+    CHECK(n > DRAFT_DATA || str_eq(name, "#kept/back/path/0/2"));
     asides_put_++;
     snprintf(aside_there, sizeof aside_there, "%s", name);
     return true;
@@ -117,6 +143,8 @@ Composer *compose_open(Draft *d) { Composer *c = xcalloc(1, sizeof *c); vec_push
 Composer *compose_aside(Draft *d) { asides++; Composer *c = compose_open(d); c->place = PLACE_TAB; return c; }
 void compose_save(Composer *c) { keep_write(c); c->saved_once = true; }
 
+static struct { FileDone done; void *user; } notes_[8]; static int noted_n;
+static void note_waits(const char *path, const void *p, size_t n, int mode, FileDone done, void *user) { (void)path, (void)n, (void)mode; if (p && noted_n < 8) notes_[noted_n].done = done, notes_[noted_n++].user = user; }
 static void settle(void) { for (int i = 0; i < 12; i++) { if (k.running) keep_flush(STEADY); loop_step(.004); } }
 static char home[] = "/tmp/fosta-keep-XXXXXX";
 static int count(const char *part) { // files whose name has it; NULL: letters
@@ -138,7 +166,50 @@ static void next_start(void) { // the program begins anew; the files are what is
     k.session++;
 }
 
+// A file is attached, and the program is killed with -9 while nobody has read it yet; another one is written to its path; the program begins again, as a process of its own each time.
+// The letter says then which one was attached: with that compose_photos.c refuses the other (test_compose.c, test_exchanged_photo)
+static int lived(const char *act) {
+    char path[300], key_[300];
+    Buf b = {0};
+    snprintf(path, sizeof path, "%s/holiday.jpg", getenv("HOME")); snprintf(key_, sizeof key_, "%s/held", getenv("HOME"));
+    app.ui = xcalloc(1, 4096);
+    loop_init();
+    if (*act != '1' && read_file(key_, &b)) held = xstrndup(b.p, b.n);
+    if (*act == '1') {
+        Composer *c = letter("Killed");
+        vec_push(&c->d.files, ((OutFile){.name = xstrdup("holiday.jpg"), .type = xstrdup("image/jpeg"), .path = xstrdup(path), .size = 5, .stamp = draft_stamp(path), .spot = SPOT_LOOK}));
+        keep_write(c); settle();
+        if (keep_state(c->num) != KEEP_DONE || !held || !write_file(key_, held, strlen(held), 0600)) return 3;
+        raise(SIGKILL);
+    }
+    keep_restore(); settle();
+    const OutFile *f = app.composers.n == 1 && app.composers.v[0]->d.files.n == 1 ? &app.composers.v[0]->d.files.v[0] : NULL;
+    Buf got = {0};
+    const int is = !f || !str_eq(f->path, path) ? 4 : draft_bytes(f, &got) ? *act == '2' ? 0 : 5 : 6; // 6: it is not taken
+    buf_free(&got), buf_free(&b);
+    return is;
+}
+static int lives(const char *act) { // the exit, or minus the signal
+    const pid_t p = fork();
+    int is = 0;
+    if (!p) { setenv("LIVED", act, 1); execl("/proc/self/exe", "test", NULL); _exit(9); }
+    waitpid(p, &is, 0);
+    return WIFSIGNALED(is) ? -WTERMSIG(is) : WEXITSTATUS(is);
+}
+static void killed_for_good(void) {
+    char path[300], wipe_all[2400];
+    snprintf(wipe_all, sizeof wipe_all, "rm -f '%s'/0* '%s'/[1-9a-f]*", k.dir, k.dir);
+    snprintf(path, sizeof path, "%s/holiday.jpg", getenv("HOME"));
+    CHECK(write_file(path, "paper", 5, 0600));
+    CHECK(!system(wipe_all) && lives("1") == -SIGKILL);
+    CHECK(lives("2") == 0); // it is the same one
+    CHECK(!system(wipe_all) && lives("1") == -SIGKILL && write_file(path, "straw", 5, 0600));
+    CHECK(lives("3") == 6);
+    CHECK(!system(wipe_all));
+}
+static void refused_later(const char *path, const void *p, size_t n, int mode, FileDone done, void *user) { (void)path, (void)p, (void)n, (void)mode; if (done) done(user, ENOSPC); }
 int main(void) {
+    if (getenv("LIVED")) return lived(getenv("LIVED"));
     if (!mkdtemp(home)) return 2;
     static const char *const vars[] = {"HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"};
     for (int i = 0; i < COUNT(vars); i++) setenv(vars[i], home, 1);
@@ -180,7 +251,7 @@ int main(void) {
     next_start(); free(held); held = xstrdup("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="); keep_restore(); settle();
     CHECK(app.composers.n == 0 && count(NULL) == 3 && count("unreadable") == 0 && sets == 1);
     // Lost for good, and the person wants a new key: the old letters are set aside, not deleted
-    next_start(); free(held); held = NULL; says = SECRET_LOST; keep_restore(); settle();
+    next_start(); free(held); held = NULL; says = SECRET_ABSENT; keep_restore(); settle();
     CHECK(count(NULL) == 3 && said_fn);
     letter("Four"); CHECK(!keep_works());
     if (said_fn) said_fn(NULL);
@@ -243,6 +314,88 @@ int main(void) {
     next_start(); keep_restore(); settle();
     CHECK(open_with("Four") && app.composers.n == 1);
 
+    // The copy is older than what was saved among the drafts. 0: it is not: it opens as what it was. 1: it is: it opens as a letter of its own, or it would take the place of the newer one, and that is said.
+    // 2: and the copy says Encrypt: the same, for nobody has ordered that the open ones go, and the newer words may be nowhere else. 3: that was ordered: it is found by its old name
+    for (int way = 0; way < 4; way++) {
+        static const char *const NAME[] = {"As it was", "Older", "Older, and sealed", "Older, and ordered"};
+        next_start();
+        Composer *older = letter(NAME[way]);
+        older->d.encrypt = way > 1, older->d.mark = xstrdup("m7");
+        snprintf(older->d.letter, sizeof older->d.letter, "00000000000000a%d", way);
+        older->d.rev = 4;
+        keep_write(older); settle();
+        CHECK(keep_state(older->num) == KEEP_DONE && older->d.rev == 5);
+        saved_rev = way ? 8 : 5, ordered = way == 3 ? "m7" : NULL;
+        snprintf(older_letter, sizeof older_letter, "%s", older->d.letter), saved_letter = older_letter;
+        char name_then[60] = "";
+        for (int start = 0; start < 2; start++) { // the disk stays full: the next start finds the same copy once more, and it has the same name then
+            const bool beside = way == 1 || way == 2;
+            next_start();
+            if (!start) setrlimit(RLIMIT_FSIZE, &none);
+            keep_restore(); settle();
+            const Composer *is = NULL;
+            for (int i = 0; i < app.composers.n; i++) if (str_eq(app.composers.v[i]->d.subject, NAME[way])) is = app.composers.v[i];
+            CHECK(is && is->d.mark && is->d.encrypt == (way > 1) && str_eq(is->d.mark, "m7") == !beside && (!beside || (!is->d.draft_email && strcmp(is->d.letter, older_letter) && str_eq(is->beside, "m7") && is->held == (way == 1 ? 5 : 0))));
+            CHECK((strstr(said, "A newer version of this letter") != NULL) == beside);
+            if (way == 1 && start) { // there is room, and it is written anew, under its own number: at the next start too it is a copy in which nobody has written on
+                setrlimit(RLIMIT_FSIZE, &all);
+                write_again(NULL); settle();
+                next_start(); keep_restore(); settle();
+                is = NULL;
+                for (int i = 0; i < app.composers.n; i++) if (str_eq(app.composers.v[i]->d.subject, NAME[way])) is = app.composers.v[i];
+                CHECK(is && is->held == 5 && is->beside && str_eq(is->beside, "m7") && str_eq(is->d.mark, name_then));
+            }
+            if (is && is->d.mark) { CHECK(!start || str_eq(name_then, is->d.mark)); snprintf(name_then, sizeof name_then, "%s", is->d.mark); }
+        }
+        setrlimit(RLIMIT_FSIZE, &all);
+        *withdrawn = 0, saved_rev = 0, ordered = NULL, saved_letter = NULL;
+        for (int i = app.composers.n; i-- > 0;) keep_drop(app.composers.v[i]->num), app.composers.v[i]->dead = true;
+        settle();
+        next_start(); keep_restore(); settle();
+        for (int i = app.composers.n; i-- > 0;) if (str_eq(app.composers.v[i]->d.subject, NAME[way])) keep_drop(app.composers.v[i]->num), app.composers.v[i]->dead = true;
+        settle();
+    }
+
+    // A large file, a full disk, and the letter is written a second time while the first writing still waits for the key: it is not called saved, for the file has no copy
+    next_start();
+    {
+        Draft d = {.subject = xstrdup("Large, twice")};
+        OutFile f = {.name = xstrdup("scan.pdf"), .type = xstrdup("application/pdf"), .size = DRAFT_DATA + 1};
+        char *z = xcalloc(1, DRAFT_DATA + 1);
+        buf_add(&f.data, z, DRAFT_DATA + 1), free(z);
+        vec_push(&d.files, f);
+        *aside_there = 0, aside_full = true, key_slow = 300;
+        Composer *c = compose_open(&d);
+        keep_write(c);
+        for (double end = now_s() + STEADY; now_s() < end && !key_asked;) usleep(1000);
+        keep_write(c);
+        settle();
+        CHECK(!*aside_there && (keep_state(c->num) != KEEP_DONE || keep_bare(c->num)));
+        aside_full = false, key_slow = 0;
+        keep_write(c); settle();
+        CHECK(*aside_there && keep_state(c->num) == KEEP_DONE && !keep_bare(c->num));
+        *aside_there = 0;
+        asides_put_ = 0;
+    }
+
+    // The newest version waits here for a connection, and has not been on the server yet: the letter opens with those words, as what it was, with Encrypt or without, and nothing beside it
+    for (int way = 0; way < 2; way++) {
+        next_start();
+        Composer *older = letter("Not newest");
+        older->d.encrypt = way, older->d.mark = xstrdup("m1");
+        snprintf(older->d.letter, sizeof older->d.letter, "00000000000000b%d", way);
+        older->d.rev = 4;
+        keep_write(older); settle();
+        saved_rev = 8, newest_here = true, loaded = true, newest = 2, mails[2].jid = "#draft7";
+        next_start(); keep_restore(); settle();
+        const Composer *is = NULL;
+        for (int i = 0; i < app.composers.n; i++) { if (str_eq(app.composers.v[i]->d.subject, "Newest")) is = app.composers.v[i]; CHECK(!str_eq(app.composers.v[i]->d.subject, "Not newest")); }
+        CHECK(is && str_eq(is->d.mark, "m1") && !is->beside && !is->held && is->d.encrypt == way && is->d.rev > 8 && str_ifind(is->d.html, "newest words") && !strstr(said, "A newer version"));
+        saved_rev = 0, newest_here = false, loaded = false, newest = 0, mails[2].jid = "draft-2";
+        for (int i = app.composers.n; i-- > 0;) keep_drop(app.composers.v[i]->num), app.composers.v[i]->dead = true;
+        settle();
+    }
+
     // The first key cannot be put anywhere, as the secrets lie on the same disk: the keyring is not to blame
     next_start(); store = SECRET_FILE; shut = true; setrlimit(RLIMIT_FSIZE, &none);
     five = letter("Six");
@@ -269,6 +422,34 @@ int main(void) {
     int late = -1;
     for (int i = 0; i < app.composers.n; i++) if (str_eq(app.composers.v[i]->d.subject, "Sealed late")) late = i;
     CHECK(late >= 0 && app.composers.v[late]->d.encrypt); CHECK(count(".sealed") == 0); // bring_back has written it anew, with the switch in it
+    // A file is taken out, and the program is killed before the copy without it is written: it stays out, and the other one is there. Once the copy knows it, nothing lies beside it
+    five = letter("Taken out");
+    for (int i = 0; i < 2; i++) vec_push(&five->d.files, ((OutFile){.name = xstrdup(i ? "stays" : "goes"), .type = xstrdup("text/plain"), .blob = xstrdup(i ? "b2" : "b1"), .size = 5, .progress = 1}));
+    keep_write(five); settle();
+    // The disk takes no note of it: that is said
+    void (*later_was)(const char *, const void *, size_t, int, FileDone, void *) = file_later;
+    *said = 0, file_later = refused_later;
+    keep_taken(five->num, five->d.files.v[0].mark);
+    file_later = later_was;
+    CHECK(strstr(said, "a file was taken out") && count(".out-") == 0);
+    *said = 0;
+    keep_taken(five->num, five->d.files.v[0].mark);
+    CHECK(count(".out-") == 1 && !*said);
+    next_start(); keep_restore(); settle();
+    late = -1;
+    for (int i = 0; i < app.composers.n; i++) if (str_eq(app.composers.v[i]->d.subject, "Taken out")) late = i;
+    CHECK(late >= 0 && app.composers.v[late]->d.files.n == 1 && str_eq(app.composers.v[late]->d.files.v[0].name, "stays")); CHECK(count(".out-") == 0);
+    // Where the disk does not take that note it is said, and no more as soon as it has it; and the window does not wait for it
+    Composer *l_ = app.composers.v[late];
+    void (*goes)(const char *, const void *, size_t, int, FileDone, void *) = file_later;
+    file_later = note_waits, noted_n = 0;
+    keep_seal(l_->num);
+    CHECK(noted_n >= 1 && !l_->seal_unsure);
+    for (int i = 0; i < noted_n; i++) notes_[i].done(notes_[i].user, ENOSPC);
+    CHECK(l_->seal_unsure);
+    for (int i = 0; i < noted_n; i++) notes_[i].done(notes_[i].user, 0);
+    CHECK(!l_->seal_unsure);
+    file_later = goes;
     // The power goes, and of the two only the order was on the disk
     five = letter("Order only"); five->d.encrypt = false; five->d.mark = xstrdup("m7"); keep_write(five); settle();
     ordered = "m7"; next_start(); keep_restore(); settle(); ordered = NULL;
@@ -340,6 +521,18 @@ int main(void) {
         CHECK(b && b->d.files.n == 1 && str_eq(b->d.files.v[0].blob, aside_there) && b->d.files.v[0].blob_in == 1);
         for (int i = app.composers.n; i-- > 0;) if (str_eq(app.composers.v[i]->d.letter, "1212")) { b->d.files.n = 0; keep_drop(app.composers.v[i]->num); app.composers.v[i]->dead = true; }
         settle();
+        // One that lies where it was taken from has a copy as well. Where the disk is full it has none, and the letter is whole all the same
+        CHECK(write_file("/tmp/fosta-keep-path.txt", "words", 5, 0600));
+        Composer *at = compose_open(&(Draft){.subject = xstrdup("Path"), .letter = "3434", .encrypt = true, .account = 1});
+        vec_push(&at->d.files, ((OutFile){.name = xstrdup("a.txt"), .type = xstrdup("text/plain"), .path = xstrdup("/tmp/fosta-keep-path.txt"), .size = 5, .sum = draft_sum(&(OutFile){.data = {.p = (char *)"words", .n = 5}})}));
+        const int put = asides_put_;
+        aside_full = true; compose_save(at); settle(); CHECK(keep_state(at->num) == KEEP_DONE && asides_put_ == put && keep_bare(at->num) == ENOSPC); // and that it has none is said: whoever tidies up would lose it
+        aside_full = false; compose_save(at); settle(); CHECK(keep_state(at->num) == KEEP_DONE && asides_put_ == put + 1 && str_eq(aside_there, "#kept/back/path/0/2") && !keep_bare(at->num));
+        compose_save(at); settle(); CHECK(asides_put_ == put + 1);
+        *aside_there = 0, aside_full = true; compose_save(at); settle(); CHECK(keep_bare(at->num) == ENOSPC); // the original counts as long as it is there
+        unlink("/tmp/fosta-keep-path.txt"); compose_save(at); settle(); CHECK(keep_state(at->num) == KEEP_FAILED && !keep_bare(at->num));
+        aside_full = false;
+        keep_drop(at->num); at->d.files.n = 0; at->dead = true; settle();
         for (int i = 0; i < app.composers.n; i++) if (str_eq(app.composers.v[i]->d.letter, "9999")) sent = app.composers.v[i];
         CHECK(sent->d.letter[0] == '9'); free(unwanted), unwanted = NULL;
     }
@@ -489,6 +682,49 @@ int main(void) {
         for (int i = 0; i < app.composers.n; i++) if (str_eq(app.composers.v[i]->d.subject, "Nine")) back = app.composers.v[i];
         CHECK(back && asides >= k_ && (k_ == 0 || back->place == PLACE_TAB));
     }
+    // Right after a start, and the disk is slow: a letter is taken back out of the outbox before the copies are read. An older copy of it does not open beside it, nor instead of it; the others come
+    {
+        next_start(); CHECK(!system(wipe_all));
+        static const char its[] = "0123456789abcdef";
+        Composer *c = letter("Taken back"); snprintf(c->d.letter, sizeof c->d.letter, "%s", its); compose_save(c); settle();
+        letter("Another");
+        next_start(); opening = its; keep_restore(); settle();
+        for (double end = now_s() + .3; now_s() < end;) loop_step(.01);
+        CHECK(!open_with("Taken back"));
+        Draft d = {.subject = xstrdup("Taken back, all of it"), .encrypt = true, .rev = 50};
+        snprintf(d.letter, sizeof d.letter, "%s", its);
+        opening = NULL; compose_save(compose_open(&d));
+        for (double end = now_s() + STEADY; now_s() < end && !open_with("Another");) loop_step(.01);
+        for (double end = now_s() + .3; now_s() < end;) loop_step(.01);
+        settle();
+        CHECK(app.composers.n == 2 && open_with("Another") && open_with("Taken back, all of it") && !open_with("Taken back"));
+        CHECK(count(NULL) == 2);
+    }
+    { // what was read at the start is not certain yet: nothing opens before, and a disk that takes nothing holds nothing up
+        next_start(); CHECK(!system(wipe_all)); letter("Not certain");
+        for (int full = 0; full < 2; full++) {
+            next_start(); whole_disk = 0; keep_restore(); settle();
+            for (double end = now_s() + .3; now_s() < end;) loop_step(.01);
+            CHECK(!app.composers.n && copies_waited); // so long the outbox does not send what was taken back
+            whole_disk = full ? -1 : 1;
+            for (double end = now_s() + STEADY; now_s() < end && !app.composers.n;) loop_step(.01);
+            CHECK(app.composers.n == 1 && open_with("Not certain") && !copies_waited);
+            settle(); whole_disk = 1;
+        }
+        next_start(); CHECK(!system(wipe_all)); copies_waited = "x"; keep_restore(); settle();
+        CHECK(!copies_waited); // there is none
+        // The keyring is locked at the start, and it is the next letter to be written that finds it open: what waited comes back all the same, and the outbox hears of it
+        letter("Waited for the key"); next_start(); shut = true; keep_restore(); settle();
+        for (double end = now_s() + .2; now_s() < end;) loop_step(.01);
+        CHECK(!app.composers.n && copies_waited && str_starts(copies_waited, "Your keyring is locked"));
+        shut = false; ask_again = 0; // the time has come
+        letter("The next one");
+        for (double end = now_s() + 5; now_s() < end && copies_waited;) loop_step(.01);
+        settle();
+        CHECK(app.composers.n == 2 && open_with("Waited for the key") && open_with("The next one") && !copies_waited);
+        next_start(); CHECK(!system(wipe_all));
+    }
+    next_start(); killed_for_good();
     printf("%d checks, %d failed\n", checks, failed);
     char cmd[100]; snprintf(cmd, sizeof cmd, "rm -rf '%s'", home);
     return system(cmd) || failed;

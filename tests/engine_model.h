@@ -18,7 +18,7 @@ static int bad;
 static struct {
     Vec(Account *) accounts; Vec(Mailbox *) boxes; Vec(Email *) emails; Vec(Calendar *) calendars; Vec(CalEvent *) events; Vec(int) event_account; Vec(Contact *) contacts; Vec(Label *) labels;
     Vec(int) by_hash; // open addressing over emails
-    u32 changed; int kept_again, news, failed, sent_ok, sent_bad, last_sent, search_token, found; bool search_done; SearchEnd search_end;
+    u32 changed; int kept_again, said, news, failed, sent_ok, sent_bad, last_sent, search_token, found; bool search_done; SearchEnd search_end;
     char refused[256], why[256], made_kind[40], made_jid[300], box_jid[300]; int made_temp;
     pthread_t thread; bool demo;
 } M;
@@ -29,14 +29,14 @@ void demo_fill(void) {}
 void addrs_free(Addrs *a) { for (int i = 0; i < a->n; i++) { free(a->v[i].name); free(a->v[i].email); } vec_free(a); }
 void draft_free(Draft *d) {
     addrs_free(&d->to); addrs_free(&d->cc); addrs_free(&d->bcc); addrs_free(&d->reply_to);
-    for (int i = 0; i < d->files.n; i++) { OutFile *f = &d->files.v[i]; free(f->name); free(f->type); free(f->cid); free(f->path); free(f->blob); free(f->error); free(f->kept); buf_free(&f->data); }
+    for (int i = 0; i < d->files.n; i++) { OutFile *f = &d->files.v[i]; free(f->mark); free(f->name); free(f->type); free(f->cid); free(f->path); free(f->blob); free(f->error); free(f->kept); buf_free(&f->data); }
     vec_free(&d->files);
     free(d->identity); free(d->subject); free(d->html); free(d->text); free(d->sealed); free(d->mark); free(d->from);
 }
 static void account_free(Account *a) {
     for (int k = 0; k < a->identities.n; k++) { Identity *d = &a->identities.v[k]; free(d->id); free(d->name); free(d->email); free(d->signature_html); addrs_free(&d->reply_to); addrs_free(&d->bcc); }
     vec_free(&a->identities);
-    free(a->name); free(a->email); free(a->error); free(a->unsaved); free(a);
+    free(a->name); free(a->email); free(a->error); free(a->unsaved); account_unsay(a, NULL); vec_free(&a->says); free(a);
 }
 Account *account_get(int id) { for (int i = 0; i < M.accounts.n; i++) if (M.accounts.v[i]->id == id) return M.accounts.v[i]; return NULL; }
 int account_count(void) { return M.accounts.n; }
@@ -88,6 +88,7 @@ Email *model_find(int account, const char *jid) {
     int k = M.by_hash.v[email_slot(account, jid)];
     return k ? M.emails.v[k - 1] : NULL;
 }
+int email_find(int account, const char *jid) { const Email *e = model_find(account, jid); return e ? e->id : 0; }
 Email *model_email(int account, const char *jid, const char *thread) {
     here();
     Email *e = model_find(account, jid);
@@ -193,20 +194,25 @@ void model_contact_gone(int account, const char *jid) { here(); for (int i = 0; 
 static bool forgotten; // the outbox has nothing any more
 bool outbox_knows(int temp) { (void)temp; return !forgotten; }
 bool mail_outbox_has(const char *letter) { (void)letter; return false; }
+int outbox_count(void) { return 0; }
 static int in_doubt;
 static const char *doubt_file; // the letters nobody knows about, over several runs: their numbers
 static int outbox_kept; // the letter with this number stands in an outbox of one word, which is written down as the real one: "waits", "undone", "failed", or "gone"
 static void (*at_news)(void); // right after that
-static void outbox_is(int temp, Sent how) { char *is = temp == outbox_kept ? engine_load_blob("outbox") : NULL; if (is && !str_eq(is, "gone")) engine_save_blob("outbox", how == SENT_YES ? "gone" : "failed"); free(is); if (temp == outbox_kept && at_news) at_news(); }
-void model_sent(int outbox, Sent how, const char *err) { here(); M.last_sent = outbox; if (outbox_kept) outbox_is(outbox, how); if (how == SENT_DOUBT && doubt_file) { FILE *f = fopen(doubt_file, "a"); if (f) { fprintf(f, "[%d]", outbox); fclose(f); } } in_doubt += how == SENT_DOUBT; if (how == SENT_YES) M.sent_ok++; else M.sent_bad++; snprintf(M.why, sizeof M.why, "%s", err ? err : ""); }
+static int said_else; // so often something was said of a letter that is not the one in that outbox
+static void outbox_is(int temp, Sent how) { said_else += temp != outbox_kept; char *is = temp == outbox_kept ? engine_load_blob("outbox") : NULL; if (is && !str_eq(is, "gone")) engine_save_blob("outbox", how == SENT_YES ? "gone" : "failed"); free(is); if (temp == outbox_kept && at_news) at_news(); }
+static UNUSED void (*on_word)(int outbox, Sent how); // whoever wants to look at each word about a letter
+static UNUSED struct { int from, n; struct { int times; Sent how; bool went; char why[900]; } of[400]; } every; // what was said of each letter from this number on
+void model_sent(int outbox, Sent how, const char *err) { here(); if (on_word) on_word(outbox, how); M.last_sent = outbox; if (outbox >= every.from && outbox < every.from + every.n) { typeof(every.of[0]) *e_ = &every.of[outbox - every.from]; e_->times++, e_->how = how; snprintf(e_->why, sizeof e_->why, "%s", err ? err : ""); } if (outbox_kept) outbox_is(outbox, how); if (how == SENT_DOUBT && doubt_file) { FILE *f = fopen(doubt_file, "a"); if (f) { fprintf(f, "[%d]", outbox); fclose(f); } } in_doubt += how == SENT_DOUBT; if (how == SENT_YES) M.sent_ok++; else M.sent_bad++; snprintf(M.why, sizeof M.why, "%s", err ? err : ""); }
 static struct { int begun, partly; char jid[80]; } in_parts; // letters that leave as several
 void model_begun(int outbox) { here(); in_parts.begun = outbox; }
-void model_partly(int outbox, const char *jid) { here(); in_parts.partly = outbox; if (jid) snprintf(in_parts.jid, sizeof in_parts.jid, "%s", jid); }
+void model_partly(int outbox, const char *jid) { here(); in_parts.partly = outbox; if (outbox >= every.from && outbox < every.from + every.n) every.of[outbox - every.from].went = true; if (jid) snprintf(in_parts.jid, sizeof in_parts.jid, "%s", jid); }
 static struct { int n, temp; char subject[60], *whole; } outgoing; // whole: its finished message, of what is neither signed nor encrypted
 static int temp_most, undone_temp;
 static int no_account; // the letter that was told so last
 void model_no_account(int temp) { here(); no_account = temp; }
 void model_called_off(int temp) { here(); if (temp == outbox_kept) engine_save_blob("outbox", "undone"); }
+void model_answer_name(Draft *d, const char *message) { (void)d; (void)message; }
 bool model_undone(int temp) { if (outbox_kept) { char *is = engine_load_blob("outbox"); const bool yes = str_eq(is, "undone"); free(is); return yes; } here(); return temp == undone_temp; }
 void model_temp_used(int temp) { here(); temp_most = MAX(temp_most, temp); }
 static UNUSED int letters_gone; // of so many removed accounts
@@ -216,9 +222,22 @@ void model_account_gone(int id) { here(); traces_of |= 1u << id; }
 void outbox_account_gone(int id) { letters_gone++, letters_of |= 1u << id; }
 void model_outgoing(int account, int temp, const Draft *d, i64 made, i64 when, const char *answers, const char *forwards) { here(); if (outbox_kept == temp && model_undone(temp)) { Op *o = op_new(OP_UNSEND, account); o->temp = temp; engine_push(o); } // as the real one: that order was lost
     (void)account; (void)made; (void)when; (void)answers; (void)forwards; outgoing.n++; outgoing.temp = temp; snprintf(outgoing.subject, sizeof outgoing.subject, "%s", d->subject); free(outgoing.whole); outgoing.whole = d->sealed ? xstrdup(d->sealed) : NULL; }
-static struct { int temp, n; } watched; // refusals of one op
+static struct { int temp, n; char why[256]; } watched; // refusals of one op, and what was said of it last
+void model_says(int account, const char *what) { here(); M.said++; Account *a = account_get(account); if (a) { free(a->error); a->error = xstrdup(what); } }
+static UNUSED bool nobody_reads; // no window is there to say what was refused
+static UNUSED u64 refused_as; // and as which one it was told
+static UNUSED char refused_from[60]; // of a letter that was to go elsewhere: where it lies, "#" for nowhere
+static UNUSED bool no_word; // what is refused is not worth one: the real model says so on the spot
+static UNUSED void window_shows(void *account) { if (!nobody_reads) engine_told((int)(intptr_t)account, NULL, 0); } // a moment later, as a window does it; until then a run that ends has not told it
+static int to_read; // the account whose refusal stands in the window
+static UNUSED void window_read(void) { if (to_read) window_shows((void *)(intptr_t)to_read); to_read = 0; } // before the program is ended the person has read what stands there, and nothing else
+void model_heard(int account) { if (!nobody_reads) engine_told(account, NULL, 0); }
+char **model_words(const Email *e, Arena *arena, int *n) { char **v = arena_alloc(arena, sizeof *v); *n = 0; if (e->flags & F_STAR) v[(*n)++] = (char *)"$flagged"; return v; }
+static struct { int n, account; char jid[60]; bool star; } copied;
+void model_letter_copied(int email, int account, const char *jid, char *const *boxes, int n, char *const *kw, int n_kw) { here(); (void)email; (void)boxes; (void)n; copied.n++, copied.star = false; for (int i = 0; i < n_kw; i++) copied.star |= str_eq(kw[i], "$flagged"); copied.account = account; snprintf(copied.jid, sizeof copied.jid, "%s", jid);
+    const Email *of = email_get(email); Email *c = of ? model_email(account, jid, "copied") : NULL; if (c) { free(c->subject); c->subject = xstrdup(of->subject ? of->subject : ""); } } // it stands there, as in the real one
 void model_letters_twice(int account, int n, const char *why) { here(); (void)account; (void)n; (void)why; }
-void model_op_failed(const Op *o, const char *why) { here(); watched.n += o->temp && o->temp == watched.temp; Account *a = account_get(o->account); if (a) { free(a->error); a->error = xstrdup(why); a->told = true; } M.failed++; snprintf(M.why, sizeof M.why, "%s", why); snprintf(M.refused, sizeof M.refused, "%s", why); }
+void model_op_failed(const Op *o, const char *why) { here(); if (o->temp && o->temp == watched.temp) watched.n++, snprintf(watched.why, sizeof watched.why, "%s", why); Account *a = account_get(o->account); if (a) { free(a->error); a->error = xstrdup(why); a->told = true; } M.failed++; snprintf(M.why, sizeof M.why, "%s", why); snprintf(M.refused, sizeof M.refused, "%s", why); refused_as = engine_telling(); snprintf(refused_from, sizeof refused_from, "%s", o->from_jid ? o->from_jid : ""); if (no_word) model_heard(o->account); else { window_read(); to_read = o->account; loop_timer(.02, window_shows, (void *)(intptr_t)o->account); } }
 static struct { int temp, n, dropped, lacks; char why[1024]; } refusal; // of a draft
 static struct { int temp, n; char was[60], is[60]; } naming;
 void model_draft_files(int account, int temp, const char *const *names, int n) { here(); (void)account; naming.temp = temp; naming.n = n / 2; snprintf(naming.was, 60, "%s", names[0]); snprintf(naming.is, 60, "%s", names[1]); }
@@ -231,7 +250,18 @@ void model_draft_news(int account, int temp, DraftNews what, const char *why) {
 static UNUSED int box_called, boxes_called; // the last one that is called otherwise, and how many times that was said
 void model_box_called(int id) { here(); box_called = id; boxes_called++; }
 void model_box_made(int temp, const char *jid) { here(); M.made_temp = temp; snprintf(M.box_jid, sizeof M.box_jid, "%s", jid); }
-void model_put_made(const char *kind, int temp, const char *jid) { here(); M.made_temp = temp; snprintf(M.made_kind, sizeof M.made_kind, "%s", kind); snprintf(M.made_jid, sizeof M.made_jid, "%s", jid); }
+void model_put_made(const char *kind, int temp, const char *jid) {
+    here(); M.made_temp = temp; snprintf(M.made_kind, sizeof M.made_kind, "%s", kind); snprintf(M.made_jid, sizeof M.made_jid, "%s", jid);
+    char ref[16];
+    snprintf(ref, sizeof ref, "#%d", temp);
+    for (int a = 0; a < M.accounts.n; a++) { // what stood here under our number is that one now, as in people.c and calmodel.c
+        const int id = M.accounts.v[a]->id, e = str_eq(kind, "CalendarEvent") ? event_index(id, ref) : -1;
+        if (e >= 0) { model_event_gone(id, jid); CalEvent *is = event_at(id, ref); free(is->jid); is->jid = xstrdup(jid); }
+        Contact *c = NULL;
+        for (int i = 0; str_eq(kind, "ContactCard") && i < M.contacts.n && !c; i++) if (M.contacts.v[i]->account == id && str_eq(M.contacts.v[i]->jid, ref)) c = M.contacts.v[i];
+        if (c) { model_contact_gone(id, jid); free(c->jid); c->jid = xstrdup(jid); }
+    }
+}
 typedef struct { int token; SearchEnd end; } SearchOver;
 static Vec(SearchOver) search_ends;
 void model_search_result(int token, int account, const char *const *jids, int n, SearchEnd end) {
@@ -263,6 +293,7 @@ void account_remove(int id) { // as model.c does it: the engine first, then ever
     for (int i = 0; i < M.accounts.n; i++) if (M.accounts.v[i]->id == id) { account_free(M.accounts.v[i]); vec_del(&M.accounts, i); break; }
 }
 void model_changed(u32 what) { here(); M.changed |= what; }
+void account_say(Account *a, const char *what) { here(); if (!a) return; free(a->error); a->error = xstrdup(what); account_unsay(a, what); vec_push(&a->says, ((Heard){xstrdup(what), false})); a->told = a->news = true; M.changed |= CH_ACCOUNTS; }
 
 static void model_clear(void) { // as a new start of the program
     for (int i = 0; i < M.accounts.n; i++) account_free(M.accounts.v[i]);
@@ -291,8 +322,9 @@ static bool in_box(const Email *e, Role r) {
 static const char *secret_path(const char *a, const char *k) { static __thread char p[1400]; char n[300]; snprintf(n, sizeof n, "%s.%s", a, k); for (char *c = n; *c; c++) if (*c == '/') *c = '_'; snprintf(p, sizeof p, "%s/secret.%s", dir_data(), n); return p; }
 static UNUSED bool secrets_shut;
 static atomic_bool secrets_wait; // the keyring asks for its password, and nobody answers
+static UNUSED atomic_bool password_wait; // it does so only for the passwords of the accounts
 bool secret_set(const char *a, const char *k, const char *v) { return !secrets_shut && write_file(secret_path(a, k), v, strlen(v), 0600); }
-char *secret_get(const char *a, const char *k) { Buf b = {0}; while (atomic_load(&secrets_wait)) usleep(5000); if (secrets_shut) return NULL; if (read_file(secret_path(a, k), &b) && b.n) return b.p; buf_free(&b); return NULL; }
+char *secret_get(const char *a, const char *k) { Buf b = {0}; while (atomic_load(&secrets_wait) || (atomic_load(&password_wait) && str_eq(k, "password"))) usleep(5000); if (secrets_shut) return NULL; if (read_file(secret_path(a, k), &b) && b.n) return b.p; buf_free(&b); return NULL; }
 static atomic_int secret_reads;
 char *secret_read(const char *a, const char *k, SecretStatus *st) { atomic_fetch_add(&secret_reads, 1); char *s = secret_get(a, k); *st = s ? SECRET_READ : secrets_shut ? SECRET_LATER : SECRET_ABSENT; return s; }
 const char *secret_why(void) { return secrets_shut ? "The keyring is locked." : ""; }

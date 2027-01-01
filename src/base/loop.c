@@ -101,6 +101,108 @@ void loop_post(LoopFn fn, void *user) {
     }
     pthread_mutex_unlock(&lock);
 }
+// ── Beside the loop ─────────────────────────────────────────────
+typedef struct { void *(*fn)(void *); void *user; } Start;
+static Vec(Start) starts; // under `lock`: they wait for a thread, in their order
+static bool thread_made(Start s) {
+    pthread_t t;
+    if (pthread_create(&t, NULL, s.fn, s.user)) return false;
+    pthread_detach(t);
+    return true;
+}
+void loop_threads_now(void) {
+    pthread_mutex_lock(&lock);
+    while (starts.n && thread_made(starts.v[0])) vec_del(&starts, 0);
+    pthread_mutex_unlock(&lock);
+}
+static void threads_again(void *user) {
+    loop_threads_now();
+    pthread_mutex_lock(&lock);
+    const bool more = starts.n;
+    pthread_mutex_unlock(&lock);
+    if (more) loop_timer(.5, threads_again, user);
+}
+void loop_thread(void *(*fn)(void *), void *user) {
+    const Start s = {fn, user};
+    if (thread_made(s)) return;
+    pthread_mutex_lock(&lock);
+    vec_push(&starts, s);
+    const bool first = starts.n == 1;
+    pthread_mutex_unlock(&lock);
+    if (first) loop_post(threads_again, NULL);
+}
+typedef struct { LoopFn run, done; void *user; } Beside;
+static Vec(Beside) asides; // under `lock`; the first one stays until it is through
+static bool aside_runs;
+static double aside_at; // since when it is at the first one
+static pthread_cond_t aside_cv = PTHREAD_COND_INITIALIZER;
+static void *aside_main(void *user) {
+    pthread_mutex_lock(&lock);
+    while (asides.n) {
+        const Beside a = asides.v[0];
+        aside_at = now_s();
+        pthread_mutex_unlock(&lock);
+        a.run(a.user);
+        pthread_mutex_lock(&lock);
+        vec_del(&asides, 0);
+        pthread_mutex_unlock(&lock);
+        if (a.done) loop_post(a.done, a.user);
+        pthread_mutex_lock(&lock);
+        pthread_cond_broadcast(&aside_cv);
+    }
+    aside_runs = false;
+    pthread_cond_broadcast(&aside_cv);
+    pthread_mutex_unlock(&lock);
+    return user;
+}
+void loop_aside(LoopFn run, LoopFn done, void *user) {
+    pthread_mutex_lock(&lock);
+    vec_push(&asides, ((Beside){run, done, user}));
+    const bool begins = !aside_runs;
+    aside_runs = true;
+    pthread_mutex_unlock(&lock);
+    if (begins) loop_thread(aside_main, NULL);
+}
+typedef struct { char *path; Buf data; int mode, why; void (*done)(void *user, int why); void *user; } Saving;
+static void save_run(void *user) {
+    Saving *s = user;
+    errno = 0;
+    s->why = write_chosen(s->path, s->data.p ? s->data.p : "", s->data.n, s->mode) ? 0 : errno ? errno : EIO;
+}
+static void save_ran(void *user) {
+    Saving *s = user;
+    s->done(s->user, s->why);
+    free(s->path), buf_free(&s->data), free(s);
+}
+void loop_save(const char *path, Buf *data, int mode, void (*done)(void *user, int why), void *user) {
+    Saving *s = xcalloc(1, sizeof *s);
+    *s = (Saving){xstrdup(path), *data, mode, 0, done, user};
+    *data = (Buf){0};
+    loop_aside(save_run, save_ran, s);
+}
+int loop_asides(void) {
+    pthread_mutex_lock(&lock);
+    const int n = asides.n;
+    pthread_mutex_unlock(&lock);
+    return n;
+}
+bool loop_aside_hangs(void) {
+    pthread_mutex_lock(&lock);
+    const bool is = asides.n && aside_at && now_s() - aside_at > .5;
+    pthread_mutex_unlock(&lock);
+    return is;
+}
+bool loop_asides_end(double seconds) {
+    loop_threads_now();
+    struct timespec till;
+    clock_gettime(CLOCK_REALTIME, &till);
+    till.tv_sec += (time_t)seconds;
+    pthread_mutex_lock(&lock);
+    while (asides.n && pthread_cond_timedwait(&aside_cv, &lock, &till) != ETIMEDOUT) {}
+    const bool through = !asides.n;
+    pthread_mutex_unlock(&lock);
+    return through;
+}
 static bool any_posted(void) {
     pthread_mutex_lock(&lock);
     bool any = posted.n > head;

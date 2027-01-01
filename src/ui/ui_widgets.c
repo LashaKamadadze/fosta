@@ -333,7 +333,7 @@ bool ui_slider(UI *ui, Id id, Rect r, float *v, float lo, float hi) {
     if (hi <= lo) return false;
     float before = *v;
     Feel f = feel(ui, id, r);
-    vec_push(&ui->s->grabs_new, ((Grab){ui->s->layer, r, true}));
+    vec_push(&ui->s->grabs_new, ((Grab){ui->s->layer, r, true, ui->s->covers_new.n}));
     int d = arrow_step(ui, id);
     if (d) *v += (hi - lo) / 20 * (float)d;
     if (ui_asked(ui, id, ASK_VALUE)) *v = (float)ui->s->ask.number;

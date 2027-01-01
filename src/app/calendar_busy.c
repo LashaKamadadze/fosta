@@ -2,7 +2,7 @@
 // each guest and day and remembered for a while.
 #include "app/calendar.h"
 
-enum { KEPT = 64, MOST = 48, FRESH = 300 };
+enum { KEPT = 64, FRESH = 300 };
 typedef struct {
     int account;
     char *email;
@@ -10,7 +10,7 @@ typedef struct {
     double asked;       // 0: free
     int serial;         // answers that come after the place was given to another question find nothing
     int n;              // GUEST_ASKED while the answer is on its way
-    Busy v[MOST];
+    Busy *v;            // all of them: one that is left out would be the clash
 } Answer;
 static Answer kept[KEPT];
 static int serial;
@@ -21,10 +21,10 @@ static void answered(const char *email, const Busy *b, int n, bool known, void *
         Answer *a = &kept[i];
         if (!a->email || a->serial != (int)(intptr_t)user) continue;
         a->n = known ? 0 : GUEST_UNKNOWN;
+        free(a->v), a->v = xcalloc((size_t)MAX(n, 0) + 1, sizeof *a->v);
         for (int k = 0; known && k < n; k++) {
             if (b[k].to <= a->from || b[k].from >= a->to || b[k].to <= b[k].from) continue;
-            if (a->n < MOST) a->v[a->n++] = b[k];
-            else a->v[MOST - 1].to = MAX(a->v[MOST - 1].to, b[k].to); // rather busy for too long than free by mistake
+            a->v[a->n++] = b[k];
         }
         if (app.ui) ui_repaint(app.ui);
         return;
@@ -42,7 +42,7 @@ int guest_busy(int account, const char *email, i64 from, i64 to, const Busy **ou
         bool again = a != NULL;
         if (!a) a = oldest;
         if (!again) {
-            free(a->email);
+            free(a->email), free(a->v);
             *a = (Answer){.account = account, .email = xstrdup(email), .from = from, .to = to, .n = GUEST_ASKED};
         } // an old answer stays until the new one is here
         a->asked = now;

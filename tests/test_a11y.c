@@ -96,6 +96,7 @@ static void test_tree(void) {
     IS(ask("states('Archive')"), "['enabled', 'focusable', 'focused', 'sensitive', 'showing', 'visible']");
     IS(ask("states('Calendar')"), "['checkable', 'checked', 'enabled', 'focusable', 'sensitive', 'showing', 'visible']");
     IS(ask("states('Ana, Lunch')"), "['enabled', 'focusable', 'selectable', 'selected', 'sensitive', 'showing', 'visible']");
+    IS(ask("states('Nino, Hello')"), "['enabled', 'focusable', 'sensitive', 'showing', 'visible']"); // a reader says "not selected" of whatever could be: here nothing is chosen from
     IS(ask("states('Message')"), "['editable', 'enabled', 'focusable', 'multi-line', 'selectable-text', 'sensitive', 'showing', 'visible']");
     IS(ask("states('Storage')"), "['showing', 'visible']");
     IS(ask("states('Far')"), "['enabled', 'sensitive', 'visible']");

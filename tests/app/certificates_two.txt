@@ -1,0 +1,30 @@
+# Several certificates are chosen at once: they come one after the other, and none of them drops out without a word. Each asks for its own passphrase
+# (the second one was dropped while the first was still being opened)
+cmd settings
+click "Privacy" tab
+wait 300
+scroll 800 500 0 3000
+wait 300
+drop "Add a key you have" label tests/pgp/fix/lia.p12 + tests/pgp/fix/short.crt + README.md + tests/pgp/fix/eka.p12
+wait 900
+scroll 800 500 0 3000
+wait 300
+click "Passphrase of the file" password
+type pw
+key enter
+wait 1800
+scroll 800 500 0 3000
+wait 300
+expect "There is no private key or certificate in this file."
+click "Passphrase of the file" password
+type pw
+key enter
+wait 1800
+scroll 800 500 0 3000
+wait 300
+absent "Passphrase of the file" password
+expect "lia@x.ge"
+scroll 800 500 0 3000
+wait 300
+expect "eka@x.ge"
+quit

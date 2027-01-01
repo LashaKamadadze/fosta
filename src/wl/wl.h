@@ -40,6 +40,7 @@ typedef enum {
     EV_MOTION, EV_LEAVE,
     EV_BUTTON,     // button, down, clicks (1, 2, 3), mods
     EV_SCROLL,     // dx, dy logical pixels; smooth when from a touchpad; stop on the final event of a swipe
+    EV_CANCEL,     // the fingers' gesture was taken away, by the compositor or by another finger: what it did so far goes back, and nothing is carried out
     EV_FOCUS,      // focused
     EV_RESIZE,     // w, h, scale changed
     EV_CLOSE,
@@ -60,6 +61,10 @@ typedef struct {
     const char *const *mimes;  // EV_DRAG_OVER, NULL-terminated
     const void *data; size_t size; // EV_DROP
     bool touch;                // from a finger: motion, button, leave, scroll
+    int landed;                // a number, for what takes its time. EV_DRAG_OVER: the button went up here, and what lies under it now is meant, whatever lies there later.
+                               // EV_DROP: its data has come. EV_DRAG_LEAVE: it will not come
+    bool unsure;               // EV_DROP: whether Ctrl was down when the button was let go nobody can tell, so mods say nothing of it
+    bool own;                  // EV_DRAG_OVER, EV_DROP: it is the drag that drag_start began, whatever an offer calls itself
 } Event;
 typedef void (*EventFn)(Window *w, const Event *e, void *user);
 
@@ -102,6 +107,7 @@ void win_text_input(Window *w, bool enabled, Rect caret, const char *around, int
 // Clipboard. Several representations of one thing, richest first.
 typedef struct { const char *mime; const void *data; size_t size; } ClipItem;
 void clip_set(const ClipItem *items, int n);      // copies the data
+#define CLIP_SECRET ((ClipItem){"x-kde-passwordManagerHint", "secret", 6}) // beside a password: programs that keep all that was ever copied leave it out
 void clip_set_primary(const char *text);
 bool clip_has(const char *mime);                  // prefix match with a trailing '*': "image/*"
 typedef void (*ClipFn)(const char *mime, const void *data, size_t size, void *user); // data NULL: nothing there
@@ -113,10 +119,12 @@ void clip_get_primary(ClipFn fn, void *user);
 // Drags out of the window; items may be lazy: data NULL and fn called when wanted
 typedef void (*DragDataFn)(const char *mime, Buf *out, void *user);
 void drag_start(Window *w, const ClipItem *items, int n, const Image *icon, DragDataFn fn, void *user);
+bool drag_own(void);                       // it is still under way
 void win_drag_accept(Window *w, const char *mime, bool move); // mime NULL: refuse
 
 // Headless: feeds events, takes pictures
 void headless_set_size(Window *w, int width, int height, float scale);
 void headless_set_decorated(Window *w, bool decorated); // true at first; false: the app draws its title bar
+const char *headless_offered(const char *begins); // the name in our drag that is under way that begins so, as other programs learn it; NULL: none
 void headless_event(Window *w, const Event *e);
 bool headless_shot(Window *w, const char *png_path);

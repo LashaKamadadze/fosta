@@ -53,7 +53,7 @@ static void to_bytes(const Num *n, u8 b[128]) {
     for (int i = 0; i < 128; i++) b[i] = (u8)(n->v[L - 1 - i / 8] >> (56 - 8 * (i % 8)));
 }
 
-void dh_power(u8 out[128], const u8 base[128], const u8 exponent[128]) {
+CLEAN_VOID(dh_power, BELOW_16K, (u8 out[128], const u8 base[128], const u8 exponent[128]), (out, base, exponent)) {
     Num one = {{1}}, unit, square, table[16], r, pick;
     for (int i = 0; i < L; i++) unit.v[i] = ~prime.v[i];
     unit.v[0]++; // 2^1024 mod prime: 1 in Montgomery form
@@ -90,7 +90,7 @@ void dh_start(u8 secret[128], u8 public[128]) {
     random_bytes(secret, 128);
     dh_power(public, two, secret);
 }
-bool dh_finish(u8 key[16], const u8 secret[128], const u8 *peer, size_t n) {
+CLEAN(bool, dh_finish, BELOW_16K, (u8 key[16], const u8 secret[128], const u8 *peer, size_t n), (key, secret, peer, n)) {
     u8 y[128] = {0}, low[128], high[128], shared[128], prk[32];
     while (n && !*peer) peer++, n--;
     if (!n || n > 128) return false;
@@ -111,7 +111,7 @@ bool dh_finish(u8 key[16], const u8 secret[128], const u8 *peer, size_t n) {
 }
 
 // ── AES-128-CBC with PKCS#7 padding ─────────────────────────────
-void cbc_seal(const u8 key[16], const u8 iv[16], const void *text, size_t n, Buf *out) {
+CLEAN_VOID(cbc_seal, BELOW_4K, (const u8 key[16], const u8 iv[16], const void *text, size_t n, Buf *out), (key, iv, text, n, out)) {
     Aes a;
     u8 x[16], fill = (u8)(16 - n % 16);
     const u8 *p = text;
@@ -124,7 +124,7 @@ void cbc_seal(const u8 key[16], const u8 iv[16], const void *text, size_t n, Buf
     }
     wipe(&a, sizeof a);
 }
-bool cbc_open(const u8 key[16], const u8 iv[16], const u8 *p, size_t n, Buf *out) {
+CLEAN(bool, cbc_open, BELOW_4K, (const u8 key[16], const u8 iv[16], const u8 *p, size_t n, Buf *out), (key, iv, p, n, out)) {
     if (!n || n % 16) return false;
     Aes a;
     u8 x[16], *o = xmalloc(n);

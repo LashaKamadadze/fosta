@@ -2,7 +2,7 @@
 # ── It says nothing about the world ──
 abs acos asin atan2 atan2f calloc cbrtf ceil ceilf cos cosf __ctype_b_loc __ctype_tolower_loc __ctype_toupper_loc erff __errno_location exp exp2 expf __explicit_bzero_chk floor floorf fmod fmodf free
 hypot hypotf inet_pton __inet_pton_chk __isoc23_sscanf __isoc23_strtol __isoc23_strtoll __isoc23_strtoul __isoc23_strtoull ldexp log log10 lrint lrintf lround lroundf malloc mallopt memchr memcmp memcpy __memcpy_chk
-memmem memmove __memmove_chk memrchr memset __memset_chk pow powf __popcountdi2 qsort realloc round roundf sigemptyset sigfillset sin sincos sincosf sinf snprintf __snprintf_chk sqrt sqrtf __stack_chk_fail __stpcpy_chk
+memmem memmove __memmove_chk memrchr memset __memset_chk pow powf __popcountdi2 qsort qsort_r realloc round roundf sigemptyset sigfillset sin sincos sincosf sinf snprintf __snprintf_chk sqrt sqrtf __stack_chk_fail __stpcpy_chk
 strcasecmp strcasestr __strcat_chk strchr strchrnul strcmp strcpy __strcpy_chk strcspn strerror strlen strncasecmp strncmp strnlen strpbrk strrchr strsep strspn strstr strtod strtod_l strtof strtok strtok_r tan trunc truncf
 __vsnprintf_chk __asprintf_chk __cpu_indicator_init __cpu_model __executable_start etext _GLOBAL_OFFSET_TABLE_ _TLS_MODULE_BASE_ newlocale
 # ── It goes by what the simulator has set: the environment, the time zone UTC ──

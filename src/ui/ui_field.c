@@ -11,6 +11,7 @@ typedef struct {
     bool given;      // the text came from outside: the cursor goes to its end when the field has the keyboard
     float scroll;    // multiline
     u64 frame;       // when it was drawn last
+    u64 use;         // the same field of a form that was opened for something else is another one, and so is one with other words in it
 } Field;
 
 static void field_drop(void *p) {
@@ -31,7 +32,8 @@ int ui_field(UI *ui, Id id, Rect r, Buf *text, FieldOpt opt) {
         editor_set_text(f->e, text->p ? text->p : "", (int)text->n);
         f->text = hash_of(text);
         f->known = f->given = true;
-    }
+        f->use = ui->s->frame;
+    } else if (f->frame + 1 < ui->s->frame) f->use = ui->s->frame;
     if (f->frame + 1 < ui->s->frame) f->focused = false; // it was away: this is another one with the same name
     f->frame = ui->s->frame;
     int res = 0;
@@ -105,6 +107,8 @@ int ui_field(UI *ui, Id id, Rect r, Buf *text, FieldOpt opt) {
     float line = roundf(st.size * 1.45f);
     EditOpt eo = {.menu = true, .placeholder = opt.placeholder, .type = type, .single_line = !opt.multiline, .password = opt.password && !f->shown, .secret = opt.password, .line_height = line, .color = t->text};
     bool changed = false;
+    const u64 around = ui_drop_for(ui, 0), what[] = {around, f->use};
+    ui_drop_for(ui, hash_bytes(what, sizeof what, 6) | 1); // and the editor adds itself
     if (opt.multiline) {
         Rect view = inset(in, 0, opt.borderless ? 0 : 6);
         float need = MAX(editor_height(ui, f->e, in.w, eo), view.h);
@@ -117,6 +121,7 @@ int ui_field(UI *ui, Id id, Rect r, Buf *text, FieldOpt opt) {
         editor_view(ui, id, f->e, line_r, eo, &changed);
         ui_pop_clip(ui);
     }
+    ui_drop_for(ui, around);
     ui_access(ui, id, r, "text", opt.placeholder ? opt.placeholder : "", opt.password ? "" : text->p);
     AccessNode *a = ui_node_last(ui, id);
     if (a && opt.password) { // its length may be known, nothing else

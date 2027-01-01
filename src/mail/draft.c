@@ -1,5 +1,6 @@
 // Writing: drafts that show in their mailbox as they grow, the outbox, answers
 // and forwards, templates, and mail from and to files.
+#include <limits.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include "crypto/crypto.h"
@@ -16,7 +17,7 @@
 #include <time.h>
 
 // ── Drafts as values ────────────────────────────────────────────
-static void outfile_free(OutFile *f) { free(f->name); free(f->type); free(f->cid); free(f->path); free(f->blob); free(f->error); free(f->kept); free(f->was); buf_free(&f->data); }
+static void outfile_free(OutFile *f) { free(f->name); free(f->type); free(f->cid); free(f->path); free(f->blob); free(f->error); free(f->kept); free(f->was); free(f->mark); free(f->sha); buf_free(&f->data); }
 int fsync(int fd), close(int fd); // of unistd.h, whose dup is not ours
 static char *dup(const char *s) { return s ? xstrdup(s) : NULL; }
 void draft_copy(Draft *to, const Draft *d) {
@@ -29,7 +30,8 @@ void draft_copy(Draft *to, const Draft *d) {
     for (int i = 0; i < d->files.n; i++) {
         const OutFile *f = &d->files.v[i];
         float done = f->blob || f->progress >= 1 ? f->progress : 0; // an upload under way belongs to the draft it began in: a copy has to begin its own
-        OutFile n = {dup(f->name), dup(f->type), dup(f->cid), dup(f->path), {0}, dup(f->blob), f->size, done, dup(f->error), f->blob_in, dup(f->kept), f->sum, 0, dup(f->was), f->spot};
+        OutFile n = {dup(f->name), dup(f->type), dup(f->cid), dup(f->path), {0}, dup(f->blob), f->size, done, dup(f->error), f->blob_in, dup(f->kept), f->sum, 0, dup(f->was), f->spot, f->stamp, dup(f->mark), {0}, dup(f->sha)};
+        memcpy(n.store, f->store, sizeof n.store);
         if (f->data.n) buf_add(&n.data, f->data.p, f->data.n);
         vec_push(&c.files, n);
     }
@@ -44,9 +46,10 @@ static void draft_lines(Draft *d) { // on its way out: a line end in one of thes
 }
 
 // Uploads that still run, and whose they are
-typedef struct { Draft *d; int id, account, taken, no; } Upload; // taken: a number of draft_take_back
+typedef struct { Draft *d; int id, account, taken, no; bool only; } Upload; // taken: a number of draft_take_back. only: it is read for its hash, and nothing goes up
 static Vec(Upload *) uploads;
 static void uploads_leave(const Draft *d) { for (int i = 0; i < uploads.n; i++) if (uploads.v[i]->d == d) uploads.v[i]->d = NULL; }
+void draft_file_out(Draft *d, int i) { outfile_free(&d->files.v[i]); vec_del(&d->files, i); }
 void draft_free(Draft *d) {
     if (!d) return;
     uploads_leave(d);
@@ -57,6 +60,8 @@ void draft_free(Draft *d) {
     vec_free(&d->files);
     *d = (Draft){0};
 }
+extern __typeof(engine_store) engine_store __attribute__((weak)); // single tests go without
+static void blob_of_now(OutFile *f) { snprintf(f->store, sizeof f->store, "%s", engine_store && f->blob && *f->blob != '#' ? engine_store(f->blob_in) : ""); } // its name has just come from there
 static OutFile *upload_file(const Upload *u) { // the composer may have moved or removed it
     if (!u->d || u->d->id != u->id || u->d->account != u->account) return NULL; // a blob of one account means nothing in another
     for (int i = 0; i < u->d->files.n; i++) {
@@ -72,7 +77,7 @@ static void uploaded(const char *blob, const char *err, float progress, void *us
     OutFile *f = upload_file(u);
     if (f) {
         f->progress = progress;
-        if (blob) { set_str(&f->blob, blob); f->blob_in = u->account; f->progress = 1; }
+        if (blob) { set_str(&f->blob, blob); f->blob_in = u->account; f->progress = 1; blob_of_now(f); }
         if (err) set_str(&f->error, err);
     }
     if (blob || err) {
@@ -82,31 +87,46 @@ static void uploaded(const char *blob, const char *err, float progress, void *us
     touch(CH_OUTBOX);
 }
 // Files are read by a thread of their own; they can be large and lie on slow disks
-typedef struct { char *path, *type; int account; Upload *up; Buf data; char err[256]; } Reading;
+typedef struct { OutFile f; char *type; int account; Upload *up; Buf data; char sha[44], err[256]; } Reading; // f: where it lies, and which one it is
 static void upload_start(int account, const Buf *data, const char *type, Upload *u) {
     if (m.demo) demo_upload(data->p, data->n, uploaded, u);
     else engine_upload(account, data->p, data->n, type, uploaded, u);
 }
 static void read_done(void *user) {
     Reading *r = user;
-    if (*r->err || !m.ready || !r->up->d) uploaded(NULL, r->err, 0, r->up);
+    Upload *u = r->up;
+    OutFile *f = NULL;
+    for (int i = 0; u->d && i < u->d->files.n && !f; i++) if (u->d->files.v[i].no == u->no) f = &u->d->files.v[i];
+    if (f && !*r->err) f->sum = r->f.sum, f->size = r->data.n, set_str(&f->sha, r->sha);
+    u->only |= u->d && u->d->encrypt; // switched on while it was read: nothing of it goes to the server in the clear
+    if (u->only) {
+        if (f && *r->err) set_str(&f->error, r->err);
+        if (f) f->progress = *r->err ? 0 : 1;
+        for (int i = 0; i < uploads.n; i++) if (uploads.v[i] == u) { vec_del(&uploads, i); break; }
+        free(u);
+        touch(CH_OUTBOX);
+    }
+    else if (*r->err || !m.ready || !upload_file(u)) uploaded(NULL, r->err, 0, r->up); // or it was taken out of the letter meanwhile: then nobody is given it
     else upload_start(r->account, &r->data, r->type, r->up);
     buf_free(&r->data);
-    free(r->path); free(r->type); free(r);
+    free(r->f.path); free(r->type); free(r);
 }
 static void *read_run(void *user) {
     Reading *r = user;
-    struct stat st;
-    enum { MOST = 1 << 30 }; // servers take far less; they say so themselves
-    if (stat(r->path, &st) || !S_ISREG(st.st_mode)) file_unread(r->path, r->err);
-    else if (st.st_size > MOST) snprintf(r->err, sizeof r->err, "%s", tr("This file is too large to send by mail."));
-    else if (!read_file(r->path, &r->data)) file_unread(r->path, r->err);
+    u64 stamp;
+    size_t size;
+    const char *path = r->f.path, *name = strrchr(path, '/');
+    if (draft_bytes_of(&r->f, &r->data, &stamp, &size)) r->f.sum = draft_sum(&(OutFile){.data = r->data}), kept_sha(r->data.p, r->data.n, r->sha);
+    else if (errno == EFBIG) snprintf(r->err, sizeof r->err, "%s", tr("This file is too large to send by mail."));
+    else if (errno == ESTALE) snprintf(r->err, sizeof r->err, tr("“%.120s” has changed since it was attached. Attach it once more."), name ? name + 1 : path);
+    else file_unread(path, r->err);
     loop_post(read_done, r);
     return NULL;
 }
 void draft_attach(Draft *d, int file) {
     if (file < 0 || file >= d->files.n) return;
     if (!d->id) d->id = temp_next();
+    draft_marks(d); // before the server hears of it
     OutFile *f = &d->files.v[file];
     set_str(&f->error, NULL);
     f->progress = 0;
@@ -118,15 +138,16 @@ void draft_attach(Draft *d, int file) {
         f->progress = 1;
         char why[256];
         if (f->path && !f->data.n && stat(f->path, &st)) file_unread(f->path, why), set_str(&f->error, why);
-        return;
+        if (!f->path || f->data.n || (f->sum && f->sha) || f->error || m.demo) return;
+        f->progress = .5f; // it is read for its hash
     }
     Upload *u = xcalloc(1, sizeof *u);
     static int last;
     *u = (Upload){d, d->id, d->account, .no = f->no = ++last};
     vec_push(&uploads, u);
-    if (f->data.n || !f->path) { upload_start(d->account, &f->data, f->type, u); return; }
+    if (f->data.n || (!f->path && !f->was) || !f->size) { upload_start(d->account, &f->data, f->type, u); return; }
     Reading *r = xcalloc(1, sizeof *r);
-    r->path = xstrdup(f->path); r->type = xstrdup(f->type); r->account = d->account; r->up = u;
+    r->f = (OutFile){.path = dup(draft_from(f)), .sum = f->sum, .stamp = f->stamp}; r->type = xstrdup(f->type); r->account = d->account; r->up = u, u->only = d->encrypt;
     pthread_t t;
     if (!pthread_create(&t, NULL, read_run, r)) pthread_detach(t);
     else { snprintf(r->err, sizeof r->err, "%s", tr("This file is too large to read just now. Close some programs and try again.")); loop_post(read_done, r); }
@@ -198,12 +219,13 @@ void draft_to_email(const Draft *d, Email *e) {
     buf_free(&t);
     e->body = BODY_READY;
     e->date = e->sent = clock_now();
+    set_str(&e->written, d->mark ? d->mark : "");
     e->flags = (e->flags & ~(u32)F_ATTACH) | F_SEEN;
     for (int i = 0; i < d->files.n; i++) {
         const OutFile *f = &d->files.v[i];
         char part[16];
         snprintf(part, sizeof part, "%d", i + 2);
-        Attachment x = {xstrdup(part), dup(f->blob), dup(f->name), dup(f->type), dup(f->cid), f->size, f->cid != NULL};
+        Attachment x = {xstrdup(part), dup(f->blob), dup(f->name), dup(f->type), dup(f->cid), f->size, f->cid != NULL, dup(f->mark)};
         vec_push(&e->files, x);
         if (!f->cid) e->flags |= F_ATTACH;
         e->size += f->size * 4 / 3;
@@ -218,7 +240,8 @@ void draft_to_email(const Draft *d, Email *e) {
 }
 
 // ── Saving as one writes ────────────────────────────────────────
-static int take_back(int account, int draft_email, int id, const char *mark, bool sealed);
+static int take_back(int account, int draft_email, int id, const char *mark, bool sealed, Draft *goes_on);
+static int draft_goes(Draft *d, bool goes_on);
 typedef struct { int id, email; Draft last; bool dirty; int waiting, timer; } Open; // email: its place in the drafts mailbox
 static Vec(Open *) opened;
 static Open *open_find(int id) { for (int i = 0; i < opened.n; i++) if (opened.v[i]->id == id) return opened.v[i]; return NULL; }
@@ -227,6 +250,32 @@ static void open_drop(Open *o) {
     if (o->timer) loop_cancel(o->timer);
     draft_free(&o->last);
     free(o);
+}
+static void saved_key(const char *letter, char out[40]) { snprintf(out, 40, "op-saved/%.16s", letter); }
+int draft_saved_rev(const char *letter) {
+    char key[40];
+    saved_key(letter, key);
+    char *is = !m.demo && *letter ? engine_load_blob(key) : NULL;
+    int rev = 0;
+    if (is && sscanf(is, "%*d %d", &rev) != 1) rev = 0;
+    free(is);
+    return rev;
+}
+char *draft_saved_mark(const char *letter) {
+    char key[40], mark[64] = "";
+    saved_key(letter, key);
+    char *is = !m.demo && *letter ? engine_load_blob(key) : NULL;
+    if (is && sscanf(is, "%*d %*d %60s", mark) != 1) *mark = 0;
+    free(is);
+    return *mark ? xstrdup(mark) : NULL;
+}
+extern __typeof(engine_draft_waits) engine_draft_waits __attribute__((weak)); // single tests go without
+bool draft_waits_here(int account, const char *mark, Draft *out) { return !m.demo && mark && engine_draft_waits && engine_draft_waits(account, mark, out); }
+static void saved_gone(const Draft *d) { // it lies there no more
+    char key[40];
+    if (m.demo || !d || !draft_saved_rev(d->letter)) return;
+    saved_key(d->letter, key);
+    engine_save_blob(key, NULL);
 }
 static void open_send(void *user) {
     Open *o = user;
@@ -240,7 +289,11 @@ static void open_send(void *user) {
     draft_copy(op->draft, &o->last);
     draft_lines(op->draft);
     o->waiting++;
-    send_op(op);
+    if (m.demo || !*op->draft->letter) { send_op(op); return; }
+    // Which version it is, in one record with the order: the composer's copy may be an older one, when the disk was full or slow, and then it may not take the place of this one after the next start
+    char key[40], rev[120];
+    saved_key(op->draft->letter, key), snprintf(rev, sizeof rev, "%lld %d %.60s", (long long)clock_now(), op->draft->rev, op->draft->mark ? op->draft->mark : ""); // the time: notes_over
+    engine_push_with(op, key, rev);
 }
 static Vec(char *) unused; // marks of this run under which nothing was saved yet: there is nothing to look for
 static bool mark_unused(const char *mark, bool now_used) {
@@ -294,7 +347,7 @@ static bool files_now(int email, Draft *d) {
     bool any = false;
     for (int i = 0; i < d->files.n; i++) {
         const char *is = draft_file(email, d->files.v[i].blob);
-        if (is != d->files.v[i].blob) set_str(&d->files.v[i].blob, is), any = true;
+        if (is != d->files.v[i].blob) set_str(&d->files.v[i].blob, is), blob_of_now(&d->files.v[i]), any = true;
     }
     return any;
 }
@@ -304,7 +357,7 @@ static void draft_moved(Draft *d) { // the sender is another account now: what w
     int was = e ? e->account : o ? o->last.account : d->account;
     if (was == d->account) return;
     int before = d->id;
-    take_back(was, d->draft_email, before, d->mark, false);
+    take_back(was, d->draft_email, before, d->mark, false, d);
     d->draft_email = 0;
     free(d->mark);
     d->mark = NULL;
@@ -314,6 +367,7 @@ static void draft_moved(Draft *d) { // the sender is another account now: what w
 }
 void draft_save(Draft *d) {
     if (!account_of(d->account)) return;
+    draft_marks(d);
     draft_moved(d);
     draft_name(d);
     mark_unused(d->mark, true);
@@ -409,6 +463,10 @@ void drafts_made(int temp, const char *jid) {
     email_jid(e, jid);
     if (!o && !(e->flags & F_DRAFT)) e->body = BODY_NONE, mail_want_body(e->id); // a letter that was let be: its words and files are the server's from now on, sealed ones too. It may be open just now
 }
+void draft_save_now(const Draft *d) {
+    Open *o = open_find(d->id);
+    if (o && o->dirty) open_send(o);
+}
 bool draft_safe(const Draft *d) {
     const Open *o = open_find(d->id);
     const Email *e = email_get(o ? o->email : d->draft_email);
@@ -432,7 +490,7 @@ void draft_discard(Draft *d) {
         state_free(&s);
     }
     if (any) act_end("%s", tr("Threw the draft away"));
-    else if (d->mark && !mark_unused(d->mark, false)) draft_take_back(d); // saved by an earlier run, and not here yet
+    else if (d->mark && !mark_unused(d->mark, false)) draft_goes(d, false); // saved by an earlier run, and not here yet
     draft_free(d);
 }
 // What was ordered lies with the kernel, and a power cut takes that. So after everything that decides where a letter goes (sent, taken back, sent again,
@@ -440,27 +498,83 @@ void draft_discard(Draft *d) {
 // busy with a request for a minute: a thread of its own does it
 static pthread_mutex_t disk_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool disk_runs, disk_wanted;
+static u64 disk_asked, disk_has, disk_lacks; // counted: the orders to bring it there, the last one that was carried out, and the last one in vain
 static void *disk_run(void *user) {
     for (;;) {
         pthread_mutex_lock(&disk_lock);
         disk_runs = disk_wanted;
         disk_wanted = false;
         const bool go = disk_runs;
+        const u64 when = disk_asked;
         pthread_mutex_unlock(&disk_lock);
         if (!go) return user;
-        mail_to_disk();
+        const bool ok = mail_to_disk();
+        pthread_mutex_lock(&disk_lock);
+        *(ok ? &disk_has : &disk_lacks) = when;
+        pthread_mutex_unlock(&disk_lock);
     }
+}
+static void disk_soon(void);
+u64 mail_certain_when(void) {
+    if (!m.demo) disk_soon();
+    pthread_mutex_lock(&disk_lock);
+    const u64 when = MAX(disk_asked, 1);
+    pthread_mutex_unlock(&disk_lock);
+    return when;
+}
+int mail_certain(u64 when) {
+    pthread_mutex_lock(&disk_lock);
+    const int is = m.demo || disk_has >= when ? 1 : disk_lacks >= when ? -1 : 0;
+    const bool again = is < 0 && !disk_runs;
+    pthread_mutex_unlock(&disk_lock);
+    if (again) disk_soon(); // it is tried again as long as somebody asks
+    return is;
 }
 static void disk_soon(void) {
     pthread_mutex_lock(&disk_lock);
+    disk_asked++;
     const bool starts = !disk_runs;
     disk_runs = disk_wanted = true; // one that runs looks again
     pthread_mutex_unlock(&disk_lock);
-    pthread_t t;
-    if (starts && pthread_create(&t, NULL, disk_run, NULL)) disk_run(NULL); // no thread to be had: then the window waits, rather than a letter that is only half certain
-    else if (starts) pthread_detach(t);
+    if (starts) loop_thread(disk_run, NULL); // until one is to be had the letter is not called certain
 }
-static int take_back(int account, int draft_email, int id, const char *mark, bool sealed) { // sealed: because Encrypt is on, which the copy of the letter may not say yet
+bool mail_kept_there(const char *kept) { return kept && engine_back_there(kept); }
+bool mail_kept_comes(const char *kept) { return !m.demo && engine_back_comes(kept); }
+// The letter goes on, and some of its files lie nowhere but in what the server has of it: the order names them, with the name that the copy of each is to have here, by its mark. A copy of
+// the letter that is older than the order finds them all the same, and an order given twice means the same copies. d NULL: it does not go on, and nobody needs them
+static bool only_there(const Draft *d, int i, int account) { // or as good as that: a file that lies where it was taken from can be written to at any time. Of a small one that came from nowhere the bytes stand in the letter itself
+    const OutFile *f = &d->files.v[i];
+    return *d->letter && f->blob && *f->blob != '#' && f->mark && !(f->data.n && f->data.n <= DRAFT_DATA && !f->path && !f->was) && (!f->blob_in || f->blob_in == account);
+}
+static void files_first(const Draft *d, Op *op) {
+    Buf b = {0};
+    if (d && *d->letter) buf_fmt(&b, "+%s %d", d->letter, d->rev); else buf_str(&b, "-");
+    op_word(op, &op->remove, &op->n_remove, b.p);
+    for (int i = 0; d && i < d->files.n; i++) {
+        const OutFile *f = &d->files.v[i];
+        if (!only_there(d, i, op->account)) continue;
+        char name[80];
+        engine_back_name(d->letter, f->mark, name);
+        b.n = 0;
+        bool alone = f->cid;
+        for (int k = 0; k < i; k++) alone &= !str_eq(d->files.v[k].cid, f->cid);
+        buf_fmt(&b, "%s\t%llu\t%s\t%s\t%llu\t%s\t%s", name, (unsigned long long)f->size, f->blob, alone ? f->cid : "", (unsigned long long)f->sum, draft_from(f) && !strpbrk(draft_from(f), "\t\n") ? draft_from(f) : "", f->name ? f->name : "");
+        op_word(op, &op->remove, &op->n_remove, b.p);
+    }
+    buf_free(&b);
+}
+static void files_kept(Draft *d, int account) { // and so the letter looks for them there
+    for (int i = 0; i < d->files.n; i++) {
+        OutFile *f = &d->files.v[i];
+        char name[80], kept[90];
+        if (!only_there(d, i, account) || mail_kept_there(f->kept)) continue;
+        engine_back_name(d->letter, f->mark, name);
+        snprintf(kept, sizeof kept, "#kept/%s", name);
+        set_str(&f->kept, kept);
+    }
+    engine_back_list(d, false); // before a copy is made
+}
+static int take_back(int account, int draft_email, int id, const char *mark, bool sealed, Draft *goes_on) { // sealed: because Encrypt is on, which the copy of the letter may not say yet
     Open *o = open_find(id);
     Email *e = email_get(o && o->email ? o->email : draft_email);
     if (!e) e = email_get(draft_find(account, mark));
@@ -472,7 +586,7 @@ static int take_back(int account, int draft_email, int id, const char *mark, boo
     if (o) open_drop(o);
     for (int i = 0; i < uploads.n; i++) { // its files as well
         Upload *u = uploads.v[i];
-        if (u->id != id || !id) continue; // whatever account they go to: a draft in a shared mailbox has them in our own (583)
+        if (u->id != id || !id || u->only) continue; // whatever account they go to: a draft in a shared mailbox has them in our own (583)
         u->d = NULL;
         u->taken = number;
         if (!m.demo) engine_upload_stop(u->account, u);
@@ -486,6 +600,10 @@ static int take_back(int account, int draft_email, int id, const char *mark, boo
     op->name = dup(mark);
     op->temp = number;
     if (e) op_id(op, &op->jids, &op->n, e->account, e->jid);
+    if (goes_on) draft_marks(goes_on);
+    if (goes_on && !m.demo) engine_letter_open(goes_on->letter);
+    files_first(goes_on, op);
+    if (goes_on && !m.demo) files_kept(goes_on, account);
     if (sealed) { // in one record: the order alone would let the letter come back without Encrypt, and the word alone would leave its open draft where it is
         char key[60], now[24];
         snprintf(key, sizeof key, SEALED_KEY "%.40s", mark), snprintf(now, sizeof now, "%lld", (long long)time(NULL));
@@ -498,16 +616,19 @@ static int take_back(int account, int draft_email, int id, const char *mark, boo
     email_purge(gone);
     return number;
 }
+void mail_letter_kept(const char *letter, int rev) { if (!m.demo && *letter) engine_letter_kept(letter, rev); }
 bool draft_was_sealed(const char *mark) { return mark && !m.demo && engine_was_sealed(mark); }
-int draft_take_back(Draft *d) {
-    int number = take_back(d->account, d->draft_email, d->id, d->mark, d->encrypt && d->mark && !m.demo);
+static int draft_goes(Draft *d, bool goes_on) {
+    saved_gone(d);
+    int number = take_back(d->account, d->draft_email, d->id, d->mark, d->encrypt && d->mark && !m.demo, goes_on ? d : NULL);
     d->draft_email = d->id = 0;
     free(d->mark);
     d->mark = NULL; // what is saved from here on is another letter to the server
     draft_name(d);
     return number;
 }
-int draft_take_back_mark(int account, const char *mark) { return take_back(account, 0, 0, mark, false); }
+int draft_take_back(Draft *d) { return draft_goes(d, true); }
+int draft_take_back_mark(Draft *d, int account, const char *mark) { return take_back(account, 0, 0, mark, false, d); } // d goes on
 static Vec(int) refused;
 void draft_not_taken(int number) { vec_push(&refused, number); }
 int draft_taken(int number) {
@@ -556,9 +677,11 @@ bool draft_from_email(int id, Draft *out) {
     wishes_of(e, out);
     for (int i = 0; i < e->files.n; i++) {
         const Attachment *f = &e->files.v[i];
-        OutFile n = {.name = dup(f->name), .type = dup(f->type), .cid = dup(f->cid), .blob = dup(f->blob), .size = f->size, .progress = 1, .blob_in = e->account};
+        OutFile n = {.name = dup(f->name), .type = dup(f->type), .cid = dup(f->cid), .blob = dup(f->blob), .size = f->size, .progress = 1, .blob_in = e->account, .mark = out->mark ? dup(f->mark) : NULL}; // in a draft of another program whatever looks like a mark means nothing
+        blob_of_now(&n);
         vec_push(&out->files, n);
     }
+    draft_marks(out);
     if (own_account(e->account) != e->account) { // a draft in somebody else's mailbox: gone on with as a letter of our own, and theirs stays as it is
         out->account = own_account(e->account);
         out->draft_email = 0;
@@ -583,7 +706,7 @@ bool draft_from_email(int id, Draft *out) {
 
 // ── The outbox ──────────────────────────────────────────────────
 // The engine holds a letter until its time; here is the list of what waits.
-typedef struct { int id, temp; Draft d; i64 when; bool filed, sent_off, failed, doubt, old; char *error, *to, *answers, *forwards; int answers_in, forwards_in, shown; bool linked, arrived, undone, begun, partly, there, ordered, words_only; char *as; i64 made, until; int finished; } Out; // until: when it was last written down that it may go: a run that ended after that did not send it, as far as we know (633). ordered: this run has an order for it, or is making one. words_only: an answer to an invitation from an earlier version, whose finished message was not kept (635). begun: it leaves in several parts, and somebody has one; partly: To and Cc have it, only copies for Bcc are in doubt, and shown is the letter that lies in Sent, by its id "as"; there: this run has seen it, so when it is gone somebody has deleted it; finished: the number under which it came into doubt last, by which the engine has its finished message; undone: taken back in the moment the program ended; filed: the person has let it be, and it is on its way into Sent: it waits for nobody any more; shown: its email; linked: that lies in the conversation it answers; arrived: the server's own is here instead; old: from an earlier run, and then the jids of what it answers and forwards, and in which accounts
+typedef struct { int id, temp; Draft d; i64 when; bool filed, sent_off, failed, doubt, old; char *error, *to, *answers, *forwards; int answers_in, forwards_in, shown; bool linked, arrived, undone, itself, begun, partly, there, ordered, words_only; char *as, *own; i64 made, until; int finished; bool behind; } Out; // own: its Message-ID, or what that begins with up to the @ (lies_in_sent). until: when it was last written down that it may go: a run that ended after that did not send it, as far as we know (633). ordered: this run has an order for it, or is making one. words_only: an answer to an invitation from an earlier version, whose finished message was not kept (635). begun: it leaves in several parts, and somebody has one; partly: To and Cc have it, only copies for Bcc are in doubt, and shown is the letter that lies in Sent, by its id "as"; there: this run has seen it, so when it is gone somebody has deleted it; finished: the number under which it came into doubt last, by which the engine has its finished message; undone: taken back in the moment the program ended; filed: the person has let it be, and it is on its way into Sent: it waits for nobody any more; shown: its email; linked: that lies in the conversation it answers; arrived: the server's own is here instead; old: from an earlier run, and then the jids of what it answers and forwards, and in which accounts
 static Vec(Out *) outbox;
 static Out *out_find(int id) { for (int i = 0; i < outbox.n; i++) if (outbox.v[i]->id == id) return outbox.v[i]; return NULL; }
 void model_draft_files(int account, int temp, const char *const *names, int n) {
@@ -599,7 +722,7 @@ void model_draft_files(int account, int temp, const char *const *names, int n) {
         bool held = !d || *names[i] == '#';
         const char *now = e ? draft_file(e->id, names[i]) : names[i];
         for (int k = 0; d && k < d->files.n; k++) held |= str_eq(d->files.v[k].blob, names[i]) || str_eq(d->files.v[k].blob, now);
-        for (int k = 0; d && k < d->files.n; k++) if (str_eq(d->files.v[k].blob, names[i])) { set_str(&d->files.v[k].blob, names[i + 1]); break; }
+        for (int k = 0; d && k < d->files.n; k++) if (str_eq(d->files.v[k].blob, names[i])) { set_str(&d->files.v[k].blob, names[i + 1]), blob_of_now(&d->files.v[k]); break; }
         for (int k = 0; e && k < e->files.n; k++) if (str_eq(e->files.v[k].blob, names[i])) { set_str(&e->files.v[k].blob, names[i + 1]); break; }
         if (!e || !held) continue;
         for (int k = 0; k < named.n; k++) if (named.v[k].email == e->id && str_eq(named.v[k].is, names[i])) set_str(&named.v[k].is, names[i + 1]);
@@ -609,7 +732,10 @@ void model_draft_files(int account, int temp, const char *const *names, int n) {
 }
 static void link_json(JW *w, const char *key, const char *key_in, int email, const char *before, int before_in) {
     const Email *e = email_get(email);
-    if (e || before) { jw_kstr(w, key, e ? e->jid : before); jw_kint(w, key_in, e ? e->account : before_in); }
+    if (!e && !before) return;
+    char *name = e ? mail_name(e) : NULL;
+    jw_kstr(w, key, name ? name : before); jw_kint(w, key_in, e ? e->account : before_in);
+    free(name);
 }
 static void out_link(Out *o) { // by now the mailbox is here
     if (!o->d.reply_to_email) o->d.reply_to_email = email_find(o->answers_in, o->answers);
@@ -623,12 +749,13 @@ static void out_unshow(Out *o) {
 static void out_free(void *p) {
     Out *o = p;
     draft_free(&o->d);
-    free(o->error); free(o->to); free(o->answers); free(o->forwards); free(o->as); free(o);
+    free(o->error); free(o->to); free(o->answers); free(o->forwards); free(o->as); free(o->own); free(o);
 }
 // The person has decided, and it is done; or it has gone. But not before the outbox no longer names it: with the finished message goes the name by which the letter is known in Sent, and
 // a run that ends in between would call it doubtful for good, and could not send it again (1071)
 typedef struct { int account, temp; } Finished;
 static Vec(Finished) finished_over;
+int mail_sent_as(int outbox_) { for (int i = 0; i < outbox.n; i++) if (outbox.v[i]->id == outbox_) return outbox.v[i]->temp; return 0; }
 static void finished_gone(Out *o) {
     if (o->finished && !m.demo) { vec_push(&finished_over, ((Finished){o->d.account, o->finished})); keep(KEEP_OUTBOX); }
     o->finished = 0;
@@ -684,11 +811,11 @@ bool outbox_blob(const char *blob, BlobFn fn, void *user) {
     const Out *o = out_find(id);
     const OutFile *f = o && i >= 0 && i < o->d.files.n ? &o->d.files.v[i] : NULL;
     if (f && f->data.n) { fn(f->data.p, f->data.n, NULL, user); return true; }
-    Map file = f && f->path ? map_file(f->path) : (Map){0};
+    Buf file = {0};
     char err[256] = "";
-    if (!file.p) { if (f && f->path) file_unread(f->path, err); else snprintf(err, sizeof err, "%s", tr("This file cannot be read.")); }
+    if (!f || !draft_bytes(f, &file)) { if (f && f->path) file_unread(f->path, err); else snprintf(err, sizeof err, "%s", tr("This file cannot be read.")); }
     fn(file.p, file.n, *err ? err : NULL, user);
-    unmap(file);
+    buf_free(&file);
     return true;
 }
 // Sent, and the server's own letter has not come yet: ours stays in its place for so long
@@ -731,7 +858,7 @@ void outbox_arrived(const Email *e) {
         if (!engine_goes_by(e->account, o->temp, e->message_id) && !engine_goes_by(e->account, o->finished, e->message_id)) continue;
         out_unshow(o);
         vec_push(&known_own, e->id);
-        if (o->d.mark && !o->d.encrypt) draft_take_back_mark(o->d.account, o->d.mark); // no op will end this letter any more: its older versions among the drafts go here (528)
+        if (o->d.mark && !o->d.encrypt) draft_take_back_mark(NULL, o->d.account, o->d.mark); // no op will end this letter any more: its older versions among the drafts go here (528)
         model_sent(o->temp, SENT_YES, NULL);
         return;
     }
@@ -756,14 +883,30 @@ const Email *model_draft_was(const Draft *d) { // also when it is hidden, for it
     const Email *e = d->draft_email > 0 && d->draft_email < m.n_em ? m.em[d->draft_email] : NULL;
     return e && e->flags & F_DRAFT ? e : NULL;
 }
-static Op *out_order(const Out *o) {
+// By which name it will lie in Sent. A finished letter brings its own; one that the engine has finished already keeps it (o->finished); any other one gets a new one with each order, as its words may be others
+static void out_name(Out *o) {
+    size_t n;
+    const char *is = sealed_name(o->d.sealed, &n);
+    if (o->filed) return;
+    if (is) { free(o->own), o->own = xstrndup(is, n); return; }
+    if ((o->d.sign || o->d.encrypt) && o->finished && o->own) return;
+    u8 rnd[16];
+    char hex[33];
+    random_bytes(rnd, sizeof rnd);
+    for (int i = 0; i < 16; i++) snprintf(hex + 2 * i, 3, "%02x", rnd[i]);
+    set_str(&o->own, hex);
+}
+static Op *out_order(Out *o) {
     Op *op = op_new(o->filed ? OP_FILED : OP_SEND, o->d.account);
     op->temp = o->temp;
     op->draft = xcalloc(1, sizeof *op->draft);
     draft_copy(op->draft, &o->d);
     draft_lines(op->draft);
     op->draft->send_at = o->filed || o->when > clock_now() ? o->when : 0;
+    if (!o->filed && o->d.send_at) op->name = xstrdup("later"); // for a certain time, and not only to have time for an Undo: nobody may send it sooner
     if (o->d.sealed) op->json = xstrdup(o->d.sealed);
+    out_name(o);
+    if (!o->filed && o->own && !strchr(o->own, '@')) snprintf(op->own, sizeof op->own, "%s", o->own);
     if (o->finished) { char n[16]; snprintf(n, sizeof n, "%d", o->finished); op->parent = xstrdup(n); }
     const Email *from = o->filed && o->d.draft_email > 0 && o->d.draft_email < m.n_em ? m.em[o->d.draft_email] : NULL; // hidden
     if (from && from->flags & F_DRAFT && from->jid && !email_local(from)) op_id(op, &op->jids, &op->n, from->account, from->jid);
@@ -777,35 +920,56 @@ static void out_push_kept(Out *o) {
 // Which letters were sent from here, for whoever finds an old copy of one: written in one with the order. Only so nothing depends on how far the order
 // has come: it is forgotten as soon as the letter has gone. "since rev files sent kept"; rev -1: it was taken back; files: pasted ones may not have been
 // copied yet; sent, kept: the rev that was sent, and how many of its files the engine has (engine_back_gone)
-typedef struct { int rev, files, sent, kept; long long since; } Posted;
+typedef struct { int rev, files, sent, kept; long long since; int doubt; } Posted; // doubt: it was taken back while nobody knew whether it had gone, and he may not have read that yet
 static void posted_key(const char *letter, char out[40]) { snprintf(out, 40, "op-posted/%s", letter); }
 static bool posted_get(const char *letter, Posted *p) { // false: nothing is written about it
     char key[40];
     posted_key(letter, key);
     char *s = *letter ? engine_load_blob(key) : NULL;
     Posted is = {0};
-    const bool there = s && sscanf(s, "%lld %d %d %d %d", &is.since, &is.rev, &is.files, &is.sent, &is.kept) >= 3;
+    const bool there = s && sscanf(s, "%lld %d %d %d %d %d", &is.since, &is.rev, &is.files, &is.sent, &is.kept, &is.doubt) >= 3;
     if (there) *p = is;
     free(s);
     return there;
 }
-static void posted_text(Posted p, char out[80]) { snprintf(out, 80, "%lld %d %d %d %d", (long long)clock_now(), p.rev, p.files, p.sent, p.kept); }
+static void posted_text(Posted p, char out[80]) { snprintf(out, 80, "%lld %d %d %d %d %d", (long long)clock_now(), p.rev, p.files, p.sent, p.kept, p.doubt); }
 static void posted_put(const char *letter, Posted p) {
     char key[40], text[80];
     posted_key(letter, key), posted_text(p, text);
     engine_save_blob(key, text);
 }
-static bool pasted(const Draft *d) { bool any = false; for (int i = 0; i < d->files.n; i++) any |= !d->files.v[i].blob && !d->files.v[i].was && d->files.v[i].data.n; return any; } // a photo that was made of a file is as good as that file: see draft_photo_get
+static bool pasted(const Draft *d) { bool any = false; for (int i = 0; i < d->files.n; i++) any |= !d->files.v[i].blob && !draft_at_hand(&d->files.v[i]) && d->files.v[i].data.n; return any; } // a photo that was made of a file is as good as that file, while it is there: see draft_photo_again
 static void out_push_posted(Out *o) {
     char key[40], text[80];
     if (m.demo || !*o->d.letter) { out_push(o); return; }
-    posted_key(o->d.letter, key), posted_text((Posted){o->d.rev, pasted(&o->d), o->d.rev, o->d.files.n}, text);
+    posted_key(o->d.letter, key), posted_text((Posted){o->d.rev, pasted(&o->d), o->d.rev, o->d.files.n, .doubt = o->behind}, text);
     engine_push_with(out_order(o), key, text);
 }
+// The power can take one frame of the log and leave those after it: then the outbox has the letter as it was sent last, and the note is still that of a version before, mostly that it was taken back. Who
+// believes the note opens a letter that is on its way, and the person sends it once more. Each Send writes both, and the note first
+static void posted_mend(const Out *o) {
+    Posted p;
+    if (m.demo || o->undone || !posted_get(o->d.letter, &p) || MAX(p.rev, p.sent) >= o->d.rev) return;
+    bool files = false; // what may lie in the composer's copy only
+    for (int i = 0; i < o->d.files.n; i++) { const OutFile *f = &o->d.files.v[i]; files |= !f->blob && !f->path && !f->was; }
+    log_msg("the note about a letter in the outbox is older than the letter, and is put right");
+    posted_put(o->d.letter, (Posted){.rev = o->d.rev, .files = files, .sent = o->d.rev, .kept = o->d.files.n});
+}
+static void doubt_read(void *user) { // it has stood there for two seconds: the next start need not say it again
+    Posted p;
+    if (posted_get(user, &p) && p.doubt) p.rev = MAX(p.rev, -1), p.doubt = 0, posted_put(user, p);
+    free(user);
+}
+static bool by_itself; // the program takes it back, since the open copy has more than the outbox. The person has pressed nothing, and has to be told at the next start as well, should this run end first (893)
 static void posted_not(const Out *o, Op *op) { // op: what takes it back, or NULL
     char key[40], text[80];
-    posted_key(o->d.letter, key), posted_text((Posted){-1, 0, o->d.rev, o->d.files.n}, text);
-    if (op && *o->d.letter && !m.demo) engine_push_with(op, key, text);
+    Posted p;
+    const bool newer = !m.demo && posted_get(o->d.letter, &p) && p.rev > o->d.rev; // a later version goes instead of it, and the note is about that
+    posted_key(o->d.letter, key), posted_text((Posted){by_itself || o->itself ? -2 : -1, 0, o->d.rev, o->d.files.n, .doubt = o->failed && o->doubt}, text);
+    if (!newer && o->failed && o->doubt && *o->d.letter && !m.demo) loop_timer(2, doubt_read, xstrdup(o->d.letter));
+    if (newer && op) send_op(op);
+    else if (newer) {}
+    else if (op && *o->d.letter && !m.demo) engine_push_with(op, key, text);
     else if (op) send_op(op);
     else if (*o->d.letter && !m.demo) engine_save_blob(key, text);
     if (!m.demo) disk_soon();
@@ -815,9 +979,11 @@ bool mail_outbox_has(const char *letter) {
     return false;
 }
 int mail_unsent(const Draft *copy) {
-    for (int i = 0; i < outbox.n; i++) if (*copy->letter && str_eq(outbox.v[i]->d.letter, copy->letter) && copy->rev <= outbox.v[i]->d.rev) return !outbox.v[i]->undone && !(outbox.v[i]->failed && outbox.v[i]->doubt);
+    Posted own; // the last run has taken it back by itself, and ended before that could be read
+    if (!m.demo && posted_get(copy->letter, &own) && own.rev == -2 && !own.doubt && copy->rev <= own.sent) return 1;
+    for (int i = 0; i < outbox.n; i++) if (*copy->letter && str_eq(outbox.v[i]->d.letter, copy->letter) && copy->rev <= outbox.v[i]->d.rev) return (!outbox.v[i]->undone || outbox.v[i]->itself) && !(outbox.v[i]->failed && outbox.v[i]->doubt);
     Posted p; // taken back in an earlier run, and since then the disk was too full for a copy that says so: this one still is that of the moment when Send was pressed (893)
-    return !m.demo && posted_get(copy->letter, &p) && p.rev < 0 && copy->rev <= p.sent ? 0 : -1;
+    return !m.demo && posted_get(copy->letter, &p) && (p.rev == -1 || p.doubt) && copy->rev <= p.sent ? 0 : -1;
 }
 void mail_posted_whole(const char *letter) {
     Posted p;
@@ -833,23 +999,67 @@ void mail_back_gone(const char *letter) {
     engine_back_gone(letter, back ? p.sent : 0, back ? p.kept : 0);
     if (back) p.kept = 0, posted_put(letter, p);
 }
-static bool sealed_there(const char *kept) {
-    char letter[17];
-    int rev, file;
-    return kept && sscanf(kept, "#kept/back/%16[^/]/%d/%d", letter, &rev, &file) == 3 && engine_back_has(letter, rev, file);
+enum { SEALED_MOST = 256 << 20 }; // no server takes a larger one
+static bool sealed_there(const char *kept) { return kept && !strstr(kept, "/0/x") && engine_back_there(kept); }
+static char *aside_name(const Draft *d, const OutFile *f) { // of the sealed copy of a file, by its bytes as they were when it was attached: whatever lies there by now, its size and its time may be the same. NULL: it is not there, it has not been read yet, or no server takes one so large
+    struct stat st;
+    if (!f->sum || !f->sha || stat(f->path, &st) || !st.st_size || st.st_size > SEALED_MOST) return NULL;
+    Buf b = {0};
+    buf_fmt(&b, "#kept/back/%s/0/s%s", d->letter, f->sha);
+    return b.p;
+}
+bool mail_file_sealed(Draft *d, int file) {
+    OutFile *f = &d->files.v[file];
+    char name[80];
+    if (m.demo || !*d->letter || !f->sum) return false;
+    for (int rev = d->rev; rev >= 0 && rev > d->rev - 200; rev--) if (engine_back_has(d->letter, rev, file)) {
+        kept_back_name(d->letter, rev, file, name);
+        free(f->kept);
+        Buf b = {0};
+        buf_fmt(&b, "#kept/%s", name), f->kept = b.p;
+        return true;
+    }
+    return false;
 }
 const char *mail_file_aside(Draft *d, int file) {
     OutFile *f = &d->files.v[file];
-    if (m.demo || !*d->letter || f->path || f->blob || f->data.n <= DRAFT_DATA || sealed_there(f->kept)) return NULL;
+    if (m.demo || !*d->letter) return NULL;
+    if (f->path) { // the server has none yet, or it lies in a version of the draft that is gone by then, and of a letter with Encrypt it never gets one: whoever deletes the original has nothing but this
+        char *name = aside_name(d, f);
+        if (!name) return NULL;
+        if (!f->kept || !str_eq(f->kept, name)) set_str(&f->kept, name);
+        free(name);
+    } else if (f->blob || mail_kept_there(f->kept) || f->data.n > SEALED_MOST || f->data.n <= (f->was ? 0 : DRAFT_DATA)) return NULL;
+    if (sealed_there(f->kept)) return NULL;
     if (!f->kept) { // by its bytes, not by its place: that changes with the files before it. No version has the number 0
         Buf b = {0};
-        buf_fmt(&b, "#kept/back/%s/0/%d", d->letter, (int)(draft_sum(f) & 0x7fffffff));
+        char sha[44];
+        kept_sha(f->data.p, f->data.n, sha);
+        buf_fmt(&b, "#kept/back/%s/0/s%s", d->letter, sha);
         f->kept = b.p;
     }
     engine_back_list(d, false);
     return f->kept;
 }
-bool mail_aside_put(const char *name, const void *p, size_t n) { return engine_back_put(name, p, n); }
+bool mail_too_long(const Draft *d) { // the engine has more room than this, see jmap_too_large
+    enum { MOST = 14 << 20 }; // all of it: a subject can be as long as the words
+    JW w = {0};
+    jw_obj(&w); draft_put(&w, d, false); jw_end_obj(&w);
+    const bool is = w.b.n > MOST;
+    buf_free(&w.b);
+    return is;
+}
+bool mail_file_bare(const OutFile *f) { return !m.demo && f->size && !f->blob && !sealed_there(f->kept) && (f->path ? !f->data.n : f->was && f->data.n > SEALED_MOST); }
+bool mail_file_back(Draft *d, int file) {
+    OutFile *f = &d->files.v[file];
+    const char *at = draft_from(f);
+    struct stat st;
+    if (m.demo || !at || f->data.n || f->blob || !stat(at, &st) || !sealed_there(f->kept)) return false;
+    set_str(&f->path, NULL), set_str(&f->was, NULL), set_str(&f->error, NULL);
+    f->blob = f->kept, f->kept = NULL, f->blob_in = d->account, f->progress = 1;
+    return true;
+}
+bool mail_aside_put(const char *name, const void *p, size_t n) { return engine_back_put(name, p, n); } // its name as well: when the letter is called saved the original may go
 // A letter comes back with its files. Those that are gone where they were have been copied when it was sent
 // made: when it was sent; 0: not known
 static void files_back(Draft *d, i64 made) {
@@ -860,11 +1070,12 @@ static void files_back(Draft *d, i64 made) {
         kept_back_name(d->letter, d->rev, i, name);
         snprintf(kept, sizeof kept, "#kept/%s", name);
         draft_photo_again(f);
-        const bool here = f->path && !stat(f->path, &st);
+        const bool known = !f->path && f->was && f->sum; // what it was is known: a file that has been written to since is not it, and the copies are
+        const bool here = !stat(f->path ? f->path : f->was ? f->was : "", &st);
         // It is still at hand, and sealed as well: should the next copies not get onto a full disk, this one is there (589). One that is being written may get there yet: it is
         // named if no other one is. Of a file that has been written to since it was sent every copy is an old one
-        if (f->data.n ? engine_back_has(d->letter, d->rev, i) || !f->kept : here && made && st.st_ctime < made && engine_back_has(d->letter, d->rev, i)) set_str(&f->kept, kept);
-        else if (here && made && st.st_ctime >= made) set_str(&f->kept, NULL);
+        if (f->data.n ? engine_back_has(d->letter, d->rev, i) || !f->kept : here && (known || (made && st.st_ctime < made)) && engine_back_has(d->letter, d->rev, i)) set_str(&f->kept, kept);
+        else if (here && !known && made && st.st_ctime >= made) set_str(&f->kept, NULL);
         if (f->data.n || !f->size || here || (!f->path && f->blob)) continue;
         set_str(&f->path, NULL);
         if (f->blob && !d->sign && !d->encrypt) continue; // the server has it. Of one that went out finished the open draft is gone, and its files with it
@@ -878,6 +1089,7 @@ void mail_files_back(Draft *copy) {
     Posted p;
     if (m.demo) return;
     engine_back_list(copy, false); // it is still wanted, however old it is
+    for (int i = 0; i < copy->files.n; i++) mail_file_back(copy, i);
     if (posted_get(copy->letter, &p) && p.rev < 0 && p.sent == copy->rev && p.kept == copy->files.n) files_back(copy, 0);
 }
 static void out_over(Out *o) { // brought back by an earlier run that ended too soon, here and in the composer
@@ -907,7 +1119,10 @@ int mail_posted_join(Draft *copy) {
     }
     Draft d;
     const int doubt = !o->undone && o->failed && o->doubt ? o->d.account : 0;
-    if (!any || !mail_unsend(o->id, &d)) return 0;
+    by_itself = true;
+    const bool back = any && mail_unsend(o->id, &d);
+    by_itself = false;
+    if (!back) return 0;
     if (doubt) say_doubt(doubt, &d);
     for (int i = 0; i < n; i++) {
         if (from[i] < 0) continue;
@@ -928,14 +1143,28 @@ bool mail_posted(const Draft *copy) {
         const Draft *d = &outbox.v[i]->d;
         if (same_as(d, copy)) o = outbox.v[i];
     }
-    if (o && o->undone && copy->rev >= o->d.rev) { out_over(o); return false; } // its mark may be an older one than the copy's: Encrypt gives a new one
+    if (o && o->undone && copy->rev >= o->d.rev) {
+        Posted was = {.rev = -1, .sent = o->d.rev, .kept = o->d.files.n};
+        posted_get(copy->letter, &was);
+        // The end came between the two: here it is called taken back, and the note still says sent. By the note alone, once this is out of the outbox, the next start would throw the only copy away
+        const bool lags = was.rev >= 0 && was.rev <= o->d.rev;
+        if (lags) was.rev = o->itself ? -2 : -1, was.sent = o->d.rev, was.kept = o->d.files.n;
+        if (lags && !o->doubt) posted_put(copy->letter, was);
+        if (o->doubt) was.doubt = 1, posted_put(copy->letter, was), say_doubt(copy->account, copy), loop_timer(2, doubt_read, xstrdup(copy->letter));
+        out_over(o);
+        return false;
+    } // its mark may be an older one than the copy's: Encrypt gives a new one
     if (o && o->undone) return true;
     Posted p = {.rev = o ? o->d.rev : 0, .files = o && pasted(copy)}; // an earlier version of the program has written nothing about it
-    if (m.demo || (!posted_get(copy->letter, &p) && !o) || p.rev < 0) return false;
+    if (m.demo || (!posted_get(copy->letter, &p) && !o)) return false;
+    if (p.rev < 0 && p.doubt) say_doubt(copy->account, copy), loop_timer(2, doubt_read, xstrdup(copy->letter)); // the run before this one ended right after that
+    if (p.rev < 0) return false;
     const bool newer = copy->rev > p.rev; // it had been taken back, and more was written
     if (!newer && (!p.files || (o && copy->rev < o->d.rev))) return true; // an older one has nothing that the outbox lacks (mail_posted_join)
     const int from = o && o->failed && o->doubt ? o->d.account : 0;
+    by_itself = true;
     const bool back = o && mail_unsend(o->id, NULL);
+    by_itself = false;
     if (back) mail_have_again(mail_taken_back()); // this copy is on the disk
     if (back && from) say_doubt(from, copy);
     return !back && !newer;
@@ -957,18 +1186,20 @@ bool outbox_hides(const Email *e) { // it was hidden when the letter was sent, a
     return false;
 }
 static void undone_gone(const Draft *d);
+static bool sends_behind; // an earlier answer may be out: that is noted in one with the order
 int mail_send(const Draft *d, double undo_seconds) {
     if (!account_of(d->account)) return 0;
     Out *o = xcalloc(1, sizeof *o);
     i64 now = clock_now();
     draft_copy(&o->d, d);
+    draft_marks(&o->d);
     const Identity *me = draft_sender(d);
     if (me) set_str(&o->d.identity, me->id), set_str(&o->d.from, me->email); // so the engine knows whom to look for
     if (o->d.send_at && o->d.send_at <= now) o->d.send_at = 0;
     if (!o->d.id) o->d.id = temp_next();
     o->id = o->temp = temp_next();
     o->made = now;
-    o->ordered = true;
+    o->ordered = true, o->behind = sends_behind;
     o->when = o->d.send_at ? o->d.send_at : now + (i64)CLAMP(undo_seconds, 0, 120);
     Buf to = {0};
     addrs_format(d->to.n ? &d->to : d->cc.n ? &d->cc : &d->bcc, true, &to);
@@ -989,9 +1220,14 @@ int mail_send(const Draft *d, double undo_seconds) {
     if (!m.demo) posted_get(d->letter, &p);
     for (int i = 0; i < o->d.files.n; i++) { // the older copy is one of this file only if nobody has written to it since
         OutFile *f = &o->d.files.v[i];
-        if (f->path && f->kept && (stat(f->path, &st) || st.st_ctime >= p.since)) set_str(&f->kept, NULL);
+        if (!f->path || !f->kept) continue;
+        const char *of = strstr(f->kept, "/0/"); // that of mail_file_aside says by itself which one it is; by a number, of an earlier version of the program: see draft_is
+        char *name = of ? aside_name(d, f) : NULL;
+        if (of ? name && !str_eq(name, f->kept) && !(of[3] >= '0' && of[3] <= '9') : stat(f->path, &st) || st.st_ctime >= p.since) set_str(&f->kept, NULL);
+        free(name);
     }
     if (!m.demo) engine_back_list(d, true);
+    mail_letter_kept(d->letter, INT_MAX); // before the order to send it, and so on the disk whenever that is: what was saved of it in the open may go, also when the composer's word comes too late
     out_push_posted(o);
     undone_gone(d); // it was taken back a moment ago, and that version is over: the next start must not call it "not sent"
     out_show(o);
@@ -1047,20 +1283,53 @@ const char *taken_subject(int temp) {
     return NULL;
 }
 static TakenBack unsend_no;
+static const char *unsend_rests; // why
+static bool out_rests(const Out *o);
+static const char *copies_wait;
 const char *mail_unsend_why(void) {
-    return unsend_no == TAKEN_NO_LINE ? tr("The server has this letter and will send it at its time. Without a connection it cannot be taken back.")
+    return unsend_rests ? tr(unsend_rests) : unsend_no == TAKEN_NO_LINE ? tr("The server has this letter and will send it at its time. Without a connection it cannot be taken back.")
          : unsend_no == TAKEN_TOO_LATE ? tr("It is just being sent, and cannot be taken back any more.") : tr("Too late: the letter has been sent.");
 }
+void mail_unsend_unsure(const Draft *d) {
+    letter_say(account_of(d->account), d->subject, tr("You took this letter back, but the disk is full and cannot note it. Keep Fosta open until there is room, or the letter may still be sent."));
+}
+static void unsend_out(Out *o, Draft *out);
 bool mail_unsend(int id, Draft *out) {
     Out *o = out_find(id);
     unsend_no = o && !o->sent_off && !o->filed && !o->failed && !o->partly ? TAKEN_TOO_LATE : TAKEN; // it is on its way, and nobody knows yet whether it gets there (560)
+    unsend_rests = o && !by_itself && out_rests(o) ? copies_wait : NULL;
+    if (unsend_rests) return false;
     if (o && (o->partly || (o->begun && (o->doubt || !o->failed)))) return false; // somebody has it, and the rest goes too
     if (!o || o->sent_off || o->filed || (!o->failed && o->when <= clock_now() && !out_offline(o))) return false;
     TakenBack how = m.demo || o->failed ? TAKEN : engine_take_back(o->d.account, o->temp); // decided here, against the thread that sends
     if (how != TAKEN) { unsend_no = how; return false; }
+    unsend_out(o, out);
+    return true;
+}
+int mail_send_instead(const Draft *d, bool *after) {
+    Vec(int) back = {0};
+    if (!account_of(d->account)) return 0;
+    for (int i = 0; i < outbox.n; i++) {
+        const Out *o = outbox.v[i];
+        if (!str_eq(o->d.letter, d->letter) || o->undone || o->filed || o->sent_off) continue;
+        // Whatever the clock and the account say: as long as the engine has not begun with it, it does not go. What it has begun goes first (jmap_ops.c, waits)
+        if (!o->partly && !(o->begun && (o->doubt || !o->failed)) && (m.demo || o->failed || engine_take_back(o->d.account, o->temp) == TAKEN)) vec_push(&back, o->id);
+        else *after = true;
+        *after |= o->doubt;
+    }
+    sends_behind = *after;
+    const int id = mail_send(d, 0); // if the end comes here, the next start finds by its note that the others are older, and that one may be out (undone_once)
+    sends_behind = false;
+    if (*after && !m.demo) loop_timer(2, doubt_read, xstrdup(d->letter)); // the calendar says it now
+    for (int i = 0; i < back.n; i++) { unsend_out(out_find(back.v[i]), NULL); mail_have_again(mail_taken_back()); } // nobody wants them back
+    vec_free(&back);
+    return id;
+}
+static void unsend_out(Out *o, Draft *out) {
+    o->itself = by_itself;
     if (!m.demo) undone_keep(o), o->finished = 0;
     Op *op = o->failed ? NULL : op_new(OP_UNSEND, o->d.account);
-    if (op) op->temp = o->temp, taken_note(o->temp, o->d.subject);
+    if (op) op->temp = o->temp, taken_note(o->temp, o->d.subject), draft_marks(&o->d), files_first(&o->d, op);
     if (op && o->d.send_at) op->name = xstrdup("later");
     posted_not(o, op);
     out_unshow(o);
@@ -1072,17 +1341,36 @@ bool mail_unsend(int id, Draft *out) {
     out_drop(o);
     keep(KEEP_OUTBOX);
     touch(CH_OUTBOX);
-    return true;
 }
 // It can go as it is. The finished message of one that is signed or encrypted is in memory only, or, once it is in doubt, with the engine (finished): after a new start
 // it is gone, and only the composer can make another. Then it is taken back, and nothing offers to try it again (581)
 // One that is finished and neither, as an answer to an invitation, has its message in the outbox: it hides nothing, and without it only the words would go (635)
 // Of one that has reached the others only the engine knows who is left: without that it would go to all of them again (593)
-static bool out_again(const Out *o) { return o->failed && (o->partly ? o->finished != 0 : m.demo || o->d.sealed || (!o->words_only && (!(o->d.sign || o->d.encrypt) || o->finished))); }
+static bool out_rests(const Out *o) { return copies_wait && o->undone && *o->d.letter && *o->d.letter != ANSWER_NAME && !m.demo; }
+void outbox_copies_wait(const char *why) {
+    const bool news = !copies_wait != !why;
+    copies_wait = why;
+    if (news) touch(CH_OUTBOX);
+}
+static bool out_again(const Out *o) { return o->failed && !out_rests(o) && (o->partly ? o->finished != 0 : m.demo || o->d.sealed || (!o->words_only && (!(o->d.sign || o->d.encrypt) || o->finished))); }
 const char *outbox_message(int id) { const Out *o = out_find(id); return o && !o->filed && !o->d.sign && !o->d.encrypt ? o->d.sealed : NULL; }
 static OutItem out_item(const Out *o) {
     int state = o->failed ? 2 : o->when <= clock_now() ? 1 : o->d.send_at ? 3 : 0;
-    return (OutItem){o->id, o->d.subject && *o->d.subject ? o->d.subject : tr("(no subject)"), o->to, o->when, state, o->error, o->shown, out_offline(o), o->failed && (o->doubt || o->partly), o->partly || (o->begun && (o->doubt || !o->failed)), out_again(o), o->partly};
+    return (OutItem){o->id, o->d.subject && *o->d.subject ? o->d.subject : tr("(no subject)"), o->to, o->when, state, o->error, o->shown, out_offline(o), o->failed && (o->doubt || o->partly), o->partly || (o->begun && (o->doubt || !o->failed)), out_again(o), o->partly, out_rests(o)};
+}
+OutItem outbox_last(const char *letter, int before) {
+    const Out *last = NULL, *than = before ? out_find(before) : NULL;
+    for (int i = 0; i < outbox.n; i++) {
+        const Out *o = outbox.v[i];
+        if (!o->filed && !o->undone && str_eq(o->d.letter, letter) && (!than || o->d.rev < than->d.rev) && (!last || o->d.rev >= last->d.rev)) last = o;
+    }
+    return last ? out_item(last) : (OutItem){0};
+}
+int mail_next_rev(const char *letter) {
+    Posted p;
+    int rev = !m.demo && posted_get(letter, &p) ? MAX(p.rev, p.sent) : 0;
+    for (int i = 0; i < outbox.n; i++) if (str_eq(outbox.v[i]->d.letter, letter)) rev = MAX(rev, outbox.v[i]->d.rev);
+    return rev + 1;
 }
 int outbox_count(void) {
     int n = 0;
@@ -1188,7 +1476,7 @@ void outbox_account_gone(int id) { // the person has been told (account_unsent)
 }
 void outbox_let_be(int id) {
     Out *o = out_find(id);
-    if (!o || !o->failed || !(o->doubt || o->partly)) return;
+    if (!o || !o->failed || !(o->doubt || o->partly) || out_rests(o)) return;
     if (o->partly) { out_forget(o); return; }
     o->failed = o->doubt = false;
     o->filed = true;
@@ -1208,15 +1496,45 @@ void outbox_let_be(int id) {
 }
 void model_temp_used(int temp) { if (temp >= temp_last && temp < 0x7FFFFFF0) temp_last = temp; }
 // Taken back, sent again or taken back once more, and then the end came: what was kept of it for the first time is that of an older version by now
+// Of an answer the older version may still wait as if it were wanted: the end came before it was taken back. The order for the later one was written in one with its note, so by that it is certain
+static Vec(int) outdated; // the orders of those: the engine asks about them before it begins (model_undone), and then they are called off (model_outgoing)
+static bool out_dated(int temp) { for (int i = 0; i < outdated.n; i++) if (outdated.v[i] == temp) return true; return false; }
+static void undone_once(void);
+static int undone_timer;
+static void undone_later(void *user) { (void)user; undone_timer = 0; undone_once(); keep(KEEP_OUTBOX); }
+static void say_behind(Out *o) { // o: the later one. At the start the outbox is read before there are accounts, and it is their window that says it: until then, and until it was read, it is noted
+    if (o->behind) return;
+    Posted p;
+    if (!m.demo && posted_get(o->d.letter, &p) && p.rev == o->d.rev && !p.doubt) p.doubt = 1, posted_put(o->d.letter, p);
+    if (!account_of(o->d.account)) { if (!undone_timer) undone_timer = loop_timer(.5, undone_later, NULL); return; }
+    o->behind = true;
+    letter_say(account_of(o->d.account), o->d.subject, tr("Your earlier answer may have gone out already. This one goes after it, and it is the one that counts."));
+    if (!m.demo) loop_timer(2, doubt_read, xstrdup(o->d.letter));
+}
 static void undone_once(void) {
     for (int i = outbox.n; i-- > 0;) {
         Out *o = outbox.v[i];
-        bool old = false;
+        Posted p;
+        bool old = *o->d.letter == ANSWER_NAME && !m.demo && o->old && !o->undone && !o->failed && !o->begun && !o->partly && !o->filed && !o->sent_off && !out_dated(o->temp) && posted_get(o->d.letter, &p) && p.rev > o->d.rev; // out_dated: it could not be called off any more
+        // Two that an earlier version left have no number that says which is later: that is the one that was ordered later
+        Out *later = NULL;
+        for (int j = 0; j < outbox.n && *o->d.letter == ANSWER_NAME && o->old && !o->undone && !o->filed && !o->sent_off; j++) {
+            Out *x = outbox.v[j];
+            if (x != o && !x->undone && str_eq(x->d.letter, o->d.letter) && (x->d.rev != o->d.rev ? x->d.rev > o->d.rev : x->temp > o->temp)) later = x;
+        }
+        if (later && !old && !out_dated(o->temp)) {
+            const bool over = o->failed && o->doubt; // nothing of it goes any more, and nobody sends it once more after the later one
+            old = !o->begun && !o->partly && (over || !o->doubt) && (!o->ordered || m.demo || o->failed || engine_take_back(o->d.account, o->temp) == TAKEN);
+            if (old && o->ordered && !o->failed && !m.demo) { Op *op = op_new(OP_UNSEND, o->d.account); op->temp = o->temp; send_op(op); } // its order was told already (model_outgoing)
+            if (!old || over) say_behind(later);
+        }
+        if (*o->d.letter == ANSWER_NAME && !m.demo && o->old && !o->undone && posted_get(o->d.letter, &p) && p.doubt && p.rev == o->d.rev) say_behind(o); // the last run ended before that was read
         for (int j = 0; j < outbox.n && o->undone && *o->d.letter; j++) {
             const Out *x = outbox.v[j];
             if (x != o && str_eq(x->d.letter, o->d.letter)) old |= x->d.rev != o->d.rev ? x->d.rev > o->d.rev : !x->undone || j > i;
         }
         if (!old) continue;
+        vec_push(&outdated, o->temp);
         out_unshow(o);
         finished_gone(o);
         out_drop(o);
@@ -1248,31 +1566,32 @@ void model_no_account(int temp) {
 }
 bool model_undone(int temp) {
     for (int i = 0; i < outbox.n; i++) if (outbox.v[i]->temp == temp) return outbox.v[i]->undone;
-    return false;
+    return out_dated(temp);
 }
 void model_outgoing(int account, int temp, const Draft *d, i64 made, i64 when, const char *answers, const char *forwards) {
     Posted p;
-    const bool over = posted_get(d->letter, &p) && p.rev != d->rev; // it was taken back, or sent again since in a later version
+    const bool over = out_dated(temp) || (posted_get(d->letter, &p) && p.rev != d->rev); // it was taken back, or sent again since in a later version
     for (int i = 0; i < outbox.n; i++) {
         if (outbox.v[i]->temp != temp) continue;
         outbox.v[i]->ordered = true;
         if (!outbox.v[i]->d.sealed && d->sealed) outbox.v[i]->d.sealed = xstrdup(d->sealed), outbox.v[i]->words_only = false, keep(KEEP_OUTBOX);
         if (!outbox.v[i]->undone) return;
         Op *op = op_new(OP_UNSEND, account); // taken back, and the order had not reached the engine's queue yet
-        op->temp = temp, taken_note(temp, d->subject);
+        op->temp = temp, taken_note(temp, d->subject), files_first(d, op);
         if (over) send_op(op); // the note is there, or that of a later version
         else posted_not(outbox.v[i], op); // with the note, which is not there either: by that the letter finds its files again (569)
         return;
     }
     if (over && engine_take_back(account, temp) == TAKEN) { // the outbox has nothing of it any more, and no order to take it back lies behind it (else it would not be told here):
         Op *op = op_new(OP_UNSEND, account); // that one was lost with the power, and the letter would go after all
-        op->temp = temp, taken_note(temp, d->subject);
+        op->temp = temp, taken_note(temp, d->subject), files_first(d, op);
         send_op(op);
         disk_soon();
         return;
     }
     Out *o = xcalloc(1, sizeof *o);
     draft_copy(&o->d, d);
+    model_answer_name(&o->d, o->d.sealed);
     o->d.account = account;
     o->d.reply_to_email = o->d.forward_email = o->d.draft_email = 0; // numbers of another run
     for (int i = 0; i < o->d.files.n; i++) o->d.files.v[i].progress = 1;
@@ -1281,7 +1600,7 @@ void model_outgoing(int account, int temp, const Draft *d, i64 made, i64 when, c
     Buf to = {0};
     addrs_format(d->to.n ? &d->to : d->cc.n ? &d->cc : &d->bcc, true, &to);
     o->to = to.p ? to.p : xstrdup("");
-    o->answers = dup(answers); o->forwards = dup(forwards);
+    o->answers = mail_name_read(account, answers); o->forwards = mail_name_read(account, forwards);
     o->answers_in = o->forwards_in = account;
     o->old = o->ordered = true;
     vec_push(&outbox, o);
@@ -1387,6 +1706,7 @@ void model_put_made(const char *kind, int temp, const char *jid) {
 static void out_json(JW *w, const Out *o, bool taken) {
     jw_obj(w);
     if (taken || o->undone) jw_kbool(w, "undone", true);
+    if (o->itself) jw_kbool(w, "itself", true); // and the program did that: see by_itself
     jw_kint(w, "id", o->id); jw_kint(w, "temp", o->temp); jw_kint(w, "when", o->when); jw_kint(w, "made", o->made); jw_kstr(w, "toText", o->to);
     if (o->error) jw_kstr(w, "error", o->error);
     if (o->doubt) jw_kbool(w, "doubt", true);
@@ -1395,6 +1715,7 @@ static void out_json(JW *w, const Out *o, bool taken) {
     if (o->partly) jw_kbool(w, "partly", true);
     if (o->as) jw_kstr(w, "as", o->as);
     if (o->finished) jw_kint(w, "finished", o->finished);
+    if (o->own) jw_kstr(w, "own", o->own);
     jw_kint(w, "draft", o->d.id);
     link_json(w, "answers", "answersIn", o->d.reply_to_email, o->answers, o->answers_in);
     link_json(w, "forwards", "forwardsIn", o->d.forward_email, o->forwards, o->forwards_in);
@@ -1422,6 +1743,7 @@ static bool like_answer(const Draft *d) {
     for (int i = 0; i < COUNT(STATUS); i++) is |= d->subject && str_starts(d->subject, STATUS[i]);
     return is && d->plain && !d->html && d->to.n == 1 && !d->cc.n && !d->bcc.n && !d->files.n && !d->sign && !d->encrypt;
 }
+void model_answer_name(Draft *d, const char *message) { if (message && *d->letter != ANSWER_NAME && like_answer(d) && event_answer_name(message, d->letter)) d->rev = 0; }
 void outbox_load(const Json *j) {
     // Beyond the last one kept, and beyond all that the engine has found on the disk (model_temp_used): a run that was killed
     // gave out more of them than it could write here. None may name a second thing
@@ -1437,8 +1759,9 @@ void outbox_load(const Json *j) {
         o->id = (int)json_int(b, "id", 0); o->temp = (int)json_int(b, "temp", 0); o->when = json_int(b, "when", 0); o->made = json_int(b, "made", o->when);
         o->to = xstrdup(json_str(b, "toText"));
         o->error = dup_key(b, "error");
-        o->undone = json_bool(b, "undone", false);
-        if (o->undone && !o->error) set_str(&o->error, tr("You took this letter back, and Fosta closed right after that. It was not sent."));
+        o->undone = json_bool(b, "undone", false), o->itself = json_bool(b, "itself", false);
+        if (o->undone && !o->error) set_str(&o->error, o->itself ? tr("Fosta closed before this letter was ready to go, and it was not sent. Take it back, and send it again.") // he has pressed nothing
+                                                                 : tr("You took this letter back, and Fosta closed right after that. It was not sent."));
         o->failed = o->error != NULL;
         o->doubt = json_bool(b, "doubt", false);
         o->filed = json_bool(b, "filed", false);
@@ -1446,6 +1769,7 @@ void outbox_load(const Json *j) {
         o->partly = json_bool(b, "partly", false);
         o->as = dup_key(b, "as");
         o->finished = (int)json_int(b, "finished", 0);
+        o->own = dup_key(b, "own");
         Draft *d = &o->d;
         draft_take(b, d);
         d->id = (int)json_int(b, "draft", 0);
@@ -1453,26 +1777,26 @@ void outbox_load(const Json *j) {
         o->until = json_int(b, "until", 0);
         o->words_only = !d->sealed && (json_bool(b, "wordsOnly", false) || (!o->until && like_answer(d)));
         for (int i = 0; i < d->files.n; i++) d->files.v[i].progress = 1;
-        o->answers = dup_key(b, "answers"); o->forwards = dup_key(b, "forwards");
         o->answers_in = (int)json_int(b, "answersIn", d->account); o->forwards_in = (int)json_int(b, "forwardsIn", d->account); // their emails are not loaded yet
+        o->answers = mail_name_read(o->answers_in, json_str(b, "answers")); o->forwards = mail_name_read(o->forwards_in, json_str(b, "forwards"));
         o->old = true;
+        model_answer_name(d, d->sealed);
+        posted_mend(o);
         vec_push(&outbox, o);
     }
     undone_once();
     if (outbox.n && !m.demo) disk_soon(); // likewise
 }
-// The server's copy of it. By our clock it bears a time between its Send and the end of the last run that had an order for it: an answer from three minutes earlier, to the same person and
-// with the same subject, is another letter, and so is one that was written on the phone while this computer was off (633). This one would be lost without a word. The end of a run that was
-// killed is not known: then it is the last time that it was written down, and a letter that went later is asked about. An earlier version wrote none: then it is the time when it was to go.
-// A finished one bears the time when it was finished, a moment before Send; one for later that at which it was to go
+// The server's copy of it, by its Message-ID and by nothing else: an answer from a moment before, to the same person and with the same subject, is another letter, and this one would be lost without a word.
+// An earlier version of the program wrote none down: then nobody knows, and the person is asked
 static bool lies_in_sent(const Out *o) {
-    enum { MARGIN = 60 }; // seconds: what is on its way when the program ends may still go
-    const bool whole = o->d.sign || o->d.encrypt || o->d.sealed;
-    const i64 from = o->d.send_at ? o->d.send_at - 2 : o->made - (whole ? MARGIN : 2), to = (o->d.send_at ? o->d.send_at : whole ? o->made : MAX(o->until, o->when)) + MARGIN;
-    for (int i = m.n_em - 1; i > 0; i--) {
+    if (o->begun || (o->d.encrypt && o->d.bcc.n)) return false; // that is the letter for To and Cc: whether those in Bcc have theirs it does not say
+    const size_t n = o->own ? strlen(o->own) : 0;
+    for (int i = m.n_em - 1; n && i > 0; i--) {
         const Email *e = email_get(i);
-        if (e && e->account == o->d.account && !email_local(e) && !(e->flags & F_DRAFT) && email_in_role(e, ROLE_SENT) && (e->sent ? e->sent : e->date) >= from && (e->sent ? e->sent : e->date) <= to && str_eq(e->subject ? e->subject : "", o->d.subject ? o->d.subject : "") &&
-            e->to.n == o->d.to.n && (!e->to.n || str_ieq(e->to.v[0].email, o->d.to.v[0].email))) return true;
+        const char *id = e && e->message_id ? e->message_id + (*e->message_id == '<') : "";
+        if (strncmp(id, o->own, n) || (strchr(o->own, '@') ? id[n] && id[n] != '>' : id[n] != '@')) continue;
+        if (e->account == o->d.account && !email_local(e) && !(e->flags & F_DRAFT) && email_in_role(e, ROLE_SENT)) return true;
     }
     return false;
 }
@@ -1584,8 +1908,10 @@ static void files_along(Draft *out, const Email *e, const char *html) { // html:
             if (!f->cid || !*f->cid || !f->blob || !str_istarts(f->type, "image/") || !strstr(html, ref)) continue;
         }
         OutFile n = {.name = dup(f->name), .type = dup(f->type), .cid = dup(f->cid), .blob = dup(f->blob), .size = f->size, .progress = 1, .blob_in = e->account};
+        blob_of_now(&n);
         vec_push(&out->files, n);
     }
+    draft_marks(out); // of its own: what another letter says of its files, whoever wrote it, means nothing here
 }
 // Whom an answer goes to. The words on every button that begins one are made of this and of nothing else (651)
 void draft_answers(int id, bool all, Addrs *to, Addrs *cc) {
@@ -2491,12 +2817,23 @@ bool mbox_begins(const void *p, size_t n) { // an empty line or two may stand be
     while (s < end && (*s == '\r' || *s == '\n')) s++;
     return end - s > 5 && !memcmp(s, "From ", 5);
 }
+// A .msg of Outlook is made an ordinary letter first, in a box and on a thread (files_read). It lies in memory like a file, and is imported as one
+static Vec(struct { char *path; int fd; }) at_hand;
+void *mail_import_read(const char *path) { return (void *)(intptr_t)(outlook_file(path) + 1); } // what mail_import_at_hand wants; NULL: it is none
+void mail_import_at_hand(const char *path, void *read) {
+    if (path) { vec_push(&at_hand, ((typeof(*at_hand.v)){xstrdup(path), (int)(intptr_t)read - 1})); return; }
+    for (int i = 0; i < at_hand.n; i++) free(at_hand.v[i].path), close(at_hand.v[i].fd);
+    vec_free(&at_hand);
+}
 bool mail_import(const char *path, int box, char err[256]) {
+    char self[40];
+    for (int i = 0; i < at_hand.n; i++) if (!strcmp(at_hand.v[i].path, path)) { snprintf(self, sizeof self, "/proc/self/fd/%d", at_hand.v[i].fd); path = self; break; }
     Mailbox *b = box_get(box);
     letters_brought = import_there = 0;
     if (!b) { snprintf(err, 256, "%s", tr("Choose a mailbox to import into.")); return false; }
     Map f = map_file(path);
     if (!f.p) { file_unread(path, err); return false; }
+    if (outlook_begins(f.p, f.n)) { snprintf(err, 256, "%s", tr("This file could not be read.")); unmap(f); return false; } // it could not be made a letter
     Import *x = xcalloc(1, sizeof *x);
     const Account *whose = account_of(b->account);
     *x = (Import){.f = f, .fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK), .safe = (const char *)f.p, .most = whose && whose->max_file > 0 ? (ptrdiff_t)MIN(whose->max_file, (i64)1 << 30) : MOST_UNKNOWN, .at = (const char *)f.p, .end = (const char *)f.p + f.n, .box = box, .deed = deeds.n + 1, .mbox = mbox_begins(f.p, f.n)};
@@ -2525,12 +2862,15 @@ bool mail_import(const char *path, int box, char err[256]) {
 
 // Written beside its place, as "Inbox.mbox.part", and called what it is meant to be called once it is whole (410). The place was
 // chosen by the person and is not ours, so all of it goes through run_outside
-typedef struct { Ints ids; int next; FILE *f; char *path, *part; bool mbox, single, broken; int num, account, whole, why; char err[256]; } Export; // num: what an answer finds it by, as its address may be that of the next one; part: NULL: there is no room beside it; whole: letters written; broken: the file is worth nothing; err: what went wrong, said at the end
+typedef enum { EXPORT_OPENS, EXPORT_WRITES, EXPORT_CLOSES } ExportStep;
+typedef struct { Ints ids; int next; FILE *f; char *path, *part; bool mbox, single, broken, busy, stopped; ExportStep step; Buf b; char name[1200]; int num, account, whole, why; char err[256]; } Export; // busy: its file is being written, by a thread (loop_aside): a stick may hang. stopped: and then it goes. b: what is written next, name: into which file, if it is one of many; num: what an answer finds it by, as its address may be that of the next one; part: NULL: there is no room beside it; whole: letters written; broken: the file is worth nothing; err: what went wrong, said at the end
 static Vec(Export *) exports; // that go on
 static int exports_lost, export_last;
 static bool export_gathers;
+static int export_others;
+void exports_other(int by) { export_others += by; }
 void exports_gather(bool on) { export_gathers = on; }
-int exports_busy(void) { return exports.n + export_gathers; }
+int exports_busy(void) { return exports.n + export_gathers + export_others; }
 int exports_bad(void) { return exports_lost; }
 static void part_open(void *user) {
     Export *x = user;
@@ -2557,22 +2897,73 @@ static void part_close(void *user) { // whole, or gone
     if (!ok && x->part) remove(x->part);
     x->broken = !ok;
 }
+typedef struct { ExportDone done; void *user; char missing[256]; } Exporting;
+static void export_saved(void *user, int why) {
+    Exporting *x = user;
+    if (why) errno = why, file_unwritten(x->missing);
+    x->done(x->user, !why, x->missing);
+    free(x);
+}
+void export_save(const char *path, Buf *data, const char *missing, ExportDone done, void *user) {
+    Exporting *x = xcalloc(1, sizeof *x);
+    *x = (Exporting){.done = done, .user = user};
+    snprintf(x->missing, sizeof x->missing, "%s", missing);
+    loop_save(path, data, 0600, export_saved, x);
+}
+static void export_run(void *user) { // by that thread: the window does not touch it meanwhile
+    Export *x = user;
+    errno = 0;
+    if (x->step == EXPORT_OPENS && (x->mbox || x->single)) run_outside(part_open, x);
+    else if (x->step == EXPORT_OPENS) x->why = make_dirs_chosen(x->path) ? 0 : errno ? errno : EIO;
+    else if (x->step == EXPORT_CLOSES) run_outside(part_close, x);
+    else if (x->f) x->broken |= fwrite(x->b.p, 1, x->b.n, x->f) != x->b.n || ferror(x->f);
+    else x->why = write_chosen(x->name, x->b.p ? x->b.p : "", x->b.n, 0600) ? 0 : errno ? errno : EIO;
+}
+static void export_ran(void *user);
+static void export_next(Export *x);
+static void export_go(Export *x, ExportStep step) { x->step = step, x->busy = true, loop_aside(export_run, export_ran, x); }
 static void export_done(Export *x) {
-    const bool file = x->f, said = *x->err;
     if (!x->whole) x->broken = true; // nothing came of it: no empty file. Where only some letters are missing the others are worth keeping, and it is said
-    run_outside(part_close, x);
-    if (file && x->broken && !said) errno = x->why, file_unwritten(x->err);
+    export_go(x, EXPORT_CLOSES);
+}
+static void export_free(Export *x) { vec_free(&x->ids); free(x->path); free(x->part); buf_free(&x->b); free(x); }
+static void export_over(Export *x) {
+    if (x->broken && !*x->err) errno = x->why, file_unwritten(x->err);
     exports_lost += *x->err != 0;
     for (int i = 0; i < exports.n; i++) if (exports.v[i] == x) { vec_del(&exports, i); break; }
     if (*x->err) account_say(account_of(x->account), x->err);
-    vec_free(&x->ids); free(x->path); free(x->part); free(x);
+    export_free(x);
+}
+static void export_stop(Export *x) { // what is not whole goes
+    snprintf(x->err, sizeof x->err, "-");
+    x->stopped = true, x->account = 0, x->next = x->ids.n;
+    if (!x->busy) x->broken = true, export_done(x);
+}
+static void export_ran(void *user) {
+    Export *x = user;
+    bool goes_on = false;
+    for (int i = 0; i < exports.n; i++) goes_on |= exports.v[i] == x;
+    if (!goes_on) { export_free(x); return; } // see exports_stop
+    x->busy = false;
+    buf_free(&x->b);
+    if (x->step == EXPORT_CLOSES) { export_over(x); return; }
+    if (x->stopped) x->broken = true;
+    else if (x->step == EXPORT_OPENS ? !x->f && (x->mbox || x->single || x->why) : !x->f && x->why) { // the folder is gone, or nobody may write there
+        errno = x->why, file_unwritten(x->err);
+        if (x->step == EXPORT_OPENS) x->next = x->ids.n;
+    }
+    if (x->broken) x->next = x->ids.n; // the disk is full: no use going on
+    export_next(x);
 }
 void exports_stop(void) { // the program ends: what is not whole goes, and answers that still come find nothing
+    const bool through = loop_asides_end(2); // where a stick hangs a half one may stay, as .part
     while (exports.n) {
         Export *x = exports.v[0];
-        snprintf(x->err, sizeof x->err, "-");
-        x->broken = true, x->account = 0;
-        export_done(x);
+        vec_del(&exports, 0);
+        if (!through && x->busy) continue; // that thread has it
+        x->broken |= !x->busy || x->step != EXPORT_CLOSES;
+        run_outside(part_close, x);
+        if (!x->busy) export_free(x); // else export_ran does, should it still be called
     }
     export_gathers = false;
     vec_free(&exports);
@@ -2592,10 +2983,7 @@ void exports_account_gone(int id) { // before its letters go: a file with some o
         Export *x = exports.v[i];
         bool its = false;
         for (int k = x->next; k < x->ids.n && !its; k++) { const Email *e = email_get(x->ids.v[k]); its = e && goes_with(e->account, id); }
-        if (!its) continue;
-        snprintf(x->err, sizeof x->err, "-");
-        x->broken = true, x->account = 0;
-        export_done(x);
+        if (its) export_stop(x);
     }
 }
 static void export_got(const void *p, size_t n, const char *err, void *user);
@@ -2606,7 +2994,7 @@ static void export_next(Export *x) {
 }
 // One letter, as mboxrd has it, to the byte as it came (750). Before its own header stand the marks that other programs look for, always these four in this
 // order: by them we know our own when it comes back (own_marks). The length also says how it ends, which an mbox has no other way to tell
-static void mbox_write(FILE *f, const Email *e, const char *p, size_t n) {
+static void mbox_write(Buf *f, const Email *e, const char *p, size_t n) {
     const char *end = p + n, *first = n ? memchr(p, '\n', n) : NULL, *eol = first && first > p && first[-1] == '\r' ? "\r\n" : "\n";
     Buf b = {0};
     size_t body = 0;
@@ -2626,38 +3014,39 @@ static void mbox_write(FILE *f, const Email *e, const char *p, size_t n) {
     strftime(when, sizeof when, "%a %b %e %H:%M:%S %Y", &tm);
     const char *from = e->from.n ? e->from.v[0].email : NULL;
     const u32 is = e->flags;
-    fprintf(f, "From %s %s%s", from && *from && !strpbrk(from, " \t\r\n") ? from : "MAILER-DAEMON", when, eol);
-    fprintf(f, "X-Mozilla-Status: %04x%sStatus: %s%s", (is & F_SEEN ? 1u : 0) | (is & F_ANSWERED ? 2u : 0) | (is & F_STAR ? 4u : 0) | (is & F_FORWARDED ? 0x1000u : 0), eol, is & F_SEEN ? "RO" : "O", eol);
-    fprintf(f, "X-Status: %s%s%sContent-Length: %zu%s", is & F_ANSWERED ? "A" : "", is & F_STAR ? "F" : "", eol, body ? b.n - body : 0, eol);
-    fwrite(b.p, 1, b.n, f);
-    if (b.n && b.p[b.n - 1] != '\n') fputs(eol, f);
-    fputs(eol, f);
+    buf_fmt(f, "From %s %s%s", from && *from && !strpbrk(from, " \t\r\n") ? from : "MAILER-DAEMON", when, eol);
+    buf_fmt(f, "X-Mozilla-Status: %04x%sStatus: %s%s", (is & F_SEEN ? 1u : 0) | (is & F_ANSWERED ? 2u : 0) | (is & F_STAR ? 4u : 0) | (is & F_FORWARDED ? 0x1000u : 0), eol, is & F_SEEN ? "RO" : "O", eol);
+    buf_fmt(f, "X-Status: %s%s%sContent-Length: %zu%s", is & F_ANSWERED ? "A" : "", is & F_STAR ? "F" : "", eol, body ? b.n - body : 0, eol);
+    buf_add(f, b.p, b.n);
+    if (b.n && b.p[b.n - 1] != '\n') buf_str(f, eol);
+    buf_str(f, eol);
     buf_free(&b);
 }
 static void export_got(const void *data, size_t n, const char *err, void *user) {
     Export *x = NULL;
     for (int i = 0; i < exports.n; i++) if (exports.v[i]->num == (int)(intptr_t)user) x = exports.v[i];
-    if (!x) return;
+    if (!x || x->stopped || x->next >= x->ids.n) return;
     const char *p = data;
     const Email *e = email_get(x->ids.v[x->next++]);
     if (err || !e) {
         log_msg("export: %s", err ? err : "a letter is gone");
         snprintf(x->err, sizeof x->err, "%s", tr("Not every letter could be exported. Try again when the server can be reached."));
-    } else if (x->whole++, x->mbox) {
-        mbox_write(x->f, e, p, n);
-    } else if (x->single) fwrite(p, 1, n, x->f);
-    else {
-        char name[1200];
-        int k = snprintf(name, sizeof name, "%s/", x->path), start = k;
+        export_next(x);
+        return;
+    }
+    x->whole++;
+    if (x->mbox) mbox_write(&x->b, e, p, n);
+    else buf_add(&x->b, p, n);
+    if (!x->mbox && !x->single) {
+        char *name = x->name;
+        int k = snprintf(name, sizeof x->name, "%s/", x->path), start = k;
         for (const char *s = e->subject; *s && k < start + 80; s++) name[k++] = (u8)*s < ' ' || strchr("/\\:*?\"<>|", *s) ? '-' : *s;
         while (k > start && (name[k - 1] & 0xC0) == 0x80) k--; // may have cut a character
         if (k > start && (u8)name[k - 1] >= 0xC0) k--;
         if (k > start && name[start] == '.') name[start] = '-';
-        snprintf(name + k, sizeof name - (size_t)k, " %d.eml", e->id);
-        if (!write_chosen(name, p, n, 0600)) file_unwritten(x->err);
+        snprintf(name + k, sizeof x->name - (size_t)k, " %d.eml", e->id);
     }
-    if (x->f && ferror(x->f)) x->broken = true, x->next = x->ids.n; // the disk is full: no use going on
-    export_next(x);
+    export_go(x, EXPORT_WRITES);
 }
 bool mail_export(const int *emails, int n, const char *path, bool mbox, char err[256]) {
     if (n < 1) { snprintf(err, 256, "%s", tr("Choose a letter first.")); return false; }
@@ -2666,16 +3055,9 @@ bool mail_export(const int *emails, int n, const char *path, bool mbox, char err
     for (int i = 0; i < n && !x->account; i++) if (email_live(emails[i])) x->account = m.em[emails[i]]->account;
     x->single = !mbox && n == 1;
     x->path = xstrdup(path);
-    if (mbox || x->single) run_outside(part_open, x), errno = x->why;
-    if (!(x->f || (!mbox && n > 1 && make_dirs_chosen(path)))) {
-        file_unwritten(err);
-        x->account = 0;
-        export_done(x);
-        return false;
-    }
     for (int i = 0; i < n; i++) vec_push(&x->ids, emails[i]);
     vec_push(&exports, x);
-    export_next(x);
+    export_go(x, EXPORT_OPENS);
     return true;
 }
 

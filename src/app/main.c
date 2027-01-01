@@ -49,7 +49,7 @@ static const char help[] =
     "  --headless SCRIPT    no window; run the commands in SCRIPT (see docs/headless.md in the source)\n"
     "  --scale S            scale of the headless window\n"
     "  --version, --help\n\n"
-    "Files: .eml and .mbox are imported, .ics too, and address books as .vcf, .csv or\n"
+    "Files: .eml, .msg and .mbox are imported, .ics too, and address books as .vcf, .csv or\n"
     ".ldif; any other file is attached to a new letter.\n";
 
 int main(int argc, char **argv) {
@@ -102,6 +102,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    mail_files_begin(); // before anybody reads a file: the settings, the lock
     settings_load();
     if (theme) app_run.look = str_eq(theme, "light") ? 1 : str_eq(theme, "dark") ? 2 : 3;
     else if (app_run.headless) app_run.look = 2;
@@ -113,5 +114,7 @@ int main(int argc, char **argv) {
     if (app_run.headless) script_run(script);
     else loop_run();
     app_end();
+    mail_files_end(5);
+    loop_asides_end(5); // what is just being saved where the person chose
     return 0;
 }

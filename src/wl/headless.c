@@ -109,10 +109,14 @@ void headless_set_decorated(Window *w, bool decorated) {
 static void drop(Window *w, const Event *at) {
     HWindow *h = (HWindow *)w;
     Blob *b = h->accept ? clip_store_get(&own_drag, h->accept) : NULL;
-    if (b) win_emit(w, &(Event){.type = EV_DROP, .x = at->x, .y = at->y, .mime = h->accept, .data = b->data, .size = b->n});
+    if (b) win_emit(w, &(Event){.type = EV_DROP, .x = at->x, .y = at->y, .mime = h->accept, .data = b->data, .size = b->n, .own = true, .mods = at->mods, .unsure = at->unsure});
     else win_emit(w, &(Event){.type = EV_DRAG_LEAVE});
     blob_unref(b);
     clip_store_clear(&own_drag);
+}
+const char *headless_offered(const char *begins) {
+    for (int i = 0; own_drag.active && i < own_drag.items.n; i++) if (!strncmp(own_drag.items.v[i].mime, begins, strlen(begins))) return own_drag.items.v[i].mime;
+    return NULL;
 }
 void headless_event(Window *w, const Event *e) {
     if (w->closed) return;
@@ -121,7 +125,7 @@ void headless_event(Window *w, const Event *e) {
     if (own_drag.active && e->type == EV_MOTION) {
         const char *mimes[33] = {0};
         for (int i = 0; i < own_drag.items.n && i < 32; i++) mimes[i] = own_drag.items.v[i].mime;
-        return win_emit(w, &(Event){.type = EV_DRAG_OVER, .x = e->x, .y = e->y, .mods = e->mods, .mimes = mimes});
+        return win_emit(w, &(Event){.type = EV_DRAG_OVER, .x = e->x, .y = e->y, .mods = e->mods, .mimes = mimes, .own = true});
     }
     if (own_drag.active && e->type == EV_BUTTON && !e->down) return drop(w, e);
     win_emit(w, e);

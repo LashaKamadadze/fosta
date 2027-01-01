@@ -7,6 +7,8 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <sys/stat.h>
+static void lock_got(void *to, int why) { *(int *)to = why; }
+static bool set_lock(const char *pass) { int why = -1; lock_set(pass, lock_got, &why); return !why; } // alone it is written at once
 
 static int bad;
 #define CHECK(c) do { if (!(c)) bad++, printf("%s:%d: %s\n", __FILE__, __LINE__, #c); } while (0)
@@ -63,6 +65,8 @@ int main(void) {
     CHECK(COMES(says(left)));
     CHECK(COMES(says("Imported 1 event")));
     CHECK(COMES(says("Imported 2 letters into Old import")));
+    run(.3);
+    CHECK(!says("“book.csv”: ") && !says("“dates.ics”: ") && !says("“Old import”: ")); // all three are in: the bar names none of them as one that could not be read
     quiet();
     // Again: they are known. What an import before this one left out is not told again
     bring_over((char *[]){book}, 1);
@@ -73,14 +77,14 @@ int main(void) {
     // Two at once: one after the other, in their order. Behind the lock nothing is brought in, only afterwards
     quiet();
     char *more = file("more.csv", "Name,Email\nNana,nana@import.example\n"), *again = file("again.csv", "Name,Email\nNana,nana@import.example\nLela,lela@import.example\n");
-    CHECK(lock_set("correct horse")); // without one the lock opens by itself
+    CHECK(set_lock("correct horse")); // without one the lock opens by itself
     app.locked = true;
     bring_over((char *[]){more}, 1);
     bring_over((char *[]){again}, 1);
     run(1.5);
     CHECK(files_reading() && !contact_by_email("nana@import.example"));
     app.locked = false;
-    CHECK(lock_set(NULL));
+    CHECK(set_lock(NULL));
     CHECK(COMES(says("Imported 1 contact, 1 was there already")));
     CHECK(!files_reading() && contact_by_email("nana@import.example") && contact_by_email("lela@import.example"));
     // Everything goes out: no two mailboxes or calendars into one file (735)

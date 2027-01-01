@@ -54,6 +54,7 @@ static struct { char url[512]; bool deceptive; double at; } status;
 static struct { Cmd cmd; Rect r; u64 frame; } anchor;
 
 float reader_zoom(void) { return zoom; }
+float reader_scrolled(void) { return cur && app.thread && cur->ui == app.ui && cur->scroll ? *ui_scroll_offset(app.ui, cur->scroll) : 0; }
 void reader_auto_scroll(float dy) { scroll_by += dy; }
 void reader_status(const char *url, bool deceptive) {
     snprintf(status.url, sizeof status.url, "%s", url);
@@ -566,7 +567,7 @@ static void menus(UI *ui) {
         compose_open(&d);
         break;
     }
-    case M_CARD: contact_card_open(a, menu.b, rect(ui->mx, ui->my, 1, 1)); break;
+    case M_CARD: contact_card_open(a, menu.b, ui_here(ui)); break;
     case M_FIND_FROM: search_from(a); break;
     case M_BLOCK: {
         bool on = !is_blocked(a);
@@ -675,12 +676,10 @@ static void fact(UI *ui, Rect *b, const char *name, const char *value) {
 static const char *list_words(UI *ui, const Withdrawn *w) {
     char day[60];
     switch (w->is) {
-    case LIST_NONE: break;
-    case LIST_NOWHERE: return tr("Its issuer does not say whether it was withdrawn");
+    case LIST_NONE: case LIST_NOWHERE: case LIST_UNSURE: case LIST_OVER: { const char *why = smime_list_why(w); return arena_printf(&ui->frame, "%s%s%s", tr("Not known whether it was withdrawn."), *why ? " " : "", why); }
     case LIST_OFF: return tr("Not checked whether it was withdrawn: this is off in the settings");
+    case LIST_ITSELF: return tr("Vouches for itself, so nobody could withdraw it");
     case LIST_COMING: return tr("Loading the list of withdrawn certificates");
-    case LIST_UNSURE: return arena_printf(&ui->frame, "%s %s", tr("Not known whether it was withdrawn."), smime_list_why(w));
-    case LIST_OVER: return tr("Expired since, and issuers no longer say whether such a one was withdrawn");
     case LIST_GOOD: cert_show_day(day, w->of); return arena_printf(&ui->frame, tr("Not withdrawn, says the issuer’s list of %s"), day);
     case LIST_WITHDRAWN: cert_show_day(day, w->when); return arena_printf(&ui->frame, tr("Withdrawn on %s"), day);
     }
@@ -705,14 +704,14 @@ static float checks_page(UI *ui, Letter *l, const Email *e, Rect b) { // returns
     const CryptoResult *s = l->sec;
     if (s) {
         static const char *const words[] = {[SEAL_NONE] = "Not signed", [SEAL_GOOD] = "Good", [SEAL_UNCHECKED] = "Could not be checked", [SEAL_DOUBTFUL] = "Proves nothing",
-                                            [SEAL_STRANGER] = "Made by someone other than the sender", [SEAL_BROKEN] = "Broken"};
+                                            [SEAL_STRANGER] = "Made by someone other than the sender", [SEAL_BROKEN] = "Broken", [SEAL_CHECKING] = "Being checked"};
         cut_top(&b, 8);
         ui_separator(ui, cut_top(&b, 1));
         cut_top(&b, 12);
         fact(ui, &b, tr("Signature"), tr(words[seal_of(s)]));
         fact(ui, &b, tr("Signed by"), s->signer);
         fact(ui, &b, tr("Fingerprint"), s->fingerprint);
-        fact(ui, &b, tr("Certificate"), list_words(ui, &s->list));
+        fact(ui, &b, tr("Certificate"), seal_of(s) == SEAL_CHECKING ? tr("Loading the list of withdrawn certificates") : s->by_certificate && !app.demo ? list_words(ui, &s->list) : NULL);
         fact(ui, &b, tr("Kind"), l->sec_smime ? "S/MIME" : "OpenPGP");
         fact(ui, &b, tr("Encryption"), !s->encrypted ? tr("Not encrypted") : s->decrypted ? tr("Encrypted; opened with your key") : tr("Encrypted; not opened"));
         fact(ui, &b, tr("Remark"), *s->error ? tr(s->error) : NULL);
@@ -745,6 +744,7 @@ static void details_dialog(UI *ui) {
     if (!e) { details.open = false; return; }
     Rect b;
     if (!ui_modal_begin(ui, ID("details"), &details.open, 800, MIN(580, ui->h - 48), &b)) return;
+    ui_access(ui, ID("details"), b, "dialog", tr("Details"), NULL);
     const Theme *t = ui->t;
     static const char *const names[] = {"Checks", "Headers", "Source"};
     const char *items[] = {tr(names[0]), tr(names[1]), tr(names[2])};
@@ -885,7 +885,7 @@ static void find_bar(UI *ui, Conv *c, Rect r) {
     dl_shadow(ui->d, b, 10, 20, 6, t->shadow);
     dl_rect(ui->d, b, t->raised, 10);
     dl_border(ui->d, b, t->line, 10, 1);
-    ui_hit(ui, ID("find ground"), b);
+    ui_cover(ui, ID("find ground"), b);
     Rect in = inset(b, 8, 8);
     if (ui_icon_button(ui, ID("find close"), cut_right(&in, 32), IC_CLOSE, arena_printf(&ui->frame, "%s|Esc", tr("Close")), BTN_QUIET)) c->finding = false;
     if (ui_icon_button(ui, ID("find next"), cut_right(&in, 32), IC_CHEVRON_DOWN, arena_printf(&ui->frame, "%s|Enter", tr("Next")), BTN_QUIET | (c->hits ? 0 : BTN_DISABLED))) find_step(c, 1);
@@ -1277,10 +1277,11 @@ static void answer_view(UI *ui, Conv *c, Rect r) {
     }
     dl_rect(ui->d, r, t->sheet, 10);
     if (!t->dark) dl_border(ui->d, r, t->line, 10, 1);
-    const bool bare = !compose_lies_here(ui);
-    if (bare && ui_drag_over(ui, r, "text/uri-list")) ui_frame(ui, r, 10, 2);
+    ui_drop_for(ui, 2ull << 60 | (u32)l->email); // the answer to this letter
+    if (ui_drag_over(ui, r, "text/uri-list")) ui_frame(ui, r, 10, 2);
     size_t dropped_n;
-    const char *dropped = bare ? ui_drop(ui, r, "text/uri-list", &dropped_n) : NULL;
+    const char *dropped = ui_drop(ui, r, "text/uri-list", &dropped_n);
+    ui_drop_for(ui, 0);
     if (dropped) { // files make a whole letter of it
         char **paths;
         int k = uri_list_paths(dropped, dropped_n, &paths);
@@ -1337,7 +1338,7 @@ static void answer_view(UI *ui, Conv *c, Rect r) {
     }
     if (waits) { // for the words of the letter that is answered
         ui_spinner(ui, foot.x + 20, foot.y + 16, 7, t->text2);
-        const char *what = seals && under->sealing ? tr("Encrypting") : tr("Loading the letter");
+        const char *what = seals && under->sealing ? tr("Encrypting") : seals && under->cert_waits ? tr("Checking the certificate") : tr("Loading the letter");
         ui_text(ui, rect(foot.x + 36, foot.y, foot.w - 36, 32), T_SMALL, t->text2, -1, what);
         ui_access(ui, ID("answer waits"), foot, "status", what, NULL);
     } else if (under && under->d.encrypt) {
@@ -1495,13 +1496,13 @@ static struct {
 static void turn_drop(void) { image_free(swipe.old); swipe.old = NULL; }
 
 static float swiping(UI *ui, Rect r) {
-    bool end = false;
+    PanEnd end;
     float dx = ui_pan_x(ui, ID("reader swipe"), r, &end);
     if (dx != 0) { swipe.active = true; swipe.x += dx; }
     float x = ui_anim(ui, ID("reader swipe x"), swipe.active ? swipe.x : 0, swipe.active ? 0 : 0.18f);
     swipe.go = 0;
     if (end && swipe.active) {
-        if (fabsf(swipe.x) > 96) swipe.go = swipe.x > 0 ? 1 : -1;
+        if (end == PAN_LIFTED && fabsf(swipe.x) > 96) swipe.go = swipe.x > 0 ? 1 : -1;
         swipe.active = false;
         swipe.x = 0;
         ui_repaint(ui);
@@ -1668,7 +1669,6 @@ static void status_line(UI *ui, Rect r) {
 }
 
 // ── The view ────────────────────────────────────────────────────
-static Rect zoom_area; // where the letters stood in the last frame
 
 static void zoom_by(float k) { zoom = CLAMP(zoom * k, 0.5f, 3); ui_repaint(app.ui); }
 
@@ -1829,12 +1829,10 @@ void view_reader(Rect r) {
     conv_stuck(c);
     if (fresh) conv_found(c);
     answer_sync(c);
-    zoom_area = r;
+    Rect zoom_area = r;
     cut_top(&zoom_area, BAR_H);
-    if (ui->mods & MOD_CTRL && c->letters.n) { // a letter in a window of its own; in the main one reader_event has seen it
-        float dx, dy;
-        if (ui_wheel(ui, zoom_area, &dx, &dy) && dy != 0) zoom_by(powf(1.0022f, -dy));
-    }
+    const float larger = ui_zoom(ui, ID("letter zoom"), zoom_area); // Ctrl and the wheel, or two fingers that pinch
+    if (larger != 1) zoom_by(larger);
     if (c->letters.n) conversation(ui, c, r);
     ui_pop_id(ui);
     menus(ui);
@@ -1851,16 +1849,6 @@ void reader_forget(void) {
     details.open = false, details_drop();
     cur = NULL;
     while (convs.n) conv_free(convs.v[--convs.n]);
-}
-
-static bool within(Rect r, float x, float y) { return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h; }
-// Before the widgets: Ctrl and the wheel, and two fingers that pinch, which come as the same
-bool reader_event(const Event *e) {
-    if (e->type != EV_SCROLL || !(e->mods & MOD_CTRL) || !app.ui) return false;
-    if (preview_event(e)) return true;
-    if (!cur || cur->ui != app.ui || cur->thread != app.thread || !app.thread || !within(zoom_area, e->x, e->y)) return false;
-    if (e->dy != 0) zoom_by(e->smooth ? powf(1.0022f, -e->dy) : e->dy < 0 ? 1.08f : 1 / 1.08f);
-    return true;
 }
 
 bool reader_command(Cmd k) {

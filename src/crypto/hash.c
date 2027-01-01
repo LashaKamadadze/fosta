@@ -13,10 +13,11 @@ bool ct_equal(const void *a, const void *b, size_t n) {
 void wipe(void *p, size_t n) {
     if (n) memset(p, 0, n);
     __asm__("" : : "r"(p) : "memory"); // the memset may not be dropped
+    regs_wipe();
 }
-__attribute__((noinline)) void wipe_stack(void) {
-    u8 below[12288];
-    wipe(below, sizeof below);
+__attribute__((noinline)) void wipe_below(size_t n) {
+    u8 below[n];
+    wipe(below, n);
 }
 
 // ── The compression functions ───────────────────────────────────
@@ -166,8 +167,8 @@ static void hash_once(int kind, const void *p, size_t n, u8 *out) {
     hash_add(&h, p, n);
     hash_end(&h, out);
 }
-void sha256(const void *p, size_t n, u8 out[32]) { hash_once(256, p, n, out); }
-void sha512(const void *p, size_t n, u8 out[64]) { hash_once(512, p, n, out); }
+CLEAN_VOID(sha256, BELOW_4K, (const void *p, size_t n, u8 out[32]), (p, n, out)) { hash_once(256, p, n, out); }
+CLEAN_VOID(sha512, BELOW_4K, (const void *p, size_t n, u8 out[64]), (p, n, out)) { hash_once(512, p, n, out); }
 
 // ── HMAC and what is built on it ────────────────────────────────
 typedef struct { Hash in, out; } Hmac; // both have taken the padded key
@@ -191,16 +192,16 @@ static void hmac_end(Hmac *m, u8 *out) {
     hash_end(&m->out, out);
     wipe(inner, sizeof inner);
 }
-void hmac(int kind, const void *key, size_t kn, const void *p, size_t n, u8 *out) {
+CLEAN_VOID(hmac, BELOW_4K, (int kind, const void *key, size_t kn, const void *p, size_t n, u8 *out), (kind, key, kn, p, n, out)) {
     Hmac m;
     hmac_init(&m, kind, key, kn);
     hash_add(&m.in, p, n);
     hmac_end(&m, out);
 }
-void hkdf_extract(int kind, const void *salt, size_t sn, const void *ikm, size_t in, u8 *prk) {
+CLEAN_VOID(hkdf_extract, BELOW_4K, (int kind, const void *salt, size_t sn, const void *ikm, size_t in, u8 *prk), (kind, salt, sn, ikm, in, prk)) {
     hmac(kind, salt, sn, ikm, in, prk);
 }
-void hkdf_expand(int kind, const u8 *prk, const void *info, size_t in, u8 *out, size_t n) {
+CLEAN_VOID(hkdf_expand, BELOW_4K, (int kind, const u8 *prk, const void *info, size_t in, u8 *out, size_t n), (kind, prk, info, in, out, n)) {
     size_t len = (size_t)kind / 8;
     if (n > 255 * len) die("too much asked of HKDF");
     Hmac key, m;
@@ -219,7 +220,7 @@ void hkdf_expand(int kind, const u8 *prk, const void *info, size_t in, u8 *out, 
     wipe(&key, sizeof key);
     wipe(t, sizeof t);
 }
-void pbkdf2_sha256(const char *pass, const u8 *salt, size_t sn, int rounds, u8 *out, size_t n) {
+CLEAN_VOID(pbkdf2_sha256, BELOW_4K, (const char *pass, const u8 *salt, size_t sn, int rounds, u8 *out, size_t n), (pass, salt, sn, rounds, out, n)) {
     Hmac key, m;
     u8 u[32], t[32], number[4];
     hmac_init(&key, 256, pass, strlen(pass));

@@ -35,13 +35,17 @@ int main(void) {
     at_once = true;
     CHECK(guest_busy(1, "here@post.example", 1000, 2000, &v) == GUEST_UNKNOWN);
     at_once = false;
-    // More than there is room for: busy until the last one ends
+    // However many there are, and in whatever order: each of them, or the one that clashes would be missing
     static Busy many[300];
     for (int i = 0; i < 300; i++) many[i] = (Busy){10000 + i * 100, 10000 + i * 100 + 50, 0};
     guest_busy(1, "full@post.example", 10000, 90000, &v);
     tell(asked - 1, many, 300, true);
     int n = guest_busy(1, "full@post.example", 10000, 90000, &v);
-    CHECK(n > 10 && n < 300 && v[n - 1].to == many[299].to);
+    CHECK(n == 300 && v[299].to == many[299].to);
+    many[48] = (Busy){70000, 71000, 0}, many[49] = (Busy){60000, 61000, 0};
+    guest_busy(1, "mixed@post.example", 10000, 90000, &v);
+    tell(asked - 1, many, 50, true);
+    CHECK(guest_busy(1, "mixed@post.example", 10000, 90000, &v) == 50 && v[49].from == 60000 && v[48].to == 71000);
     // So many guests that the first ones are forgotten: their late answers reach nobody
     guest_busy(1, "late@post.example", 1, 2, &v);
     int late = asked - 1;

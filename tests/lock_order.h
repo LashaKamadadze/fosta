@@ -53,7 +53,9 @@ static void lo_has(const void *l, const void *at) {
     for (int i = 0; i < lo_top; i++) if (lo_held[i].lock == l) { lo_held[i].times++; return; }
     if (lo_top < LO_HELD) lo_held[lo_top].lock = l, lo_held[lo_top].at = at, lo_held[lo_top++].times = 1;
 }
+static void (*lo_before)(void); // whoever wants to know that a thread comes to a lock
 int pthread_mutex_lock(pthread_mutex_t *l) {
+    if (lo_before) lo_before();
     if (lo_top) lo_wants(l, __builtin_return_address(0));
     const int r = lo_call(0, l);
     if (!r) lo_has(l, __builtin_return_address(0));

@@ -301,6 +301,7 @@ static int thread_for(const Bytes *raw) {
     return ++S->threads;
 }
 static const char *part_name(const Mail *m) { for (int i = 0; i < m->n_kw; i++) if (!strncmp(m->kw[i], "fosta-part-", 11)) return m->kw[i]; return ""; }
+static const J *replaced; // what the same Email/set destroys
 static Mail *mail_add(const void *raw, size_t n, u32 boxes, const J *keywords, const char *received) {
     Mail m = {.id = S->mails.n + 1, .boxes = boxes, .received = received ? time_parse_iso(received) : wall()};
     bytes_set(&m.raw, raw, n);
@@ -312,7 +313,9 @@ static Mail *mail_add(const void *raw, size_t n, u32 boxes, const J *keywords, c
     for (int i = 0; i < S->mails.n && name && !S->alone && mail_has(&m, "$draft"); i++) { // was there one of that name already when the program looked last?
         const Mail *o = &S->mails.v[i];
         char *other = o->gone || !mail_has(o, "$draft") || o->born > S->looked ? NULL : mail_header(&o->raw, "Message-ID");
-        if (other && !strcmp(other, name) && !strcmp(part_name(o), part_name(&m))) person_twice(o->id, (double)(W->now - o->born) / 1e9);
+        bool goes = false; // in the same request: one takes the place of the other
+        for (const J *x = replaced ? replaced->kid : NULL; x && !goes; x = x->next) goes = x->t == 's' && str_eq(x->s, mail_id(o->id));
+        if (!goes && other && !strcmp(other, name) && !strcmp(part_name(o), part_name(&m))) person_twice(o->id, (double)(W->now - o->born) / 1e9);
         free(other);
     }
     free(name);
@@ -470,7 +473,9 @@ static void hand_on(Sub *s) { // to everybody in the envelope: from here on nobo
 }
 
 // ── Methods ─────────────────────────────────────────────────────
-typedef struct { Buf *b; bool half; bool stop; } Call; // half: the connection has gone in the middle of it
+typedef struct { Buf *b; bool half, stop; } Call;
+static char last_made[24]; // what this request has made last, and how it may be named in the calls that follow
+static int made_id; // half: the connection has gone in the middle of it
 static void error(Call *c, const char *type);
 static void old_new(Buf *b, int t, u64 was) { (void)was; buf_fmt(b, "\"newState\":\"%s\"", state(t)); }
 static bool patch_ok(Mail *m, const J *patch, u32 *boxes, const char **bad) { // looked at as a whole before anything is changed
@@ -502,6 +507,7 @@ static void email_set(Call *c, const J *a) {
     int nn[6] = {0};
     const char *was = state(S_MAIL);
     const J *create = js_get(a, "create"), *update = js_get(a, "update"), *destroy = js_get(a, "destroy");
+    replaced = destroy;
     for (const J *k = create ? create->kid : NULL; k; k = k->next) {
         Buf raw = {0};
         const char *lost = NULL;
@@ -511,6 +517,7 @@ static void email_set(Call *c, const J *a) {
         bool good = boxes && js_get(k, "bodyStructure") && body_write(&raw, k, js_get(k, "bodyStructure"), &no_, &lost);
         if (good) {
             Mail *m = mail_add(raw.p, raw.n, boxes, js_get(k, "keywords"), js_s(k, "receivedAt"));
+            snprintf(last_made, sizeof last_made, "#%s", k->key), made_id = m->id; // what is sent in the same request names it so (RFC 8620, 5.3)
             if (nn[0]++) buf_ch(&ok, ',');
             js_str(&ok, k->key), buf_fmt(&ok, ":{\"id\":\"%s\",\"threadId\":\"t%d\",\"blobId\":\"r%d\",\"size\":%zu}", mail_id(m->id), m->thread, blob_no(m->id), m->raw.n);
         } else {
@@ -522,6 +529,7 @@ static void email_set(Call *c, const J *a) {
         }
         buf_free(&raw);
     }
+    replaced = NULL;
     for (const J *k = update ? update->kid : NULL; k; k = k->next) {
         Mail *m = mail_of(k->key);
         const char *bad = NULL;
@@ -593,7 +601,18 @@ static void email_import(Call *c, const J *a) {
         u32 boxes = boxes_in(js_get(k, "mailboxIds"));
         if (raw && boxes && S->full > W->now) { if (bad++) buf_ch(&no, ','); js_str(&no, k->key), buf_ch(&no, ':'), full(&no); }
         else if (raw && boxes) {
-            Mail *m = mail_add(raw->p, raw->n, boxes, js_get(k, "keywords"), js_s(k, "receivedAt"));
+            Buf longer = {0}; // line_ends: an empty line more after the head, and at the end, unless they are there
+            const char *head = S->line_ends ? memmem(raw->p, raw->n, "\r\n\r\n", 4) : NULL;
+            if (head && !memmem(raw->p, (size_t)(head - (const char *)raw->p), "multipart/", 10)) head = NULL; // so does James: a letter without parts stays as it is
+            if (head) {
+                const size_t h = (size_t)(head - (const char *)raw->p) + 4;
+                buf_add(&longer, raw->p, h);
+                if (raw->n < h + 2 || memcmp((const char *)raw->p + h, "\r\n", 2)) buf_add(&longer, "\r\n", 2);
+                buf_add(&longer, (const char *)raw->p + h, raw->n - h);
+                if (memcmp(longer.p + longer.n - 4, "\r\n\r\n", 4)) buf_add(&longer, "\r\n", 2);
+            }
+            Mail *m = mail_add(head ? (const u8 *)longer.p : raw->p, head ? longer.n : raw->n, boxes, js_get(k, "keywords"), js_s(k, "receivedAt"));
+            buf_free(&longer);
             if (n++) buf_ch(&ok, ',');
             js_str(&ok, k->key), buf_fmt(&ok, ":{\"id\":\"%s\",\"threadId\":\"t%d\",\"blobId\":\"r%d\",\"size\":%zu}", mail_id(m->id), m->thread, blob_no(m->id), m->raw.n);
         } else { W->refused = W->now; if (bad++) buf_ch(&no, ','); js_str(&no, k->key), buf_ch(&no, ':'); if (raw || !blob || !*blob || blob[1] < '0' || blob[1] > '9') invalid(&no, raw ? "mailboxIds" : "blobId"); else buf_str(&no, "{\"type\":\"blobNotFound\",\"description\":\"BlobId not found.\"}"); }
@@ -784,8 +803,9 @@ static void sub_set(Call *c, const J *a) {
     for (const J *k = create ? create->kid : NULL; k && !c->stop; k = k->next) {
         const char *email = js_s(k, "emailId");
         const J *env = js_get(k, "envelope"), *to = js_get(env, "rcptTo");
-        Mail *m = mail_of(email);
+        Mail *m = mail_of(email && *email == '#' ? made_id && str_eq(email, last_made) ? mail_id(made_id) : "" : email);
         if (!m || !js_s(k, "identityId")) { if (no.n) buf_ch(&no, ','); js_str(&no, k->key), buf_ch(&no, ':'), invalid(&no, !m ? "emailId" : "identityId"); continue; }
+        email = w_dup(mail_id(m->id));
         const char *hold = js_s(js_get(js_get(env, "mailFrom"), "parameters"), "HOLDFOR");
         Sub s = {.id = S->subs.n + 1, .mail = m->id, .from = w_dup(js_s(js_get(env, "mailFrom"), "email")), .at = W->now, .send_at = wall() + (hold ? atoll(hold) : 0)};
         Buf heads = {0}; // without an envelope, or with nobody in it: whoever the letter names
@@ -861,6 +881,7 @@ static void api(Buf *out, const J *req, bool half) {
     const J *calls = js_get(req, "methodCalls");
     J *done = NULL, **tail = &done;
     int n = 0, at = 0, half_at = half ? dice(R_SERVER, MAX(calls ? calls->len : 1, 1)) : -1, fails = one_fails ? dice(R_SERVER, MAX(calls ? calls->len : 1, 1)) : -1;
+    made_id = 0;
     buf_str(out, "{\"methodResponses\":[");
     for (const J *c = calls ? calls->kid : NULL; c; c = c->next, at++) {
         const J *name = c->kid, *a = name ? name->next : NULL, *id = a ? a->next : NULL, *want;
@@ -875,7 +896,7 @@ static void api(Buf *out, const J *req, bool half) {
         Server *const whose = at_;
         if (W->far && W->far->shared && str_eq(js_s(a, "accountId"), SHARED)) at_ = W->far;
         S->refusals += wont;
-        if (at == fails || wont) error(&k, "serverUnavailable"), S->kept_one |= str_eq(m, "Email/set");
+        if (at == fails || wont || (W->all_busy && W->now >= W->busy_from && W->now < W->busy_to && !W->quiet_faults)) error(&k, "serverUnavailable"), S->kept_one |= str_eq(m, "Email/set");
         else if (!resolved(a, done, &want)) error(&k, "invalidResultReference");
         else if (!str_eq(js_s(a, "accountId"), ACCOUNT) && !(W->far && W->far->shared && str_eq(js_s(a, "accountId"), SHARED))) error(&k, "accountNotFound");
         else if (str_eq(m, "Email/get")) email_get(&k, a, want);
@@ -894,7 +915,9 @@ static void api(Buf *out, const J *req, bool half) {
         else if (str_eq(m, "EmailSubmission/query")) sub_query(&k, a);
         else if (str_eq(m, "EmailSubmission/set")) sub_set(&k, a);
         else error(&k, "unknownMethod");
+        for (char *p = b.p; at_ != whose && p && (p = strstr(p, "{\"accountId\":\"" ACCOUNT "\""));) p += strlen("{\"accountId\":\""), *p = *SHARED; // it answers for the account that was asked
         at_ = whose;
+        if (str_eq(m, "Email/set") || str_eq(m, "Email/import") || str_eq(m, "Email/copy")) { Buf x_ = {0}; js_put(&x_, a); say("server: is asked for %s %.400s", m, x_.p); buf_free(&x_); } // only what it does: what it refuses for a state that is over is not done
         say("server: %s %s -> %.300s", m, id->s, b.p ? b.p : "");
         if (k.stop) { buf_free(&b); break; }
         for (char *p = b.p, *next; p; p = next) {
@@ -920,7 +943,8 @@ static const char SESSION[] = "{\"capabilities\":{\"urn:ietf:params:jmap:core\":
 // ── HTTP ────────────────────────────────────────────────────────
 static void answer(Wire *w, int status, const char *type, const void *body, size_t n) {
     Buf b = {0};
-    const char *later = status == 503 || status == 429 ? "retry-after: 3\r\n" : "";
+    char later[60];
+    snprintf(later, sizeof later, "%s%s", status == 503 || status == 429 ? "retry-after: 3\r\n" : "", W->all_closes && !W->quiet_faults ? "connection: close\r\n" : "");
     if (S->chunks) {
         buf_fmt(&b, "HTTP/1.1 %d %s\r\ncontent-type: %s\r\ntransfer-encoding: chunked\r\n%s\r\n", status, status == 200 ? "OK" : "Trouble", type, later);
         for (size_t at = 0, k; at < n; at += k) k = 1 + (size_t)dice(R_SERVER, 3000), k = MIN(k, n - at), buf_fmt(&b, "%zx\r\n", k), buf_add(&b, (const char *)body + at, k), buf_str(&b, "\r\n");

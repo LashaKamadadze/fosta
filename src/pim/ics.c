@@ -4,7 +4,7 @@
 #include "pim/zone.h"
 #include <time.h>
 
-enum { MAX_EVENTS = 100000, MAX_DATES = 5000 };
+enum { MAX_EVENTS = ICS_MOST, MAX_DATES = 5000 };
 
 // ── Values ──────────────────────────────────────────────────────
 typedef struct { bool ok, date, utc; i64 wall; } When;
@@ -196,14 +196,23 @@ typedef struct {
     Stamps ex, rd;
     i64 length;
     bool has_length, free_time, whole_day, tentative;
-    char *html_notes, *meeting;
+    char *html_notes, *meeting, *page;
     Vec(char *) triggers; // of alarms, resolved at the end
 } Reading;
 
+// Its times, and the name of their zone. Outlook also writes TZID=tzone://Microsoft/Utc:20270102T100000 and TZID=(UTC+01:00) Berlin:20270102T100000, without the
+// quotes that a colon needs: then the rest of the name stands before the time
+static const char *times_of(const CardLine *l, char **tzid) {
+    const char *z = ics_line_param(l, "TZID"), *v = l->value, *colon = strrchr(v, ':');
+    Buf b = {0};
+    if (z) buf_str(&b, z);
+    if (z && colon && !when_parse(v).ok && when_parse(colon + 1).ok) buf_fmt(&b, ":%.*s", (int)(colon - v), v), v = colon + 1;
+    *tzid = b.p;
+    return v;
+}
 static Stamp stamp(const CardLine *l) {
-    Stamp s = {.w = when_parse(l->value)};
-    const char *z = ics_line_param(l, "TZID");
-    s.tzid = z ? xstrdup(z) : NULL;
+    Stamp s = {0};
+    s.w = when_parse(times_of(l, &s.tzid));
     return s;
 }
 static void set_stamp(Stamp *to, const CardLine *l) {
@@ -213,13 +222,14 @@ static void set_stamp(Stamp *to, const CardLine *l) {
     *to = s;
 }
 static void add_stamps(Stamps *to, const CardLine *l) {
-    for (const char *s = l->value; *s && to->n < MAX_DATES;) {
+    char *z;
+    for (const char *s = times_of(l, &z); *s && to->n < MAX_DATES;) {
         Stamp st = {.w = when_parse(s)};
-        const char *z = ics_line_param(l, "TZID");
         if (st.w.ok) { st.tzid = z ? xstrdup(z) : NULL; vec_push(to, st); }
         s += strcspn(s, ",");
         s += *s == ',';
     }
+    free(z);
 }
 typedef struct { CalEvent *e; char *tzid; i64 clock; int shift; Zones *zones; } Place; // where and when an event begins: what the times beside it are read by
 static i64 resolve(const Stamp *s, const Place *at) {
@@ -272,6 +282,11 @@ static void set_text(char **to, const CardLine *l) {
     if (*s) *to = s;
     else free(s);
 }
+// Outlook's uid of one day of a series can hold that day, where the series has zeros. Both are the same meeting ([MS-OXCICAL] 2.1.3.1.1.20.26). Not
+// without a RECURRENCE-ID: the end of that day would then be the end of all
+static void uid_plain(char *uid) {
+    if (uid && strlen(uid) >= 82 && !strncasecmp(uid, "040000008200E00074C5B7101A82E008", 32) && strspn(uid, "0123456789abcdefABCDEF") == strlen(uid)) memset(uid + 32, '0', 8);
+}
 static void event_line(Reading *d, const CardLine *l) {
     CalEvent *e = d->e;
     const char *n = l->name;
@@ -281,8 +296,10 @@ static void event_line(Reading *d, const CardLine *l) {
     else if (str_eq(n, "DESCRIPTION")) set_text(&e->notes, l);
     else if (str_eq(n, "X-ALT-DESC")) set_text(&d->html_notes, l);
     else if (str_eq(n, "URL")) set_text(&e->url, l);
-    else if (str_eq(n, "X-GOOGLE-CONFERENCE") || str_eq(n, "CONFERENCE") || str_eq(n, "X-MICROSOFT-SKYPETEAMSMEETINGURL") || str_eq(n, "X-MICROSOFT-ONLINEMEETINGCONFLINK")) set_text(&d->meeting, l);
-    else if (str_eq(n, "DTSTART")) set_stamp(&d->start, l);
+    else if (str_eq(n, "X-GOOGLE-CONFERENCE") || str_eq(n, "CONFERENCE") || str_eq(n, "X-MICROSOFT-SKYPETEAMSMEETINGURL") || str_eq(n, "X-MICROSOFT-ONLINEMEETINGCONFLINK")) { if (str_istarts(l->value, "http")) set_text(&d->meeting, l); } // not conf:sip:
+    else if (str_eq(n, "ATTACH")) { // Stalwart writes the link of an event so. A file has a name or a type
+        if ((str_istarts(l->value, "https://") || str_istarts(l->value, "http://")) && !ics_line_param(l, "FMTTYPE") && !ics_line_param(l, "FILENAME") && !ics_line_param(l, "X-FILENAME")) set_text(&d->page, l);
+    } else if (str_eq(n, "DTSTART")) set_stamp(&d->start, l);
     else if (str_eq(n, "DTEND")) set_stamp(&d->end, l);
     else if (str_eq(n, "DURATION")) d->has_length = duration_parse(l->value, &d->length);
     else if (str_eq(n, "RECURRENCE-ID")) set_stamp(&d->recurrence, l);
@@ -298,9 +315,16 @@ static void event_line(Reading *d, const CardLine *l) {
     else if (str_eq(n, "ORGANIZER")) add_guest(e, l, true);
     else if (str_eq(n, "ATTENDEE")) add_guest(e, l, false);
 }
+static bool only_answer(const Reading *d, const char *method) { return !d->start.w.ok && method && str_eq(method, "REPLY") && d->e->uid && d->e->guests.n; } // it need not say when that is (RFC 5546, 3.2.3): its start stays 0
 static void event_end(Reading *d, Zones *zs) {
     CalEvent *e = d->e;
     const When *s = &d->start.w;
+    if (!s->ok && d->recurrence.w.ok) { // which day an answer is for is said all the same
+        Stamp *x = &d->recurrence;
+        const char *z = x->w.date ? NULL : x->w.utc ? "UTC" : zone_named(zs, x->tzid, x->w.wall, &d->shift);
+        CalEvent of = {.zone = (char *)z, .all_day = x->w.date};
+        e->recurrence = resolve(x, &(Place){&of, x->tzid, 0, d->shift, zs});
+    }
     if (s->ok) {
         // Midnight to midnight, and the program says that it means the whole day
         if (d->whole_day && !s->utc && s->wall % 86400 == 0 && (!d->end.w.ok || d->end.w.wall % 86400 == 0)) d->start.w.date = true;
@@ -308,6 +332,7 @@ static void event_end(Reading *d, Zones *zs) {
         if (!e->all_day) {
             const char *z = s->utc ? "UTC" : zone_named(zs, d->start.tzid, s->wall, &d->shift);
             e->zone = z ? xstrdup(z) : NULL;
+            if (!z && d->start.tzid && *d->start.tzid) e->zone_odd = xstrdup(d->start.tzid);
         }
         const Place here = {e, d->start.tzid, s->wall - floor_div(s->wall, 86400) * 86400, d->shift, zs}, midnight = {e, d->start.tzid, 0, d->shift, zs};
         e->start = resolve(&d->start, &here);
@@ -321,6 +346,7 @@ static void event_end(Reading *d, Zones *zs) {
         for (int i = 0; i < d->rd.n; i++) extra[i] = resolve(&d->rd.v[i], &here);
         add_dates(&e->rrule, extra, d->rd.n);
         free(extra);
+        if (d->recurrence.w.ok) uid_plain(e->uid);
         if (d->recurrence.w.ok) { // of the same kind as its series, whatever this day has become. As long as nobody knows that, as it is written
             Stamp *x = &d->recurrence;
             if (d->whole_day && x->w.wall % 86400 == 0) x->w.date = true;
@@ -343,12 +369,11 @@ static void event_end(Reading *d, Zones *zs) {
     e->busy = !d->free_time;
     if (!e->notes && d->html_notes) {
         Buf b = {0};
-        const char *p = d->html_notes;
-        bool tag = false; // rough: the page is only there when the text is missing
-        for (; *p; p++) { if (*p == '<') tag = true; else if (*p == '>') tag = false; else if (!tag) buf_ch(&b, *p); }
+        html_words(d->html_notes, strlen(d->html_notes), &b);
         e->notes = b.p;
     }
     if (!e->url && d->meeting) { e->url = d->meeting; d->meeting = NULL; }
+    if (!e->url && d->page) { e->url = d->page; d->page = NULL; }
 }
 static void draft_clear(Reading *d) {
     free(d->start.tzid); free(d->end.tzid); free(d->recurrence.tzid);
@@ -357,12 +382,12 @@ static void draft_clear(Reading *d) {
     for (int i = 0; i < d->triggers.n; i++) free(d->triggers.v[i]);
     vec_free(&d->ex); vec_free(&d->rd); vec_free(&d->triggers);
     free(d->html_notes);
-    free(d->meeting);
+    free(d->meeting); free(d->page);
     *d = (Reading){0};
 }
 void ics_event_free(CalEvent *e) {
     if (!e) return;
-    free(e->uid); free(e->title); free(e->place); free(e->notes); free(e->url); free(e->zone); free(e->rrule);
+    free(e->uid); free(e->title); free(e->place); free(e->notes); free(e->url); free(e->zone); free(e->zone_odd); free(e->rrule);
     for (int i = 0; i < e->guests.n; i++) { free(e->guests.v[i].name); free(e->guests.v[i].email); }
     vec_free(&e->guests); vec_free(&e->exdates); vec_free(&e->alarms);
     free(e);
@@ -385,7 +410,10 @@ static Origin origin(Reading *d) {
     d->start.tzid = d->recurrence.tzid = NULL;
     return o;
 }
+static _Thread_local bool cut;
+bool *ics_cut(void) { return &cut; }
 int ics_parse(const char *p, size_t n, CalEvent ***out, char method[16]) {
+    cut = false;
     char *text = ics_file_text(p, n);
     size_t len = strlen(text);
     Zones zs = zones_read(text, len);
@@ -400,11 +428,12 @@ int ics_parse(const char *p, size_t n, CalEvent ***out, char method[16]) {
     while (ics_line_next(&r, &l)) {
         if (str_eq(l.name, "BEGIN")) {
             if (d.e) { inside++; alarm = inside == 1 && str_ieq(l.value, "VALARM"); }
-            else if (str_ieq(l.value, "VEVENT") && events.n < MAX_EVENTS) { d.e = xcalloc(1, sizeof *d.e); inside = 0; alarm = false; }
+            else if (str_ieq(l.value, "VEVENT") && events.n >= MAX_EVENTS) cut = true;
+            else if (str_ieq(l.value, "VEVENT")) { d.e = xcalloc(1, sizeof *d.e); inside = 0; alarm = false; }
         } else if (str_eq(l.name, "END")) {
             if (d.e && str_ieq(l.value, "VEVENT")) {
                 event_end(&d, &zs);
-                if (d.start.w.ok) { vec_push(&events, d.e); vec_push(&origins, origin(&d)); }
+                if (d.start.w.ok || only_answer(&d, method)) { vec_push(&events, d.e); vec_push(&origins, origin(&d)); }
                 else ics_event_free(d.e);
                 draft_clear(&d);
             } else if (inside) { inside--; alarm = false; }
@@ -422,7 +451,7 @@ int ics_parse(const char *p, size_t n, CalEvent ***out, char method[16]) {
     }
     if (d.e) { // cut off: what came through may still be an event
         event_end(&d, &zs);
-        if (d.start.w.ok) { vec_push(&events, d.e); vec_push(&origins, origin(&d)); }
+        if (d.start.w.ok || only_answer(&d, method)) { vec_push(&events, d.e); vec_push(&origins, origin(&d)); }
         else ics_event_free(d.e);
         draft_clear(&d);
     }
@@ -430,7 +459,15 @@ int ics_parse(const char *p, size_t n, CalEvent ***out, char method[16]) {
     series_sort(events.v, events.n, &all);
     for (int i = 0; i < events.n; i++) { // a timed series may have a day that is a whole one, and the other way round
         int k = series_of(&all, events.v[i]);
-        if (k >= 0) events.v[i]->recurrence = resolve(&origins.v[i].day, &(Place){events.v[k], origins.v[k].tzid, origins.v[k].clock, origins.v[k].shift, &zs});
+        if (k < 0) continue;
+        Stamp *day = &origins.v[i].day;
+        const Place at = {events.v[k], origins.v[k].tzid, origins.v[k].clock, origins.v[k].shift, &zs};
+        i64 t = resolve(day, &at), there;
+        if (!day->w.utc && !day->w.date && day->w.wall % 86400 == 0 && at.clock && !rrule_expand(events.v[k], t, t + 1, &there, 1)) { // Exchange writes midnight for a day of a series that begins at another hour
+            day->w.date = true;
+            t = resolve(day, &at);
+        }
+        events.v[i]->recurrence = t;
     }
     vec_free(&all);
     for (int i = 0; i < origins.n; i++) free(origins.v[i].tzid), free(origins.v[i].day.tzid);

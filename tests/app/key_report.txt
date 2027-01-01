@@ -1,0 +1,15 @@
+# A file with three OpenPGP keys: one is good, one too large, one not understood. What became of each stands below the button, and stays there
+cmd settings
+click "Privacy" tab
+wait 300
+scroll 800 500 0 3000
+wait 300
+drop "Add a key you have" label tests/pgp/fix/three-keys.asc
+wait 900
+expect "Vano Beridze <vano@example.org>: This key has more parts than any honest one, so it was not taken. What it withdraws is not used any more."
+theme light
+wait 8000
+scroll 800 500 0 3000
+wait 300
+expect "Vano Beridze <vano@example.org>: This key has more parts than any honest one, so it was not taken. What it withdraws is not used any more."
+quit

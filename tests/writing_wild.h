@@ -91,7 +91,9 @@ static const char *differ(const Toks *a, const Toks *b, bool order) {
     vec_free(&x.v), vec_free(&y.v);
     return why[0] ? why : NULL;
 }
-static void seen_by(const char *html, Buf *out) { // what the reader shows
+static void seen_by(const char *html_, Buf *out) { // what the reader shows
+    char *whole = raw_packed(html_) ? raw_open(html_) : NULL; // the box was lost while it was quoted: as in the reader the letter in it, not its source. It is cleaned before it goes to anybody
+    const char *const html = whole ? whole : html_;
     for (int i = 0; i < 5; i++) { // on a busy computer its box may be lost
         Doc *d = doc_html(html, strlen(html), &(DocOptions){.body = ui_type(app.ui, T_READ), .text = 0xFF17202C, .sheet = 0xFFFFFFFF});
         SOON((doc_layout(d, 700, 1), !doc_waits(d))); if (doc_has_quote(d)) doc_toggle_quote(d); SOON((doc_layout(d, 700, 1), !doc_waits(d)));
@@ -102,8 +104,9 @@ static void seen_by(const char *html, Buf *out) { // what the reader shows
         }
         const bool lost = doc_lost(d);
         doc_free(d);
-        if (!lost) return;
+        if (!lost) break;
     }
+    free(whole);
 }
 static void wild_say(u32 seed, const char *step, const char *why, const char *src, Composer *c) {
     if (!why) return;
@@ -335,4 +338,8 @@ static void test_stories(void) {
     }
     cfg.undo_send = undo;
 }
-static void test_wild(void) { wild_drafts(), wild_quotes(); }
+static void test_wild(void) {
+    Buf p = {0}, r = {0}; raw_pack("<p>w1&lt;b&gt;~ w2&ccaron;~</p>", &p); // as it stands in a letter whose quotation nobody could clean yet
+    seen_by(p.p, &r); CHECK(strstr(r.p, "w1<b>~ w2č~")); buf_free(&p), buf_free(&r);
+    wild_drafts(), wild_quotes();
+}

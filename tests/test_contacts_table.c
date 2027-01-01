@@ -1,5 +1,6 @@
 // uses: base/base.c base/json.c base/loop.c sys/box.c sys/box_lock.c pim/vcard.c pim/ics_line.c pim/charset.c pim/mime_code.c draw/image*.c draw/inflate.c draw/fill.c draw/path.c draw/svg*.c font/*.c
 // The address books of Gmail, Outlook and Thunderbird, as those programs write them.
+#include <iconv.h>
 #include "sys/box.h"
 #ifdef __SANITIZE_ADDRESS__ // where the same work takes ten times as long: the box gets as much of it as it wants
 static bool work(BoxJob what, const void *p, size_t n, double seconds, Buf *out) { (void)seconds; return box_job(what, p, n, NULL, 300, out, NULL); }
@@ -52,10 +53,12 @@ static void drop(void) {
     all = NULL;
     n_all = 0;
 }
+static bool vcard_sure; // of the character set
 static bool take(const char *p, size_t n, bool ldif) {
     Buf b = {0};
     drop();
     bool ok = contacts_table_cards(p, n, ldif, &b, &left);
+    vcard_sure = vcard_set()->sure;
     if (ok) n_all = vcard_parse(b.p, b.n, &all);
     buf_free(&b);
     return ok;
@@ -291,6 +294,35 @@ int main(void) {
     static const char ka[] = "სახელი,გვარი,კომპანია,მობილური,ელფოსტა,დაბადების დღე\nნინო,ბერიძე,ფოსტა,599 1,nino@example.ge,4/5/1991\n";
     CHECK(TAKE(ka) && n_all == 1);
     IS(0, "ნინო ბერიძე|ფოსტა|||19910504||=nino@example.ge|mobile=599 1");
+    // Outlook in Italian, Polish and Brazilian Portuguese names home and work with other words: read as one place, the second of the two was gone without a word
+    static const char it2[] = "Nome,Cognome,Qualifica,Indirizzo di lavoro,Città di lavoro,CAP di Lavoro,Nazione/Regione di lavoro,Telefono di Lavoro,Indirizzo di casa,Città di residenza,CAP di casa,Provincia di residenza,Telefono di casa,Indirizzo E-mail\nLuca,Moretti,Capo,Via Roma 1,Milano,20121,Italia,02 1,Via Po 2,Torino,10123,TO,011 2,luca@example.it\n";
+    CHECK(TAKE(it2) && n_all == 1);
+    IS(0, "Luca Moretti||Capo||0||=luca@example.it|work=02 1|home=011 2|home=Via Po 2/Torino, TO 10123|work=Via Roma 1/Milano 20121/Italia");
+    // The address in one, no town, and the code in a column of its own: it was dropped
+    static const char it3[] = "Nome,Cognome,Indirizzo di casa,Città di residenza,CAP di casa,Provincia di residenza,Indirizzo di lavoro,Indirizzo E-mail\nLuca,Moretti,\"Via Po 2, Torino\",,10123,TO,Via Roma 1,luca@example.it\n";
+    CHECK(TAKE(it3) && n_all == 1);
+    IS(0, "Luca Moretti||||0||=luca@example.it|home=Via Po 2, Torino/TO 10123|work=Via Roma 1");
+    static const char pl[] = "Imię,Nazwisko,Firma,Ulica (biuro),Miasto (biuro),Kod pocztowy (biuro),Kraj/region (biuro),Ulica (dom),Miasto (dom),Kod pocztowy (dom),Faks służbowy,Telefon domowy,Telefon komórkowy,Adres e-mail\nEwa,Nowak,Poczta,Długa 1,Kraków,30-001,Polska,Krótka 2,Gdańsk,80-001,12 9,58 1,600 1,ewa@example.pl\n";
+    CHECK(TAKE(pl) && n_all == 1);
+    IS(0, "Ewa Nowak|Poczta|||0||=ewa@example.pl|fax=12 9|home=58 1|mobile=600 1|home=Krótka 2/Gdańsk 80-001|work=Długa 1/Kraków 30-001/Polska");
+    static const char pt[] = "Primeiro nome,Último nome,Empresa,Rua comercial,Cidade comercial,Região/País comercial,Fone comercial,Fone de casa,Celular,Outra Rua,Outra cidade,Endereço de E-mail\nInês,Souza,Correios,Rua A 1,Recife,Brasil,81 1,81 2,81 3,Rua B 2,Olinda,ines@example.com\n";
+    CHECK(TAKE(pt) && n_all == 1);
+    IS(0, "Inês Souza|Correios|||0||=ines@example.com|work=81 1|home=81 2|mobile=81 3|work=Rua A 1/Recife/Brasil|other=Rua B 2/Olinda");
+    static const char de2[] = "Vorname,Nachname,Weitere Straße,Weiterer Ort,Weitere Region,Weiteres Land,E-Mail-Adresse\nPetra,Schäfer,Gasse 3,Bonn,NRW,Deutschland,petra@example.de\n";
+    CHECK(TAKE(de2) && n_all == 1);
+    IS(0, "Petra Schäfer||||0||=petra@example.de|other=Gasse 3/Bonn, NRW/Deutschland");
+    // Two columns that say the same thing of one place: both stay
+    static const char both[] = "First Name,City,Home City,E-mail Address\nAna,Tbilisi,Gori,ana@example.ge\n";
+    CHECK(TAKE(both) && n_all == 1);
+    CHECK(strstr(all_of(all[0]), "Tbilisi") && strstr(all_of(all[0]), "Gori"));
+    // All that Outlook on the web and the new Outlook write
+    static const char web[] = "First Name,Middle Name,Last Name,Title,Suffix,Nickname,Given Yomi,Surname Yomi,E-mail Address,E-mail 2 Address,E-mail 3 Address,Home Phone,Home Phone 2,Business Phone,Business Phone 2,Mobile Phone,Car Phone,Other Phone,Primary Phone,Pager,Business Fax,Home Fax,Other Fax,Company Main Phone,Callback,Radio Phone,Telex,TTY/TDD Phone,IMAddress,Job Title,Department,Company,Office Location,Manager's Name,Assistant's Name,Assistant's Phone,Company Yomi,"
+        "Business Street,Business City,Business State,Business Postal Code,Business Country/Region,Home Street,Home City,Home State,Home Postal Code,Home Country/Region,Other Street,Other City,Other State,Other Postal Code,Other Country/Region,Personal Web Page,Spouse,Schools,Hobby,Location,Web Page,Birthday,Anniversary,Notes\r\n"
+        "Nino,,Beridze,,,Nini,,,nino@example.ge,nino@home.example,,032 1,,032 2,,599 1,,,,,032 9,,,,,,,,,Editor,Print,Post,Room 4,,,,,Rustaveli 1,Tbilisi,,0108,Georgia,Gorgasali 2,Gori,,1400,Georgia,,,,,,,,,,,https://example.ge,1990-05-24,,Friend\r\n";
+    CHECK(TAKE(web) && n_all == 1);
+    const char *said = all_of(all[0]);
+    static const char *const PARTS[] = {"Nino Beridze|Post|Editor|Nini|19900524|", "Friend", "=nino@example.ge", "=nino@home.example", "home=032 1", "work=032 2", "mobile=599 1", "fax=032 9", "home=Gorgasali 2/Gori 1400/Georgia", "work=Rustaveli 1/Tbilisi 0108/Georgia", "=https://example.ge", "Department: Print", "Office Location: Room 4"};
+    for (int i = 0; i < COUNT(PARTS); i++) { CHECK(strstr(said, PARTS[i])); if (!strstr(said, PARTS[i])) printf("  %s\n  in %s\n", PARTS[i], said); }
     // A language nobody here speaks, and no titles at all: by what stands in the columns
     static const char unknown[] = "Keresztnév;Vezetéknév;Villámposta;Szám\nAnna;Kovács;anna@example.hu;+36 30 123 45 67\nBéla;Nagy;bela@example.hu;\n";
     CHECK(TAKE(unknown) && n_all == 2);
@@ -300,6 +332,29 @@ int main(void) {
     IS(1, "Beka Lomidze||||0||=beka@example.ge");
     static const char money[] = "Date,Text,Amount\n1,Coffee,2\n2,Paper,3\n";
     CHECK(!TAKE(money));
+    // In which set it is written nobody says: by the titles, or by the names, or it is asked
+    static const struct { const char *set, *text, *first; bool sure; } sets[] = {
+        {"KOI8-R", "First Name,Last Name,E-mail Address\nИван,Петров,ivan@example.org\nМария,Смирнова,maria@example.org\n", "Иван Петров", true},
+        {"CP1250", "First Name,Last Name,E-mail Address\nŁukasz,Wiśniewski,lw@example.org\nMałgorzata,Dąbrowska,md@example.org\n", "Łukasz Wiśniewski", true},
+        {"CP932", "Name,E-mail Address\n田中 太郎,tanaka@example.org\n佐藤 花子,sato@example.org\n", "田中 太郎", true},
+        {"CP1252", "Vorname,Nachname,Straße,E-Mail-Adresse\nJürgen,Groß,Hauptstraße 1,jg@example.org\n", "Jürgen Groß", true},
+        {"CP1250", "First Name,Last Name,E-mail Address\nKarel,Čapek,kc@example.org\n", "Karel Čapek", false},
+        {"UTF-8", "First Name,Last Name,E-mail Address\nKarel,Čapek,kc@example.org\n", "Karel Čapek", true}};
+    for (int i = 0; i < COUNT(sets); i++) {
+        iconv_t cd = iconv_open(sets[i].set, "UTF-8");
+        char *in = (char *)sets[i].text, raw[2000], *o = raw;
+        size_t rest = strlen(in), room = sizeof raw;
+        CHECK(cd != (iconv_t)-1 && iconv(cd, &in, &rest, &o, &room) != (size_t)-1);
+        iconv_close(cd);
+        CHECK(take(raw, (size_t)(o - raw), false) && n_all > 0 && vcard_sure == sets[i].sure);
+        if (sets[i].sure) CHECK(str_eq(all[0]->name, sets[i].first));
+        else { // the person says which
+            Buf as = {0};
+            buf_str(&as, VCARD_AS ":cp1250\r\n"), buf_add(&as, raw, (size_t)(o - raw));
+            CHECK(take(as.p, as.n, false) && vcard_sure && str_eq(all[0]->name, sets[i].first));
+            buf_free(&as);
+        }
+    }
     CHECK(contacts_file("a.CSV") && contacts_file("a.ldif") && contacts_file("x.vcf") && !contacts_file("a.txt"));
     drop();
     printf(bad ? "%d failures\n" : "tables ok\n", bad);

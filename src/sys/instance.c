@@ -366,27 +366,20 @@ bool autostart_get(void) {
     char path[1200];
     Buf b = {0};
     autostart_path(path, "/" APP_ID ".desktop");
-    bool on = read_file(path, &b) && b.p && strstr(b.p, "[Desktop Entry]") && !strstr(b.p, "\nHidden=true") &&
+    bool on = late_read(path, &b) && b.p && strstr(b.p, "[Desktop Entry]") && !strstr(b.p, "\nHidden=true") &&
         !strstr(b.p, "\nX-GNOME-Autostart-enabled=false");
     buf_free(&b);
     return on;
 }
-typedef struct { const char *path, *dir; const Buf *text; } Autostart;
-static void autostart_do(void *user) { // that folder is the desktop's, not ours
-    const Autostart *a = user;
-    if (!a->text) unlink(a->path);
-    else if (!make_dirs(a->dir) || !write_file(a->path, a->text->p, a->text->n, 0644)) log_msg("autostart: %s", strerror(errno));
-}
 void autostart_set(bool on, bool hidden) {
-    char path[1200], dir[1200];
-    autostart_path(path, "/" APP_ID ".desktop");
-    autostart_path(dir, "");
-    if (!on) { run_outside(autostart_do, &(Autostart){path, dir, NULL}); return; }
+    char path[1200];
+    autostart_path(path, "/" APP_ID ".desktop"); // that folder is the desktop's, not ours
+    if (!on) { file_later(path, NULL, 0, 0, NULL, NULL); return; }
     char *command = our_command();
     Buf b = {0};
     buf_fmt(&b, "[Desktop Entry]\nType=Application\nName=" APP_NAME "\nIcon=" APP_ID "\nExec=%s%s\nX-GNOME-Autostart-enabled=true\n",
             command, hidden ? " --hidden" : "");
-    run_outside(autostart_do, &(Autostart){path, dir, &b});
+    file_later(path, b.p, b.n, 0644, NULL, NULL);
     buf_free(&b);
     free(command);
 }

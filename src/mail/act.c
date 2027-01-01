@@ -3,23 +3,28 @@
 // each with the thing before and after; undoing puts the first back.
 #include "mail/model.h"
 #include "mail/jmap_map.h"
+#include "base/loop.h"
+#include <math.h>
 
-typedef struct { Kind kind; int id; void *before, *after; bool quiet; } Change; // quiet: see act_quiet
-typedef struct {
+typedef struct { Kind kind; int id; void *before, *after; bool quiet, idle; } Change; // quiet: see act_quiet; idle: done again it was not done (into_nobody), so there is nothing of it to take back
+struct Action {
     char *name;
     Vec(Change) changes;
     bool hold;        // its ops wait, as they cannot be taken back
     Vec(Op *) held;
     int timer;
-} Action;
+    int apart;        // so many of its changes were done apart (act_adopt)
+    bool simple;      // all of them: it may be taken back in pieces as well
+};
 typedef Vec(Action *) Actions;
 static Actions done, undone;
 static Action *cur;
 static int depth;
+static u32 acts_ended; // so many that count
 bool act_restoring, act_quiet;
 static bool sending; // inside an action or its reversal: ops are gathered
 static bool undoing;
-static struct { bool on; Ints no; Dict is; MayNot why; } trial; // a deed that is only asked for: nothing is begun, made or changed
+static struct { bool on; Ints no; bool *is; MayNot why; } trial; // a deed that is only asked for: nothing is begun, made or changed
 static bool counting;      // a deed is asked for by a person: its name counts what may be changed
 static Ints allowed;       // these
 static const Ints *may_be; // or NULL: all of them
@@ -29,8 +34,9 @@ enum { MAX_UNDO = 200 };
 static const double HOLD = 12; // seconds in which even a deletion can be undone
 
 // ── Emails as things that change ────────────────────────────────
+static Email *met_as(int email);
 EState state_of(const Email *e) {
-    EState s = {.flags = e->flags, .snooze = e->snooze_until, .gone = !email_live(e->id), .thread = m.th[e->thread].hash};
+    EState s = {.flags = e->flags, .snooze = e->snooze_until, .gone = !email_live(e->id) && !met_as(e->id), .thread = m.th[e->thread].hash};
     for (int i = 0; i < e->boxes.n; i++) if (box_get(e->boxes.v[i])) vec_push(&s.boxes, e->boxes.v[i]); // not one that is being deleted, see act_box_gone: an Undo puts the letter back into it
     for (int i = 0; i < e->labels.n; i++) vec_push(&s.labels, e->labels.v[i]);
     return s;
@@ -41,7 +47,6 @@ void state_box(EState *s, int box, bool on) {
     for (int i = 0; i < s->boxes.n; i++) if (s->boxes.v[i] == box) { if (!on) vec_del(&s->boxes, i); return; }
     if (on && box) vec_push(&s->boxes, box);
 }
-static EState *state_kept(EState s) { EState *c = xmalloc(sizeof *c); *c = s; return c; } // takes what it holds
 static EState *state_copy(const EState *s) {
     EState *c = xcalloc(1, sizeof *c);
     c->flags = s->flags; c->snooze = s->snooze; c->gone = s->gone; c->thread = s->thread;
@@ -53,10 +58,44 @@ static bool state_eq(const EState *a, const EState *b) {
     return a->flags == b->flags && a->snooze == b->snooze && a->gone == b->gone && ints_eq(a->boxes.v, a->boxes.n, b->boxes.v, b->boxes.n) &&
            ints_eq(a->labels.v, a->labels.n, b->labels.v, b->labels.n);
 }
+static bool state_is(const Email *e, const EState *s) { // state_eq(state_of(e), s), and nothing is allocated: asked of each of 100,000
+    if (e->flags != s->flags || e->snooze_until != s->snooze || email_live(e->id) == s->gone || !ints_eq(e->labels.v, e->labels.n, s->labels.v, s->labels.n)) return false;
+    int n = 0;
+    for (int i = 0; i < e->boxes.n; i++) if (box_get(e->boxes.v[i]) && (n >= s->boxes.n || e->boxes.v[i] != s->boxes.v[n++])) return false;
+    return n == s->boxes.n;
+}
 static bool set_eq(const int *a, int na, const int *b, int nb) {
     if (na != nb) return false;
     for (int i = 0; i < na; i++) if (!ints_has(b, nb, a[i])) return false;
     return true;
+}
+
+// What an action keeps of its letters. When 100,000 are archived nearly all were the same before and are the same after, so those that are alike keep it together, counted.
+// Not the thread, which is another one for each: only where the letter goes to another account has it to be known
+typedef struct { EState s; int held; } Kept;
+static Kept *kept_last[8]; // the last ones, for the next to find
+static EState *kept_as(const Email *e) { // as it is now, where one of the last ones was just so. NULL: none was
+    for (int i = 0; i < COUNT(kept_last); i++) if (kept_last[i] && state_is(e, &kept_last[i]->s)) return kept_last[i]->held++, &kept_last[i]->s;
+    return NULL;
+}
+static void kept_drop(Kept *k) { if (k && !--k->held) state_free(&k->s), free(k); }
+static EState *state_kept(EState s, bool crosses) { // takes what it holds
+    if (!crosses) s.thread = 0;
+    for (int i = 0; !crosses && i < COUNT(kept_last); i++) {
+        Kept *k = kept_last[i];
+        if (!k || k->s.thread || !state_eq(&k->s, &s)) continue;
+        state_free(&s);
+        k->held++;
+        return &k->s;
+    }
+    Kept *k = xmalloc(sizeof *k);
+    *k = (Kept){s, 1};
+    if (crosses) return &k->s;
+    static int next;
+    kept_drop(kept_last[next]);
+    kept_last[next] = k, k->held++;
+    next = (next + 1) % COUNT(kept_last);
+    return &k->s;
 }
 
 // One op for all emails that change in the same way
@@ -125,11 +164,12 @@ static u32 group_next(void) { static u32 last; return last = last ? last + 1 : (
 // Two people become one: the one that stays goes first, and only when the server has taken that the others may go (engine_push_all). Else, where it was deleted elsewhere meanwhile, or the
 // server refuses it, there would be neither of them (960)
 // back: such a merge is taken back. Then those that are made anew come first, and the one takes his lines out only when they are there: else a server that makes nobody would leave them nowhere (970)
+static bool simple; // what is done now is many small things: nobody goes into anybody
 static void batch_people(bool back) {
     int one = -1, others = 0;
     #define CARD(i) str_eq(batch.ops.v[i]->kind, "ContactCard")
     #define OTHER(o) (back ? (o)->type == OP_PUT && !(o)->n && !(o)->from : (o)->type == OP_DEL)
-    for (int i = 0; i < batch.ops.n; i++) {
+    for (int i = 0; !simple && i < batch.ops.n; i++) {
         const Op *o = batch.ops.v[i];
         if (!CARD(i)) continue;
         others += OTHER(o);
@@ -300,13 +340,35 @@ static Op *bring_op(const Email *e, const EState *a, const EState *b, const Mail
     op_free(words);
     return o;
 }
+// The very same letter lay there already, and stands for both. This one is not shown any more, but Undo still knows it: it makes a copy of the other one where this one came from
+typedef struct { int email, account; char *jid; } Met;
+static Vec(Met) met;
+static int met_at(int email) { for (int i = 0; i < met.n; i++) if (met.v[i].email == email) return i; return -1; }
+static Email *met_as(int email) { const int i = met_at(email); Email *e = i < 0 ? NULL : model_find(met.v[i].account, met.v[i].jid); return e && email_live(e->id) ? e : NULL; }
+static void met_drop(int i) { if (i < 0) return; free(met.v[i].jid); vec_del(&met, i); }
+static void meets(Email *e, Email *twin, const char *jid) {
+    char none[24];
+    if (!twin) { // it has not been told of yet
+        twin = email_twin(e, e->account, jid, 0);
+        email_begin(twin, true);
+        twin->boxes.n = 0;
+        for (int i = 0; i < e->boxes.n; i++) vec_push(&twin->boxes, e->boxes.v[i]);
+        email_end(twin, true);
+    }
+    if (email_live(e->id)) email_hide(e, true);
+    snprintf(none, sizeof none, "=%d", e->id);
+    email_jid(e, none);
+    vec_push(&met, ((Met){e->id, twin->account, xstrdup(jid)}));
+}
 static void email_crosses(Email *e, const EState *now, const EState *to) {
     const Mailbox *into = box_get(to->boxes.v[0]);
     const bool live = email_live(e->id);
-    EState from = *now;
+    EState from = *now, as = {0};
     Away old = {0};
-    const int at = away_at(e->id);
+    const int at = away_at(e->id), k = met_at(e->id);
+    const Email *twin = met_as(e->id);
     if (live) email_hide(e, true);
+    if (twin) from = as = state_of(twin);
     if (at >= 0) { // it has not gone yet: that is called off, and it goes from where it still lies, or stays there
         old = away.v[at];
         vec_del(&away, at);
@@ -318,10 +380,10 @@ static void email_crosses(Email *e, const EState *now, const EState *to) {
         const u64 thread = to->thread && to->thread != now->thread ? to->thread : thread_there(from.thread, into->account);
         if (m.demo) email_rehome(e, into->account, e->jid, thread);
         else {
-            Op *o = bring_op(e, &from, to, into, false);
+            Op *o = bring_op(twin ? twin : e, &from, to, into, twin != NULL);
             char *ref = temp_ref(o->temp);
-            EState *was = state_copy(&from);
-            vec_push(&away, ((Away){e->id, e->account, xstrdup(e->jid), *was}));
+            EState *was = twin ? NULL : state_copy(&from);
+            if (was) vec_push(&away, ((Away){e->id, e->account, xstrdup(e->jid), *was}));
             free(was);
             email_rehome(e, into->account, ref, thread);
             send_op(o);
@@ -338,9 +400,10 @@ static void email_crosses(Email *e, const EState *now, const EState *to) {
     for (int i = 0; i < to->labels.n; i++) vec_push(&e->labels, to->labels.v[i]);
     e->flags = to->flags;
     e->snooze_until = to->snooze;
-    if (live) email_hide(e, false);
+    if (live || twin) email_hide(e, false);
+    met_drop(k);
     if (to->snooze && !lent(e)) times_note(to->snooze);
-    free(old.jid); state_free(&old.was);
+    free(old.jid); state_free(&old.was); state_free(&as);
 }
 void act_letter_here(int temp, const char *jid, bool theirs) {
     char *ref = temp_ref(temp);
@@ -350,7 +413,7 @@ void act_letter_here(int temp, const char *jid, bool theirs) {
     if (!e) return; // it has gone on, or an earlier run wanted a copy
     Email *twin = model_find(e->account, jid);
     away_drop(away_at(e->id));
-    if (twin && theirs) { email_drop(e); return; }
+    if (theirs) { meets(e, twin, jid); return; }
     if (twin) email_drop(twin);
     email_jid(e, jid);
     if (e->body != BODY_NONE) engine_want_body(e); // its files have other names there
@@ -373,6 +436,24 @@ static void stays_say(void *user) {
     }
     vec_free(&staying);
 }
+char **model_words(const Email *e, Arena *arena, int *n) {
+    char **v = arena_alloc(arena, (size_t)(32 + e->labels.n) * sizeof *v);
+    *n = 0;
+    for (u32 f = 1; f && f <= F_IMPORTANT; f <<= 1) if (e->flags & f && kw_of_flag(f)) v[(*n)++] = (char *)kw_of_flag(f);
+    for (int i = 0; i < e->labels.n; i++) { const Label *l = label_get(e->labels.v[i]); if (l) v[(*n)++] = arena_strndup(arena, l->keyword, strlen(l->keyword)); }
+    return v;
+}
+void model_letter_copied(int email, int account, const char *jid, char *const *boxes, int n, char *const *kw, int n_kw) {
+    const Email *e = email_known(email);
+    if (!e) return;
+    Email *c = email_twin(e, account, jid, 0);
+    email_begin(c, true);
+    c->boxes.n = 0;
+    for (int i = 0; i < n; i++) vec_push(&c->boxes, model_box(account, boxes[i])->id);
+    model_keywords(c, (const char *const *)kw, n_kw);
+    email_end(c, true);
+}
+bool act_staying(int account) { bool any = false; for (int i = 0; i < staying.n; i++) any |= staying.v[i].account == account; return any; } // that is said in a moment
 void act_letter_back(const Op *o, const char *why) {
     char *ref = temp_ref(o->temp);
     Email *e = model_find(o->account, ref);
@@ -445,7 +526,7 @@ static bool moved_on(const EState *now, const EState *a, const EState *b) {
 // What the letter is to be: only the difference from a to b is carried over, whatever else has changed it since. False: it would lie in
 // no mailbox, since that one is gone, and so it stays as it is
 static bool email_merged(EState *now, const EState *a, const EState *b) {
-    if (state_eq(now, a)) { state_free(now); EState *c = state_copy(b); *now = *c; free(c); }
+    if (state_eq(now, a)) { const u64 thread = b->thread ? b->thread : now->thread; state_free(now); EState *c = state_copy(b); *now = *c; now->thread = thread; free(c); }
     else {
         const bool on = moved_on(now, a, b); // with what belongs to the place
         const u32 junk = now->flags & F_JUNK;
@@ -465,8 +546,16 @@ static bool email_merged(EState *now, const EState *a, const EState *b) {
     for (int i = now->boxes.n; i-- > 0;) if (!box_there(now->boxes.v[i])) vec_del(&now->boxes, i);
     return now->gone || now->boxes.n || !b->boxes.n;
 }
+static bool plainly(const Email *e, const EState *a, const EState *b) { // it is still as a says, and has only to become b: nothing to be merged, no other account, no mailbox that is gone
+    if (!state_is(e, a) || (a->boxes.n && home_of(a) != e->account) || (b->boxes.n && home_of(b) != e->account)) return false;
+    for (int i = 0; i < b->boxes.n; i++) if (!box_get(b->boxes.v[i])) return false;
+    return true;
+}
 static void kemail_put(int id, const void *from, const void *to) {
     if (id >= m.n_em || !m.em[id] || !to) return;
+    const Email *same = met_as(id);
+    if (same && home_of(to) == same->account) id = same->id; // what was done to it there
+    if (from && plainly(m.em[id], from, to)) { email_turn(m.em[id], from, to); return; }
     EState now = state_of(m.em[id]);
     const EState *a = from, *b = to;
     // What waited for its Undo has not been sent. If the letter has changed all the same, a sync has brought it as the server has it: so it is right, but for being hidden
@@ -502,6 +591,7 @@ static void ktwin_put(int id, const void *from, const void *to) {
     t->on = to != NULL;
     if (!to) {
         Email *c = email_get(t->email);
+        if (met_at(t->email) >= 0) met_drop(met_at(t->email)), email_drop(email_known(t->email)); // nothing was made
         if (!c) return;
         away_drop(away_at(c->id));
         EState s = state_of(c);
@@ -539,8 +629,8 @@ static void twin_make(const Email *e, int box) {
     vec_push(&twins, ((Twin){.of = e->id, .box = box}));
     change(K_TWIN, twins.n, "");
 }
-static void *kemail_copy(const void *p) { return state_copy(p); }
-static void kemail_free(void *p) { state_free(p); free(p); }
+static void *kemail_copy(const void *p) { EState *c = state_copy(p), s = *c; free(c); return state_kept(s, true); }
+static void kemail_free(void *p) { kept_drop(p); } // an EState is what a Kept begins with
 static const KindInfo kind_email = {NULL, kemail_copy, kemail_free, kemail_put};
 static const KindInfo *const KINDS[K_KINDS] = {[K_EMAIL] = &kind_email, [K_BOX] = &kind_box, [K_LABEL] = &kind_label, [K_TEMPLATE] = &kind_template,
     [K_RULE] = &kind_rule, [K_CONTACT] = &kind_contact, [K_EVENT] = &kind_event, [K_CALENDAR] = &kind_calendar, [K_BLOCK] = &kind_block, [K_SAVED] = &kind_saved, [K_IMPORT] = &kind_import, [K_TWIN] = &kind_twin};
@@ -579,11 +669,12 @@ static void name_retire(char *name);
 static void action_free(Action *a, bool purge) {
     if (a->timer) loop_cancel(a->timer);
     for (int i = 0; i < a->held.n; i++) op_free(a->held.v[i]);
+    const bool many = a->changes.n > 1000; // then what they were goes a little at a time
     for (int i = 0; i < a->changes.n; i++) {
         Change *c = &a->changes.v[i];
         if (purge && c->kind == K_EMAIL && c->after && ((EState *)c->after)->gone) email_purge(c->id);
-        if (c->before) KINDS[c->kind]->free(c->before);
-        if (c->after) KINDS[c->kind]->free(c->after);
+        void *of[] = {c->before, c->after};
+        for (int k = 0; k < 2; k++) if (of[k] && many) after_frame(KINDS[c->kind]->free, of[k]); else if (of[k]) KINDS[c->kind]->free(of[k]);
     }
     vec_free(&a->held); vec_free(&a->changes);
     name_retire(a->name);
@@ -647,18 +738,21 @@ void act_commit(void) {
     }
 }
 void act_reset(void) {
-    vec_free(&trial.no); dict_free(&trial.is); vec_free(&allowed);
+    vec_free(&trial.no); vec_free(&allowed);
     may_be = NULL;
     drop_all(&done); drop_all(&undone);
     vec_free(&done); vec_free(&undone); vec_free(&batch.ops); vec_free(&batch.keys);
     while (away.n) away_drop(away.n - 1);
     vec_free(&away); vec_free(&twins);
+    while (met.n) met_drop(met.n - 1);
+    vec_free(&met);
     for (int i = 0; i < staying.n; i++) free(staying.v[i].subject), free(staying.v[i].why);
     vec_free(&staying);
     if (stays_timer) loop_cancel(stays_timer);
     stays_timer = 0;
     if (cur) action_free(cur, false);
     cur = NULL;
+    for (int i = 0; i < COUNT(kept_last); i++) kept_drop(kept_last[i]), kept_last[i] = NULL;
     depth = 0;
     sending = false;
 }
@@ -680,6 +774,8 @@ void act_end(const char *fmt, ...) {
         any |= c->kind != K_EMAIL || !state_eq(c->before, c->after);
     }
     if (!fmt || !any) { batch_out(NULL); action_free(a, true); return; }
+    acts_ended++;
+    a->simple = a->apart == a->changes.n;
     va_list ap;
     va_start(ap, fmt);
     Buf b = {0};
@@ -734,10 +830,18 @@ static int place_for(const Email *e, Role r) {
 }
 static void trial_no(const Email *e, MayNot why) {
     if (!trial.no.n) trial.why = why;
-    if (!dict_get(&trial.is, dict_of(e->id))) vec_push(&trial.no, e->id), dict_set(&trial.is, dict_of(e->id), 1);
+    if (!trial.is[e->id]) vec_push(&trial.no, e->id), trial.is[e->id] = true;
 }
 void change_email(Email *e, const EState *to) {
     MayNot why;
+    EState *is_so = cur && !trial.on && !missing ? kept_as(e) : NULL;
+    if (is_so && plainly(e, is_so, to) && !refused(e, is_so, to, &why)) { // as nearly all of 100,000
+        email_turn(e, is_so, to);
+        EState *then = kept_as(e);
+        vec_push(&cur->changes, ((Change){K_EMAIL, e->id, is_so, then ? then : state_kept(state_of(e), false), false}));
+        return;
+    }
+    kemail_free(is_so);
     EState was = state_of(e);
     May no = refused(e, &was, to, &why);
     if (!no && missing) no = bad(&why, MAY_NOWHERE, NULL, missing, e->account);
@@ -750,10 +854,10 @@ void change_email(Email *e, const EState *to) {
         email_turn(e, &was, to);
         batch_out(NULL);
     } else {
-        Change c = {K_EMAIL, e->id, state_kept(was), NULL, false};
-        email_turn(e, c.before, to);
-        c.after = state_kept(state_of(e));
-        vec_push(&cur->changes, c);
+        email_turn(e, &was, to);
+        const EState is = state_of(e);
+        const bool crosses = home_of(&was) != home_of(&is);
+        vec_push(&cur->changes, ((Change){K_EMAIL, e->id, state_kept(was, crosses), state_kept(is, crosses), false}));
         return;
     }
     state_free(&was);
@@ -866,15 +970,150 @@ static int events_of(const Action *a, bool back) { // how many events it is abou
     }
     return events_ready();
 }
+// ── Deeds that take long ────────────────────────────────────────
+// 50,000 contacts brought in, deleted, taken back or done again: a little at a time, so that the window goes on, says how far it is, and can stop it. After each piece everything is right: what
+// has been done is done, here and at the server. Stopped, it goes back the way it came, and nothing of it stays. Meanwhile it stands in no history, and nothing else is taken back
+typedef struct { LongDeed d; bool stopping; } Long;
+static Vec(Long) longs; // the first one goes on
+static int long_timer;
+double act_long_piece = .008; // seconds; a test takes shorter ones, to be in the middle wherever it runs
+static double long_share; // so much of the time of a piece goes into the deed itself. The rest is for what comes after it: its orders are written down, and that may take longer than the deed
+static void long_turn(void *user) {
+    (void)user;
+    long_timer = 0;
+    Long *l = &longs.v[0];
+    const double from = now_s();
+    const bool all = l->d.some(l->d.user, from + act_long_piece * long_share);
+    long_share = CLAMP(long_share * act_long_piece / MAX(now_s() - from, act_long_piece / 4), .02, 1.);
+    if (all) {
+        const Long over = *l;
+        vec_del(&longs, 0);
+        over.d.end(over.d.user, over.stopping);
+    }
+    if (longs.n && !long_timer) long_timer = loop_timer(.001, long_turn, NULL);
+}
+void act_long(const LongDeed *d) {
+    vec_push(&longs, ((Long){*d, d->stopping}));
+    if (longs.n == 1) long_share = .1; // nobody knows yet
+    if (!long_timer) long_timer = loop_timer(0, long_turn, NULL);
+}
+bool act_long_goes(float *part, int *kind, bool *stopping) {
+    if (!longs.n) return false;
+    if (part) *part = longs.v[0].d.part(longs.v[0].d.user);
+    if (kind) *kind = longs.v[0].d.kind;
+    if (stopping) *stopping = longs.v[0].stopping;
+    return true;
+}
+void act_long_stop(void) {
+    if (!longs.n || longs.v[0].stopping) return;
+    longs.v[0].stopping = true;
+    longs.v[0].d.stop(longs.v[0].d.user);
+}
+void act_long_end(void) { // at once, all of them: the program ends, or an account goes
+    while (longs.n) {
+        if (longs.v[0].d.back) act_long_stop();
+        const Long l = longs.v[0];
+        while (!l.d.some(l.d.user, INFINITY)) {}
+        vec_del(&longs, 0);
+        l.d.end(l.d.user, l.stopping);
+    }
+    if (long_timer) loop_cancel(long_timer), long_timer = 0;
+}
+Action *act_apart(void) { return xcalloc(1, sizeof(Action)); }
+void act_enter(Action *a) { cur = a, depth = 1, sending = simple = true; }
+void act_leave(void) { cur = NULL, depth = 0; batch_out(NULL); simple = false; }
+void act_adopt(Action *a) { // what was done apart is part of what is done now
+    cur->apart += a->changes.n;
+    for (int i = 0; i < a->changes.n; i++) vec_push(&cur->changes, a->changes.v[i]);
+    a->changes.n = 0;
+    action_free(a, false);
+}
+int act_size(const Action *a) { return a->changes.n; }
+static bool flip_some(Action *a, bool back, int *at, double until) { // at: so many are taken back (done again) already. true: all of them
+    sending = simple = true;
+    undoing = batch_back = back;
+    for (int n = 0; *at < a->changes.n && (!n++ || now_s() < until); ++*at) {
+        const Change *c = &a->changes.v[back ? a->changes.n - 1 - *at : *at];
+        act_quiet = quiet_flip(c, back);
+        KINDS[c->kind]->put(c->id, back ? c->after : c->before, back ? c->before : c->after);
+        act_quiet = false;
+    }
+    batch_out(NULL);
+    undoing = batch_back = simple = false;
+    return *at >= a->changes.n;
+}
+bool act_revert(Action *a, double until) { // the newest first. true: nothing of it is left, and a is gone
+    while (a->changes.n) {
+        int at = 0, had = a->changes.n;
+        const bool all = flip_some(a, true, &at, until);
+        for (int i = 0; i < at; i++) { Change *c = &a->changes.v[had - 1 - i]; if (c->before) KINDS[c->kind]->free(c->before); if (c->after) KINDS[c->kind]->free(c->after); }
+        a->changes.n = had - at;
+        if (!all) return false;
+    }
+    action_free(a, false);
+    return true;
+}
+typedef struct { Action *a; bool back, turned; int at, place; u32 ended; FlipFn then; } Flip; // turned: stopped, it goes the other way; place: where it stood
+static Flip *flipping;
+static bool flip_some_back(Flip *f, double until);
+static bool flip_on(void *user, double until) { Flip *f = user; return f->turned ? flip_some_back(f, until) : flip_some(f->a, f->back, &f->at, until); }
+static bool flip_some_back(Flip *f, double until) { // of f->at that were done, the last first
+    int at = f->a->changes.n - f->at; // from the other end the others have been done already
+    const bool all = flip_some(f->a, !f->back, &at, until);
+    f->at = f->a->changes.n - at;
+    return all;
+}
+static void flip_stop(void *user) { ((Flip *)user)->turned = true; }
+static float flip_part(void *user) { const Flip *f = user; return (float)f->at / (float)MAX(f->a->changes.n, 1); }
+static void flip_end(void *user, bool stopped) {
+    Flip *f = user;
+    flipping = NULL;
+    char *name = xstrdup(f->a->name ? f->a->name : "");
+    Actions *l = f->back == stopped ? &done : &undone; // where it stands now
+    if (l == &undone && f->ended != acts_ended) action_free(f->a, false); // something else was done meanwhile: as always, nothing can be done again then
+    else {
+        vec_push(l, f->a);
+        for (int i = l->n - 1; stopped && i > f->place; i--) l->v[i] = l->v[i - 1], l->v[i - 1] = f->a;
+    }
+    if (f->then) f->then(f->back, stopped, name);
+    free(name);
+    free(f);
+}
+bool act_flip_long(bool back, FlipFn then) {
+    Actions *from = back ? &done : &undone;
+    Action *a = from->n ? from->v[from->n - 1] : NULL;
+    if (flipping) return true; // still at it
+    if (!a || cur || !a->simple || a->hold) return false;
+    int photos = 0;
+    for (int i = 0; i < a->changes.n; i++) if (a->changes.v[i].kind == K_CONTACT) { const Contact *c = back ? a->changes.v[i].before : a->changes.v[i].after; photos += c && c->photo; }
+    if (!contacts_many(a->changes.n, photos)) return false;
+    Flip *f = flipping = xcalloc(1, sizeof *f);
+    *f = (Flip){.a = a, .back = back, .place = --from->n, .ended = acts_ended, .then = then};
+    act_long(&(LongDeed){.some = flip_on, .stop = flip_stop, .part = flip_part, .end = flip_end, .user = f, .kind = back ? LONG_UNDO : LONG_REDO});
+    return true;
+}
+// Two who become one again, and the one they go into has been deleted elsewhere meanwhile: what the others hold would go nowhere, and they after it. So they stay, and nothing of it is done
+static bool into_nobody(const Action *a, bool back) {
+    bool goes = false, gone = false;
+    for (int i = 0; i < a->changes.n && !back && !a->simple; i++) {
+        const Change *c = &a->changes.v[i];
+        if (c->kind != K_CONTACT || !c->before) continue;
+        goes |= !c->after && contact_get(contact_as_now(c->id));
+        gone |= c->after && !((const Contact *)c->after)->is_group && !contact_get(contact_as_now(c->id));
+    }
+    return goes && gone;
+}
 static bool flip(Actions *from, Actions *to, bool back, char *what, int max) {
-    if (!from->n || cur) return false;
+    if (!from->n || cur || flipping) return false;
     Action *a = from->v[--from->n];
     sending = true;
     act_restoring = a->hold && back;
     undoing = back;
     bool events = events_of(a, back) > 0;
+    const bool nobody = into_nobody(a, back);
     for (int i = 0; i < a->changes.n; i++) {
         Change *c = &a->changes.v[back ? a->changes.n - 1 - i : i];
+        if (c->idle || (nobody && c->kind == K_CONTACT)) { c->idle = !back; continue; }
         for (int k = 8; k <= 16 && i + k < a->changes.n; k += 8) { // see letters_ahead
             const Change *next = &a->changes.v[back ? a->changes.n - 1 - i - k : i + k];
             if (next->kind == K_EMAIL) letter_ahead(next->id, k == 8), __builtin_prefetch(next->before), __builtin_prefetch(next->after);
@@ -919,11 +1158,15 @@ const char *act_last(void) { return done.n ? done.v[done.n - 1]->name : NULL; }
 bool act_stuck(MayNot *why) {
     const Action *a = done.n ? done.v[done.n - 1] : NULL;
     MayNot no;
+    const void *same[2] = {0};
+    int same_in = 0; // the account. What is refused follows from it and from what the letter was and is to be: of 100,000 that are alike one is asked
     for (int i = 0; a && !a->hold && i < a->changes.n; i++) { // as the rights are now
         const Change *c = &a->changes.v[i];
+        if (c->kind == K_EMAIL && c->before && c->before == same[0] && c->after == same[1] && c->id < m.n_em && m.hot[c->id].account == same_in) continue;
         if (c->kind == K_IMPORT && import_stuck(c->id, why)) return true;
         const Email *e = c->kind == K_EMAIL && c->before && c->after && c->id < m.n_em ? m.em[c->id] : NULL;
         if (e && refused(e, c->after, c->before, why ? why : &no)) return true;
+        if (e) same[0] = c->before, same[1] = c->after, same_in = e->account;
     }
     return false;
 }
@@ -961,8 +1204,10 @@ NotBack act_lost(bool back) { // of what Undo or Redo would do now
             if (ours && from && to && !KINDS[c->kind]->get(c->id)) lost.things++; else some = true;
             continue;
         }
-        if (!from || !to || state_eq(from, to)) continue;
+        if (!from || !to || from == to || state_eq(from, to)) continue;
+        for (int k = 8; k <= 16 && i + k < a->changes.n; k += 8) if (a->changes.v[i + k].kind == K_EMAIL) letter_ahead(a->changes.v[i + k].id, k == 8);
         const Email *e = c->id < m.n_em ? m.em[c->id] : NULL;
+        if (e && plainly(e, from, to)) { some = true; continue; }
         EState now = {0}, is = {0};
         if (e) now = state_of(e), is = state_of(e);
         const bool on = e && !state_eq(&is, from) && moved_on(&is, from, to), stays = e && !email_merged(&now, from, to), same = e && on && state_eq(&now, &is);
@@ -1061,12 +1306,12 @@ const char *box_said(const Mailbox *b) {
 static const char *those_text(const int *emails, int n) {
     if (!counting || !may_be) return count_text(emails, n);
     Ints v = {0};
-    Dict may = {0};
-    for (int i = 0; i < may_be->n; i++) dict_set(&may, dict_of(may_be->v[i]), 1);
-    for (int i = 0; i < n; i++) if (dict_get(&may, dict_of(emails[i]))) vec_push(&v, emails[i]);
+    bool *may = xcalloc((size_t)m.n_em + 1, sizeof *may); // by id: there may be 100,000
+    for (int i = 0; i < may_be->n; i++) if (email_live(may_be->v[i])) may[may_be->v[i]] = true;
+    for (int i = 0; i < n; i++) if (email_live(emails[i]) && may[emails[i]]) vec_push(&v, emails[i]);
     const char *out = count_text(v.v, v.n);
     vec_free(&v);
-    dict_free(&may);
+    free(may);
     return out;
 }
 
@@ -1074,6 +1319,7 @@ static const char *those_text(const int *emails, int n) {
 static bool set_flag(const int *emails, int n, u32 flag, bool on) {
     bool any = false;
     for (int i = 0; i < n; i++) {
+        letters_ahead(emails, i, n);
         Email *e = email_get(emails[i]);
         if (!e || !(e->flags & flag) == !on) continue;
         EState s = state_of(e);
@@ -1105,22 +1351,30 @@ static bool any_lent(const int *emails, int n) {
     for (int i = 0; some && i < n; i++) if (email_live(emails[i]) && lent(m.em[emails[i]])) return true;
     return false;
 }
+// Of what somebody shares the server may still refuse some: they lie in a mailbox of the owner's that nobody here can see (465). So no number is said
+static const char *marked_text(const int *emails, int n) {
+    const char *c = those_text(emails, n);
+    return n > 1 && any_lent(emails, n) && !str_eq(c, tr("1 conversation")) ? tr("the letters") : c;
+}
 static const Ints *read_whole; // mailboxes that are marked as read with all that is still to be fetched
 static void do_flag(const int *emails, int n, u32 flag, bool on) {
-    const char *c = those_text(emails, n);
+    const char *c = marked_text(emails, n);
     act_begin();
     // A star or pin on a conversation sits on its newest letter; taking it off clears them all
     if (on && flag & (F_STAR | F_PINNED) && n > 1) {
-        Dict newest = {0}; // of each conversation: there may be 100,000
+        int *newest = xcalloc((size_t)m.n_th + 1, sizeof *newest); // of each conversation: there may be 100,000
         for (int i = 0; i < n; i++) {
             letters_ahead(emails, i, n);
             if (!email_live(emails[i])) continue;
-            const u64 thread = dict_of(m.hot[emails[i]].thread);
-            const Email *a = m.em[emails[i]], *b = email_get(dict_get(&newest, thread));
-            if (!b || a->date > b->date || (a->date == b->date && a->id > b->id)) dict_set(&newest, thread, a->id);
+            int *is = &newest[m.hot[emails[i]].thread];
+            const Email *a = m.em[emails[i]], *b = email_get(*is);
+            if (!b || a->date > b->date || (a->date == b->date && a->id > b->id)) *is = a->id;
         }
-        for (int i = 0; i < n; i++) if (email_live(emails[i]) && dict_get(&newest, dict_of(m.hot[emails[i]].thread)) == emails[i]) set_flag(&emails[i], 1, flag, true);
-        dict_free(&newest);
+        Ints those = {0};
+        for (int i = 0; i < n; i++) if (email_live(emails[i]) && newest[m.hot[emails[i]].thread] == emails[i]) vec_push(&those, emails[i]);
+        free(newest);
+        set_flag(those.v, those.n, flag, true);
+        vec_free(&those);
     } else set_flag(emails, n, flag, on);
     for (int i = 0; read_whole && i < read_whole->n; i++) {
         Mailbox t = *box_get(read_whole->v[i]);
@@ -1131,7 +1385,6 @@ static void do_flag(const int *emails, int n, u32 flag, bool on) {
     switch (flag) {
     case F_SEEN:
         if (!n) { act_end("%s", tr("Marked as read")); break; } // none of them is here yet
-        // Of what somebody shares the server may still refuse some: they lie in a mailbox of the owner's that nobody here can see (465)
         if (n > 1 && any_lent(emails, n)) act_end("%s", on ? tr("Marked as read") : tr("Marked as unread"));
         else act_end(on ? tr("Marked %s as read") : tr("Marked %s as unread"), c);
         break;
@@ -1344,7 +1597,7 @@ static void do_junk(const int *emails, int n, bool junk) {
 static void do_label(const int *emails, int n, int label, bool on) {
     Label *l = label_get(label);
     if (!l) return;
-    const char *c = those_text(emails, n);
+    const char *c = marked_text(emails, n);
     act_begin();
     for (int i = 0; i < n; i++) {
         Email *e = email_get(emails[i]);
@@ -1420,15 +1673,21 @@ static void try_out(Deed d, const int *v, int n, int to, int from) { // the deed
     case DEED_MOVE: if (to) { do_move(v, n, to, from); return; } break;
     case DEED_SEEN: case DEED_FLAG: break;
     }
+    const Email *last = NULL; // the one before. Of a mark the answer follows from the account and the mailboxes, and there may be 100,000
+    bool none = false;
     for (int i = 0; i < n; i++) {
+        letters_ahead(v, i, n);
         Email *e = email_get(v[i]);
         if (!e || !lent(e)) continue;
+        if (d != DEED_MOVE && last && last->account == e->account && ints_eq(last->boxes.v, last->boxes.n, e->boxes.v, e->boxes.n)) { if (none) trial_no(e, trial.why); last = e; continue; }
+        const int before = trial.no.n;
         EState s = state_of(e);
         if (d != DEED_MOVE) s.flags ^= d == DEED_SEEN ? F_SEEN : F_STAR;
         else if (only_leaves(e, from)) state_box(&s, here_of(e, from), false);
         else s.boxes.n = 0; // anywhere else
         change_email(e, &s);
         state_free(&s);
+        none = trial.no.n > before, last = e;
     }
 }
 // Whether a deed may be done with a letter follows from its account, its mailboxes and its marks, and from what else is chosen of its
@@ -1441,12 +1700,14 @@ int act_kinds(const int *emails, int n, int *out) {
     int k = 0;
 #define THREAD(e) ((e)->thread > 0 && (e)->thread < m.n_th ? (e)->thread : m.n_th)
     for (int i = 0; i < n; i++) {
+        letters_ahead(emails, i, n);
         const Email *e = email_get(emails[i]);
         if (!e) continue;
         const u64 is[] = {(u64)e->account, e->flags, (u64)e->snooze_until, m.hot[e->id].bits & H_MINE, in_flight(e), kind[THREAD(e)]};
         kind[THREAD(e)] = hash_bytes(e->boxes.v, (size_t)e->boxes.n * sizeof *e->boxes.v, hash_bytes(is, sizeof is, 574)) | 1;
     }
     for (int i = 0; i < n; i++) {
+        letters_ahead(emails, i, n);
         const Email *e = email_get(emails[i]);
         if (!e) continue;
         u8 *s = &stands[THREAD(e)];
@@ -1464,15 +1725,16 @@ int act_allowed(Deed d, int *emails, int n, int to, int from, MayNot *why) {
     const Mailbox *into = to > 0 ? box_get(to) : NULL;
     if (!any_lent(emails, n) && (!into || enters(into))) return n;
     trial.on = true, trial.no.n = 0, missing = ROLE_NONE;
+    trial.is = xcalloc((size_t)m.n_em + 1, sizeof *trial.is);
     try_out(d, emails, n, to, from);
     trial.on = false, missing = ROLE_NONE;
     if (why && trial.no.n) *why = trial.why, why->n = trial.no.n;
     int may = 0;
     Ints rest = {0};
-    for (int i = 0; i < n; i++) if (trial.no.n && dict_get(&trial.is, dict_of(emails[i]))) vec_push(&rest, emails[i]); else emails[may++] = emails[i];
+    for (int i = 0; i < n; i++) if (trial.no.n && email_live(emails[i]) && trial.is[emails[i]]) vec_push(&rest, emails[i]); else emails[may++] = emails[i];
     for (int i = 0; i < rest.n; i++) emails[may + i] = rest.v[i];
     vec_free(&rest);
-    dict_free(&trial.is);
+    free(trial.is), trial.is = NULL;
     return may;
 }
 // The deed is done on all of them, since what one letter is may decide about another (is there anything in the inbox, or only what
@@ -1701,7 +1963,7 @@ void times_email(Email *e) {
     for (int i = 0; i < reminds.n; i++) {
         Remind *r = &reminds.v[i];
         if (r->sent_jid || r->account != e->account || e->date < r->after - 120 || !str_eq(r->subject, e->subject) || !str_ieq(r->to, e->to.v[0].email)) continue;
-        r->sent_jid = xstrdup(e->jid);
+        r->sent_jid = mail_name(e);
         keep(KEEP_TIMES);
         return;
     }
@@ -1743,7 +2005,7 @@ void times_check(void) {
     for (int i = reminds.n; i-- > 0;) {
         Remind *r = &reminds.v[i];
         if (r->at > now) continue;
-        Email *e = r->sent_jid ? model_find(r->account, r->sent_jid) : NULL;
+        Email *e = mail_named(r->account, r->sent_jid);
         if (!e && now < r->at + 7 * 86400) { r->at = now + 600; continue; } // not here yet
         if (e && email_live(e->id) && !answered(e)) { wake(e, r->at); if (m.on_new && m.ready) m.on_new(e, m.new_user); }
         remind_free(r);
@@ -1794,6 +2056,6 @@ void times_load(const Json *j) {
         bool there = false;
         for (int i = 0; i < reminds.n; i++) there |= reminds.v[i].after == json_int(r, "after", 0) && str_eq(reminds.v[i].subject, json_str(r, "subject"));
         if (!there) vec_push(&reminds, ((Remind){(int)json_int(r, "account", 0), str_line(xstrdup(json_str(r, "subject"))), str_line(xstrdup(json_str(r, "to"))),
-                                     json_str(r, "sent") ? xstrdup(json_str(r, "sent")) : NULL, json_int(r, "after", 0), json_int(r, "at", 0)}));
+                                     mail_name_read((int)json_int(r, "account", 0), json_str(r, "sent")), json_int(r, "after", 0), json_int(r, "at", 0)}));
     }
 }

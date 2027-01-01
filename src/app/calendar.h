@@ -96,12 +96,15 @@ typedef struct {
     bool pick;                  // the name of the day was pressed: which day shall it be
     const CalEvent *asked;      // the invitation that is being read: it stands out
     bool asked_only;            // the calendar does not have it like that, and it is shown among what is there
-    Id chosen_id;               // of the chosen event, for screen readers
+    Id chosen_id, day_id;       // of the chosen event and of the day, for screen readers
 } CalView;
 extern CalView cal;
 
 typedef struct { CalEvent *e; i64 start, end; Span span; Color ink; } Item; // one occurrence, ready to draw
-int items_between(Day first, Day last, Item **out); // by start; frame arena. with cal.asked, where the calendar does not have it
+int items_between(Day first, Day last, Item **out);   // all of them, by the time here, whole days first
+int items_drawn(Day first, Day last, Item **out);     // as many as can be drawn: of a day with thousands the first ones
+int items_left(Day d);                                // how many of this day items_drawn left out // by day, whole days first, then by start; frame arena. with cal.asked, where the calendar does not have it
+int items_left_met(Day d);                            // those of them that were not declined
 void cal_setup(void);
 void cal_go(Day d, CalMode mode);               // turns the page when the period changes
 void cal_period(Day d, CalMode mode, Day *first, Day *last);
@@ -129,6 +132,7 @@ void label_struck(UI *ui, TextStyle st, Rect r, Color c, const char *s, bool str
 bool cal_can_edit(const CalEvent *e);
 void cal_choose(const Item *it);
 bool cal_is_chosen(const Item *it);
+void items_left_say(UI *ui, Id id, Rect r, Day d, int align); // "4401 more", if there are so many that they are not all drawn
 void cal_drawn(const Item *it, Rect r);         // remembers the place of the chosen one
 void cal_open_card(const Item *it, Rect anchor);
 Rect cal_aside(UI *ui, Rect r, float w, float h); // calendar_card.c: where something so large hangs from, for r not to lie under it
@@ -147,9 +151,13 @@ void cal_delete_event(const CalEvent *e, i64 occurrence);
 void cal_save_event(CalEvent *e, i64 occurrence, bool invite); // takes over e. invite: its guests are to hear of it, from us
 void cal_duplicate(const CalEvent *e, i64 occurrence);
 void cal_change_dialogs(void);
+void cal_answer_ask(const CalEvent *e, i64 day, int status, const char *note); // an answer to one of a series: only that one, or all?
+bool cal_answer_anew(const CalEvent *e, i64 day, bool other, const char *note); // is this day no longer what was on the screen? Then its card is opened. other: it is known already
+void cal_answer(const CalEvent *e, i64 day, int status, const char *note); // day 0: all of it. And says what became of it
 bool cal_asking(void);                          // the question about a series is open
 bool cal_answered(void);                        // false: the last one was closed without an answer, and nothing was done
 Hears cal_change_hears(const CalEvent *e, i64 occurrence); // who gets a letter when this is saved, whichever ones of a series are meant
+const char *cal_nowhere(void);                 // why there is none
 int cal_default(void);                          // the calendar new events go to, 0: none
 
 // For popups and menus: they are opened inside the scope of a page and drawn outside of it
@@ -175,6 +183,7 @@ bool hold_item(const Item *it);                 // it is the one that is held
 void item_hit(const Item *it, const Hit *h, Rect r); // clicks shared by all views
 
 void cal_planner(UI *ui, Rect r, float radius); // the pages in r, turned by fingers and by cal_go
+void cal_take_files(UI *ui, Rect over, Rect frame, float radius); // .ics files from another program
 void cal_keys(UI *ui);                          // the arrows and the rest, for the planner that has the keyboard
 void cal_event_from(const int *emails, int n, const Span *s); // calendar_beside.c: the form of a new event about this letter; s NULL: at the next half hour
 const char *cal_letter_title(void);             // what the event would be called that the held letter becomes
@@ -192,6 +201,7 @@ void agenda_day_view(Rect r, Day d);            // one day of it
 void today_ring(UI *ui, float cx, float cy, float radius, bool waves);
 // A small month. shows: any day of the month in view, changed by its arrows. Returns a clicked day, or INT32_MIN
 Day mini_month(UI *ui, Id id, float x, float y, Day *shows, Day picked, Day band_first, Day band_last, bool marks);
+void mini_month_focus(UI *ui, Id id, Day d); // the keyboard goes to that day of it
 enum { MINI_W = 212, MINI_H = 216 };
 
 int cal_people_list(UI *ui, Id list, Rect r, const Addr *found, int n, int row); // calendar_editor.c: completion below a field
@@ -205,6 +215,7 @@ float event_card_height(const CalEvent *e, bool said, float w);     // calendar_
 void cal_card_view(void);                                // the card of the chosen event
 void calendar_show(i64 when);                            // a moment, or a Day
 void calendar_show_event(int id, i64 start, bool all_day); // goes there and shows its card; id 0: only the day
+int imported_first(i64 *at);                             // the event that calendar_imported would show, 0: none
 void calendar_imported(void);                            // after cal_import: shows what came with the file
 void events_said(int fresh, int newer, int known, char *out, int n); // "Imported 2 events, 3 were there already", from what cal_brought counted
 bool calendar_command(Cmd c);

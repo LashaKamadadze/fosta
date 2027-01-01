@@ -1,4 +1,4 @@
-// uses: base/base.c base/json.c base/loop.c mail/model.c mail/lists.c mail/search.c mail/act.c mail/draft.c mail/draft_json.c mail/parts.c mail/plain.c mail/rules.c mail/calmodel.c mail/people.c mail/persons.c mail/demo.c mail/demoart.c mail/demoletters.c mail/demopages.c mail/jmap_map.c pim/ics.c pim/ics_line.c pim/ics_rule.c pim/zone.c pim/sieve.c pim/vcard.c pim/mime.c pim/mime_code.c pim/mime_head.c pim/mime_write.c pim/charset.c crypto/base64.c crypto/hash.c html/*.c font/*.c draw/*.c sys/box.c sys/box_lock.c net/url.c pim/box_text.c sys/box_image.c
+// uses: base/base.c base/json.c base/loop.c mail/model.c mail/lists.c mail/search.c mail/act.c mail/draft.c pim/outlook*.c mail/draft_json.c mail/parts.c mail/plain.c mail/rules.c mail/calmodel.c mail/people.c mail/persons.c mail/demo.c mail/demoart.c mail/demoletters.c mail/demopages.c mail/jmap_map.c pim/ics.c pim/ics_line.c pim/ics_rule.c pim/zone.c pim/sieve.c pim/vcard.c pim/mime.c pim/mime_code.c pim/mime_head.c pim/mime_write.c pim/charset.c crypto/base64.c crypto/hash.c html/*.c font/*.c draw/*.c sys/box.c sys/box_lock.c net/url.c pim/box_text.c sys/box_image.c
 // Contacts beside other programs and other computers: a card on a server full of things that Fosta does not show, and stories of
 // edits, merges, imports, deletions, undo and redo, while another computer writes into the same cards. After each step the server's
 // card differs from the one before only where the person has changed something.   STORIES=20000 SEED=7 b/obj/tests/cards
@@ -72,6 +72,7 @@ static bool server_patch(const char *jid, const char *patch) {
     return ok;
 }
 static char *card_told(const char *kind, const char *jid) { // as the engine tells it: the last news, with what is still on its way
+    if (str_eq(kind, "uid")) { for (int i = 0; i < store.n; i++) if (str_eq(store.v[i].uid, jid)) return xstrdup(store.v[i].jid); return NULL; }
     if (!str_eq(kind, "ContactCard") || *jid == '#') return NULL;
     const Card *c = card_in(&store, jid);
     char *t = c ? xstrdup(c->json) : NULL;
@@ -114,6 +115,7 @@ static void ops_go(void) { // the line is there: everything goes up in its order
             Arena a = {0};
             const bool wrote = c && o->group && jmap_card_news(read_json(&a, o->json), read_json(&a, c->json)); // (961)
             if (!wrote) card_out(&server, real(o->jids[0]));
+            else if (getenv("TALE")) printf("   it stays, for it was: %s\n   and is: %s\n", o->json, c->json);
             arena_free(&a);
             continue;
         }
@@ -242,8 +244,10 @@ static bool touched(const Touches *t, int since, const char *jid, const char *pa
     return false;
 }
 // Whatever is not among the touched is as it was
+static const char *step_from, *step_other; // of back_or_again: the card just before the step, and what it was on the other side of the step
 static void only_there(const char *what, const char *jid, const char *was, const char *now, const Touches *t, int since, bool entries) {
     Leaves a = leaves(was), b = leaves(now);
+    Leaves from = leaves(step_from), other = leaves(step_other);
     Arena arena = {0};
     const Json *w = read_json(&arena, was);
     for (int pass = 0; pass < 2; pass++) {
@@ -251,6 +255,9 @@ static void only_there(const char *what, const char *jid, const char *was, const
         for (int i = 0; i < x->n; i++) {
             const char *v = leaf(y, x->v[i].path);
             if (v && !strcmp(v, x->v[i].value)) continue;
+            // It was so before this step, and the step had nothing to do with it: an earlier one that was done again (a merge brings back what the other card has), which was looked at then
+            const char *p_ = x->v[i].path, *is = leaf(&b, p_), *before = leaf(&from, p_), *one = leaf(&a, p_), *two = leaf(&other, p_);
+            if (step_from && step_other && str_eq(is, before) && str_eq(one, two)) continue;
             char top[40], key[80] = "";
             const char *s = strchr(x->v[i].path, '\x1f');
             snprintf(top, sizeof top, "%.*s", s ? (int)(s - x->v[i].path) : 39, x->v[i].path);
@@ -265,12 +272,12 @@ static void only_there(const char *what, const char *jid, const char *was, const
         }
     }
     arena_free(&arena);
-    leaves_free(&a); leaves_free(&b);
+    leaves_free(&a); leaves_free(&b); leaves_free(&from); leaves_free(&other);
 }
 
 // ── A story ─────────────────────────────────────────────────────
 typedef Vec(Card) Cards;
-typedef struct { Cards before, after; int at; Touches mine; } Step;
+typedef struct { Cards before, after; int at; Touches mine; bool offline; } Step; // after: nobody in it means that all were gone. offline: it was not seen
 static Vec(Step) past, future;
 static Touches theirs;              // what the other computer has written
 static int clock_;                  // counts everything that happens
@@ -313,7 +320,7 @@ static char *shown_text(const Contact *c) { return contact_to_json(c, NULL); }
 static void step_done(Step *s, const Contact *want, const char *jid_) {
     char jid[12];
     snprintf(jid, sizeof jid, "%s", jid_ ? jid_ : "");
-    if (offline) { if (want) kind_contact.free((void *)want); vec_push(&past, *s); steps_clear(&future); return; }
+    if (offline) { s->offline = true; if (want) kind_contact.free((void *)want); vec_push(&past, *s); steps_clear(&future); return; }
     if (want) { // seen at once, before anything has gone out
         const Contact *is = contact_get(want->id);
         if (!is || !same_shown(is, want)) { char *a = shown_text(want), *b = is ? shown_text(is) : NULL; say_wrong("not seen at once", a, b); free(a); free(b); }
@@ -553,10 +560,25 @@ static void back_or_again(bool back) {
     Cards now = {0};
     cards_copy(&now, &server);
     int dead = 0; // deleted there since: they stay so (869)
-    if (!s.after.n) { cards_clear(&now); step_free(&s); steps_clear(&past); steps_clear(&future); while (act_undo(NULL, 0)) {} ops_go(); return; } // done without a line: what was where then is not known here
+    if (s.offline) { cards_clear(&now); step_free(&s); steps_clear(&past); steps_clear(&future); while (act_undo(NULL, 0)) {} ops_go(); return; } // done without a line: what was where then is not known here
     CHECK(back ? act_undo(NULL, 0) : act_redo(NULL, 0));
     ops_go();
     const Cards *want = back ? &s.before : &s.after;
+    bool nobody = false; // whom they go into has been deleted by another computer: then what they hold would go nowhere, and nothing of it is done
+    for (int i = 0; i < want->n && !back && str_starts(act_last(), "Merged"); i++) {
+        const Card *then = NULL;
+        bool here = false;
+        for (int k = 0; k < s.before.n; k++) if (str_eq(s.before.v[k].uid, want->v[i].uid)) then = &s.before.v[k];
+        for (int k = 0; k < now.n; k++) here |= str_eq(now.v[k].uid, want->v[i].uid);
+        nobody |= then && !here && !str_eq(then->json, want->v[i].json) && !strstr(then->json, "\"kind\":\"group\"");
+    }
+    if (nobody) {
+        for (int i = 0; i < now.n; i++) { const Card *is = card_in(&server, now.v[i].jid); if (!is || !str_eq(is->json, now.v[i].json)) say_wrong("he goes into nobody, and something was done", now.v[i].json, is ? is->json : NULL); }
+        if (server.n != now.n) say_wrong("he goes into nobody, and there are more than before", NULL, NULL);
+        cards_clear(&now);
+        vec_push(to, s);
+        return;
+    }
     // All cards of that time are there again, under their uids, but for what the other computer has written since
     Arena a = {0};
     for (int i = 0; i < want->n; i++) {
@@ -569,7 +591,12 @@ static void back_or_again(bool back) {
         if (!is) { say_wrong("a card has not come back", want->v[i].json, NULL); continue; }
         Touches t = {0}; // a card that was made anew has another id
         for (int k = 0; k < theirs.n; k++) if (theirs.v[k].at > s.at) { Touch x = theirs.v[k]; const Card *c = card_in(&now, x.jid); if (!c || str_eq(c->uid, uid)) memcpy(x.jid, is->jid, 12), vec_push(&t, x); }
+        const Cards *over = back ? &s.after : &s.before;
+        step_from = step_other = NULL;
+        for (int k = 0; k < now.n; k++) if (str_eq(now.v[k].uid, uid)) step_from = now.v[k].json;
+        for (int k = 0; k < over->n; k++) if (str_eq(over->v[k].uid, uid)) step_other = over->v[k].json;
         only_there(back ? "after undo" : "after redo", is->jid, want->v[i].json, is->json, &t, 0, true);
+        step_from = step_other = NULL;
         // and what that computer has written still stands there
         const Card *was = NULL;
         for (int k = 0; k < now.n; k++) if (str_eq(now.v[k].uid, uid)) was = &now.v[k];
@@ -578,7 +605,24 @@ static void back_or_again(bool back) {
         leaves_free(&old); leaves_free(&new);
         vec_free(&t);
     }
-    if (server.n != want->n - dead) say_wrong("so many cards should not be there", NULL, NULL);
+    // Done again, a merge takes the other one away, but not when somebody has written into its card since: that would be lost (961). Then it stands beside, and only then (1106). Which those
+    // are follows from what stood at the server just before this step, and not from what the program has left there
+    int kept = 0;
+    for (int i = 0; i < now.n && !back; i++) {
+        bool in_it = false, written = false, is = false;
+        for (int k = 0; k < want->n; k++) in_it |= str_eq(want->v[k].uid, now.v[i].uid);
+        const Card *was = NULL;
+        for (int k = 0; k < s.before.n && !in_it; k++) if (str_eq(s.before.v[k].uid, now.v[i].uid)) was = &s.before.v[k]; // what went into the other one
+        Leaves old = leaves(was ? was->json : NULL), new = leaves(now.v[i].json);
+        const bool merged = str_starts(act_last(), "Merged"); // who is deleted for good is deleted as he is
+        for (int k = 0; was && merged && k < new.n; k++) written |= !str_eq(leaf(&old, new.v[k].path), new.v[k].value); // Undo has made it anew just as it was: what is different now another computer has written
+        written |= !in_it && !was; // one who stayed beside in a step before this one is no matter of this step: he stays too
+        for (int k = 0; k < server.n; k++) is |= str_eq(server.v[k].uid, now.v[i].uid);
+        if (written && !is) say_wrong("somebody else has written into this card, and it is gone", now.v[i].json, NULL);
+        kept += written;
+        leaves_free(&old); leaves_free(&new);
+    }
+    if (server.n != want->n - dead + kept) say_wrong("so many cards should not be there", NULL, NULL);
     arena_free(&a);
     cards_clear(&now);
     vec_push(to, s);
@@ -597,6 +641,7 @@ static void tell_story(u64 seed) {
     cards_clear(&server); cards_clear(&store); steps_clear(&past); steps_clear(&future); vec_free(&theirs); ops_clear();
     for (int i = 0; i < 4; i++) { char jid[12], *t = random_card(i == 3); snprintf(jid, sizeof jid, "c%d", ++jids); card_put(&server, jid, t); free(t); }
     sync_up();
+    if (getenv("TALE")) for (int i = 0; i < server.n; i++) printf("   %s %s\n", server.v[i].jid, server.v[i].json);
     for (story_step = 0; story_step < 14; story_step++) {
         const u32 r = roll(100);
         if (r < 40) person_edits();
@@ -610,6 +655,9 @@ static void tell_story(u64 seed) {
         else if (r < 95) back_or_again(false);
         else if (!offline) offline = true;
         else line_back();
+        if (!getenv("TALE")) continue; // what stands at the server after each step
+        printf("-- %d %s%s, %d to be undone, the last: %s\n", story_step, r >= 95 ? offline ? "the line goes" : "the line is back" : story_of, offline ? ", offline" : "", past.n, act_last() ? act_last() : "");
+        for (int i = 0; i < server.n; i++) printf("   %s %.*s\n", server.v[i].jid, atoi(getenv("TALE")) > 1 ? atoi(getenv("TALE")) : 160, server.v[i].json);
     }
     if (offline) line_back();
     mail_shutdown();
@@ -837,6 +885,24 @@ static void two_accounts(void) {
         }
         CHECK(in == 2 && groups == 2 && contact_count() == 4);
     }
+    // The same file, and it is said that it goes into the first account: then nobody of the second is meant, and that one hears nothing of it. The group is whole there, with an Ana of its own
+    act_undo(NULL, 0);
+    ops_clear();
+    contacts_import_into(1);
+    for (int again = 0; again < 2; again++) {
+        CHECK(contacts_import_text(S, sizeof S - 1, err));
+        int in = 0, groups = 0, second = 0;
+        for (int i = 0; i < contact_count(); i++) {
+            const Contact *g = contact_at(i);
+            groups += g->is_group, second += g->account == 2;
+            for (int k = 0; k < g->members.n; k++) in += contact_get(g->members.v[k]) && contact_get(g->members.v[k])->account == 1;
+        }
+        CHECK((in == 2 && groups == 1 && second == 1 && contact_count() == 4) || (printf("    %d in %d groups, %d of the second account, %d in all\n", in, groups, second, contact_count()), false));
+        for (int i = 0; i < ops.n; i++) CHECK(ops.v[i]->account == 1);
+    }
+    contacts_import_into(0);
+    act_undo(NULL, 0), ops_clear();
+    CHECK(contact_count() == 1 && contacts_import_text(S, sizeof S - 1, err) && contact_count() == 4);
     // One is known and gets a number, one is new: taking that back deletes and changes, and is no merge (960)
     static const char T[] = "BEGIN:VCARD\nVERSION:3.0\nFN:Ana Lomidze\nEMAIL:ana@x.example\nTEL:+995599123456\nEND:VCARD\nBEGIN:VCARD\nVERSION:3.0\nFN:Lali\nEND:VCARD\n";
     CHECK(contacts_import_text(T, sizeof T - 1, err) && contact_count() == 5);
@@ -850,6 +916,16 @@ static void two_accounts(void) {
     CHECK(contacts_import_text(T, sizeof T - 1, err) && ops.n == 2 && ops.v[0]->account == 2 && ops.v[1]->account == 2);
     account_get(1)->can_contacts = true;
     CHECK(contacts_account() == 1);
+    // No server here keeps any: nothing is taken in that would be lost, and it is said (1119). One that has not said yet what it can counts as one that does
+    CHECK(contacts_kept());
+    account_get(1)->can_contacts = account_get(2)->can_contacts = false, account_get(2)->state = ACC_OK;
+    const int had = contact_count();
+    ops_clear();
+    CHECK(!contacts_kept() && !calendars_kept() && !contacts_import_text(T, sizeof T - 1, err) && strstr(err, "keeps no contacts") && contact_count() == had && !ops.n);
+    account_get(2)->can_calendar = true;
+    CHECK(calendars_kept() && !contacts_kept());
+    account_get(1)->state = ACC_OFFLINE, account_get(1)->can_send_later = account_get(1)->can_sieve = account_get(1)->can_vacation = false;
+    CHECK(contacts_kept());
     ops_clear();
     mail_shutdown();
 }

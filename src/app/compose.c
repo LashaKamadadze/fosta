@@ -41,6 +41,13 @@ static u64 fingerprint(Composer *c) {
     return hash_bytes(d->identity ? d->identity : "", d->identity ? strlen(d->identity) : 0, h);
 }
 u64 compose_state(Composer *c) { return fingerprint(c); }
+static void held_look(Composer *c) { // has somebody written on in it? Then it has other words, and gets another name: the older copy may open once more at the next start, and it may not take the place of these
+    const u64 now = c->held ? fingerprint(c) : 0;
+    if (!c->held_as) c->held_as = now;
+    if (!c->held || now == c->held_as) return;
+    c->held = 0, free(c->d.mark), c->d.mark = NULL;
+    draft_name(&c->d);
+}
 static void save_later(void *user) {
     Composer *c = of_user(user);
     if (!c) return;
@@ -62,12 +69,14 @@ void compose_touch(Composer *c) { c->touched = true; compose_redraw(c); }
 // A letter that will be encrypted is never saved in the open: not on the server, only sealed on this computer
 void compose_save(Composer *c) {
     if (c->save_timer) { loop_cancel(c->save_timer); c->save_timer = 0; }
-    if (!c->dirty || c->sent_at > 0) return;
+    if (!c->dirty) return;
+    if (c->sent_at > 0) { compose_save_soon(c); return; } // it is as good as gone. Should it stay after all, its last words are saved then, or the end of the program would wait for that for ever
+    held_look(c);
     letter_collect(c);
     keep_write(c);
     c->kept_name = keep_name(c);
-    if (!c->d.encrypt && account_get(c->d.account) && mail_online()) c->went_out = true;
-    if (!c->d.encrypt && !links_wait(c)) draft_save(&c->d); // else it would become a second draft: watch() saves it in a moment
+    if (!c->held && !c->d.encrypt && account_get(c->d.account) && mail_online()) c->went_out = true;
+    if (!c->held && !c->d.encrypt && !links_wait(c)) draft_save(&c->d); // else it would become a second draft: watch() saves it in a moment
     c->dirty = false;
     c->saved_once = true;
     c->seen = fingerprint(c);
@@ -108,7 +117,8 @@ static void watch(Composer *c) {
     if (now == c->seen) return;
     c->seen = now;
     c->touched = true;
-    c->leaving = 0; // somebody is writing on
+    held_look(c);
+    if (window_presses() != c->pressed) c->leaving = 0; // somebody is writing on. What changes by itself, as a file that is there now, does not call the end off: he would sit before a program that does not close
     double t = now_s();
     if (!c->dirty) c->changed_at = t;
     c->dirty = true;
@@ -185,7 +195,7 @@ static Composer *begin(Draft *d, int under) {
     for (int i = 0; i < c->d.files.n; i++) {
         OutFile *f = &c->d.files.v[i];
         if (!f->type) f->type = xstrdup(compose_type_of(f->name));
-        if (!f->blob && !f->error && !f->path && !f->data.n) f->error = xstrdup(tr("This file cannot be read")); // it was still being fetched when the letter was closed
+        if (!f->blob && !f->error && !f->path && !f->was && !f->data.n) f->error = xstrdup(tr("This file cannot be read")); // it was still being fetched when the letter was closed
     }
     c->saved_once = c->was_draft = c->d.draft_email != 0;
     c->focus_next = !c->d.to.n ? 1 : !c->subject.n ? 2 : 3;
@@ -253,10 +263,10 @@ static void composer_free(Composer *c) {
     for (int i = 0; i < c->was.n; i++) free(c->was.v[i].mark);
     vec_free(&c->was);
     for (int f = 0; f < FL_N; f++) buf_free(&c->f[f].in);
-    for (int i = 0; i < c->problems.n; i++) { free(c->problems.v[i].title), free(c->problems.v[i].text), free(c->problems.v[i].better); }
-    vec_free(&c->problems);
+    send_problems_free(c);
+    vec_free(&c->problems), send_approved_free(c);
     for (int i = 0; i < LINKS; i++) free(c->links[i]);
-    free(c->body_raw), free(c->sig_raw), free(c->quote_raw), free(c->quote_text), free(c->quote_seal), free(c->sig_of), free(c->answers_to), free(c->rich_html), free(c->rich_text);
+    free(c->beside), free(c->body_raw), free(c->sig_raw), free(c->quote_raw), free(c->quote_text), free(c->quote_seal), free(c->sig_of), free(c->answers_to), free(c->rich_html), free(c->rich_text);
     buf_free(&c->subject), buf_free(&c->link_text), buf_free(&c->link_url), buf_free(&c->plus);
     buf_free(&c->tpl_search), buf_free(&c->tpl_name), buf_free(&c->pick_time), pass_forget(c);
     draft_free(&c->d);
@@ -428,9 +438,12 @@ void compose_leave(Composer *c, bool keep) {
     if (c->dead) return;
     if (keep) {
         for (int f = 0; f < FL_N; f++) field_commit(c, f);
+        held_look(c);
+        if (c->held) c->dirty = true, c->d.rev = c->held - 1, c->held = 0; // as it is, and by the name and the number that it has each time
         if (c->dirty || (c->touched && !c->saved_once)) { c->dirty = true; compose_save(c); }
     }
     if (c->save_timer) { loop_cancel(c->save_timer); c->save_timer = 0; }
+    if (keep) draft_save_now(&c->d); // and not in a second: its copy goes as soon as nothing waits for the disk, and then the order has to stand there
     // Else its only copy waits for the next start. Without the key of our files the engine forgets drafts as well
     if (!keep || !(c->let_go || only_here(c) || c->unsent == UNSENT_LEFT || (mail_locked() && !draft_safe(&c->d)))) keep_drop(c->num);
     c->dead = true;
@@ -567,6 +580,7 @@ static void close_letter(Composer *c) {
     if (parts_lost(c)) { compose_speaks(c); return; } // the next time it closes
     for (int f = 0; f < FL_N; f++) field_commit(c, f);
     if (c->dirty || !c->saved_once) { c->dirty = true; compose_save(c); }
+    else if (keep_bare(c->num)) keep_write(c); // is the original still there?
     keep_flush(.1);
     if (safety(c) == SAFE) leave_now(c, LEAVE_CLOSE);
     else leave_when_safe(c, LEAVE_CLOSE);
@@ -595,9 +609,11 @@ static void throw_away(Composer *c) {
 void compose_drop(Composer *c) { throw_away(c); }
 static void fading_end(void);
 // What was sent, and has neither left nor found room on the disk: no letter is open to ask in, so the window asks
-static struct { bool asking, let_go; double since; int timer; } post;
+static struct { bool asking, let_go; double since; int timer; u64 when; } post; // when: of what was done until then the disk is asked whether it is certain (mail_certain)
 static bool post_safe(void) {
-    if (app.demo || mail_kept() || !mail_pending()) return true;
+    if (app.demo || !mail_pending()) return true;
+    if (!post.when) post.when = mail_certain_when();
+    if (mail_kept() && mail_certain(post.when) > 0) return true; // written is not enough: he ends the program, and switches the computer off
     bool asked = false, sent = false;
     for (int i = 0; i < app.composers.n; i++) asked |= app.composers.v[i]->let_go && !only_here(app.composers.v[i]);
     for (int i = 0; i < outbox_count(); i++) { int is = outbox_at(i).state; sent |= is == 0 || is == 1; }
@@ -608,7 +624,7 @@ static void post_look(void *user) {
     enum { WAIT = 2 }; // files of letters are being copied, and what can go goes
     post.timer = 0;
     if (!post.since) return;
-    if (post_safe()) { post.since = 0, post.asking = false; app_quit(); return; }
+    if (post_safe()) { post.since = 0, post.asking = false; post.let_go = true, app_quit(), post.let_go = false; return; }
     if (!post.asking && now_s() - post.since > WAIT) {
         post.asking = true;
         if (!app.ui) app_raise(NULL);
@@ -621,7 +637,7 @@ static void post_view(UI *ui) {
     int say = ui_confirm(ui, ui_id(ui, "post-ask"), &post.asking, tr("Not sent yet"),
                          tr("A letter or a change has not reached the server, and no copy could be kept. If you quit now, it is lost."), tr("Quit without saving"), true);
     if (!say) return;
-    post.since = 0, post.asking = false;
+    post.since = 0, post.asking = false, post.when = 0;
     if (say == 1) post.let_go = true, loop_post(quit_again, NULL);
 }
 static bool at_stake(Composer *c) { return !c->dead && !c->let_go && !app.demo && (c->touched || c->unsent == UNSENT_LEFT || only_here(c)) && !(compose_empty(c) && !c->saved_once); }
@@ -667,6 +683,7 @@ bool compose_close_all(void) {
         if (!at_stake(c)) continue;
         for (int f = 0; f < FL_N; f++) field_commit(c, f);
             if (c->dirty || !c->saved_once) { c->dirty = true; compose_save(c); }
+            else if (keep_bare(c->num)) keep_write(c);
     }
     keep_flush(.5);
     for (int i = 0; i < app.composers.n; i++) {
@@ -675,13 +692,14 @@ bool compose_close_all(void) {
         leave_when_safe(c, LEAVE_QUIT);
         return false;
     }
+    if (!post.since) post.when = 0; // asked anew: of all that has been done by now
     if (!post.let_go && !post_safe()) {
         if (!post.since) post.since = now_s();
-        if (!post.timer) post.timer = loop_timer(.1, post_look, NULL);
+        if (!post.timer) post.timer = loop_timer(.02, post_look, NULL);
         return false;
     }
     if (post.timer) loop_cancel(post.timer), post.timer = 0;
-    post.since = 0, post.asking = false;
+    post.since = 0, post.asking = false, post.when = 0;
     for (int i = 0; i < app.composers.n; i++) {
         Composer *c = app.composers.v[i];
         if (!c->dead) {
@@ -890,12 +908,12 @@ static float notes_view(Composer *c, UI *ui, float x, float y, float w, bool dra
     if (draw && c->unsent == UNSENT_SAY && !c->unsent_shown) c->unsent_shown = true, loop_timer(2, unsent_read, as_user(c)); // a program that is killed right after its start has told nobody
     for (int i = 0, n = notes_of(c, ui, v); i < n; i++) {
         Rect r = {x + 24, y + h + 10, w - 24 - 32, 0};
-        r.h = dl_paragraph(NULL, ui_type(ui, T_SMALL), r, 18, 5, 0, v[i].text, -1);
+        r.h = dl_paragraph(NULL, ui_type(ui, T_SMALL), r, 18, 40, 0, v[i].text, -1);
         h += r.h + 10;
         if (!draw) continue;
         const Theme *t = ui->t;
         dl_icon(ui->d, v[i].warns ? IC_WARNING : IC_INFO, x, r.y + 1, 16, v[i].warns ? t->warn : t->text2);
-        dl_paragraph(ui->d, ui_type(ui, T_SMALL), r, 18, 5, v[i].warns ? t->text : t->text2, v[i].text, -1);
+        dl_paragraph(ui->d, ui_type(ui, T_SMALL), r, 18, 40, v[i].warns ? t->text : t->text2, v[i].text, -1);
         ui_access(ui, comp_id(c, v[i].id), r, v[i].warns ? "status" : "label", v[i].text, NULL);
         if (!strcmp(v[i].id, "rough")) continue; // goes with the first change
         const char *off = arena_printf(&ui->frame, "%s-off", v[i].id);
@@ -957,7 +975,7 @@ static void foot_view(Composer *c, UI *ui, Rect r, float margin) {
     float cy = r.y + (r.h - 34) / 2;
 
     // Send, and beside it, on the same button, when
-    const char *label = c->wait_files ? tr("Waiting for files") : c->sealing ? c->d.encrypt ? tr("Encrypting") : c->d.sign ? tr("Signing") : tr("Loading the letter") : tr("Send");
+    const char *label = c->cert_waits ? tr("Checking the certificate") : c->wait_look ? tr("Checking") : c->wait_files ? tr("Waiting for files") : c->sealing ? c->d.encrypt ? tr("Encrypting") : c->d.sign ? tr("Signing") : tr("Loading the letter") : tr("Send");
     float w = ui_button_width(ui, IC_NONE, label, BTN_PRIMARY) + 4;
     Rect all = {in.x, cy, w + 30, 34}, send = {in.x, cy, w, 34}, later = {in.x + w, cy, 30, 34};
     Id sid = comp_id(c, "send"), lid = comp_id(c, "later");
@@ -1007,7 +1025,12 @@ static void foot_view(Composer *c, UI *ui, Rect r, float margin) {
     Rect at = {b.x, r.y, room, r.h};
     bool warns = is == NOWHERE;
 #define FITS(s) (text_width_l(ui->d, ui_type(ui, T_SMALL), s, -1) <= room)
-    if (is == NOWHERE) {
+    if (c->d.encrypt && c->seal_unsure && keep_state(c->num) != KEEP_DONE) { // before "Not saved": coming back open is worse than coming back older
+        whole = tr("The disk has not noted yet that Encrypt is on. If the computer goes off now, the letter may come back without it.");
+        state = tr("Encrypt is not saved");
+        ui_tooltip(ui, comp_id(c, "state"), at, whole);
+        warns = true;
+    } else if (is == NOWHERE) {
         if (!FITS(state)) state = tr("Not saved");
         ui_tooltip(ui, comp_id(c, "state"), at, whole);
     } else if (c->d.encrypt && open_left(c)) { // on this computer it is safe, but not yet from others
@@ -1016,11 +1039,21 @@ static void foot_view(Composer *c, UI *ui, Rect r, float margin) {
         ui_tooltip(ui, comp_id(c, "state"), at, whole);
         ui_repaint_in(ui, .5f);
         warns = true;
+    } else if (beside_there(c)) { // at the letter itself: several may have come back, and the message at the start says neither which one nor for how long
+        whole = state = tr("A newer version of this letter is in Drafts.");
+        ui_tooltip(ui, comp_id(c, "state"), at, whole);
+        ui_repaint_in(ui, 1);
+        warns = true;
     } else if (!c->d.encrypt && !c->dirty && c->saved_once && draft_trouble(&c->d)) { // on this disk, and the server will not have it, or not all of it
         whole = draft_trouble(&c->d);
         state = FITS(whole) ? whole : draft_safe(&c->d) ? tr("A file is missing") : tr("Not on the server yet");
         ui_tooltip(ui, comp_id(c, "state"), at, whole);
         ui_repaint_in(ui, 1);
+        warns = true;
+    } else if (is == SAFE && state && keep_bare(c->num) && !keep_reads(c->num) && (only_here(c) || !draft_safe(&c->d))) { // and the person may be about to tidy up
+        whole = tr("A file has no copy. Leave it where it is until the letter is sent.");
+        state = FITS(whole) ? whole : tr("A file has no copy");
+        ui_tooltip(ui, comp_id(c, "state"), at, whole);
         warns = true;
     } else if (is == SAFE && state && only_here(c)) {
         whole = tr("Saved on this computer");
@@ -1035,6 +1068,7 @@ static void foot_view(Composer *c, UI *ui, Rect r, float margin) {
         if (sign) dl_icon(ui->d, IC_WARNING, at.x + at.w - 16, at.y + (at.h - 16) / 2, 16, t->warn);
         else ui_text(ui, at, T_SMALL, warns ? t->warn : with_alpha(t->text2, a), 1, state);
         ui_access(ui, comp_id(c, "state"), at, "status", whole, NULL);
+        if (!warns) ui_access_quiet(ui, comp_id(c, "state"));
     }
 }
 
@@ -1447,13 +1481,6 @@ static void look_for_front(UI *ui) {
     }
 }
 
-bool compose_lies_here(const UI *ui) { // as it was drawn last
-    for (int i = 0; i < app.composers.n; i++) {
-        const Composer *c = app.composers.v[i];
-        if (!c->dead && !c->win && !c->under && !c->squeezed && c->place != PLACE_TAB && inside(c->sheet, ui->mx, ui->my)) return true;
-    }
-    return false;
-}
 void compose_views(Rect area) {
     UI *ui = app.ui;
     static bool restored;
@@ -1533,7 +1560,7 @@ void compose_views(Rect area) {
             dl_push_alpha(ui->d, .3f + .7f * rise);
             dl_shadow(ui->d, r, 10, 32, 6, t->shadow);
             dl_rect4(ui->d, r, t->sheet, (const float[4]){10, 10, 0, 0});
-            ui_hit(ui, comp_id(c, "ground"), r);
+            ui_cover(ui, comp_id(c, "ground"), r);
             Look look = {24, 52, 62, 10, true};
             sheet_view(c, ui, r, &look);
             dl_pop_alpha(ui->d);
@@ -1550,7 +1577,7 @@ void compose_views(Rect area) {
     if (narrow) { // the sheet is all there is
         leaving_begin(c, ui, &lift);
         dl_rect(ui->d, area, t->sheet, 0);
-        ui_hit(ui, comp_id(c, "ground"), area);
+        ui_cover(ui, comp_id(c, "ground"), area);
         Look k = {area.w < 480 ? 16 : 24, 52, 62, 0, true};
         sheet_view(c, ui, area, &k);
         leaving_end(ui);
@@ -1558,7 +1585,7 @@ void compose_views(Rect area) {
         float dim = ui_anim(ui, comp_id(c, "dim"), 1, .16f);
         dl_rect(ui->d, area, with_alpha(t->dark ? 0xFF0B1017 : 0xFF17202C, (t->dark ? .55f : .32f) * dim), 0);
         Id id = comp_id(c, "scrim");
-        if (ui_hit(ui, id, area).clicked) { c->place = PLACE_DOCK; ui_repaint(ui); }
+        if (ui_cover(ui, id, area).clicked) { c->place = PLACE_DOCK; ui_repaint(ui); }
         float w = MIN(LARGE_W, area.w - 48), h = area.h - 56;
         Rect r = {area.x + roundf((area.w - w) / 2), area.y + 28, w, h};
         bool sent = c->sent_at > 0;
@@ -1566,7 +1593,7 @@ void compose_views(Rect area) {
         leaving_begin(c, ui, &lift);
         dl_shadow(ui->d, r, 10, 48, 12, t->shadow);
         dl_rect(ui->d, r, t->sheet, 10);
-        ui_hit(ui, comp_id(c, "ground"), r);
+        ui_cover(ui, comp_id(c, "ground"), r);
         Look k = {40, 60, 72, 10, true};
         sheet_view(c, ui, r, &k);
         leaving_end(ui);

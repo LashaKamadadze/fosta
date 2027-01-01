@@ -4,6 +4,7 @@
 #include "steady.h"
 #include <assert.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -33,6 +34,21 @@ static bool elsewhere(void) { // the language, asked on another thread
 }
 static void speak(const char *lang) { snprintf(cfg.language, sizeof cfg.language, "%s", lang); settings_changed(); }
 
+// The disk takes its time: each writing waits until it is let go
+static struct { char *text; size_t n; FileDone done; void *user; } held[8];
+static int n_held;
+static void holds_back(const char *to, const void *p, size_t n, int mode, FileDone done, void *user) {
+    (void)to, (void)mode;
+    held[n_held].text = xstrndup(p, n), held[n_held].n = n, held[n_held].done = done, held[n_held++].user = user;
+}
+static bool held_read(const char *from, Buf *out) { if (!n_held) return read_file(from, out); buf_add(out, held[n_held - 1].text, held[n_held - 1].n); return true; }
+static atomic_int reads;
+static pthread_t reader;
+static bool who_reads(const char *from, Buf *out) { reader = pthread_self(); atomic_fetch_add(&reads, 1); return read_file(from, out); }
+static void let_go(void) {
+    for (int i = 0; i < n_held; i++) { assert(write_file(path, held[i].text, held[i].n, 0600)); free(held[i].text); held[i].done(held[i].user, 0); }
+    n_held = 0;
+}
 int main(void) {
     char dir[] = "/tmp/fosta-set-XXXXXX";
     assert(mkdtemp(dir));
@@ -241,6 +257,42 @@ int main(void) {
     assert(sender_allowed("nino@example.org") && !sender_allowed("demo@example.org") && !setting_get("only.here"));
     free(was_);
     free(after);
+
+    // Switched off, and on again while the first is still on its way, with another one or alone: the last word counts, on the disk as well
+    for (int way = 0; way < 2; way++) {
+        typeof(file_later) later_was = file_later;
+        typeof(late_read) read_was = late_read;
+        cfg.photo_place = true;
+        settings_flush();
+        file_later = holds_back, late_read = held_read;
+        cfg.photo_place = false;
+        settings_flush();
+        assert(n_held == 1);
+        cfg.photo_place = true;
+        if (way) cfg.markdown = !cfg.markdown;
+        settings_flush();
+        let_go();
+        file_later = later_was, late_read = read_was;
+        was_ = text();
+        assert(!strstr(was_, "photo_place = no"));
+        free(was_);
+        settings_forget();
+        settings_load();
+        assert(cfg.photo_place);
+    }
+    // While the program runs the file is read beside the window, and the words of another program in it stay
+    cfg.markdown = !cfg.markdown;
+    typeof(late_read) read_before = late_read;
+    late_read = who_reads;
+    settings_save();
+    for (double end = now_s() + 10; now_s() < end && !reads;) loop_step(.01);
+    assert(reads == 1 && !pthread_equal(reader, pthread_self())); // a folder that does not answer holds up nobody
+    cfg.photo_place = false;
+    settings_save();
+    for (double end = now_s() + 10; now_s() < end && !(has("photo_place = no") && has(cfg.markdown ? "markdown = yes" : "markdown = no"));) loop_step(.01);
+    assert(has("photo_place = no") && has(cfg.markdown ? "markdown = yes" : "markdown = no") && has("# my own words"));
+    late_read = read_before;
+    cfg.photo_place = true;
 
     char cmd[1300];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);

@@ -84,7 +84,8 @@ int main(void) {
     // It runs, and everything goes, also the list that says what it has
     begin_again();
     elsewhere = false;
-    CHECK(write_file(p, "x", 1, 0600));
+    static const char list[] = "fosta-where 1 0123456789abcdef0123456789abcdef\n"; // one that can be read: with rubbish in it nobody could say that all is gone
+    CHECK(write_file(p, list, sizeof list - 1, 0600));
     wipe_everything();
     CHECK(COMES(!wipe.on));
     CHECK(!wipe.left && nothing_left());

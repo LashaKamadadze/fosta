@@ -108,6 +108,12 @@ for_window [title="Second"] floating enable
     demo.drain()
     do("at 100 200 1200 900")
     demo.wait(r"0 motion 100.00 200.00")
+    do("mods 4 0 0 0")  # the pointer rests: what is held over a mailbox would be copied from now on
+    demo.wait(r"0 motion 100.00 200.00 ctrl")
+    do("wheel 1")
+    demo.wait(r"scroll 0.00 80.00 ctrl")
+    do("mods 0 0 0 0")
+    demo.wait(r"0 motion 100.00 200.00$")
     do("button 272 1", "button 272 0", "button 272 1", "button 272 0")
     demo.wait(r"button 0 down clicks 1"); demo.wait(r"button 0 up clicks 1"); demo.wait(r"button 0 down clicks 2")
     do("button 273 1", "button 273 0", "button 275 1", "button 275 0")

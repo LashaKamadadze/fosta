@@ -1,5 +1,5 @@
 // For libFuzzer, everything a letter or a program on the bus can bring:
-// bash tests/letter/fuzz.sh html|text|wire|talk|answers|mime|header|cal|card|crl|image|svg|pdf|json|bus|link|words|parts|split [seconds]
+// bash tests/letter/fuzz.sh html|text|wire|talk|answers|mime|header|cal|card|crl|outlook|image|svg|pdf|json|bus|link|words|parts|split [seconds]
 #include "base/base.h"
 int LLVMFuzzerTestOneInput(const u8 *p, size_t n);
 // Before the first input of each run: what has been wrong once. keep.sh keeps only examples that reach a new place, and drops those that alone hold a rule
@@ -959,9 +959,23 @@ int LLVMFuzzerTestOneInput(const u8 *p, size_t n) {
 #include "base/json.h"
 #include "mail/jmap.h"
 void addrs_free(Addrs *a) { for (int i = 0; i < a->n; i++) { free(a->v[i].name); free(a->v[i].email); } vec_free(a); }
+static bool me(const char *email, void *user) { return !strcmp(email, user); }
+static void events(Arena *a, const Json *j) { // {"now": an event, "was": it before, "patch": an order for it}, each as a server or a file may have it
+    const Json *now = json_get(j, "now") ? json_get(j, "now") : j, *was = json_get(j, "was") ? json_get(j, "was") : now, *to = json_get(j, "patch") ? json_get(j, "patch") : now;
+    for (int k = 0; k < 2; k++, now = jmap_event_sound(a, now)) {
+        Json **days, *x = NULL, *y = NULL;
+        const char **ids;
+        jmap_event_exceptions(a, now, &days, &ids); jmap_days_mine(a, now, me, (void *)"me@x"); jmap_days_healed(a, was, now);
+        const Json *order = jmap_event_fitted(a, was, now, to);
+        jmap_days_stand(a, now, order); jmap_days_single(a, now, order, &x, &y); jmap_days_first(a, now, order, &x); jmap_days_whole(a, now, order, true); jmap_days_stay(a, now, order); jmap_day_left(a, now, order);
+        jmap_answers_kept(a, now, order); jmap_order_there(a, now, order); jmap_link_told(a, now, order); jmap_guest_again(a, now, order); jmap_day_asked(a, now, to, order); jmap_unasked_kept(a, now, order, true);
+        jmap_back_patch(a, now, was); jmap_off_again(a, now, was); jmap_back_joined(a, now, was); jmap_guests_off(a, now, was); free(answer_patch_json(now, "D", to, me, (void *)"me@x"));
+    }
+}
 int LLVMFuzzerTestOneInput(const u8 *p, size_t n) {
     Arena a = {0};
     const Json *j = json_parse(&a, (const char *)p, n);
+    if (j && n < 8192) events(&a, j);
     if (j) {
         Buf b = {0};
         json_write(j, &b);
@@ -1012,49 +1026,99 @@ int LLVMFuzzerTestOneInput(const u8 *p, size_t n) {
 }
 #elif defined FUZZ_CRL // lists of withdrawn certificates, what is made of them, and the places that a certificate names
 #include "../../src/pim/smime_crl.c"
+static const u8 CA[] = {0x30, 0x0D, 0x31, 0x0B, 0x30, 0x09, 6, 3, 0x55, 4, 3, 0x0C, 2, 'C', 'A'}, KEEPER[] = {0x30, 0x0D, 0x31, 0x0B, 0x30, 0x09, 6, 3, 0x55, 4, 3, 0x0C, 2, 'K', 'P'}, place[] = {0x86, 10, 'h', 't', 't', 'p', ':', '/', '/', 'a', '/', 'b'};
 static void unheard(Der s, i64 when, int reason, void *user) { (void)s, (void)when, (void)reason, (void)user; }
-static void beside(const Buf *b, const Head *h, Der serial) { // whatever is looked for, what comes out stands in the table
-    Entry e;
-    if (table_find(b, h, serial, &e) && (e.n != serial.n || memcmp(e.serial, serial.p, serial.n))) abort();
+static void find_all(const Buf *b, const Head *h) { // each once, in order, to be found, and with a reason that exists
+    for (u32 i = 0; i < h->n; i++) {
+        Entry e, x;
+        memcpy(&e, b->p + sizeof *h + i * sizeof e, sizeof e);
+        if (e.reason > 10 || (i && memcmp(b->p + sizeof *h + (i - 1) * sizeof e, &e, KEY) >= 0) || !table_find(b, h, (Der){e.serial, e.n}, &x) || memcmp(&e, &x, sizeof e)) abort();
+    }
 }
 int LLVMFuzzerTestOneInput(const u8 *p, size_t n) {
-    static const u8 name[] = {0x30, 0x0D, 0x31, 0x0B, 0x30, 0x09, 6, 3, 0x55, 4, 3, 0x0C, 2, 'C', 'A'}, place[] = {0x86, 10, 'h', 't', 't', 'p', ':', '/', '/', 'a', '/', 'b'};
     if (n < 2) return 0;
-    const int kind = *p++ % 5;
+    const int how = *p++, kind = how % 5;
     n--;
     u8 *own = xmalloc(n); // so that a read beyond the end is seen
     memcpy(own, p, n);
     Buf in = {0}, out = {0};
     Head h;
-    if (kind == 0) { // a list, signed or not: that is looked at before
-        buf_add(&in, (u32[]){sizeof name, sizeof place}, 8);
-        buf_add(&in, name, sizeof name), buf_add(&in, place, sizeof place), buf_add(&in, own, n);
+    if (kind == 0) { // a list, signed or not: that is looked at before. Kept by the issuer himself or by somebody else
+        const Der by = how & 0x80 ? (Der){KEEPER, sizeof KEEPER} : (Der){CA, sizeof CA}, of = {CA, sizeof CA}, at = {place, sizeof place};
+        buf_add(&in, (u32[]){(u32)by.n, (u32)of.n, (u32)at.n}, 12);
+        buf_add(&in, by.p, by.n), buf_add(&in, of.p, of.n), buf_add(&in, at.p, at.n), buf_add(&in, own, n);
         box_do_crl((u8 *)in.p, in.n, &out);
-        if (out.n) { // then it is a table that the program takes, in order, with everything in it to be found
-            if (!table_sound(&out, &h)) { CrlHead c; if (!crl_read((Der){own, n}, (Der){name, sizeof name}, (Der){place, sizeof place}, &c, unheard, NULL) || c.from >= 0) abort(); } // begins before 1970
-            else for (u32 i = 0; i < h.n; i++) {
-                Entry e, x;
-                memcpy(&e, out.p + sizeof h + i * sizeof e, sizeof e);
-                if (e.reason == 8 || e.reason > 10 || !table_find(&out, &h, (Der){e.serial, e.n}, &x)) abort();
-            }
+        CrlHead c;
+        const bool good = crl_read((Der){own, n}, &(CrlWant){by, of, at}, &c, unheard, NULL);
+        if (good != (out.n > 0)) abort();
+        if (out.n && !head_sound(&out, &h, 0)) { if (c.from >= 0) abort(); } // begins before 1970
+        else if (out.n) {
+            if (h.fresh_n > n || h.fresh_at > n - h.fresh_n) abort();
+            find_all(&out, &h);
         }
     } else if (kind == 1) box_do_crl(own, n, &out); // all of what goes into the box
-    else if (kind == 2) { // what a box says that lies
+    else if (kind == 2) { // what a box says that lies, or a file: as it comes, and with what the program puts behind it
         buf_add(&out, own, n);
-        if (n > 40 && table_sound(&out, &h)) beside(&out, &h, (Der){own + 33, own[32] % 24});
-    } else if (kind == 3) { // the places
-        Der places = {own, n}, names;
-        while (next_place(&places, &names, &in)) {
-            if (!in.n || memchr(in.p, 0, in.n) || names.p < own || names.p + names.n > own + n) abort();
-            for (const char *s = in.p; *s; s += strcspn(s, "\n"), s += *s == '\n') if (!str_istarts(s, "http://") && !str_istarts(s, "https://")) abort();
+        if (n > sizeof h + 24 && head_sound(&out, &h, 0)) { Entry e; const Der serial = {own + sizeof h + 1, own[sizeof h] % 24}; if (table_find(&out, &h, serial, &e) && (e.n != serial.n || memcmp(e.serial, serial.p, serial.n))) abort(); }
+        if (table_sound(&out, &h)) {
+            const Der f = table_fresh(&out, &h), s = table_signer(&out, &h);
+            if (f.p < (u8 *)out.p + sizeof h || f.p + f.n != s.p || s.p + s.n != (u8 *)out.p + out.n) abort();
+            goes_with(&out, &h, &out, &h);
         }
+    } else if (kind == 3) { // the places
+        Der places = {own, n};
+        DerItem it;
+        CrlPlace at = {0};
+        while (crl_place(&places, (Der){CA, sizeof CA}, &at)) {
+            if (!at.names.n || at.reasons & ~CRL_ALL || (at.by.n && (at.by.p < own || at.by.p + at.by.n > own + n))) abort();
+            for (Der d = buf_der(&at.names); d.n;) if (!der_next(&d, &it)) abort(); // what is written out can be read again
+            web_of(buf_der(&at.names), &in);
+            for (const char *s = in.p; s && in.n && *s; s += strcspn(s, "\n"), s += *s == '\n') if (!str_istarts(s, "http://") && !str_istarts(s, "https://")) abort();
+        }
+        buf_free(&at.names);
     } else { // the outside: nobody has signed that
         Cert c = {.key_type = PK_ED25519, .key_usage = -1, .key_point = {(const u8 *)"\x3b\x6a\x27\xbc\xce\xb6\xa4\x2d\x62\xa3\xa8\xd0\x2a\x6f\x0d\x73\x65\x32\x15\x77\x1d\xe2\x43\xa6\x3a\xc0\x48\xa1\x8b\x59\xda\x29", 32}};
         Der tbs;
+        crl_issuer((Der){own, n}, &tbs);
         if (crl_signed((Der){own, n}, &c, &tbs)) abort();
     }
     free(own);
     buf_free(&in), buf_free(&out);
+    return 0;
+}
+#elif defined FUZZ_OUTLOOK // winmail.dat and .msg (outlook.c): what goes into the box, and whoever reads what comes out of it
+#include "pim/pim.h"
+#include "sys/box.h"
+void event_free(CalEvent *e);
+static void meetings(const Mime *m, int *left) {
+    for (; m && --*left > 0; m = m->next) {
+        if (str_eq(m->type, "text/calendar")) {
+            CalEvent **v;
+            char method[16];
+            i64 at[32];
+            const int c = ics_parse(m->body.p ? m->body.p : "", m->body.n, &v, method);
+            if (c < 1) abort(); // it was written by us: one that nobody can read is none
+            for (int i = 0; i < c; i++) { rrule_expand(v[i], v[i]->start, v[i]->start + 400 * 86400, at, COUNT(at)); if (v[i]->end < v[i]->start) abort(); event_free(v[i]); }
+            free(v);
+        }
+        meetings(m->child, left);
+    }
+}
+int LLVMFuzzerTestOneInput(const u8 *p, size_t n) {
+    u8 *own = xmalloc(n ? n : 1); // exactly as long as it is
+    if (n) memcpy(own, p, n);
+    Buf out = {0};
+    outlook_begins(own, n); // which brings the file along: box_do_outlook alone is weak
+    box_do_outlook(own, n, &out);
+    if (out.n > 60 * n + 20000) abort(); // it cannot be made to grow without end
+    if (out.n) {
+        int left = 3000;
+        if (*out.p != OUTLOOK_ALL && *out.p != OUTLOOK_SOME) abort();
+        Mime *m = mime_parse(out.p + 1, out.n - 1);
+        meetings(m, &left);
+        mime_free(m);
+    }
+    free(own), buf_free(&out);
     return 0;
 }
 #elif defined FUZZ_LINK

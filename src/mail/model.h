@@ -22,6 +22,7 @@ typedef struct { u64 *h; int *v; int cap, used; } Dict;
 static inline u64 dict_of(int id) { return (u64)id * 0x9E3779B97F4A7C15u; } // a key for an id: small numbers in a row would all lie together
 int dict_get(const Dict *d, u64 h);        // 0: not there
 void dict_set(Dict *d, u64 h, int v);      // v 0 removes
+void dict_room(Dict *d, int more);         // for so many that are about to come: else all move each time it has to grow
 void dict_free(Dict *d);
 u64 jid_hash(int account, const char *s);  // seeded per run
 u64 key_nocase(const char *s);             // addresses
@@ -62,7 +63,7 @@ extern Model m;
 // Letters lie all over the memory, and to wait for each of 100,000 is most of what a deed on them takes: asked for ahead, they are there when their turn comes
 static inline void letter_ahead(int id, bool inside) {
     const Email *e = id > 0 && id < m.n_em ? m.em[id] : NULL;
-    if (inside && e) __builtin_prefetch(e->boxes.v), __builtin_prefetch(e->jid);
+    if (inside && e) __builtin_prefetch(e->boxes.v), __builtin_prefetch(e->jid), __builtin_prefetch(&m.th[e->thread]);
     else if (e) __builtin_prefetch(e), __builtin_prefetch((const char *)e + 64), __builtin_prefetch(&m.hot[id]);
 }
 static inline void letters_ahead(const int *v, int i, int n) { // the i-th of them is about to be looked at
@@ -106,7 +107,7 @@ Account *account_of(int id);
 
 // ── Small things kept on disk ───────────────────────────────────
 typedef enum { KEEP_LABELS, KEEP_BOXES, KEEP_TEMPLATES, KEEP_RULES, KEEP_RECENT, KEEP_SAVED, KEEP_PEOPLE, KEEP_BLOCKED, KEEP_TIMES,
-               KEEP_OUTBOX, KEEP_SEALS, KEEP_IMPORTS, KEEP_COUNT } Keep;
+               KEEP_OUTBOX, KEEP_SEALS, KEEP_IMPORTS, KEEP_BOOK, KEEP_DAYS_OUT, KEEP_COUNT } Keep;
 void keep(Keep k);                           // write it soon
 void keep_with(Keep k, Op *op);              // gives the op to the engine, and k is on the disk in the same moment
 void keep_now(void);
@@ -124,13 +125,17 @@ void blocked_save(JW *w); void blocked_load(const Json *j);
 void times_save(JW *w); void times_load(const Json *j);
 void outbox_save(JW *w); void outbox_load(const Json *j);
 void imports_save(JW *w); void imports_load(const Json *j);
+void book_save(JW *w); void book_load(const Json *j);
+void days_out_save(JW *w); void days_out_load(const Json *j);
+void days_out_account_gone(const char *email);
+void days_out_again(void); // calmodel.c: events have come from the server
 
 // ── Lists and search ────────────────────────────────────────────
 typedef struct SNode SNode;
 SNode *search_parse(const char *q);          // NULL: matches everything
 void search_free(SNode *s);
 bool search_hidden_too(const SNode *s);      // asks for the trash or spam
-void search_run(const SNode *s, u64 *bits);  // one bit per email id, m.n_em of them
+bool search_run(const SNode *s, u64 *bits);  // one bit per email id, m.n_em of them. False: some letters wait still to be read, and are not named (search_behind)
 bool search_one(const SNode *s, int email);  // the same answer for one, without the index
 // The same, but where what is here does not say it. ASK: the words may stand in the text or the files, which are not here, and the server has seen them. LOOK: what the server
 // was asked is wider than the question (it knows no pictures, and phrases as it likes): the text has to be fetched first. blind: the text was not here when the server answered
@@ -141,6 +146,7 @@ bool text_whole(const Email *e);             // and nothing of it is missing
 enum { SEARCH_NEGATES = 1, SEARCH_WIDE = 2, SEARCH_TEXT = 4 };
 int search_kinds(const SNode *s);            // has a "not" in it; the server was asked for more; looks into texts and files, which may not be here
 void search_index(Email *e);                 // its text is new or changed
+bool search_behind(void);                    // letters wait to be read; CH_SEARCH says when that is over, if a search has asked
 void search_finish(void);                    // index what still waits
 void search_reset(void);
 void searches_reset(void);                   // saved and recent ones
@@ -176,6 +182,14 @@ void email_put(Email *e, const EState *to);   // of a kind's put: makes the lett
 void boxes_send(int account, const char *jid, int to, int from); // the same for a letter that is only on the server so far
 void act_joins(Email *e, const EState *to, int box); // it has only come now, and box was marked as read before that
 void act_read_all(const int *emails, int n, const Ints *boxes); // boxes: with what is still to be fetched of these
+// A deed that takes long. some: goes on until then; true: over. stop: from now on it goes back. end: the last call. back: when the program ends in the middle of it nothing of it is to stay. stopping: it goes back from the beginning
+typedef struct { bool (*some)(void *user, double until); void (*stop)(void *user); float (*part)(void *user); void (*end)(void *user, bool stopped); void *user; int kind; bool back, stopping; } LongDeed;
+void act_long(const LongDeed *d);
+Action *act_apart(void);                     // an action in no history: what is done between act_enter and act_leave belongs to it, and has gone to the engine then
+void act_enter(Action *a);
+void act_leave(void);
+bool act_revert(Action *a, double until);
+int act_size(const Action *a);
 void act_hold(void);                         // cannot be taken back once sent: send it after a while
 void change(Kind k, int id, const void *to);
 void change_made(Kind k, int id, void *after); // it is new, and here already, with its op; takes after, a copy of it
@@ -195,6 +209,7 @@ void events_do(void);
 void label_joins(int from, int into);        // letters and rules that have the one get the other
 void act_rename_label(int from, int to);
 bool box_fits(int id, int parent);           // a mailbox can lie in that one, 0: at the top
+int contact_as_now(int id);                  // people.c: the number that somebody in a step of Undo has by now
 extern bool act_restoring;                   // taking back what was never sent: old server ids still hold
 bool box_held(int id);
 int act_box_gone(int account, const char *jid); // its number, or 0
@@ -204,6 +219,7 @@ bool act_gone(int email);                    // deleted for good, and still in t
 void act_held_over(Email *e);                // what waits for second thoughts, laid over what the server has just said of it
 int act_held(int account);
 void act_letter_here(int temp, const char *jid, bool theirs); // one that was on its way into another account has its id there. theirs: it had been there before, and that one is shown already
+bool act_staying(int account);
 void act_letter_back(const Op *o, const char *why); // it does not come: it is shown where it lies
 void act_commit(void);                       // before leaving: send what is held
 void event_moved_back(int account, const char *ref, int from, const char *jid);
@@ -243,10 +259,10 @@ bool outbox_hides(const Email *e);   // the draft of a letter that waits in the 
 void outbox_arrived(const Email *e);         // one of ours is on the server: the one shown in its place goes
 bool outbox_blob(const char *blob, BlobFn fn, void *user); // a file of a letter that waits
 void exports_account_gone(int id);
+void exports_other(int by);                  // so many more, or fewer, that are no letters
 void exports_stop(void);                    // before the engine ends
 void receipt_send(const Email *e);           // says that it was displayed, RFC 8098
-void account_say(Account *a, const char *what); // something did not go through: said in the settings and, once, in the window. a: may be NULL
-void letter_say(Account *a, const char *subject, const char *what); // the same about one letter, where that is not to be seen: with its subject
+void letter_say(Account *a, const char *subject, const char *what); // as account_say, about one letter, where that is not to be seen: with its subject
 const char *taken_subject(int temp);         // of a letter that was taken back in this run, by the number of its order; NULL: not known
 bool drafts_adopt(Email *e);                 // a draft arrived that we already show
 bool drafts_keep(Email *e);                  // it is being written: stays, though the server replaced it

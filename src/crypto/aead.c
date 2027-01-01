@@ -81,7 +81,7 @@ __attribute__((target("avx2"))) static void chacha_avx2(u32 s[16], const u8 *in,
 #endif
 static void chacha_plain(u32 s[16], const u8 *in, u8 *out, size_t n) { chacha_any(s, in, out, n); }
 
-void chacha20(const u8 key[32], u32 counter, const u8 nonce[12], const u8 *in, u8 *out, size_t n) {
+CLEAN_VOID(chacha20, BELOW_4K, (const u8 key[32], u32 counter, const u8 nonce[12], const u8 *in, u8 *out, size_t n), (key, counter, nonce, in, out, n)) {
     if (n > (((u64)1 << 32) - counter) * 64) die("too much data for one ChaCha20 nonce");
     u32 s[16];
     chacha_state(s, key, counter, nonce);
@@ -91,7 +91,6 @@ void chacha20(const u8 key[32], u32 counter, const u8 nonce[12], const u8 *in, u
 #endif
         chacha_plain(s, in, out, n);
     wipe(s, sizeof s);
-    wipe_stack(); // the key and the stream lay there in lanes
 }
 
 // ── Poly1305: numbers of 44, 44 and 42 bits ─────────────────────
@@ -164,11 +163,11 @@ static void chapoly_tag(const u8 key[32], const u8 nonce[12], const void *aad, s
     poly_end(&p, tag);
     wipe(first, sizeof first);
 }
-void chapoly_seal(const u8 key[32], const u8 nonce[12], const void *aad, size_t an, const u8 *in, size_t n, u8 *out, u8 tag[16]) {
+CLEAN_VOID(chapoly_seal, BELOW_4K, (const u8 key[32], const u8 nonce[12], const void *aad, size_t an, const u8 *in, size_t n, u8 *out, u8 tag[16]), (key, nonce, aad, an, in, n, out, tag)) {
     chacha20(key, 1, nonce, in, out, n);
     chapoly_tag(key, nonce, aad, an, out, n, tag);
 }
-bool chapoly_open(const u8 key[32], const u8 nonce[12], const void *aad, size_t an, const u8 *in, size_t n, const u8 tag[16], u8 *out) {
+CLEAN(bool, chapoly_open, BELOW_4K, (const u8 key[32], const u8 nonce[12], const void *aad, size_t an, const u8 *in, size_t n, const u8 tag[16], u8 *out), (key, nonce, aad, an, in, n, tag, out)) {
     u8 want[16];
     if (n > ((u64)1 << 32) * 64 - 64) return false;
     chapoly_tag(key, nonce, aad, an, in, n, want);
@@ -395,7 +394,7 @@ static u32 sub_word(u32 w) {
     memcpy(&w, &s[0], 4);
     return w;
 }
-void aes_init(Aes *a, const u8 *key, int bits) {
+CLEAN_VOID(aes_init, BELOW_4K, (Aes *a, const u8 *key, int bits), (a, key, bits)) {
     if (bits != 128 && bits != 192 && bits != 256) die("no AES with %d bits", bits);
     int nk = bits / 32;
     a->rounds = nk + 6;
@@ -415,12 +414,8 @@ void aes_init(Aes *a, const u8 *key, int bits) {
         } else if (nk == 8 && i % 8 == 4) t = sub_word(t);
         a->rk[i] = a->rk[i - nk] ^ t;
     }
-    wipe_stack();
 }
-void aes_block(const Aes *a, const u8 in[16], u8 out[16]) {
-#ifdef X86
-    if (has_aesni()) { ni_block(a, in, out); return; }
-#endif
+__attribute__((noinline)) static void sliced_aes_block(const Aes *a, const u8 in[16], u8 out[16]) {
     Plane keys[15][8], s[8] = {};
     slice_keys(a, keys);
     memcpy(&s[0], in, 16);
@@ -429,10 +424,14 @@ void aes_block(const Aes *a, const u8 in[16], u8 out[16]) {
     wipe(keys, sizeof keys);
     wipe(s, sizeof s);
 }
-void aes_block_dec(const Aes *a, const u8 in[16], u8 out[16]) {
+void aes_block(const Aes *a, const u8 in[16], u8 out[16]) {
 #ifdef X86
-    if (has_aesni()) { ni_block_dec(a, in, out); return; }
+    if (has_aesni()) { ni_block(a, in, out); regs_wipe(); return; } // nothing of it is on the stack
 #endif
+    sliced_aes_block(a, in, out);
+    wipe_below(BELOW_4K);
+}
+__attribute__((noinline)) static void sliced_aes_block_dec(const Aes *a, const u8 in[16], u8 out[16]) {
     Plane keys[15][8], s[8] = {};
     slice_keys(a, keys);
     memcpy(&s[0], in, 16);
@@ -440,6 +439,13 @@ void aes_block_dec(const Aes *a, const u8 in[16], u8 out[16]) {
     memcpy(out, &s[0], 16);
     wipe(keys, sizeof keys);
     wipe(s, sizeof s);
+}
+void aes_block_dec(const Aes *a, const u8 in[16], u8 out[16]) {
+#ifdef X86
+    if (has_aesni()) { ni_block_dec(a, in, out); regs_wipe(); return; } // nothing of it is on the stack
+#endif
+    sliced_aes_block_dec(a, in, out);
+    wipe_below(BELOW_4K);
 }
 
 // ── GHASH ───────────────────────────────────────────────────────
@@ -556,12 +562,12 @@ static void gcm_tag(const Aes *a, const u8 iv[12], const void *aad, size_t an, c
     wipe(&g, sizeof g);
     wipe(end, sizeof end);
 }
-void aes_gcm_seal(const Aes *a, const u8 iv[12], const void *aad, size_t an, const u8 *in, size_t n, u8 *out, u8 tag[16]) {
+CLEAN_VOID(aes_gcm_seal, BELOW_4K, (const Aes *a, const u8 iv[12], const void *aad, size_t an, const u8 *in, size_t n, u8 *out, u8 tag[16]), (a, iv, aad, an, in, n, out, tag)) {
     if (n > GCM_MAX) die("too much data for one AES-GCM nonce");
     gcm_ctr(a, iv, 2, in, out, n);
     gcm_tag(a, iv, aad, an, out, n, tag);
 }
-bool aes_gcm_open(const Aes *a, const u8 iv[12], const void *aad, size_t an, const u8 *in, size_t n, const u8 tag[16], u8 *out) {
+CLEAN(bool, aes_gcm_open, BELOW_4K, (const Aes *a, const u8 iv[12], const void *aad, size_t an, const u8 *in, size_t n, const u8 tag[16], u8 *out), (a, iv, aad, an, in, n, tag, out)) {
     u8 want[16];
     if (n > GCM_MAX) return false;
     gcm_tag(a, iv, aad, an, in, n, want);

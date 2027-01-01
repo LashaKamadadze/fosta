@@ -266,11 +266,14 @@ static char *seal(const char *html, bool marks, bool foreign, bool *rough) {
 // What is the person's own, to be given back with all its looks for as long as nobody changes it. Cleaned, though it is closed: a draft of another program quotes
 // strangers where we see no mark, and what they hide in a letter, or count its readers with, would go on to others and nobody would know (851). What has been
 // cleaned once comes back to the byte. NULL: nothing is in it, or its box is not there just now
-char *letter_kept(const char *html) {
+// lost: the last; it may be there in a moment
+char *letter_kept(const char *html, bool *lost) {
     const size_t n = strlen(html);
+    *lost = false;
     if (letter_is_blank_html(html)) return NULL;
     Buf b = {0};
-    if (now_s() >= letter_lost && html_sanitize(html, n, &b) && b.p && html_closed(b.p, b.n, false) && html_has_words(b.p, b.n) == html_has_words(html, n)) return b.p;
+    *lost = now_s() < letter_lost || !html_sanitize(html, n, &b);
+    if (!*lost && b.p && html_closed(b.p, b.n, false) && html_has_words(b.p, b.n) == html_has_words(html, n)) return b.p;
     buf_free(&b);
     return NULL;
 }

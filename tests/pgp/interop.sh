@@ -5,6 +5,7 @@ set -u
 unset out # nix develop exports it
 root=$(cd "$(dirname "$0")/../.." && pwd); build=${1:-$root/build}; mkdir -p "$build"
 PATH=$(nix build --no-link --print-out-paths nixpkgs#gnupg nixpkgs#sequoia-sq nixpkgs#rsop | grep -v -- '-man$' | sed 's#$#/bin#' | tr '\n' ':')$PATH
+for x in gpg gpgconf sq rsop; do command -v $x >/dev/null || { echo "FAILED $x is missing"; exit 1; }; done # without one of them less would be looked at
 tool=$build/pgp-tool
 san=; [ -n "${SAN:-}" ] && san="-fsanitize=address,undefined"
 (cd "$root" && gcc -std=gnu23 -O2 -g $san -Isrc -o "$tool" tests/pgp/tool.c src/pim/{pgp,smime,mime}*.c src/mail/{parts,plain}.c src/pim/charset.c src/draw/inflate.c src/base/base.c src/crypto/*.c -lm -lpthread) || exit 1
@@ -212,4 +213,5 @@ gpg --batch --yes --quiet --pinentry-mode loopback --passphrase $code --cipher-a
 ok "wrong setup code" 1 "does not open" $tool setup "$t/m" "${code/1742/1743}"; ok "half a setup code" 1 "36 digits" $tool setup "$t/m" 1742-0185
 ok "setup message" 0 "" $tool setup "$t/m" "${code//-/ }"; ok "the key is ours" 0 "Handed <handed@x.ge> +secret +encrypts" $tool keys
 gpgconf --kill all
+[ $((good + bad)) = 194 ] || { echo "FAILED $((good + bad)) checks, and there are 194: something was left out"; bad=$((bad + 1)); }
 echo "$good good, $bad bad"; exit $((bad > 0))

@@ -84,13 +84,14 @@ class Known:
             elif method == "REQUEST":
                 if e.rid is None: self.head = e; self.days = {r: d for r, d in self.days.items() if d is None and r not in expand(e.start, e.rule)}
                 else: self.days[e.rid] = e
-    def view(self):  # (start, minutes, title, place) -> (the day it is of, who else is asked)
-        out, names = {}, lambda e: tuple(sorted(set(e.people) - {"ana"}))
+    def view(self): return {x[:4]: x[4:] for x in self.all()}  # (start, minutes, title, place) -> (the day it is of, who else is asked)
+    def all(self):  # each of them: two may lie at the same hour
+        out, names = [], lambda e: tuple(sorted(set(e.people) - {"ana"}))
         if self.head:
             for t in {*expand(self.head.start, self.head.rule), *self.head.more} - self.head.out:
-                if t not in self.days: out[(t, self.head.dur // 60, self.head.title, self.head.place)] = (t if self.head.rule else None, names(self.head))
+                if t not in self.days: out.append((t, self.head.dur // 60, self.head.title, self.head.place, t if self.head.rule else None, names(self.head)))
         for r, d in self.days.items():
-            if d: out[(d.start, d.dur // 60, d.title, d.place)] = (r, names(d))
+            if d: out.append((d.start, d.dur // 60, d.title, d.place, r, names(d)))
         return out
 
 # ── What is true ────────────────────────────────────────────────
@@ -108,6 +109,7 @@ class Meeting:
         self.said = {}       # (uid, number of the day, guest) -> {(start, dur): what he said last to that}
         self.left = set()    # (uid, guest): was taken out, or it was called off, after he had said no: nobody writes to him
         self.to_all = {}     # (uid, guest): what he said last to all of them, also to a day that was deleted then and is brought back
+        self.no = set()      # (uid, guest): has said no to all of them, and was not asked anew since
         self.touched = set() # (uid, number, guest): asked anew since, or a change after which his answer may have gone
         self.single, self.log, self.ever, self.wrote, self.crossed, self.adopt, self.dead, self.series_too, self.round, self.race = set(), [], set(), {}, set(), False, False, True, 0, False
     def whole(self): return (copy.deepcopy(self.series), self.mark)
@@ -119,7 +121,7 @@ class World:
         self.r, self.m = random.Random(seed), [Meeting(i, seed) for i in range(count)]
         self.rounds, self.only, self.stack, self.back, self.marks = rounds, only, {A: [], B: []}, {A: [], B: []}, itertools.count(1)
         self.read = {}       # (guest, uid) -> ids of the letters read
-        self.bad = 0
+        self.bad = self.torn = 0
 W = None
 A = B = C = None
 broken = []
@@ -156,6 +158,7 @@ def on_day(e, t, v):  # the event e as it is on the day of t, with what is diffe
     who = {(p.get("calendarAddress") or "").lower().replace("mailto:", "").split("@")[0]: STATUS.get((p.get("participationStatus") or "needs-action").upper(), 0) for p in (one.get("participants") or {}).values()}
     h = re.match(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?)?", one.get("duration") or "PT0M"); minutes = int(h[1] or 0) * 1440 + int(h[2] or 0) * 60 + int(h[3] or 0)
     return None if one.get("status") == "cancelled" else (at(one["start"]), minutes, one.get("title") or "", " ".join(p.get("name") or "" for p in (one.get("locations") or {}).values()), {k: v for k, v in who.items() if k != "ana"})
+def by_time(d): return (*d[:4], sorted(d[4].items()))  # two days can lie at the same hour
 def on_server(s, uids):
     """What the server has: uid -> [(start, minutes, title, place, {guest: answer})], and the event itself. uids None: all"""
     out = {}
@@ -171,12 +174,12 @@ def on_server(s, uids):
             if v.get("excluded"): continue
             one = on_day(e, t, v)
             if one: days.append(one)
-        out[e["uid"]] = (sorted(days, key=lambda d: d[:4]), e)
+        out[e["uid"]] = (sorted(days, key=by_time), e)
     return out
 def in_program(app, uid):
     ok, said = app.tell(f'do event-days "{uid}" {int(time.time()) - 5 * DAY} {int(time.time()) + 200 * DAY}')
     if not ok: raise RuntimeError(said)
-    return sorted(((d["start"], (d["end"] - d["start"]) // 60, d["title"], d["place"], {k.split("@")[0]: v for k, v in d["guests"].items() if not k.startswith("ana@")}) for d in json.loads(said) if not d["off"]), key=lambda d: d[:4])
+    return sorted(((d["start"], (d["end"] - d["start"]) // 60, d["title"], d["place"], {k.split("@")[0]: v for k, v in d["guests"].items() if not k.startswith("ana@")}) for d in json.loads(said) if not d["off"]), key=by_time)
 
 # ── The letters ─────────────────────────────────────────────────
 class Letters:
@@ -194,11 +197,13 @@ class Letters:
                 l = (events[0].uid, method, max(x.seq for x in events), events, e["id"], e["subject"]); self.by.setdefault(l[0], []).append(l); new.append(l)
         return new
 # Of two with the same number and the same second, which left together, the one that calls something off counts as the last: they may come in any order, and that is the worst (1088)
-def known(letters):  # useless: a letter that says nothing new. Not to one who is asked for single days only: to him Stalwart writes with every change of the series
+def known(letters, who=None):  # useless: a letter that says nothing new. Not to one who is asked for single days only: to him Stalwart writes with every change of the series
     k = Known(); order = sorted(enumerate(letters), key=lambda x: (x[1][2], max(e.stamp for e in x[1][3]), x[1][1] == "CANCEL", x[0]))
     useless = []
     for _, l in order:
-        had = k.view(); k.take(l[1], l[3])
+        had = k.view(); off = {e.rid for e in l[3] if not ONE and who and e.rid in k.days and k.days[e.rid] is None and who not in e.people}
+        k.take(l[1], l[3])
+        for r in off: k.days[r] = None  # he has heard that he is off that day, and 0.15 names it to him all the same, without him, when it writes about all of them (plain.py, a_day_that_he_is_off)
         if k.view() == had and k.head: useless.append(l)
     return k, useless
 def words(l): return f"{l[1]} seq {l[2]} {l[5]!r} " + "; ".join(f"{'day ' + say(e.rid) + ' ' if e.rid else ''}{say(e.start)}+{e.dur // 60} {e.title!r} {e.place!r} {e.rule}{' without ' + ','.join(map(say, e.out)) if e.out else ''} {'OFF ' if e.off else ''}{e.people}" for e in l[3])
@@ -208,6 +213,8 @@ def words(l): return f"{l[1]} seq {l[2]} {l[5]!r} " + "; ".join(f"{'day ' + say(
 #   (desk, "edit", series, day, scope, {title, place, by: seconds, minutes, add, drop})           (desk, "drop", series, day, scope)
 #   (guest, "says", series, day or None, status, how)
 #   (beka, "reads", series, status): answers the last invitation, whatever has come since           (desk, "race"): what follows is done by both at once
+#   (desk, "torn", n): the n-th thing that is asked of the server from now on arrives and its answer does not, and then the line breaks, until the end of the round
+#   (desk, "slow"): all that is said on the line takes .4 s longer, until the end of the round
 #   (desk, "cut"): without a line until the end of the round     (desk, "quit"), (desk, "kill"): and started again
 # scope 0: all, 1: only this one, 2: this and later ones; series: which of those that were split off, in their order
 PLACES, NAMES = ["Hall", "Attic", "Room 5; left", "Garden, by the gate"], ["Regatta", "Choir", "Budget", "Reading", "Harvest"]
@@ -263,6 +270,7 @@ def edit(m, step):
         for i, x in late.items():
             for g in x.who: m.touched.add((s.uid, i, g))
     was_no = {g for g in drop for x in s.days.values() if x.who.get(g) == 2}
+    if other or cut: m.no -= {(s.uid, g) for g in ALL}
     old = s.base; s.base = Day(old.start + by, to["dur"], to["title"], to["place"], {g: 0 if other or cut else st for g, st in old.who.items()})
     for i, x in s.days.items():
         if not other: deaf(m, s, i, x)
@@ -304,6 +312,7 @@ def turn(w, step):
             if was and was.says() != d.says() and was.says()[:2] == d.says()[:2]: deaf(m, s, k, was)
             for g in d.who:
                 m.touched.add((s.uid, k, g))
+                if not was and (s.uid, g) in m.no: m.left.add((s.uid, g)); continue  # a day comes back, and his no to all of them counts for it, too: Stalwart 1 does not write to him
                 if was and was.start == d.start and was.dur == d.dur and g in was.who: d.who[g] = was.who[g]
                 if (not was or was.start != d.start) and not (d.who[g] == 2 and not (was and g in was.who)): m.left.discard((s.uid, g))  # who had said no and was taken out has heard of neither
     for (uid, k), d in now.items():
@@ -318,16 +327,18 @@ def organise(w, m, step):
     return hears
 def knows(m, s, who):
     """What this guest has from his letters, if it is all that is true: only then he answers here"""
-    k = known(post[who].by.get(s.uid, []))[0]
+    k = known(post[who].by.get(s.uid, []), who)[0]
     return k if (s.uid, who) not in m.left and set(k.view()) == {d.says() for d in s.days.values() if who in d.who} else None
 def answer(m, step):
-    who, _, which, day, st, how = step; s = m.series[which]; ls = post[who].by[s.uid]; k = known(ls)[0]; d = s.days[day] if day is not None else None; rid = k.view()[d.says()][0] if d else None; hit = None if day is None else [day]; said = ""
+    who, _, which, day, st, how = step; s = m.series[which]; ls = post[who].by[s.uid]; k = known(ls, who)[0]; d = s.days[day] if day is not None else None; rid = k.view()[d.says()][0] if d else None; hit = None if day is None else [day]; said = ""
     if how == "letter":
         l = ls[-1]; days = {e.rid for e in l[3]}; hit = None if None in days else [i for i, x in s.days.items() if who in x.who and k.view()[x.says()][0] in days]
         said = C.do(f'do letter-says "{l[4]}" {st}')
     elif how == "calendar":
         d = d or next(x for x in s.days.values() if who in x.who); rid = k.view()[d.says()][0]; hit = [i for i, x in s.days.items() if x is d] if rid in k.days else None
-        said = C.do(f'do event-says "{s.uid}" {d.start} {st}')
+        ok, said = C.tell(f'do event-says "{s.uid}" {d.start} {st}')
+        if not ok and m.race and "no such day" in said: return told(m, step, "it has moved in this very moment, and she knows: she says nothing")
+        if not ok: raise RuntimeError(f"event-says {s.uid} {d.start}: {said}")
     elif how == "jmap":
         before = replies(who, s.uid)
         e = on_server(dato, {s.uid})[s.uid][1]; name = lambda ps: next((x for x, p in (ps or {}).items() if "dato@" in (p.get("calendarAddress") or "")), None)
@@ -340,7 +351,7 @@ def answer(m, step):
     told(m, step, said)
     if how == "jmap" and said: return
     if how == "jmap": m.wrote.update({(s.uid, i, who): before for i in s.days})
-    if hit is None: m.to_all[(s.uid, who)] = st
+    if hit is None: m.to_all[(s.uid, who)] = st; (m.no.add if st == 2 else m.no.discard)((s.uid, who))
     for i, x in s.days.items():
         if who not in x.who or (hit is not None and i not in hit): continue
         me = (s.uid, i, who); had = m.said.setdefault(me, {}); own = k.view()[x.says()][0] in k.days or me in m.touched | m.single
@@ -372,6 +383,7 @@ def any_answer(m):
     st, day = r.choice([1, 1, 1, 2, 3]), r.choice([i for i in alone(s) if who in s.days[i].who] or [None])
     if day is None: return None
     one = k.head is None or (k.head.rule and r.random() < .5)
+    if who == "dato" and not one and any(k.days.values()): return None  # his own Stalwart 1 then says no for a day of his that stands for itself: nothing that ana could do (plain.py, yes_to_all)
     if who == "dato" and (st == s.base.who.get(who) if one else any(x[0] == s.uid and x[2] == who for x in m.single)): return None  # a day of his that says the same as all others is forgotten by Stalwart, and it writes that he declines it
     how = {"beka": r.choice(["letter", "calendar"]), "dato": "jmap", "big": r.choice(["google", "outlook"])}[who]
     if who == "beka":
@@ -394,26 +406,30 @@ def look(w, m, server, claims):
         there = server.get(u, ([], None))[0]
         for X, has in ((A, A_), (B, B_)):
             if has[u] != there: bad.append(f"{X.name} shows other than the server {u[:4]}: {shows(has[u])}  ·  server: {shows(there)}")
-    if m.adopt:
-        if not bad: adopt(m, server)
-        else: return bad
+    if m.adopt or m.race:
+        if bad or w.busy: return bad or ["it is not over yet"]
+        adopt(m, server)
     for s in m.series:
-        there = server.get(s.uid, ([], None))[0]; want = sorted(s.days.items(), key=lambda x: x[1].says())
-        if [d[:4] for d in there] != [d.says() for _, d in want] or [set(d[4]) for d in there] != [set(d.who) for _, d in want]: bad.append(f"the server has other than was done {s.uid[:4]}: {shows(there)}  ·  true: {shows([(*d.says(), d.who) for _, d in want])}"); continue
-        for d, (k, x) in zip(there, want):
+        there = server.get(s.uid, ([], None))[0]; want = sorted(s.days.items(), key=lambda x: x[1].tells())
+        if [d[:4] for d in there] != [d.says() for _, d in want] or [set(d[4]) for d in there] != [set(d.who) for _, d in want]: bad.append(f"the server has other than was done {s.uid[:4]}: {shows(there)}  ·  true: {shows([(*d.says(), d.who) for _, d in want])}  ·  days there: {json.dumps(((server.get(s.uid) or (0, {}))[1] or {}).get('recurrenceOverrides'))}"); continue
+        def wrong(d, k):
+            out = []
             for g, st in d[4].items():
                 may = m.said.get((s.uid, k, g), {}).get(d[:2], set())
-                if st and st not in may and not m.race and not ((s.uid, k, g) not in m.said and m.to_all.get((s.uid, g)) == st): bad.append(f"{g} stands on {st} at {say(d[0])} {s.uid[:4]}, which he never said to that time (last {may or 'nothing'})")
-                if not st and may and (s.uid, k, g) not in m.touched and not (g == "dato" and replies(g, s.uid) <= m.wrote.get((s.uid, k, g), 0)): bad.append(f"the answer {may} of {g} to {say(d[0])} {s.uid[:4]} is not there")
+                if st and st not in may and not m.race and not ((s.uid, k, g) not in m.said and m.to_all.get((s.uid, g)) == st): out.append(f"{g} stands on {st} at {say(d[0])} {s.uid[:4]}, which he never said to that time (last {may or 'nothing'})")
+                if not st and may and (s.uid, k, g) not in m.touched and not (g == "dato" and replies(g, s.uid) <= m.wrote.get((s.uid, k, g), 0)): out.append(f"the answer {may} of {g} to {say(d[0])} {s.uid[:4]} is not there")
+            return out
+        for _, group in itertools.groupby(zip(there, want), key=lambda p: p[1][1].tells()):  # days that lie at the same hour and say the same: one of them each, in whichever order
+            days, keys = zip(*group); bad += min(([w for d, (k, _) in zip(days, order) for w in wrong(d, k)] for order in itertools.permutations(keys)), key=len)
     gone = [u for u in m.uids if u not in [s.uid for s in m.series]]
     for u in gone:
         if server.get(u, ([],))[0]: bad.append(f"{u[:4]} is gone and still on the server: {shows(server[u][0])}")
     for g in ALL:
         for u in m.uids:
             s = next((s for s in m.series if s.uid == u), None); true = sorted(d.tells() for d in s.days.values() if g in d.who) if s else []
-            k, useless = known(post[g].by.get(u, [])); single = not k.head and any(k.days.values())  # as his server Stalwart keeps the first of them only, and does not hear that all is off
+            k, useless = known(post[g].by.get(u, []), g); single = not k.head and any(k.days.values())  # as his server Stalwart keeps the first of them only, and does not hear that all is off
             refused = {t for (x, _, w), said in m.said.items() if (x, w) == (u, g) for t, st in said.items() if 2 in st}  # a day to which he alone was asked, and said no: when it moves he hears of the new one only, and that he does not come to the old one he knows
-            has = sorted(d for x, (_, who) in k.view().items() if (d := (*x, who)) in true or x[:2] not in refused)
+            has = sorted(d for x in k.all() if (d := (*x[:4], x[5])) in true or x[:2] not in refused)
             if has != true and (u, g) not in m.left: bad.append(f"{g} knows from his letters {u[:4]}: {shows(has) or 'nothing'}  ·  true: {shows(true) or 'nothing'}")
             for l in useless:
                 if (u, g) not in m.ever: bad.append(f"{g} got a letter that says nothing new {u[:4]}: {words(l)}")
@@ -429,7 +445,7 @@ def replies(who, uid):
     return sum(1 for e in ana.emails(full=True) if (e["from"] or [{}])[0].get("email") == mail(who) for p in e["attachments"] if "calendar" in p["type"] and f"UID:{uid}".encode() in ana.blob(p["blobId"]).replace(b"\r\n ", b""))
 def adopt(m, server):
     """What came of it is from now on what is true"""
-    m.adopt = False; m.series, m.mark = [], next(W.marks)
+    m.adopt = False; m.series, m.mark, m.uids = [], next(W.marks), list(dict.fromkeys(m.uids))  # "this and later ones" of what has just moved can mean all of them: then it is the same one
     m.left |= {(u, g) for (u, i, g), said in m.said.items() if any(2 in x for x in said.values())}  # who may have said no in between has heard nothing of what came after it
     for u in m.uids:
         days, e = server.get(u, ([], None))
@@ -469,7 +485,7 @@ def by_seed(w, n):
 def by_story(stories): # each its own meeting, a list of rounds; what a round asks of one is done without a pause, so that Undo finds it
     def moves(w, n):
         for m, (_, story) in zip(w.m, stories):
-            for step in story[n] if n < len(story) and not m.dead else (): yield (m if step[1] not in ("cut", "quit", "kill") else None), step
+            for step in story[n] if n < len(story) and not m.dead else (): yield (m if step[1] not in ("cut", "slow", "torn", "quit", "kill") else None), step
     return moves
 def quiet(w, hears):
     """Until all is as it should be, and stays so for two seconds; else what is wrong with each meeting"""
@@ -477,7 +493,7 @@ def quiet(w, hears):
     while True:
         for g in ALL:
             for l in post[g].fetch(): came.setdefault(l[0], []).append((g, l))
-        server, what, still = on_server(ana, None), {}, [X.name for X in (A, B) if X.a.pending()]
+        server, what, still = on_server(ana, None), {}, [X.name for X in (A, B) if X.a.pending()]; w.busy = bool(still)
         for m in w.m:
             if m.dead or not m.uids: continue
             bad = look(w, m, server, None if m.race else (bool(hears.get(m.n)), any(u in came for u in m.uids)))
@@ -492,7 +508,7 @@ def quiet(w, hears):
         for s in m.series:
             days, e = server.get(s.uid, ([], {})); at_ = {(p.get("calendarAddress") or "").lower().replace("mailto:", "").split("@")[0]: STATUS.get((p.get("participationStatus") or "").upper(), 0) for p in (e.get("participants") or {}).values()}
             s.base.who = {g: at_.get(g, 0) for g in s.base.who}
-            for d, x in zip(sorted(days, key=lambda d: d[:4]), sorted(s.days.values(), key=lambda d: d.says())): x.who = {g: d[4].get(g, 0) for g in x.who}
+            for d, x in zip(sorted(days, key=by_time), sorted(s.days.values(), key=lambda d: d.tells())): x.who = {g: d[4].get(g, 0) for g in x.who}
     return what
 def report(m, what):
     print(f"    meeting {m.n} went wrong, round {m.round}: [" + ", ".join(f"[{', '.join(str(x[1]) for x in some)}]" for _, some in itertools.groupby(m.log, lambda x: x[0])) + "]", flush=True)
@@ -520,6 +536,8 @@ def play(name, rounds, count, moves, only=None, series=True):
                 if VERBOSE: print(f"      {step}", flush=True)
                 for x in w.m: x.log.append((n, step, ""))
                 if step[1] == "cut": desk(step[0]).line.set("cut")
+                elif step[1] == "slow": desk(step[0]).line.set(.4)
+                elif step[1] == "torn": desk(step[0]).line.set((step[2], .5, True)); desk(step[0]).torn = True
                 else: restart(w, step)
             elif step[1] == "race": m.adopt = m.race = True; m.before = m.whole()[0]; told(m, step, "both computers at once, and a guest: what comes of it nobody knows, but all have to know the same")
             elif step[1] == "says" and not m.race: answer(m, step)
@@ -530,7 +548,10 @@ def play(name, rounds, count, moves, only=None, series=True):
                 except (Gone, KeyError, StopIteration) as e: told(m, step, f"{e}")
             else: hears[m.n] = hears.get(m.n, 0) | (turn(w, step) if step[1] in ("undo", "redo") else organise(w, m, step))
         for X in (A, B):
-            if X.line.how == "cut": time.sleep(.5); X.line.set("on")
+            if getattr(X, "torn", False):
+                X.torn = False
+                until(lambda: X.line.how == "cut" or not X.a.pending(), 8); w.torn += X.line.how == "cut"  # else so many things were not asked for, and nothing broke
+            if X.line.how != "on": time.sleep(.5); X.line.set("on")
         what = quiet(w, hears)
         for m in w.m:
             if m.n in what: m.dead = True; report(m, what[m.n]); wrong.append((name, n, m.n, what[m.n][0]))
@@ -577,32 +598,93 @@ STORIES = [
     ("1104: another computer calls off what was just made here; Undo, and Redo", [first(["beka", "big"]), [("right", "drop", 0, 0, 0)], [("left", "undo")], [("left", "redo")]], ALONE),
     ("1088: dato is asked to one day, then to all, and Undo", [first(["big"], DAILY), [("left", "edit", 0, 2, 1, {"add": ["dato"]})], [("left", "edit", 0, 0, 0, {"add": ["dato"]})], [("left", "undo")]], ALONE),
     ("1088: and beka", [first(["big"], DAILY), [("left", "edit", 0, 2, 1, {"add": ["beka"]})], [("left", "edit", 0, 0, 0, {"add": ["beka"]})], [("left", "undo")]], ALONE),
+    ("7006: a day to which nobody is asked any more goes, and comes back", [first(["big"], DAILY), [("left", "edit", 0, 1, 1, {"drop": ["big"]})], [("left", "drop", 0, 1, 1)], [("left", "undo")]], ALONE),
+    ("988: a day moves and is moved back without a line, another goes and comes back", [first(["big", "beka"], DAILY), [("big", "says", 0, None, 1, "google")], [("right", "cut"), ("right", "edit", 0, 1, 1, {"by": 5400}), ("right", "undo"), ("right", "drop", 0, 2, 1), ("right", "undo")]], ALONE),
+    ("53004: beka has said no to all; a day goes, and comes back", [first(["beka", "big"], DAILY), [("left", "drop", 0, 3, 1)], [("beka", "says", 0, 0, 2, "calendar")], [("left", "undo")]], ALONE),
+    ("5304: beka has said no to all, dato is taken off one day, and says yes to all", [first(["dato", "big", "beka"], DAILY), [("beka", "says", 0, 0, 2, "calendar")], [("right", "edit", 0, 1, 1, {"drop": ["dato"]})], [("dato", "says", 0, None, 1, "jmap")]]),
+    ("53013: a day moves while nobody is asked, and somebody is asked again", [first(["big"], DAILY), [("right", "edit", 0, 0, 0, {"drop": ["big"]})], [("left", "edit", 0, 3, 1, {"by": 3600})], [("right", "edit", 0, 0, 0, {"add": ["big"]})]]),
+    ("3118: big says yes to all, beka too, when a day has moved, and Undo of that", [first(["big", "beka"], DAILY), [("big", "says", 0, None, 1, "google")], [("right", "edit", 0, 1, 1, {"by": 7200})], [("beka", "says", 0, 0, 1, "calendar")], [("right", "undo")]], ALONE),
+    ("3118: beka is asked to one day only; all of them get another place, and dato", [first(["big"], DAILY), [("right", "edit", 0, 2, 1, {"add": ["beka"]})], [("left", "edit", 0, 0, 0, {"place": "Attic"}), ("left", "edit", 0, 0, 0, {"add": ["dato"]}), ("left", "kill")]]),
+    ("1108: beka is taken off a day, dato asked to it, and big answers for it", [first(["beka", "big"], DAILY), [("left", "edit", 0, 1, 1, {"drop": ["beka"]})], [("left", "edit", 0, 1, 1, {"add": ["dato"]})], [("big", "says", 0, 1, 1, "google")], [("left", "edit", 0, 1, 1, {"place": "Attic"})]]),
+    ("53013: all of them move a day on, and elsewhere a new series begins with the second", [first(["big"], DAILY), [("left", "cut"), ("left", "race"), ("right", "edit", 0, 1, 0, {"place": "Attic", "by": 86400}), ("left", "edit", 0, 1, 2, {"add": ["dato"]})]]),
+    ("53012: a day changes without a line, and the series is called off elsewhere", [first(BOTH, DAILY), [("right", "cut"), ("left", "race"), ("left", "drop", 0, 0, 0), ("right", "edit", 0, 1, 1, {"place": "Attic"})]]),
+    ("3104: beka says no to all, big answers for one day, beka says maybe to all", [first(["beka", "big"], DAILY), [("beka", "says", 0, 2, 2, "calendar")], [("big", "says", 0, 3, 3, "google")], [("beka", "says", 0, 1, 3, "calendar")]]),
+    ("3104: beka is taken off all of them, and elsewhere a day gets another place", [first(["beka", "big"], DAILY), [("left", "cut"), ("left", "race"), ("right", "edit", 0, 2, 0, {"drop": ["beka"]}), ("left", "edit", 0, 1, 1, {"minutes": 45, "place": "Attic"})]]),
+    ("3104: the other way round", [first(["beka", "big"], DAILY), [("right", "cut"), ("left", "race"), ("right", "edit", 0, 2, 0, {"drop": ["beka"]}), ("left", "edit", 0, 1, 1, {"minutes": 45, "place": "Attic"})]]),
+    ("7023: dato is taken off one day, and says yes to all before he hears of it", [first(BOTH, DAILY), [("left", "race"), ("left", "edit", 0, 3, 1, {"drop": ["dato"]}), ("dato", "says", 0, None, 1, "jmap")]]),
+    ("3103: all of them move, and elsewhere somebody is asked to one day", [first(["big", "beka"], DAILY), [("left", "cut"), ("left", "race"), ("right", "edit", 0, 0, 0, {"by": 7200, "drop": ["big"]}), ("left", "edit", 0, 1, 1, {"add": ["dato"]})]]),
+    ("3103: the other way round", [first(["big", "beka"], DAILY), [("right", "cut"), ("left", "race"), ("right", "edit", 0, 0, 0, {"by": 7200, "drop": ["big"]}), ("left", "edit", 0, 1, 1, {"add": ["dato"]})]]),
 ]
 @test("1080", "1081", "1082", "1083", "1084", "1085", "1086", "1087", "1088", "1089", "1091", "1092", "1097", "1099", "1104", "1105")
 def stories():
     """What came to light by chance, each in as few steps as it takes"""
     mine = part([x for x in STORIES if not any(a.startswith("story:") for a in args) or any(a == "story:" + x[0][:len(a) - 6] for a in args)]) if not os.environ.get("STORY") else [("yours", eval(os.environ["STORY"]))]
-    if not ONE and not os.environ.get("ANY"): mine = [x for x in STORIES if x[0][:4] in ("1081", "1082", "1105")]; note("only some: Stalwart 0.15 writes about single days as it likes")
     many = [x for x in mine if len(x) == 2]
     if many: play("the stories", max(len(x[1]) for x in many), len(many), by_story(many))
     for x in mine:
         if len(x) == 3: play(x[0], len(x[1]), 1, by_story([x[:2]]))
 
+@test("988")
+def deleted_after_all():
+    """Made and deleted without a line, and the program ends before there is one again: nobody ever hears of it. Changed and deleted: that it is off, and nothing else"""
+    edits = [("right", "edit", 0, 0, 0, {"title": f"Tale {n}"}) for n in range(40)]; fresh = ("right", *first(["beka", "big"])[0][1:])
+    for end in ("kill", "quit"):
+        play(f"deleted, {end}", 2, 3, by_story([("988", [[], [("right", "cut"), fresh, ("right", "drop", 0, 0, 0), ("right", end)]]), ("988", [[], [("right", "cut"), fresh, *edits, ("right", "drop", 0, 0, 0)]]), ("988", [first(["beka", "big"]), [("right", "cut"), *edits, ("right", "drop", 0, 0, 0)]])]))
+        got = [[l[1] for l in post["beka"].by.get(m.uids[0], [])] for m in W.m]; check(got == [[], [], ["REQUEST", "CANCEL"]], "what beka has got", got)
+
+@test("988")
+def the_last_word():
+    """What goes out is what is left in the end, also after a new start, and when the last word comes while an order before it is still on its way"""
+    fresh = ("right", *first(["beka", "big"], DAILY)[0][1:]); off = ("right", "edit", 0, 0, 0, {"drop": ["beka"]})
+    for end in ("", "kill"):
+        play(f"beka is asked and taken out again{', killed' if end else ''}", 2, 4, by_story([("988", [[], [("right", "cut"), fresh, off] + [("right", end)] * bool(end)]), ("988", [first(["big"], DAILY), [("right", "cut"), ("right", "edit", 0, 0, 0, {"add": ["beka"]}), ("right", "edit", 0, 0, 0, {"place": "Attic"}), off]]),
+            ("988", [[], [("right", "cut"), fresh, ("right", "edit", 0, 1, 1, {"add": ["dato"]}), ("right", "edit", 0, 2, 1, {"drop": ["beka"]}), off] + [("right", end)] * bool(end)]), ("988", [first(["big"], DAILY), [("right", "cut"), ("right", "edit", 0, 0, 0, {"add": ["beka"]}), ("right", "edit", 0, 1, 1, {"add": ["dato"]}), ("right", "edit", 0, 2, 1, {"drop": ["beka"]}), off]])]))
+        got = [[len(post[g].by.get(m.uids[0], [])) for g in ("beka", "big")] for m in W.m]; check([x[0] for x in got] == [0, 0, 0, 0] and all(x[1] for x in got), "beka hears nothing, and big does", got)
+    play("Undo while the line is slow", 2, 2, by_story([("988", [first(["big"]), [("right", "slow"), ("right", "edit", 0, 0, 0, {"title": "Tale"})]]), ("988", [[], [fresh, ("right", "undo")]])]))
+    got = [l[1] for l in post["beka"].by.get(W.m[1].uids[0], [])]; check(not got, "an invitation that was taken back at once never goes", got)
+
+@test("988")
+def answers_lost():
+    """The server does what is asked of it, and its answer is lost; and the program is killed besides. Whoever has been written to is not written to again, and who was taken out for a moment stands there again"""
+    asks = [("all of them get another place", ["beka", "big"], [], {"place": "Attic"}, 0), ("one day moves", ["beka", "big"], [], {"by": 5400}, 1), ("the first one is asked, to one day", [], [], {"add": ["beka"]}, 1),
+            ("all of them get another place, and beka is asked to one day", ["big"], [("left", "edit", 0, 1, 1, {"add": ["beka"]})], {"place": "Attic"}, 0)]
+    for what, who, before, ch, day in asks:
+        broke, n = [], 0
+        for kill in (False, True):
+            for n in range(1, 21) if not kill else broke:
+                play(f"{what}, the line breaks at request {n}{', and the program ends' if kill else ''}", 3, 1, by_story([("988", [first(who, DAILY), before, [("right", "torn", n), ("right", "edit", 0, 1, day, ch)] + [("right", "kill")] * kill])]))
+                e = on_server(ana, {W.m[0].uids[0]})[W.m[0].uids[0]][1]; check("ana@" in json.dumps(e.get("participants")), "ana stands in the series", e.get("participants"))
+                if kill: check(W.torn == 1, f"{what}: request {n} did not get its answer", W.torn)
+                elif W.torn: broke.append(n)
+                else: break
+        check(len(broke) >= 2 and n < 20, f"{what}: each request in its turn went without its answer, from the first to the last", broke)
+
 @test("1094")
 def closed_at_once():
     """A change, and one that calls it off, and the program is closed at once: it stays until the last letter may go, so that none overtakes another"""
-    play("changed, called off, closed", 2, 1, by_story([("1094", [first(["beka"]), [("right", "edit", 0, 0, 0, {"title": "Tale"}), ("right", "drop", 0, 0, 0), ("right", "quit")]])]))
-    ids = [l[4] for l in post["beka"].by.get(W.m[0].uids[0], [])]; when = sorted(at(e["receivedAt"].replace("Z", "")) for e in beka.ask("Email/get", ids=ids, properties=["receivedAt"])["list"])
-    check(len(when) == 3 and when[-1] - when[-2] >= 3, "the last one leaves four seconds after the one before", when)
+    import threading
+    when, on = [], [True]
+    def watch():  # when each of them is done at the server, by our own clock
+        last = None
+        while on[0]:
+            e = next((e for e in beka_side.ask("CalendarEvent/get", ids=None, properties=["id", "uid", "title"])["list"] if W and W.m and W.m[0].uids and e["uid"] == W.m[0].uids[0]), None); now = e and e.get("title")
+            if now != last: when.append((time.monotonic(), now)); last = now
+            time.sleep(.02)
+    beka_side = ana; t = threading.Thread(target=watch); t.start()
+    try: play("changed, called off, closed", 2, 1, by_story([("1094", [first(["beka"]), [("right", "edit", 0, 0, 0, {"title": "Tale"}), ("right", "drop", 0, 0, 0), ("right", "quit")]])]))
+    finally: on[0] = False; t.join()
+    methods = [l[1] for l in post["beka"].by.get(W.m[0].uids[0], [])]; check(methods == ["REQUEST", "REQUEST", "CANCEL"], "three letters, in their order", methods)
+    check([x[1] for x in when[-3:]] == ["Story", "Tale", None] and when[-1][0] - when[-2][0] >= 3.9, "the last one leaves four seconds after the one before (it is looked at fifty times a second)", when)
 
 @test("988")
 def few_letters():
-    """What was changed without a line comes as few letters: one for a new meeting, one for words and one other change; and two that move it stay two"""
-    if not ONE: return note("only with Stalwart 1 so far")
+    """What was changed without a line comes as few letters: one for a new meeting, one for all that was changed in one that they know, and none where nothing came of it"""
     count = lambda n: len(post["beka"].by.get(W.m[n].uids[0], []))
     title, place, moves = [("right", "edit", 0, 0, 0, x) for x in ({"title": "Tale"}, {"place": "Attic"}, {"by": 3600})]
-    play("without a line", 2, 3, by_story([("988", [first(["beka", "big"]), [("right", "cut"), title, moves, place]]), ("988", [first(["beka"], DAILY), [("right", "cut"), moves, title, moves]]), ("988", [[], [("right", "cut"), ("right", *first(["beka"])[0][1:]), title, moves, ("right", "edit", 0, 0, 0, {"add": ["dato"]}), place]])]))
-    check([count(n) for n in range(3)] == [2, 3, 1], "as few letters as can be", [count(n) for n in range(3)])
+    play("without a line", 2, 6, by_story([("988", [first(["beka", "big"]), [("right", "cut"), title, moves, place]]), ("988", [first(["beka"], DAILY), [("right", "cut"), moves, title, moves]]), ("988", [[], [("right", "cut"), ("right", *first(["beka"])[0][1:]), title, moves, ("right", "edit", 0, 0, 0, {"add": ["dato"]}), place]]),
+        ("988", [[], [("right", "cut"), ("right", *first(["beka"])[0][1:]), ("right", "drop", 0, 0, 0)]]), ("988", [first(["beka"]), [("right", "cut"), moves, ("right", "edit", 0, 0, 0, {"by": -3600})]]),
+        ("988", [[], [("right", "cut"), ("right", *first(["beka"])[0][1:]), *[("right", "edit", 0, 0, 0, {"title": f"Tale {n}"}) for n in range(40)], ("right", "drop", 0, 0, 0)]])]))
+    check([count(n) for n in range(6)] == [2, 2, 1, 0, 1, 0], "as few letters as can be: none of what was made and deleted, none of what was moved and moved back", [count(n) for n in range(5)])
 
 @test("1080")
 def by_chance():
@@ -612,7 +694,7 @@ def by_chance():
     for seed in part(range(first, first + many)): t = time.time(); play(f"seed {seed}", rounds, count, by_seed, only, "single" not in args); note(f"seed {seed}: {time.time() - t:.0f} s")
 
 names = [a for a in args if not re.match("(seed|only|story):|single$", a)]
-code = kit.run(["begins"] + (names or ["stories", "closed_at_once", "few_letters", "by_chance"])) if __name__ == "__main__" else 0
+code = kit.run(["begins"] + (names or ["stories", "closed_at_once", "few_letters", "deleted_after_all", "the_last_word", "answers_lost", "by_chance"])) if __name__ == "__main__" else 0
 for X in (A, B):
     if X and X.alive(): X.quit()
 if C and C.p.poll() is None: C.quit()

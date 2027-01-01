@@ -645,6 +645,7 @@ bool cmd_tab(Editor *e, bool back) {
     int first, end, rows, cols;
     table_bounds(e, p, &first, &end, &rows, &cols);
     int to = back ? cell_first(e, p) - 1 : cell_end(e, p);
+    while (to >= first && to < end && lay_covered(e, to)) to = back ? cell_first(e, to) - 1 : cell_end(e, to);
     if (to < first) return false;
     if (to >= end) {
         cmd_table(e, TB_ROW_BELOW);
@@ -798,8 +799,7 @@ void editor_selected_html(Editor *e, Buf *out) {
 }
 bool editor_empty(Editor *e) { return !as_set(e) && e->doc.n == 1 && !at(e, 0)->n && at(e, 0)->kind != P_RULE; }
 bool editor_late(const Editor *e) { return late_shown(e); }
-bool editor_as_set(const Editor *e) { return as_set(e); }
-void editor_only_words(Editor *e) { if (as_set(e) && e->late->open) late_end(e); }
+bool editor_only_words(Editor *e) { if (!as_set(e) || !e->late->open) return false; late_end(e); return true; }
 u64 editor_version(Editor *e) { return e->version; }
 int editor_find(Editor *e, const char *needle, int from) {
     if (!needle || !*needle) return -1;

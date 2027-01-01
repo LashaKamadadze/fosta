@@ -7,6 +7,7 @@ typedef struct {
     CryptoResult *out;
     char from[320];
     bool has_headers;
+    Ders lists;   // of what was withdrawn, as they came along with the signature
     bool no_code; // decrypted, but the cipher has no integrity code
 } Open;
 
@@ -120,7 +121,6 @@ static void show_signer(const Cert *c, const char *from, char *out, size_t max) 
     if (!*mail || !c->name[0] || str_ieq(mail, c->name)) snprintf(out, max, "%s", *mail ? mail : c->name);
     else snprintf(out, max, "%.100s <%s>", c->name, mail);
 }
-typedef Vec(Der) Ders;
 // Chains to a root of the system, with what came along and what we have; or the user brought it in himself
 // path: as cert_check_path gives it; also for a certificate that he brought in, where there is one
 static const char *distrust(const Open *o, const Cert *c, const Ders *certs, i64 at, int *why, Der path[CERT_PATH], int *steps) {
@@ -128,12 +128,18 @@ static const char *distrust(const Open *o, const Cert *c, const Ders *certs, i64
     const StoredCert *known = smime_store_by_id(&o->store, c->whole);
     if (c->not_after < at || c->not_before > at) { *why = 45; return tr("The certificate was not valid when this was signed."); }
     Ders all = {0};
-    vec_push(&all, c->whole);
-    for (int i = 0; i < certs->n; i++) if (certs->v[i].p != c->whole.p) vec_push(&all, certs->v[i]);
-    for (int i = 0; i < o->store.n; i++) if (o->store.v[i].c.is_ca) vec_push(&all, o->store.v[i].c.whole);
+    smime_chain(c->whole, certs->v, certs->n, &o->store, &all);
     const char *no = cert_check_path(all.v, all.n, at, why, path, steps);
     vec_free(&all);
     return known && known->marks & CAP_TRUSTED && !c->critical_unknown && c->eku_ok_email ? NULL : no;
+}
+// What the letter's lists say about each certificate that it brings: a second one, to encrypt for, may be saved below, or is here already
+static void hear_all(const Open *o, const Ders *certs) {
+    Der path[CERT_PATH];
+    Cert c;
+    int why, steps;
+    for (int i = 0; o->lists.n && i < certs->n; i++)
+        if (cert_parse(certs->v[i].p, certs->v[i].n, &c) && !distrust(o, &c, certs, time(NULL), &why, path, &steps)) smime_list_hear(path, steps, certs->v, certs->n, o->lists.v, o->lists.n);
 }
 static SigState judge(const Open *o, Der info, Der content, const Der *ctype, const Ders *certs, CryptoResult *r) {
     DerItem who, dig, attrs = {0}, alg, sig;
@@ -176,7 +182,7 @@ static SigState judge(const Open *o, Der info, Der content, const Der *ctype, co
 
     i64 now = time(NULL), at = a.time ? a.time : now;
     if (kind == 160 || signed_kind == 160) { say(r, tr("The signature uses SHA-1, which can be forged today.")); return SIG_UNTRUSTED; }
-    if ((c.key_type == PK_RSA || c.key_type == PK_RSA_PSS) && c.key_n.n < 256) { say(r, tr("The signature was made with a key too short to be safe.")); return SIG_UNTRUSTED; }
+    if (!cert_key_strong(&c)) { say(r, tr("The signature was made with a key too short to be safe.")); return SIG_UNTRUSTED; }
     if (at > now + 86400) { say(r, tr("The date of the signature cannot be right.")); return SIG_UNTRUSTED; }
     if (c.key_usage >= 0 && !(c.key_usage & (KU_SIGN | KU_COMMIT))) { say(r, tr("The certificate is not meant for signing.")); return SIG_UNTRUSTED; }
     int why, steps, other;
@@ -188,7 +194,8 @@ static SigState judge(const Open *o, Der info, Der content, const Der *ctype, co
         return SIG_UNTRUSTED;
     }
     r->signed_at = a.time;
-    r->list = smime_list_look(path, steps);
+    r->by_certificate = true;
+    r->list = steps < 2 ? smime_list_without(&c) : smime_list_look(path, steps, certs->v, certs->n, o->lists.v, o->lists.n);
     if (!smime_list_judge(r)) return SIG_UNTRUSTED;
     if (r->list.is == LIST_WITHDRAWN) return SIG_GOOD; // for what was signed before; but nobody writes to it any more
     // Now we can write to them encrypted. Some have a second certificate for that, which came along
@@ -219,9 +226,11 @@ static bool open_signed(Open *o, Der d, const Buf *detached, Buf *text) {
     if (!smime_der_take(&d, 0x30, &seq) || !smime_der_small(&seq.body, &ver) || !smime_der_take(&seq.body, 0x31, &set) || !smime_der_take(&seq.body, 0x30, &content) ||
         !smime_der_take(&content.body, 0x06, &type) || !OID_IS(type.body, OID_DATA)) goto broken;
     if (smime_der_take(&content.body, 0xA0, &wrap) && !smime_der_take(&wrap.body, 0x04, &body)) goto broken;
-    if (smime_der_take(&seq.body, 0xA0, &set)) while (certs.n < 60 && der_next(&set.body, &it)) if (it.tag == 0x30) vec_push(&certs, it.whole);
-    smime_der_take(&seq.body, 0xA1, &it); // revocation lists
+    if (smime_der_take(&seq.body, 0xA0, &set)) while (certs.n < 66 && der_next(&set.body, &it)) if (it.tag == 0x30) vec_push(&certs, it.whole);
+    o->lists.n = 0;
+    if (smime_der_take(&seq.body, 0xA1, &set)) while (o->lists.n < 20 && der_next(&set.body, &it)) if (it.tag == 0x30) vec_push(&o->lists, it.whole);
     if (!smime_der_take(&seq.body, 0x31, &set) || (!detached && !body.whole.p)) goto broken;
+    hear_all(o, &certs);
     Der text_of = detached ? (Der){(const u8 *)detached->p, detached->n} : body.body;
     static const int rank[] = {[SIG_NONE] = 0, [SIG_UNKNOWN_KEY] = 1, [SIG_BAD] = 2, [SIG_EXPIRED] = 3, [SIG_UNTRUSTED] = 4, [SIG_GOOD] = 5};
     out->sig = SIG_NONE;
@@ -236,7 +245,7 @@ static bool open_signed(Open *o, Der d, const Buf *detached, Buf *text) {
         memcpy(out->error, t.error, sizeof t.error);
         out->why = t.why;
         out->signed_at = t.signed_at;
-        out->list = t.list;
+        out->list = t.list, out->by_certificate = t.by_certificate;
     }
     vec_free(&certs);
     buf_add(text, text_of.p, text_of.n);
@@ -297,6 +306,7 @@ static void derive_kek(int hash, bool hkdf, const u8 *z, size_t zn, Der wrap_alg
 static bool open_rsa(Der alg, Der sealed, const PrivKey *k, u8 *key, size_t n, u32 *fits) {
     Der oid, par;
     u8 in[1024] = {0}, em[1024], t[32];
+    WIPE_AFTER(em); WIPE_AFTER(t);
     if (k->type != PK_RSA || !smime_der_alg(alg, &oid, &par) || sealed.n > k->nn) return false;
     int kind = 160, mgf = 160;
     bool oaep = OID_IS(oid, OID_OAEP);
@@ -316,14 +326,13 @@ static bool open_rsa(Der alg, Der sealed, const PrivKey *k, u8 *key, size_t n, u
     if (!rsa_private(k->n, k->nn, k->d, k->dn, in, k->nn, em)) return false;
     *fits = oaep ? pgp_rsa_unpad_oaep(kind, mgf, em, k->nn, t, n) : pgp_rsa_unpad_pkcs1(em, k->nn, t, n);
     for (size_t i = 0; i < n; i++) key[i] = (u8)((key[i] & ~*fits) | (t[i] & *fits));
-    wipe(em, sizeof em);
-    wipe(t, sizeof t);
     return true;
 }
 static bool open_agreed(Der alg, Der point, Der ukm, Der sealed, const PrivKey *k, u8 *key, size_t n) {
     Der oid, wrap, wid, none;
     DerItem w;
     u8 z[48], t[40];
+    WIPE_AFTER(z); WIPE_AFTER(t);
     size_t zn;
     if (!smime_der_alg(alg, &oid, &wrap)) return false;
     Der whole = wrap;
@@ -334,10 +343,10 @@ static bool open_agreed(Der alg, Der point, Der ukm, Der sealed, const PrivKey *
         if (oid.n != KDFS[i].n || memcmp(oid.p, KDFS[i].oid, oid.n)) continue;
         if (!agree(k->type, k->d, point, z, &zn)) return false;
         Aes kek;
+        WIPE_AFTER(kek);
         derive_kek(KDFS[i].hash, KDFS[i].hkdf, z, zn, whole, ukm, bits, &kek);
         bool ok = pgp_key_unwrap(&kek, sealed.p, sealed.n, t);
         if (ok) memcpy(key, t, n);
-        wipe(&kek, sizeof kek); wipe(z, sizeof z); wipe(t, sizeof t);
         return ok;
     }
     return false;
@@ -488,7 +497,7 @@ static void open_part(Open *o, const Mime *m, int depth) {
     buf_free(&text);
     buf_free(&der);
 }
-void smime_open(const Mime *m, const char *passphrase, CryptoResult *out) {
+CLEAN_VOID(smime_open, BELOW_256K, (const Mime *m, const char *passphrase, CryptoResult *out), (m, passphrase, out)) {
     (void)passphrase; // our keys are locked by the Secret Service, not by a passphrase
     *out = (CryptoResult){0};
     if (!m || (!is_mime(m) && !is_detached(m))) return;
@@ -501,6 +510,7 @@ void smime_open(const Mime *m, const char *passphrase, CryptoResult *out) {
     if (out->encrypted && !out->decrypted) { if (out->plain.p) wipe(out->plain.p, out->plain.n); buf_free(&out->plain); }
     // CBC does not notice changes (EFAIL). Only a signature inside can
     if (o.no_code && out->sig != SIG_GOOD && !out->error[0]) say(out, tr("This kind of encryption does not show whether the letter was changed on the way."));
+    vec_free(&o.lists);
     smime_store_free(&o.store);
 }
 
@@ -545,10 +555,10 @@ static bool sign_with(const PrivKey *k, int kind, const Buf *msg, Buf *b) { // t
     return ok;
 }
 // As smime_store_find, and what the disk knows is asked first
-static const StoredCert *find_sure(StoredCerts *s, const char *email, bool secret, bool encrypt) {
+static const StoredCert *find_sure(StoredCerts *s, const char *email, bool secret, bool encrypt, Withdrawn *is, Looked *at) {
     const StoredCert *x;
     for (int i = 0; i < s->n && (x = smime_store_find(s, email, secret, encrypt)); i++) {
-        const Withdrawn w = smime_list_look_stored(s, x);
+        const Withdrawn w = *is = smime_list_look_stored(s, x, at);
         if (w.is != LIST_WITHDRAWN) return x;
         s->v[x - s->v].withdrawn = w.when; // the next best, if there is one
     }
@@ -561,14 +571,14 @@ static void nobodys(const char *email, char err[CRYPT_ERR]) { // why there is no
     cert_show_day(day, when);
     CRYPT_SAY(err, tr("The certificate for %.200s was withdrawn by its issuer on %s, so nothing can be encrypted for it."), email, day);
 }
-bool smime_sign(const char *p, size_t n, const char *email, Buf *out, char err[CRYPT_ERR]) {
+CLEAN(bool, smime_sign, BELOW_256K, (const char *p, size_t n, const char *email, Buf *out, char err[CRYPT_ERR]), (p, n, email, out, err)) {
     err[0] = 0;
     StoredCerts store = {0};
     smime_store_load(&store);
     PrivKey k;
     Buf b = {0}, canon = {0}, attrs[4] = {0}, all = {0}, dig = {0};
     bool ok = false;
-    const StoredCert *me = find_sure(&store, email, true, false);
+    const StoredCert *me = find_sure(&store, email, true, false, &(Withdrawn){0}, NULL);
     if (!me) { CRYPT_SAY(err, tr("You have no valid certificate of your own for %.200s."), email ? email : tr("this address")); goto out; }
     if (!smime_store_unlock(me, &k)) { CRYPT_SAY(err, tr("Your key could not be opened. Unlock your keyring and try again.")); goto out; }
     int kind = k.type == PK_ED25519 ? 512 : k.type == PK_P384 ? 384 : 256;
@@ -638,6 +648,7 @@ static bool seal_agreed(const Cert *c, const u8 *key, size_t n, Buf *b) {
     int kdf = c->key_type == PK_P256 ? 1 : c->key_type == PK_P384 ? 2 : 4;
     size_t wide = c->key_type == PK_P384 ? 48 : 32, zn, pn = c->key_type == PK_X25519 ? 32 : 2 * wide + 1;
     u8 scalar[48], point[98] = {0}, z[48], w[40];
+    WIPE_AFTER(scalar); WIPE_AFTER(z);
     if (c->key_type == PK_X25519) { random_bytes(scalar, 32); x25519_base(point + 1, scalar); }
     else for (int tries = 0;; tries++) {
         random_bytes(scalar, wide);
@@ -673,8 +684,6 @@ static bool seal_agreed(const Cert *c, const u8 *key, size_t n, Buf *b) {
         smime_der_close(b, one); smime_der_close(b, keys); smime_der_close(b, at);
     }
     buf_free(&wrap);
-    wipe(scalar, sizeof scalar);
-    wipe(z, sizeof z);
     return ok;
 }
 static bool seal_rsa(const Cert *c, bool oaep, const u8 *key, size_t n, Buf *b) {
@@ -700,20 +709,34 @@ static bool seal_rsa(const Cert *c, bool oaep, const u8 *key, size_t n, Buf *b) 
     smime_der_close(b, at);
     return ok;
 }
-bool smime_encrypt(const char *p, size_t n, const char *const *emails, Buf *out, char err[CRYPT_ERR]) {
+static const char in_doubt[] = "It is not known whether the certificate for %.200s was withdrawn, so nothing was encrypted for it.";
+bool smime_in_doubt(const char *err) { // the text may be older than a change of the language
+    for (int k = 0; k < 2; k++) {
+        const char *s = k ? in_doubt : tr(in_doubt), *hole = strstr(s, "%.200s"), *tail = hole + 6;
+        const size_t n = strlen(err), t = strlen(tail), h = (size_t)(hole - s);
+        if (n > h + t && !memcmp(err, s, h) && !strcmp(err + n - t, tail)) return true;
+    }
+    return false;
+}
+CLEAN(bool, smime_encrypt, BELOW_256K, (const char *p, size_t n, const char *const *emails, Buf *out, char err[CRYPT_ERR]), (p, n, emails, out, err)) {
     err[0] = 0;
     StoredCerts store = {0};
     smime_store_load(&store);
     Vec(const StoredCert *) to = {0};
+    Vec(Looked) ways = {0};
+    Vec(int) whose = {0};
     Buf b = {0}, body = {0};
     u8 key[32], iv[16], tag[16];
     bool ok = false, gcm = true, agreed = false;
     for (int i = 0; emails && emails[i]; i++) {
-        const StoredCert *c = find_sure(&store, emails[i], false, true);
+        Withdrawn is = {0};
+        Looked at;
+        const StoredCert *c = find_sure(&store, emails[i], false, true, &is, &at);
         if (!c) { nobodys(emails[i], err); goto out; }
+        if (!smime_may_seal(c, &is)) { CRYPT_SAY(err, tr(in_doubt), emails[i]); goto out; }
         bool twice = false;
         for (int k = 0; k < to.n; k++) twice |= to.v[k] == c;
-        if (!twice) vec_push(&to, c);
+        if (!twice) vec_push(&to, c), vec_push(&ways, at), vec_push(&whose, i);
         // Our own program can read it, whatever nobody told us
         gcm &= c->marks & CAP_GCM || c->key.n;
         agreed |= c->c.key_type != PK_RSA;
@@ -735,12 +758,23 @@ bool smime_encrypt(const char *p, size_t n, const char *const *emails, Buf *out,
     smime_der_uint(&b, !gcm && agreed ? 2 : 0);
     // SET OF: sorted like every set
     Vec(Buf) locks = {0};
-    ok = true;
+    // Somebody may have been withdrawn while the others were looked at, or whoever signs his list, or one of the lists has run out. So the whole question once
+    // more, by the same function, and until the last key is wrapped no record changes: it is for these as they are now, or for nobody
+    int gone = -1, over = -1; // over: it is not known any more, or something else is not
+    smime_store_hold();
+    for (int i = 0; i < to.n && gone < 0 && over < 0; i++) {
+        const Withdrawn is = smime_list_again(to.v[i], &ways.v[i]);
+        if (is.is == LIST_WITHDRAWN) gone = i; else if (!smime_may_seal(to.v[i], &is)) over = i;
+    }
+    ok = gone < 0 && over < 0;
     for (int i = 0; i < to.n && ok; i++) {
         Buf x = {0};
         ok = to.v[i]->c.key_type == PK_RSA ? seal_rsa(&to.v[i]->c, to.v[i]->marks & CAP_OAEP, key, 32, &x) : seal_agreed(&to.v[i]->c, key, 32, &x);
         vec_push(&locks, x);
     }
+    smime_store_let();
+    if (gone >= 0) CRYPT_SAY(err, tr("The certificate for %.200s was withdrawn by its issuer, so nothing was encrypted for it."), emails[whose.v[gone]]);
+    else if (over >= 0) CRYPT_SAY(err, tr(in_doubt), emails[whose.v[over]]); // whoever sends it looks and asks once more
     if (ok) qsort(locks.v, (size_t)locks.n, sizeof *locks.v, attr_order);
     size_t set = smime_der_open(&b, 0x31);
     for (int i = 0; i < locks.n; i++) { buf_add(&b, locks.v[i].p, locks.v[i].n); buf_free(&locks.v[i]); }
@@ -764,9 +798,10 @@ bool smime_encrypt(const char *p, size_t n, const char *const *emails, Buf *out,
     smime_der_close(&b, ci);
     if (gcm) smime_der_put(&b, 0x04, tag, 16);
     smime_der_close(&b, ed); smime_der_close(&b, wrap); smime_der_close(&b, info);
-    if (ok) buf_add(out, b.p, b.n); else CRYPT_SAY(err, tr("The letter could not be encrypted."));
+    if (ok) buf_add(out, b.p, b.n); else if (gone < 0 && over < 0) CRYPT_SAY(err, tr("The letter could not be encrypted."));
 out:
     wipe(key, sizeof key);
+    vec_free(&ways), vec_free(&whose);
     vec_free(&to);
     buf_free(&b);
     buf_free(&body);

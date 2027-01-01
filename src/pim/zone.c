@@ -341,8 +341,8 @@ static Zone *resolve(const char *name) {
     for (int i = 0; i < COUNT(windows); i++) if (str_ieq(s, windows[i][0])) { Zone *w = lookup(windows[i][1]); if (w) return w; }
     if (z) return z;
     for (int way = 0; way < 2; way++) for (int i = 0; i < COUNT(renamed); i++) if (!strcmp(name, renamed[i][way])) { Zone *w = lookup(renamed[i][!way]); if (w && w->n + w->types) return w; }
-    // /mozilla.org/20050126_1/Europe/Berlin
-    for (const char *c = strchr(name, '/'); c; c = strchr(c + 1, '/')) if (strchr(c + 1, '/') || str_ieq(c + 1, "UTC")) if ((z = lookup(c + 1))) return z;
+    // /mozilla.org/20050126_1/Europe/Berlin, tzone://Microsoft/Utc
+    for (const char *c = strchr(name, '/'); c; c = strchr(c + 1, '/')) if (strchr(c + 1, '/') || str_ieq(c + 1, "UTC")) if ((z = lookup(strchr(c + 1, '/') ? c + 1 : "UTC"))) return z;
     // The daylight name of a Windows zone, and names in quotes
     size_t n = strlen(name);
     char t[80];

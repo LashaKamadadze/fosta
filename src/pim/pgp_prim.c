@@ -14,7 +14,9 @@ u32 pgp_rd_be(Rd *r, int n) {
     return v;
 }
 Bytes pgp_rd_mpi(Rd *r) {
-    Bytes b = pgp_rd_bytes(r, (pgp_rd_be(r, 2) + 7) / 8);
+    const u32 bits = pgp_rd_be(r, 2);
+    Bytes b = pgp_rd_bytes(r, (bits + 7) / 8);
+    if (r->exact && !r->bad && (b.n ? *b.p >> ((bits - 1) & 7) != 1 : bits != 0)) r->bad = true; // RFC 9580, 3.2
     while (b.n && !*b.p) b.p++, b.n--;
     return b;
 }
@@ -26,7 +28,7 @@ void pgp_hex_of(const u8 *p, size_t n, char *out, size_t max) {
 int pgp_hash_len(int kind) { return kind / 8; }
 
 // ── CFB and CBC ─────────────────────────────────────────────────
-void pgp_cfb_encrypt(const Aes *a, const u8 iv[16], const u8 *in, u8 *out, size_t n) {
+CLEAN_VOID(pgp_cfb_encrypt, BELOW_4K, (const Aes *a, const u8 iv[16], const u8 *in, u8 *out, size_t n), (a, iv, in, out, n)) {
     u8 reg[16], ks[16];
     memcpy(reg, iv, 16);
     for (size_t at = 0; at < n; at += 16) {
@@ -36,7 +38,7 @@ void pgp_cfb_encrypt(const Aes *a, const u8 iv[16], const u8 *in, u8 *out, size_
     }
     wipe(ks, sizeof ks);
 }
-void pgp_cfb_decrypt(const Aes *a, const u8 iv[16], const u8 *in, u8 *out, size_t n) {
+CLEAN_VOID(pgp_cfb_decrypt, BELOW_4K, (const Aes *a, const u8 iv[16], const u8 *in, u8 *out, size_t n), (a, iv, in, out, n)) {
     u8 reg[16], ks[16];
     memcpy(reg, iv, 16);
     for (size_t at = 0; at < n; at += 16) {
@@ -46,7 +48,7 @@ void pgp_cfb_decrypt(const Aes *a, const u8 iv[16], const u8 *in, u8 *out, size_
     }
     wipe(ks, sizeof ks);
 }
-void pgp_cbc_encrypt(const Aes *a, const u8 iv[16], const u8 *in, size_t n, Buf *out) {
+CLEAN_VOID(pgp_cbc_encrypt, BELOW_4K, (const Aes *a, const u8 iv[16], const u8 *in, size_t n, Buf *out), (a, iv, in, n, out)) {
     u8 reg[16], b[16];
     memcpy(reg, iv, 16);
     for (size_t at = 0; at <= n; at += 16) {
@@ -70,7 +72,7 @@ static bool unpad(Buf *out, size_t start, size_t block) {
     out->p[out->n] = 0;
     return true;
 }
-bool pgp_cbc_decrypt(const Aes *a, const u8 iv[16], const u8 *in, size_t n, Buf *out) {
+CLEAN(bool, pgp_cbc_decrypt, BELOW_4K, (const Aes *a, const u8 iv[16], const u8 *in, size_t n, Buf *out), (a, iv, in, n, out)) {
     if (!n || n % 16) return false;
     size_t start = out->n;
     const u8 *prev = iv;
@@ -136,24 +138,24 @@ static u64 des(const u64 ks[16], u64 v, bool decrypt) {
     }
     return permute((u64)r << 32 | l, 64, DES_FP, 64);
 }
-bool pgp_des3_cbc_decrypt(const u8 key[24], const u8 iv[8], const u8 *in, size_t n, Buf *out) {
+CLEAN(bool, pgp_des3_cbc_decrypt, BELOW_4K, (const u8 key[24], const u8 iv[8], const u8 *in, size_t n, Buf *out), (key, iv, in, n, out)) {
     if (!n || n % 8) return false;
     u64 ks[3][16], prev = load64(iv);
+    u8 b[8];
+    WIPE_AFTER(ks); WIPE_AFTER(b);
     for (int i = 0; i < 3; i++) des_keys(key + 8 * i, ks[i]);
     size_t start = out->n;
     for (size_t at = 0; at < n; at += 8) {
         u64 c = load64(in + at);
-        u8 b[8];
         store64(b, prev ^ des(ks[0], des(ks[1], des(ks[2], c, true), false), true));
         prev = c;
         buf_add(out, b, 8);
     }
-    wipe(ks, sizeof ks);
     return unpad(out, start, 8);
 }
 
 // ── AES key wrap, RFC 3394 ──────────────────────────────────────
-void pgp_key_wrap(const Aes *kek, const u8 *in, size_t n, u8 *out) {
+CLEAN_VOID(pgp_key_wrap, BELOW_4K, (const Aes *kek, const u8 *in, size_t n, u8 *out), (kek, in, n, out)) {
     u8 b[16];
     memset(b, 0xA6, 8);
     memmove(out + 8, in, n);
@@ -169,7 +171,7 @@ void pgp_key_wrap(const Aes *kek, const u8 *in, size_t n, u8 *out) {
     memcpy(out, b, 8);
     wipe(b, sizeof b);
 }
-bool pgp_key_unwrap(const Aes *kek, const u8 *in, size_t n, u8 *out) {
+CLEAN(bool, pgp_key_unwrap, BELOW_4K, (const Aes *kek, const u8 *in, size_t n, u8 *out), (kek, in, n, out)) {
     if (n < 24 || n % 8 || n > 4096) return false;
     u8 b[16], want[8];
     memcpy(b, in, 8);
@@ -224,7 +226,8 @@ static void ocb_hash(Ocb *o, const u8 *p, size_t n, u8 sum[16]) {
 }
 static void ocb(const Aes *a, const u8 nonce[15], const void *aad, size_t an, const u8 *in, size_t n, u8 *out, u8 tag[16], bool open) {
     Ocb o = {.a = a};
-    u8 zero[16] = {0}, top[16], stretch[24], off[16], sum[16] = {0}, b[16], h[16];
+    u8 zero[16] = {0}, top[16], stretch[24], off[16], sum[16] = {0}, b[16], h[16], last[16] = {0};
+    WIPE_AFTER(o); WIPE_AFTER(stretch); WIPE_AFTER(off); WIPE_AFTER(sum); WIPE_AFTER(b); WIPE_AFTER(last);
     aes_block(a, zero, o.star);
     dbl(o.dollar, o.star);
     top[0] = 1;
@@ -245,7 +248,6 @@ static void ocb(const Aes *a, const u8 nonce[15], const void *aad, size_t an, co
         if (open) xor16(sum, sum, out);
     }
     if (n) {
-        u8 last[16] = {0};
         xor16(off, off, o.star);
         aes_block(a, off, b);
         for (size_t i = 0; i < n; i++) {
@@ -261,10 +263,10 @@ static void ocb(const Aes *a, const u8 nonce[15], const void *aad, size_t an, co
     aes_block(a, b, b);
     ocb_hash(&o, aad, an, h);
     xor16(tag, b, h);
-    wipe(&o, sizeof o);
 }
 static void omac(const Aes *a, u8 kind, const u8 *p, size_t n, u8 out[16]) {
     u8 l[16] = {0}, x[16] = {0}, b[16];
+    WIPE_AFTER(l); WIPE_AFTER(x); WIPE_AFTER(b);
     aes_block(a, l, l);
     dbl(l, l); // for a whole last block; once more for a padded one
     x[15] = kind;
@@ -289,7 +291,7 @@ static void ctr(const Aes *a, const u8 start[16], const u8 *in, size_t n, u8 *ou
     wipe(ks, sizeof ks);
 }
 int pgp_aead_nonce(int alg) { return alg == AEAD_EAX ? 16 : alg == AEAD_OCB ? 15 : alg == AEAD_GCM ? 12 : 0; }
-void pgp_aead_seal(int alg, const Aes *a, const u8 *nonce, const void *aad, size_t an, const u8 *in, size_t n, u8 *out, u8 tag[16]) {
+CLEAN_VOID(pgp_aead_seal, BELOW_4K, (int alg, const Aes *a, const u8 *nonce, const void *aad, size_t an, const u8 *in, size_t n, u8 *out, u8 tag[16]), (alg, a, nonce, aad, an, in, n, out, tag)) {
     if (alg == AEAD_GCM) { aes_gcm_seal(a, nonce, aad, an, in, n, out, tag); return; }
     if (alg == AEAD_OCB) { ocb(a, nonce, aad, an, in, n, out, tag, false); return; }
     u8 nm[16], h[16], c[16];
@@ -300,7 +302,7 @@ void pgp_aead_seal(int alg, const Aes *a, const u8 *nonce, const void *aad, size
     xor16(tag, nm, h);
     xor16(tag, tag, c);
 }
-bool pgp_aead_open(int alg, const Aes *a, const u8 *nonce, const void *aad, size_t an, const u8 *in, size_t n, const u8 tag[16], u8 *out) {
+CLEAN(bool, pgp_aead_open, BELOW_4K, (int alg, const Aes *a, const u8 *nonce, const void *aad, size_t an, const u8 *in, size_t n, const u8 tag[16], u8 *out), (alg, a, nonce, aad, an, in, n, tag, out)) {
     if (alg == AEAD_GCM) return aes_gcm_open(a, nonce, aad, an, in, n, tag, out);
     u8 t[16];
     if (alg == AEAD_OCB) {
@@ -370,7 +372,7 @@ static void blake_end(Blake *b, u8 *out) {
     for (size_t i = 0; i < b->out; i++) out[i] = (u8)(b->h[i / 8] >> (8 * (i % 8)));
     wipe(b, sizeof *b);
 }
-void pgp_blake2b(const void *key, size_t kn, const void *p, size_t n, u8 *out, size_t on) {
+CLEAN_VOID(pgp_blake2b, BELOW_4K, (const void *key, size_t kn, const void *p, size_t n, u8 *out, size_t on), (key, kn, p, n, out, on)) {
     Blake b;
     blake_init(&b, on, key, kn);
     blake_add(&b, p, n);
@@ -418,8 +420,8 @@ static void argon_mix(Block *out, const Block *x, const Block *y, bool add) {
     }
     for (int i = 0; i < 128; i++) out->v[i] = (add ? out->v[i] : 0) ^ r.v[i] ^ z.v[i];
 }
-bool pgp_argon2id(const void *pass, size_t pn, const u8 *salt, size_t sn, const void *key, size_t kn, const void *ad, size_t an,
-              u32 passes, u32 lanes, u32 mem_kib, u8 *out, size_t n) {
+CLEAN(bool, pgp_argon2id, BELOW_16K, (const void *pass, size_t pn, const u8 *salt, size_t sn, const void *key, size_t kn, const void *ad, size_t an,
+              u32 passes, u32 lanes, u32 mem_kib, u8 *out, size_t n), (pass, pn, salt, sn, key, kn, ad, an, passes, lanes, mem_kib, out, n)) {
     if (!passes || !lanes || lanes > 255 || mem_kib < 8 * lanes || mem_kib > 1u << 21) return false;
     u32 seg = mem_kib / (4 * lanes), len = seg * 4;
     Block *m = malloc((size_t)len * lanes * sizeof *m); // may well be refused: the message chose the size
@@ -472,14 +474,13 @@ bool pgp_argon2id(const void *pass, size_t pn, const u8 *salt, size_t sn, const 
     wipe(raw, sizeof raw);
     wipe(h, sizeof h);
     wipe(&last, sizeof last);
-    wipe_stack();
     wipe(m, (size_t)len * lanes * sizeof *m);
     free(m);
     return true;
 }
 
 // ── PBKDF2, and the older way of PKCS #12 (RFC 7292, B.2) ───────
-void pgp_pbkdf2(int kind, const void *pass, size_t pn, const u8 *salt, size_t sn, u32 rounds, u8 *out, size_t n) {
+CLEAN_VOID(pgp_pbkdf2, BELOW_4K, (int kind, const void *pass, size_t pn, const u8 *salt, size_t sn, u32 rounds, u8 *out, size_t n), (kind, pass, pn, salt, sn, rounds, out, n)) {
     size_t hn = (size_t)pgp_hash_len(kind), bn = kind <= 256 ? 64 : 128;
     u8 pad[128] = {0}, u[64], t[64];
     if (pn > bn) { Hash h; hash_init(&h, kind); hash_add(&h, pass, pn); hash_end(&h, pad); }
@@ -507,7 +508,7 @@ void pgp_pbkdf2(int kind, const void *pass, size_t pn, const u8 *salt, size_t sn
     }
     wipe(pad, sizeof pad); wipe(u, sizeof u); wipe(t, sizeof t); wipe(&in, sizeof in); wipe(&ot, sizeof ot);
 }
-void pgp_pkcs12_kdf(int kind, int id, const u8 *pass, size_t pn, const u8 *salt, size_t sn, u32 rounds, u8 *out, size_t n) {
+CLEAN_VOID(pgp_pkcs12_kdf, BELOW_4K, (int kind, int id, const u8 *pass, size_t pn, const u8 *salt, size_t sn, u32 rounds, u8 *out, size_t n), (kind, id, pass, pn, salt, sn, rounds, out, n)) {
     size_t hn = (size_t)pgp_hash_len(kind), v = kind <= 256 ? 64 : 128;
     size_t sl = (sn + v - 1) / v * v, pl = (pn + v - 1) / v * v, il = sl + pl;
     u8 d[128], a[64], *in = xmalloc(il);
@@ -537,6 +538,7 @@ void pgp_pkcs12_kdf(int kind, int id, const u8 *pass, size_t pn, const u8 *salt,
 static u32 ct_is_zero(u32 v) { return ((v | -v) >> 31) - 1; } // all ones for 0
 static void mgf_xor(int kind, const u8 *seed, size_t sn, u8 *p, size_t n) {
     u8 t[64];
+    WIPE_AFTER(t);
     for (u32 c = 0; n; c++) {
         u8 be[4] = {(u8)(c >> 24), (u8)(c >> 16), (u8)(c >> 8), (u8)c};
         Hash h;
@@ -549,7 +551,7 @@ static void mgf_xor(int kind, const u8 *seed, size_t sn, u8 *p, size_t n) {
         p += m; n -= m;
     }
 }
-bool pgp_rsa_seal_pkcs1(Bytes n, Bytes e, const u8 *msg, size_t mn, u8 *out) {
+CLEAN(bool, pgp_rsa_seal_pkcs1, BELOW_16K, (Bytes n, Bytes e, const u8 *msg, size_t mn, u8 *out), (n, e, msg, mn, out)) {
     if (n.n < mn + 11 || n.n > 1024) return false;
     u8 em[1024] = {0, 2};
     size_t ps = n.n - mn - 3;
@@ -561,7 +563,7 @@ bool pgp_rsa_seal_pkcs1(Bytes n, Bytes e, const u8 *msg, size_t mn, u8 *out) {
     wipe(em, sizeof em);
     return ok;
 }
-bool pgp_rsa_seal_oaep(Bytes n, Bytes e, int kind, const u8 *msg, size_t mn, u8 *out) {
+CLEAN(bool, pgp_rsa_seal_oaep, BELOW_16K, (Bytes n, Bytes e, int kind, const u8 *msg, size_t mn, u8 *out), (n, e, kind, msg, mn, out)) {
     size_t h = (size_t)pgp_hash_len(kind), k = n.n;
     if (k > 1024 || k < 2 * h + 2 + mn) return false;
     u8 em[1024] = {0}, *seed = em + 1, *db = em + 1 + h;
@@ -578,7 +580,7 @@ bool pgp_rsa_seal_oaep(Bytes n, Bytes e, int kind, const u8 *msg, size_t mn, u8 
     wipe(em, sizeof em);
     return ok;
 }
-bool pgp_rsa_sign_pkcs1(Bytes n, Bytes d, int kind, const u8 *hash, u8 *sig) {
+CLEAN(bool, pgp_rsa_sign_pkcs1, BELOW_64K, (Bytes n, Bytes d, int kind, const u8 *hash, u8 *sig), (n, d, kind, hash, sig)) {
     static const u8 head[19] = {0x30, 0, 0x30, 13, 6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 0, 5, 0, 4, 0};
     u8 em[1024] = {0, 1}, t[19];
     size_t h = (size_t)pgp_hash_len(kind);
@@ -593,7 +595,7 @@ bool pgp_rsa_sign_pkcs1(Bytes n, Bytes d, int kind, const u8 *hash, u8 *sig) {
     memcpy(em + 22 + ps, hash, h);
     return rsa_private(n.p, n.n, d.p, d.n, em, n.n, sig);
 }
-u32 pgp_rsa_unpad_pkcs1(const u8 *em, size_t k, u8 *msg, size_t mn) {
+CLEAN(u32, pgp_rsa_unpad_pkcs1, BELOW_4K, (const u8 *em, size_t k, u8 *msg, size_t mn), (em, k, msg, mn)) {
     memset(msg, 0, mn);
     if (k < mn + 11) return 0;
     u32 ok = ct_is_zero(em[0]) & ct_is_zero(em[1] ^ 2u) & ct_is_zero(em[k - mn - 1]);
@@ -601,7 +603,7 @@ u32 pgp_rsa_unpad_pkcs1(const u8 *em, size_t k, u8 *msg, size_t mn) {
     for (size_t i = 0; i < mn; i++) msg[i] = em[k - mn + i] & (u8)ok;
     return ok;
 }
-u32 pgp_rsa_unpad_oaep(int kind, int mgf_kind, const u8 *em, size_t k, u8 *msg, size_t mn) {
+CLEAN(u32, pgp_rsa_unpad_oaep, BELOW_4K, (int kind, int mgf_kind, const u8 *em, size_t k, u8 *msg, size_t mn), (kind, mgf_kind, em, k, msg, mn)) {
     size_t h = (size_t)pgp_hash_len(kind);
     memset(msg, 0, mn);
     if (k > 1024 || k < 2 * h + 2 + mn) return 0;

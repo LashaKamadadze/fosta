@@ -961,6 +961,89 @@ static void test_view(void) {
     CHECK(most <= 25, "%d frames for a cursor at rest", most);
 }
 // Every place in random letters: its cursor can be clicked, lines keep to their width, nothing breaks under random input
+// A cell over several columns and rows lies over them all: its words have the room, nobody gets into what is under it, and no line goes through it
+static void test_wide_cells(void) {
+    for (int rtl = 0; rtl < 2; rtl++) {
+        Buf h = {0};
+        buf_fmt(&h, "<div>up</div><table border=1%s><tr><td colspan=3>This head goes over all three of them<tr><td rowspan=2>two rows, a word or more in each<td>b<td>c<tr><td>d<td>e</table><div>below</div>", rtl ? " dir=rtl" : "");
+        show(true, h.p, 400);
+        buf_free(&h);
+        const Grid *g = &e->grid.v[0];
+        const int head = 1, tall = 4, b = 5, d = 8, below = e->doc.n - 1; // paragraphs: 2, 3 lie under the head, 7 under the tall one
+        CHECK(g->rows == 3 && g->cols == 3 && lay_covered(e, 2) && lay_covered(e, 3) && lay_covered(e, 7) && !lay_covered(e, head) && !lay_covered(e, tall) && !lay_covered(e, d), "what lies under what");
+        CHECK(e->box.v[head].w > 370 && lay_of(e, head)->n == 1, "the head has all the room: %.0f, %d lines", e->box.v[head].w, lay_of(e, head)->n);
+        CHECK(fabsf(e->box.v[head].x - g->x[0] - (e->box.v[tall].x - g->x[rtl ? 2 : 0])) < 1, "and begins at the edge: %.0f", e->box.v[head].x);
+        CHECK(e->box.v[tall].y + e->box.v[tall].h <= g->y[3] && g->y[2] - g->y[1] < e->box.v[tall].h, "the tall one stands in both rows");
+        for (int k = 0; k < 3; k++) { click(area.x + 60 + 130 * (float)k, area.y + (g->y[0] + g->y[1]) / 2, 1); CHECK(e->c.p == head, "a click anywhere in it: %d", e->c.p); }
+        click(area.x + (rtl ? 380 : 20), area.y + g->y[3] - 6, 1); CHECK(e->c.p == tall, "low in the tall one: %d", e->c.p);
+        // By the arrows from cell to cell, forward and back, never into what nobody sees
+        key(KEY_HOME, MOD_CTRL);
+        int seen = 0;
+        for (int i = 0; i < 300 && e->c.p < below; i++) { key(KEY_RIGHT, 0); CHECK(!lay_covered(e, e->c.p), "the arrow is under a cell"); seen |= 1 << e->c.p; }
+        CHECK(e->c.p == below && seen & 1 << head && seen & 1 << tall && seen & 1 << b && seen & 1 << d, "through all of them: %x", seen);
+        for (int i = 0; i < 300 && (e->c.p || e->c.b); i++) { key(KEY_LEFT, 0); CHECK(!lay_covered(e, e->c.p), "back, the arrow is under a cell"); }
+        CHECK(!e->c.p && !e->c.b, "and back again");
+        key(KEY_DOWN, 0); CHECK(e->c.p == head, "down: the head, %d", e->c.p); key(KEY_DOWN, 0); CHECK(at(e, e->c.p)->row == 1, "down: the second row");
+        set_sel(e, (Pos){tall, at(e, tall)->n}, (Pos){tall, at(e, tall)->n}); key(KEY_DOWN, 0); CHECK(e->c.p == below, "down from the tall one: out of the table, %d", e->c.p);
+        key(KEY_UP, 0); CHECK(at(e, e->c.p)->row > 0 && !lay_covered(e, e->c.p), "up into it again");
+        set_sel(e, (Pos){head, 0}, (Pos){head, 0});
+        key(KEY_TAB, 0); CHECK(e->c.p == tall, "Tab: %d", e->c.p); key(KEY_TAB, 0); CHECK(e->c.p == b, "Tab: %d", e->c.p); key(KEY_TAB, 0); key(KEY_TAB, 0); CHECK(e->c.p == d, "Tab over the tall one: %d", e->c.p);
+        key(KEY_TAB, MOD_SHIFT); key(KEY_TAB, MOD_SHIFT); key(KEY_TAB, MOD_SHIFT); CHECK(e->c.p == tall, "and back: %d", e->c.p); key(KEY_TAB, MOD_SHIFT); CHECK(e->c.p == head, "and back: %d", e->c.p);
+        key(KEY_END, 0); keys("x"); HAS("<td colspan=\"3\""); HAS("of themx"); HAS("rowspan=\"2\""); // it goes out as it stands here
+        steady(__LINE__);
+        // Backspace at the beginning of what follows a table goes into its last cell, and that may be one that reaches there from the left (or from above)
+        for (int last = 0; last < 2; last++) {
+            show(true, last ? "<table border=1><tr><td>a<td rowspan=2>tall<tr><td>b</table><div>below</div>" : "<table border=1><tr><td>a<td>b<tr><td colspan=2>wide</table><div>below</div>", 400);
+            set_sel(e, (Pos){e->doc.n - 1, 0}, (Pos){e->doc.n - 1, 0});
+            key(KEY_BACKSPACE, 0);
+            CHECK(!lay_covered(e, e->c.p) && !strcmp(at(e, e->c.p)->s, last ? "tall" : "wide") && e->c.b == 4, "backspace after the table: in '%s'", at(e, e->c.p)->s);
+            keys("!"); CHECK(strstr(TEXT(), last ? "tall!" : "wide!"), "and what is typed stands there: %s", TEXT());
+            steady(__LINE__);
+        }
+        show(true, rtl ? "<div>up</div><table border=1 dir=rtl><tr><td colspan=3>head<tr><td>a<td>b<td>c</table>" : "<div>up</div><table border=1><tr><td colspan=3>head<tr><td>a<td>b<td>c</table>", 400);
+        g = &e->grid.v[0];
+        // The line between two columns is no handle where a cell goes over it
+        const float line = g->x[1], was = line, high = area.y + (g->y[0] + g->y[1]) / 2;
+        drag(area.x + line, high, area.x + line + 40, high, 0); CHECK(fabsf(e->grid.v[0].x[1] - was) < 1, "nothing to be drawn there");
+        drag(area.x + line, area.y + g->y[1] + 8, area.x + line + 40, area.y + g->y[1] + 8, 0); CHECK(fabsf(e->grid.v[0].x[1] - was - 40) < 3, "but here: %.0f", e->grid.v[0].x[1] - was);
+    }
+    // A number alone runs as its table does, here as in what goes out (with 279)
+    show(true, "<table border=1 dir=rtl><tr><td>\u05D0\u05D1<td>36<td>ab</table>", 400);
+    CHECK(lay_of(e, 1)->rtl && lay_of(e, 0)->rtl && !lay_of(e, 2)->rtl, "numbers in a table from right to left");
+    { const Lay *l = lay_of(e, 1); CHECK(l->piece[0].x + l->piece[0].w > e->box.v[1].w - 2, "stand at the right: %.0f of %.0f", l->piece[0].x + l->piece[0].w, e->box.v[1].w); }
+    // Any table: no two cells lie over each other, each is there where it is clicked, and none is lost
+    for (int seed = 1; seed <= 150; seed++) {
+        srand((unsigned)seed * 31);
+        Buf h = {0};
+        int words = 0;
+        buf_fmt(&h, "<table border=1%s>", rand() % 3 ? "" : " dir=rtl");
+        for (int r = 1 + rand() % 5; r > 0; r--) {
+            buf_str(&h, "<tr>");
+            for (int c = 1 + rand() % 4; c > 0; c--) buf_fmt(&h, "<td colspan=%d rowspan=%d%s>w%dw%s</td>", rand() % 3 ? 1 : 1 + rand() % 4, rand() % 3 ? 1 : 1 + rand() % 3, rand() % 4 ? "" : " bgcolor=#ffeecc", ++words, rand() % 4 ? "" : " and some more words that need a second line");
+        }
+        buf_str(&h, "</table>");
+        show(true, h.p, (float)(250 + rand() % 400));
+        for (int w = 1; w <= words; w++) { char is[20]; snprintf(is, sizeof is, "w%dw", w); CHECK(strstr(TEXT(), is), "seed %d: %s is lost", seed, is); }
+        for (int p = 0; e->grid.n && p < e->grid.v[0].end; p++) {
+            const ParaBox *b = &e->box.v[p];
+            if (lay_covered(e, p)) { CHECK(!at(e, p)->n, "seed %d: words under a cell", seed); continue; }
+            bool eol;
+            if (b->w > 25) CHECK(lay_hit(e, b->x + b->w / 2, b->y + b->h / 2, &eol).p == p, "seed %d: cell %d is not where it is clicked", seed, p);
+            for (int q = p + 1; q < e->grid.v[0].end; q++) if (!lay_covered(e, q)) {
+                const ParaBox *z = &e->box.v[q];
+                CHECK(b->x + b->w <= z->x + 1 || z->x + z->w <= b->x + 1 || b->y + b->h <= z->y + 1 || z->y + z->h <= b->y + 1 || b->w <= 21 || z->w <= 21, "seed %d: %d lies over %d: %s", seed, p, q, h.p);
+            }
+        }
+        for (int i = 0; i < 25; i++) { // changed, it is still a table that can be shown and written out
+            key(((int[]){KEY_RIGHT, KEY_DOWN, KEY_TAB, KEY_UP, KEY_LEFT})[rand() % 5], 0); CHECK(!lay_covered(e, e->c.p), "seed %d: under a cell", seed);
+            if (!(rand() % 4) && at(e, e->c.p)->tab) cmd_table(e, TB_ROW_ABOVE + rand() % 6);
+            if (!(rand() % 4)) keys("z");
+            step(.01); sound(__LINE__);
+        }
+        steady(__LINE__);
+        buf_free(&h);
+    }
+}
 static void test_places(void) {
     // The first column of a table from right to left stands at the right; clicks and the line between columns know it
     show(true, "<table dir=rtl border=1><tr><td style='width:25%'>aa<td style='width:75%'>bb<tr><td>cc<td>dd</table>", 400);
@@ -979,6 +1062,7 @@ static void test_places(void) {
         for (int p = 0; p < e->doc.n; p++) {
             const Para *q = at(e, p);
             if (q->tab && e->box.v[p].w < 24) continue; // columns narrower than a letter
+            if (lay_covered(e, p)) continue; // nobody sees it
             u8 lv[4096];
             if (q->n < 4096 && text_levels(q->s, q->n, -1, lv)) continue; // between two directions a cursor has two places
             for (int b = 0;; b = text_next_cluster(q->s, q->n, b)) {
@@ -1566,6 +1650,7 @@ int main(void) {
     test_paste();
     test_pointer();
     test_view();
+    test_wide_cells();
     test_places();
     test_way_out();
     test_drag_out();

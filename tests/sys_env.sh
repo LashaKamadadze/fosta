@@ -12,7 +12,9 @@ SYS_SECRET_TOOL=$(get libsecret)/bin/secret-tool
 SYS_SWTPM=$(get swtpm)/bin/swtpm
 SYS_KEEPASSXC=$(get keepassxc)/bin/keepassxc
 SYS_ATSPI=$(get at-spi2-core)
+SYS_TINYPROXY=$(get tinyproxy)
+SYS_SQUID=$(get squid)
 GI_TYPELIB_PATH=$SYS_ATSPI/lib/girepository-1.0:$(get glib.out)/lib/girepository-1.0:$(get gobject-introspection.out)/lib/girepository-1.0
-export SYS_PYTHON SYS_KEYRING SYS_SECRET_TOOL SYS_SWTPM SYS_KEEPASSXC SYS_ATSPI GI_TYPELIB_PATH
+export SYS_PYTHON SYS_KEYRING SYS_SECRET_TOOL SYS_SWTPM SYS_KEEPASSXC SYS_ATSPI SYS_TINYPROXY SYS_SQUID GI_TYPELIB_PATH
 [ "$SYS_PYTHON" != /bin/python3 ] || { echo "sys_env.sh: nix gives no python; ask it yourself: nix build nixpkgs#python3" >&2; exit 1; }
 PATH=$(get dbus)/bin:$PATH exec "$@"

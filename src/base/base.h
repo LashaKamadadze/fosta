@@ -50,7 +50,7 @@ char *xstrndup(const char *s, size_t n);
 
 // ── Arena: everything freed at once ─────────────────────────────
 typedef struct ArenaBlock ArenaBlock;
-typedef struct { ArenaBlock *head; } Arena;
+typedef struct { ArenaBlock *head; bool secret; } Arena; // secret: as in Buf, for what a token or a password has been read from
 void *arena_alloc(Arena *a, size_t n); // zeroed, 16-byte aligned
 char *arena_strndup(Arena *a, const char *s, size_t n);
 char *arena_printf(Arena *a, const char *fmt, ...) PRINTF(2, 3);
@@ -67,6 +67,9 @@ void buf_fmt(Buf *b, const char *fmt, ...) PRINTF(2, 3);
 void buf_utf8(Buf *b, u32 cp);
 void buf_free(Buf *b);
 void buf_drop(Buf *b, size_t n); // remove the first n bytes
+// A copy leaves in the registers what it has copied last, and there it stays until somebody puts it on a stack: a function with "..." begins with that,
+// needed or not. What our own code leaves there is gone when a function returns (Makefile: -fzero-call-used-regs); this is for memcpy and the rest of libc
+void regs_wipe(void);
 
 // ── Strings ─────────────────────────────────────────────────────
 bool str_eq(const char *a, const char *b); // NULL counts as ""
@@ -104,6 +107,7 @@ Map map_file(const char *path); // read-only; p is NULL on failure
 void unmap(Map m);
 bool read_file(const char *path, Buf *out);
 bool write_file(const char *path, const void *p, size_t n, int mode); // whole or not at all
+bool folders_sure(const char *dir, int n); // this folder and the n - 1 above it: what was just put there has its name for certain only when each new one of them has, too. Asked each time: an earlier try may have failed half way
 bool sync_path(const char *path); // what others have written to this file, or the names in this directory, are on the disk for certain. Waits for it: never on the interface thread
 bool write_file_held(const char *path, const void *p, size_t n, int mode); // the temporary file is locked (flock) until it has its name: whoever clears up sees that somebody is at it
 bool make_dirs(const char *path);
@@ -112,6 +116,14 @@ bool make_dirs(const char *path);
 extern void (*run_outside)(void (*fn)(void *user), void *user); // runs fn without that lock, and waits for it
 bool write_chosen(const char *path, const void *p, size_t n, int mode); // write_file
 bool write_linked(const char *path, const void *p, size_t n, int mode); // a link (dotfiles kept elsewhere) stays one: written is what it points to. False with ENOENT when that is not there just now
+// Of ours, written by the window: a disk may hang, and nobody can press anything meanwhile. So another thread writes it, after all that was given to it before (mail/store.c); NULL for p: it goes.
+// done, in the loop: it is there for certain (0), or why it is not (errno). Until then late_read gives what it is to be, and a program that is killed leaves it to the next one. Alone,
+// as in small tests, it is written at once
+typedef void (*FileDone)(void *user, int why); // may be NULL
+enum { FILE_KEEP = 1 << 16, FILE_FIRST = 1 << 17 }; // beside the mode: should the disk refuse it, it stays where a hanging disk leaves it as well, is tried again, and the next start finds it FIRST: it hangs on nothing that was given before, and goes before all of that
+extern void (*file_later)(const char *path, const void *p, size_t n, int mode, FileDone done, void *user);
+extern bool (*late_read)(const char *path, Buf *out); // read_file; false with ENOENT for one that is to go
+int file_sure(const char *path, const void *p, size_t n, int mode); // does it now, for certain, and waits; also through a link, and outside our own folders. 0, or errno
 FILE *open_chosen(const char *path, const char *mode);                  // fopen
 bool make_dirs_chosen(const char *path);
 const char *dir_config(void); // ~/.config/fosta

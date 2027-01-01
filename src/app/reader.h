@@ -98,6 +98,8 @@ typedef struct Letter {
     int link_warnings;
     // Signed and encrypted
     int crypto;               // 0 not looked at, 1 working, 2 done
+    char winmail_mark[40];    // the boundary of the part that holds what was in it (winmail_open)
+    bool winmail;             // it is only opened for what Outlook has packed into it
     bool unlocking;           // with a passphrase: what is shown stays meanwhile
     CryptoResult *sec;
     bool sec_details, sec_smime, sec_lost; // lost: a box died on it, so it may be tried again
@@ -154,10 +156,9 @@ bool letter_card(const Letter *l);            // the invitation of the letter as
 bool letter_opened(int email);                // it is shown, and what is shown came encrypted: what is made of it anywhere else lies there in the clear
 bool letter_locked(const Letter *l);          // and could not be opened, and there is nothing else to show
 bool seal_wants_pass(const CryptoResult *s);
-typedef enum { SEAL_NONE, SEAL_GOOD, SEAL_UNCHECKED, SEAL_DOUBTFUL, SEAL_STRANGER, SEAL_BROKEN } Seal;
+typedef enum { SEAL_NONE, SEAL_GOOD, SEAL_UNCHECKED, SEAL_DOUBTFUL, SEAL_STRANGER, SEAL_BROKEN, SEAL_CHECKING } Seal; // CHECKING: good but for what its issuer says of the certificate, and that is still being loaded. Last, so that nothing goes out on the strength of it
 Seal seal_of(const CryptoResult *s);          // what the signature is worth
 void letters_look_again(void);                // more is known of withdrawn certificates
-bool seal_unsure(const CryptoResult *s);      // the signature is good, but whether its certificate was withdrawn could not be found out
 void letter_ask(Letter *l, bool summary);     // cfg.translate_cmd or cfg.summarize_cmd
 void letter_unsubscribe(Letter *l);
 void letter_thumb(Letter *l, int file);
@@ -232,6 +233,7 @@ typedef enum { LATER_COPY = 1, LATER_MARKED, LATER_QUOTE, LATER_SEARCH, LATER_TR
 bool reader_later(const Letter *l, Later what);
 void reader_focus(void);
 float reader_zoom(void);
+float reader_scrolled(void);                   // how far down the open conversation one is
 bool window_there(const UI *ui);               // it is still open: the main one, or a letter's own
 const CalEvent *reader_invitation(void);       // the one in the letter that was drawn in this frame, or NULL
 int reader_meant(int thread);                  // the letter that an open conversation is about: the newest, or the one that was chosen
@@ -239,7 +241,7 @@ void reader_auto_scroll(float dy);
 void reader_away(const UI *ui);                // nobody looks at the letters of this window any more, or of any (NULL): it was closed, or Fosta locked. Their boxes end
 
 // preview.c
-bool preview_event(const Event *e);            // a pinch over the open file
+float preview_zoom(void);                      // of the open file; 0: none is open
 
 // print.c
 void print_view(UI *ui);

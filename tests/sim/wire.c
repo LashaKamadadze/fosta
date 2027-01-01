@@ -28,6 +28,7 @@ static void asks(Wire *w, const void *q, size_t n) { // a request begins
         w->fault = kinds[dice(R_FAULT, COUNT(kinds))], w->fault_arg = dice(R_FAULT, 1 << 16);
     }
     const char *id = memmem(q, n, "EmailSubmission/set", 19) ? memmem(q, n, "\"emailId\":\"m", 12) : NULL;
+    if (!id && memmem(q, n, "\"emailId\":\"#e\"", 14) && (id = memmem(q, n, "\"destroy\":[\"m", 13))) id++; // made anew in the same request, in the place of this one
     w->sends = id ? person_sends(atoi(id + 12)) : 0, w->plain = false;
     W->met[w->fault]++;
     if (w->fault) W->bad_wire = W->now;

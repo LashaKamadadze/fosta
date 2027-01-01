@@ -46,6 +46,7 @@ static void identity_write(void) {
     if (!a || !addr_valid(text(&ac.id_email))) return; // stays dirty, the page says why
     Buf html = {0};
     if (!editor_empty(ac.sig)) editor_html(ac.sig, &html);
+    if (cfg.photo_place) photo_places_in_text(&html); // a signature goes to the server, and into every letter
     Identity i = {.id = ac.identity, .name = (char *)text(&ac.id_name), .email = (char *)text(&ac.id_email), .signature_html = html.p};
     Identity *old = NULL;
     for (int k = 0; k < a->identities.n; k++) if (ac.identity && str_eq(a->identities.v[k].id, ac.identity)) old = &a->identities.v[k];
@@ -173,7 +174,7 @@ static const char *state_text(const Account *a, Color *c) {
         return tr("Connected");
     case ACC_CONNECTING: return tr("Connecting");
     case ACC_OFFLINE: *c = t->warn; return tr("Offline. It will connect again by itself");
-    case ACC_AUTH: *c = t->danger; return tr("The server did not accept the password");
+    case ACC_AUTH: *c = t->danger; return mail_key_file() ? tr("The file with the passwords does not open") : a->error && *a->error ? a->error : tr("The server did not accept the password");
     case ACC_ERROR: *c = t->danger; return a->error && *a->error ? a->error : tr("The connection does not work");
     }
     return "";

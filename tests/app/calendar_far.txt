@@ -1,0 +1,41 @@
+# Far to the east a whole day would begin at noon if it were taken from Greenwich: the arrows come to it first all the same,
+# and to what is in the evening last.
+# zone XXX-13
+size 1280 800 1
+wait 300
+cmd go-calendar
+key d
+wait 300
+key c
+wait 200
+type Inventory 5 march 2031
+key enter
+wait 300
+key c
+wait 200
+type Early shift 5 march 2031 6:00
+key enter
+wait 300
+key c
+wait 200
+type Late shift 5 march 2031 21:00
+key enter
+wait 300
+key esc
+key esc
+key up
+key enter
+expect "Late shift" heading
+key esc
+wait 200
+key up
+key up
+key enter
+expect "Early shift" heading
+key esc
+wait 200
+key up
+key enter
+wait 200
+absent "Early shift" heading
+key esc

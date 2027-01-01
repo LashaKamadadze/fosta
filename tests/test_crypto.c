@@ -106,9 +106,28 @@ static int noise(void) {
     return bad;
 }
 
+static int base64_long(void) { // written in rows of 64 letters: as one letter after the other gives it, for every length
+    static const char AB[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    u8 in[1000];
+    u32 r = 9;
+    int bad = 0;
+    for (size_t i = 0; i < sizeof in; i++) r = r * 1103515245u + 12345u, in[i] = (u8)(r >> 16);
+    for (int url = 0; url < 2; url++) for (size_t n = 0; n <= sizeof in; n++) {
+        Buf is = {0}, want = {0};
+        base64_encode(in, n, url, &is);
+        for (size_t i = 0; i < n; i += 3) {
+            const size_t have = n - i < 3 ? n - i : 3;
+            const u32 v = (u32)in[i] << 16 | (have > 1 ? (u32)in[i + 1] << 8 : 0) | (have > 2 ? in[i + 2] : 0);
+            for (size_t j = 0; j < 4; j++) { const u32 x = v >> (18 - 6 * j) & 63; if (j <= have) buf_ch(&want, x < 62 ? AB[x] : url ? "-_"[x - 62] : "+/"[x - 62]); else if (!url) buf_ch(&want, '='); }
+        }
+        if (is.n != want.n || (is.n && memcmp(is.p, want.p, is.n))) bad++;
+        buf_free(&is), buf_free(&want);
+    }
+    return check(!bad, "base64 of every length");
+}
 int main(int argc, char **argv) {
     int bad = 0, count = 0;
-    if (argc < 2) bad = run_vectors(kept, sizeof kept, "vectors.txt", &count) + long_runs() + small_things() + noise();
+    if (argc < 2) bad = run_vectors(kept, sizeof kept, "vectors.txt", &count) + long_runs() + small_things() + base64_long() + noise();
     for (int i = 1; i < argc; i++) {
         Buf b = {0};
         if (!read_file(argv[i], &b)) die("cannot read %s", argv[i]);

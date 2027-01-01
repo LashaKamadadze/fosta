@@ -20,8 +20,12 @@ it to the byte. After the example of TigerBeetle. C, libc only; nothing in src/ 
     SIM_PHOTOS=1                        as SIM_FILES, and each file is a photo with its place in it: that never goes to the server, and all else in it arrives
     SIM_ENCRYPT=1                       every run switches Encrypt on after some words, and the server often refuses to delete
     SIM_FULL=1                          after Send the server has no time, then the disk becomes full, an answer is lost, and the program is killed
+    SIM_CLOSES=1                        until the trouble is over the server closes the connection after every answer, and says so
     SIM_SLOW=1                          in every run the disk is slow for 16 to 39 s, and in three of four the program is killed or the power goes just then
+    SIM_BUSY=1                          the server says to everything, for half a minute to five, that it is busy: no order may be lost by that
     SIM_MOVES=1                         every run is about letters that go from one account into another
+    SIM_AT=sent, back or gone           once in every run the power goes in the very moment in which "Sent to" is said, a letter opens again after Undo, or the person deletes his file; with SIM_FULL=1 the disk has room for the letter's words and none for its file. off: the power goes as soon as the program has ended by itself. still: the window stands still for two and a half seconds just after Send
+    SIM_CHOICES=1                       every run is about the settings, the lock, the learned words and the list of accounts; also with SIM_SLOW=1 or SIM_FULL=1
     SIM_ROT=1                           in every run the file with the letters (mail-N.log) cannot be read after each end of the program
 
 ## The design
@@ -74,9 +78,14 @@ five seconds to make it so; and likewise if a copy of the open letter was ever c
 When a letter could not go while the person writes another one, a message says so and the letter does not come forward by itself (530); the person sees it within 8 s and presses "Open" there, and
 it has to come. No word and no file may land in another letter on the way.
 
-**The window never waits until the disk has something for certain** (still_disk() in order.c, 890). Half a second of the simulated clock is the most that the thread of the interface may lose between two
-looks at what there is to do (poll), by an fsync of its own or by waiting for a lock whose holder is in one, over any number of others in between. Not before the keyring has answered and not once the
-program ends. What it writes itself, without asking for certainty, is not counted: that goes into the kernel's memory, and it is why everything that the person has seen done survives a kill.
+**The window never waits for the disk** (still_disk() in order.c, 890). Half a second of the simulated clock is the most that the thread of the interface may lose between two looks at what there is to do
+(poll), by a write or an fsync of its own or by waiting for a lock whose holder is in one, over any number of others in between. Not before the keyring has answered and not once the program ends.
+
+What it shows survives a kill all the same: what the disk has not taken after a tenth of a second lies in $XDG_RUNTIME_DIR, which here as elsewhere is memory (never full or slow, there after a kill, gone with the power).
+
+**"Sent to" holds, and so does a letter that opens after Undo** (told_sent, at_once in person.c). Whatever ends the program from that moment on, a power cut in the next turn as well, on a slow or a full disk: the
+letter is in the outbox or has gone, and one that was taken back does not go. Until the disk has it for certain the program says that the letter is not saved yet, or that it opens in a moment. Only where the disk takes nothing at all
+may one that was taken back still go, and then that was said.
 
 **What is told has to be true** (untrue() in person.c). Every text on the screen that says that something failed, was refused or is gone is held against what the
 simulator knows: "the attachment is no longer there" against the disk and the server; "this file cannot be read" against the disk and our copies; "has already been sent" against what left; "cannot tell whether it arrived"
@@ -169,15 +178,17 @@ When one is mended its lines go.
 seeds.txt has a few seeds that stand for an old fault each; `sim list` runs them all. They belong to the sources of that day: when the program or the person learns a move, a seed may play another
 story, and then it proves nothing about its fault any more. Fresh seeds, some ten thousand of them, do that, with the line out of known.txt.
 
+**What the window writes itself** (`SIM_CHOICES=1`, choices_play in person.c; no other run has it). The person changes a setting, lets the pictures of a sender load, teaches a word, colours an account, sets, changes
+and takes away the lock, signs in to a second account and removes it. Each kind of choice has a number that grows. After a start each has to stand where it was last; when the power went or the disk was full, at any
+number from the last certain one on, and never at something in between: a lock that no passphrase opens, an account that is there while its password or its mail is gone. A setting gathers for 0.4 s before it is
+written, so the last 0.6 s are not asked for. The lock counts as certain when the program says so. With the window writing by itself 301 of 400 seeds of `SIM_CHOICES=1 SIM_SLOW=1` broke the rule that it never waits for the disk (1189).
+
 **Letters between two accounts** (`SIM_MOVES=1`, moves_play in person.c; no other run has them). Up to eight letters lie in two accounts: of two servers with a login each, or of one session, as what somebody
 shares (half of the seeds each; there with Email/copy as 1.3 does it, or with "notFound" as 0.15.5 says, and uploads into the shared account refused, or not found again). Both servers give the same few characters
 as ids to different letters. Some letters have no Message-ID, and some have the same one, also with the same size. The person moves one or several there and back, copies, undoes and redoes, stars, puts into the
 trash, ends the program; and one of the accounts is full for a while. He acts through act_*, not by the names on the screen. The rules: whenever a server deletes a letter, one that is the same to the byte lies
-in one of the two accounts; at rest each letter lies where he wants it, once, whole, and shown where it lies, unless he was told that something did not go (also: the server said six times that it is busy, and the order is given up); after a kill the program shows what he did. Let pass:
-what he did in the minute before a power cut; that a star is on or off at rest when a request was lost (an order without an answer may be done after the next one, wherever stars are set); that after a kill a
-copy that was ordered is not shown before it is there; that a star is on or off after a start; and in the lives after a power cut that a letter which is not shown right at the start (in both, nowhere, without its star) is so until that life ends: what the
-program heard of the servers last is gone, and it hears it again once there is a line. At rest nothing of this is let pass.
-
+in one of the two accounts; at rest each letter lies where he wants it, once, whole, and shown where it lies, unless he was told that something did not go; after a kill, and after a power cut, the program shows what he did, before there is a line and after it: each letter once, where he put it, copies that wait as well, with its star. Let pass, for each letter by itself and never for all of them:
+the one he was at when the program was killed; what he did in the minute before a power cut; what he did in the half minute before a run ended, if the disk was slow and the power went in the first 5 s of the next run, or of a later one if those in between did not last 5 s either, for it had only been in memory, or on a full disk when that run ended before there was room again; and one of which he was told, by its name or as one of so many, that it could not be moved or copied, or lies there twice.
 ## What the rules overlook
 A green run means: none of the rules broke, with these exceptions. Read from person.c, not from memory. An open
 version of an encrypted letter is never excused, whatever was refused and whatever was said (`SIM_ENCRYPT=1`).
@@ -195,10 +206,9 @@ version of an encrypted letter is never excused, whatever was refused and whatev
 | Bcc did not get his copy, if the program has said something with "Bcc" in it since Send was pressed for this letter | it does say it when a copy is lost | a second copy that is lost unsaid, or the wrong letter meant: which one it means is not read |
 | A letter lies open and is in the outbox as failed, after it was taken back and the program ended | neither goes by itself | that there are two of it. **From then on nothing at all is asked about this letter** |
 | A letter that was taken back is not open after the start, but the server's note says that it has arrived | the program knows it by then | that the person had wanted it open |
-| An order is excused when the power goes less than 5 s after it (30 s if the disk was slow at some time in the run), and the model of the disk says that it was not certain | no program can do better at once; while it is slow each write takes up to 4 s | a program that takes 4 s |
+| An order is excused when the power goes less than 5 s after it (30 s if the disk was slow at some time in the run), the model of the disk says that it was not certain, and "Sent to" was not said yet | no program can do better at once; while it is slow each write takes up to 4 s | a program that takes 4 s, and says so |
 | Encrypt was switched on and the letter comes back without it, if the power went within 6 s (ext4) or 31 s (btrfs, POSIX) | the name of the new copy is not certain earlier | that nobody is told. The words typed under Encrypt are still watched for, on their way to the server |
-| The file of a letter that was taken back is gone, if the program ended within 1 s of that (30 s if the disk was slow at some time in the run), or the disk was full when it ended | no time, or no room, to copy it out; while it is slow one write takes up to 4 s | a program that takes 0.9 s; a copy that failed for another reason in such a run |
-| The person deletes his file only while the letter is on its way, not when it has failed | he has been told | a file that is lost because it was deleted later |
+| The person deletes his file only while the letter is on its way, or, one in four, as soon as the open letter is saved with it, but then not on a full disk; not when it has failed | he has been told; on a full disk only the words are saved | a file that is lost because it was deleted later |
 | Words lost: asked for older than 9 s only without a full or slow disk, a power cut or a slow machine; else only what was called kept | then the copy may not have been written | words lost in such a run that nobody called kept |
 | The draft of an empty letter that the person threw away stays, if the program was killed within the 12 s in which that can be undone (13 s; after a power cut 17 s, 42 s with a slow disk). Only that one, by its mark | the deletion waits for its Undo in memory; whoever dies meanwhile has not deleted anything, and that is the safe side (579) | a deletion that was ordered in time and lost |
 | As many drafts too many as were made after whoever had asked for them was gone | jmap_send.c says so itself: at worst a draft is there twice | a draft of ours beside one of these |

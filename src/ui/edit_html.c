@@ -1033,7 +1033,7 @@ static bool turned_around(const OutState *o, int depth) {
     return depth ? o->rtl[depth - 1] : o->turned;
 }
 // Which way a paragraph runs, as the editor sets it by its first letter. What has none (a number, a date) runs as what is around it
-static bool turns(const Para *p, bool around) {
+bool turns(const Para *p, bool around) {
     if (text_base_dir(p->s, p->n) > 0) return true;
     if (!around || p->kind == P_CODE) return false;
     for (const char *s = p->s, *end = s + p->n; s < end;) if (cp_is_word(utf8_next(&s, end)) && (u8)s[-1] > '9') return false;
@@ -1088,6 +1088,27 @@ static void cell_reach(const Paras *v, Cells *c, int row, int col, int *down, in
     }
     for (int r = 0; r < *down; r++) for (int k = 0; k < *right; k++) if (r || k) c->at[(row + r) * c->cols + col + k] = -1;
 }
+static Cells cells_of(const Paras *v, int from, int end, int rows, int cols) {
+    Cells cells = {.rows = rows, .cols = cols};
+    cells.at = xcalloc((size_t)(rows * cols), sizeof *cells.at);
+    cells.hollow = xmalloc((size_t)rows);
+    memset(cells.hollow, 1, (size_t)rows);
+    for (int i = end; i-- > from;) cells.at[v->v[i]->row * cols + v->v[i]->col] = i, cells.hollow[v->v[i]->row] &= v->v[i]->over && !v->v[i]->n;
+    return cells;
+}
+int *table_cells(const Paras *v, int from, int end, int rows, int cols) {
+    Cells cells = cells_of(v, from, end, rows, cols);
+    int *of = xmalloc((size_t)(rows * cols) * sizeof *of);
+    for (int i = 0; i < rows * cols; i++) of[i] = i;
+    for (int i = 0; i < rows * cols; i++) {
+        int down, right;
+        if (cells.at[i] < 0 || v->v[cells.at[i]]->over) continue;
+        cell_reach(v, &cells, i / cols, i % cols, &down, &right);
+        for (int r = 0; r < down; r++) for (int k = 0; k < right; k++) of[i + r * cols + k] = i;
+    }
+    free(cells.at), free(cells.hollow);
+    return of;
+}
 static void table_out(Editor *e, const Paras *v, int from, int end, int quote, Buf *out) {
     int cols = 1;
     float sum = 0, part[32] = {0};
@@ -1098,11 +1119,7 @@ static void table_out(Editor *e, const Paras *v, int from, int end, int quote, B
         if (!p->row && p->col < 32 && (i == from || !same_cell(p, v->v[i - 1]))) part[p->col] = p->weight, sum += p->weight, given = given && p->weight > 0;
     }
     buf_fmt(out, "<table%s style=\"border-collapse:collapse;width:100%%;margin:8px 0\">\n", v->v[from]->mirror ? " dir=\"rtl\"" : "");
-    Cells cells = {.rows = v->v[end - 1]->row + 1, .cols = cols};
-    cells.at = xcalloc((size_t)(cells.rows * cols), sizeof *cells.at);
-    cells.hollow = xmalloc((size_t)cells.rows);
-    memset(cells.hollow, 1, (size_t)cells.rows);
-    for (int i = end; i-- > from;) cells.at[v->v[i]->row * cols + v->v[i]->col] = i, cells.hollow[v->v[i]->row] &= v->v[i]->over && !v->v[i]->n;
+    Cells cells = cells_of(v, from, end, v->v[end - 1]->row + 1, cols);
     for (int i = from; i < end;) {
         const Para *p = v->v[i];
         int j = i;

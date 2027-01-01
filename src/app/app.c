@@ -1,5 +1,6 @@
 // The running program: its window, the tray, the system's colours, what the
 // mail engine and the desktop tell us. main.c only reads the options.
+#include "mail/draft_json.h"
 #include "app/calendar.h"
 #include "app/compose.h"
 #include "app/contacts.h"
@@ -8,6 +9,7 @@
 #include "app/shell.h"
 #include "base/loop.h"
 #include "pim/pim.h"
+#include "net/net.h"
 #include <math.h>
 #include <sys/stat.h>
 
@@ -86,6 +88,8 @@ static void close_now(void *user) {
         app.win = NULL;
     } else app_quit();
 }
+static void unsure_say(void *user) { (void)user; if (app.ui) ui_repaint(app.ui); if (!http_unsure()) mail_sync_now(); }
+static void unsure_news(void) { loop_post(unsure_say, NULL); } // from a thread of the network
 void app_close(void) { loop_post(close_now, NULL); }
 
 static bool in_front;
@@ -211,7 +215,7 @@ static void argument_read(char **paths, int n, void *user) {
     const bool dates = str_ends(paths[0], ".ics");
     char err[256] = "", said[400] = "";
     contacts_brought(NULL, 0);
-    if (!(dates ? cal_import(paths[0], 0, err) : contacts_bring(paths[0], err))) { shell_error(err[0] ? err : tr("This file could not be read.")); return; }
+    if (!(dates ? cal_import(paths[0], files_calendar(), err) : contacts_bring(paths[0], err))) { shell_error(err[0] ? err : tr("This file could not be read.")); return; }
     int fresh = 0, newer = 0, known = 0;
     if (dates) cal_brought(&fresh, &newer, &known), events_said(fresh, newer, known, said, sizeof said);
     else contacts_brought(said, sizeof said); // how many there were, and what was left out
@@ -220,6 +224,19 @@ static void argument_read(char **paths, int n, void *user) {
     if (compose_busy(NULL)) return; // reading took a while, and something is being written by now: it stays in view
     if (dates) calendar_imported(); // to what came with it, not only to the calendar
     else cmd_run(CMD_GO_CONTACTS);
+}
+static void letter_read(char **paths, int n, void *user) {
+    (void)n, (void)user;
+    char err[256] = "";
+    Mailbox *inbox = account_first() ? box_role(account_first()->id, ROLE_INBOX) : NULL;
+    int before = inbox ? newest_in(inbox->id) : 0;
+    if (!mail_import(paths[0], inbox ? inbox->id : 0, err)) { shell_error(err[0] ? err : tr("This file could not be read.")); return; }
+    if (mail_imported()) ui_toast(app.ui, tr("Imported"), NULL, NULL, NULL); // else it was there already, which is said (mail_imports_over)
+    go_box(inbox->id);
+    int now = newest_in(inbox->id);
+    const Email *there = email_get(mail_import_there()); // it was here already (788)
+    if (now > before) open_thread(email_get(now)->thread); // it may lie far down by its date
+    else if (there) open_thread(there->thread);
 }
 static void open_argument(const char *a) {
     if (str_istarts(a, "mailto:")) {
@@ -238,24 +255,14 @@ static void open_argument(const char *a) {
         bring_over(&(char *){(char *)a}, 1);
         return;
     }
-    char err[256] = "";
     if (str_ends(a, ".ics") || contacts_file(a)) files_read(&(char *){(char *)a}, 1, argument_read, NULL);
-    else if (str_ends(a, ".eml")) {
-        Mailbox *inbox = account_first() ? box_role(account_first()->id, ROLE_INBOX) : NULL;
-        int before = inbox ? newest_in(inbox->id) : 0;
-        if (!mail_import(a, inbox ? inbox->id : 0, err)) { shell_error(err[0] ? err : tr("This file could not be read.")); return; }
-        if (mail_imported()) ui_toast(app.ui, tr("Imported"), NULL, NULL, NULL); // else it was there already, which is said (mail_imports_over)
-        go_box(inbox->id);
-        int now = newest_in(inbox->id);
-        const Email *there = email_get(mail_import_there()); // it was here already (788)
-        if (now > before) open_thread(email_get(now)->thread); // it may lie far down by its date
-        else if (there) open_thread(there->thread);
-    } else {
+    else if (str_ends(a, ".eml") || str_ends(a, ".msg")) files_read(&(char *){(char *)a}, 1, letter_read, NULL);
+    else {
         struct stat st;
         char *path = realpath(a, NULL);
         if (path && stat(path, &st) == 0 && S_ISREG(st.st_mode)) { // anything else: a letter with the file attached
             Draft d = {0};
-            OutFile f = {.path = path, .name = xstrdup(strrchr(path, '/') + 1), .size = (u64)st.st_size};
+            OutFile f = {.path = path, .name = xstrdup(strrchr(path, '/') + 1), .size = (u64)st.st_size, .stamp = draft_stamp_of(&st)};
             vec_push(&d.files, f);
             compose_open(&d);
         } else {
@@ -334,6 +341,9 @@ void app_begin(bool demo, int argc, char **argv) {
     }
     ui_set_accent(accent_color());
     ui_set_theme(app_dark());
+    http_ask_desktop = portal_proxies;
+    portal_on_proxies(http_ways_changed);
+    http_unsure_news = unsure_news;
     app.demo = demo;
     app.sidebar_shown = true;
     app.query = (Query){.box = SMART_ALL_INBOXES, .threads = cfg.threads};

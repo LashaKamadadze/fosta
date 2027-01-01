@@ -411,6 +411,8 @@ desk:on_its_way
 desk:on_its_way 1.x
 desk:one_step
 desk:one_step 1.x
+desk:outlook
+desk:outlook 1.x
 desk:own_quote
 desk:own_quote 1.x
 desk:passed_on
@@ -458,6 +460,8 @@ desk:shared_ways
 desk:shared_ways 1.x
 desk:sharing
 desk:sharing 1.x
+desk:sharing_on
+desk:sharing_on 1.x
 desk:sign_in
 desk:sign_in 1.x
 desk:slow_words
@@ -490,6 +494,7 @@ fuzz:html
 fuzz:http
 fuzz:image
 fuzz:json
+fuzz:outlook
 fuzz:link
 fuzz:mime
 fuzz:names
@@ -556,6 +561,7 @@ unit-san:keymap
 unit-san:lock
 unit-san:loop
 unit-san:mime
+unit-san:outlook
 unit-san:model
 unit-san:notes
 unit-san:nothing crashed
@@ -620,6 +626,7 @@ unit:keymap
 unit:lock
 unit:loop
 unit:mime
+unit:outlook
 unit:model
 unit:notes
 unit:nothing crashed

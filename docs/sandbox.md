@@ -11,6 +11,7 @@ HTML, CSS, MIME, calendar or contact files on such bytes.
 | Pictures and SVG through it | src/sys/box_image.c (draw/image_box.h) |
 | PDF through it | src/pim/box_pdf.c |
 | MIME, calendar and contact files, the same way | src/pim/box_text.c |
+| What Outlook writes for itself (winmail.dat, .msg): it becomes an ordinary letter there, and is then read like any other | src/pim/outlook*.c |
 | Address books as tables (.csv, .ldif) | src/app/contacts_table.c |
 | Lists of withdrawn certificates | src/pim/smime_crl.c |
 | Letters: html.h is answered from outside, the engine runs in the box; what comes back is checked | src/html/doc_box.c, doc_serve.c, doc_wire.c, show.c |
@@ -59,4 +60,6 @@ HTML, CSS, MIME, calendar or contact files on such bytes.
 Small and with fuzzers of their own, because it cannot be otherwise or is no parser of a format: the envelopes of encrypted and signed letters (OpenPGP, S/MIME: the
 keys are here), certificates and JSON of the server, one header line at a time (`mime_header`), characters into UTF-8 (`charset_to_utf8`),
 the words of an HTML text without its structure (`html_words`), where the quotation and the signature lie in HTML that the box has cleaned (`html_parts`), addresses (`links.c`), and the rules of repeating events from what the box has checked.
+Before an answer goes out without Encrypt, the files of the letter are looked into for encrypted mail only where neither their kind nor their name says what they are, or where
+that says mail, an Outlook file or something encrypted: whoever calls an encrypted letter photo.png on purpose is taken at his word.
 In the demo, where there is no account and no key to steal, letters and invitations given to it as files are parsed in the program as well.

@@ -295,10 +295,13 @@ static void drag_clear(UIState *s) {
     for (int i = 0; i < s->drag.mimes.n; i++) free(s->drag.mimes.v[i]);
     s->drag.mimes.n = 0;
     s->drag.data.n = 0;
-    s->drag.active = s->drag.drop = s->drag.outside = false;
+    s->drag.active = s->drag.drop = s->drag.outside = s->drag.own = s->drag.waits = false;
+    s->drag.meant = 0, s->drag.landing = 0;
     s->drag.accept = NULL;
 }
 static void all_look(void);
+static void drag_forget(UIState *s);
+static bool landing_take(UIState *s, int no, u64 *what);
 void ui_free(UI *ui) {
     if (!ui) return;
     UIState *s = ui->s;
@@ -316,9 +319,11 @@ void ui_free(UI *ui) {
     vec_free(&s->drag.mimes);
     vec_free(&s->drag.offers);
     buf_free(&s->drag.data);
+    buf_free(&s->drag_back.data);
+    vec_free(&s->landings);
     vec_free(&s->q); vec_free(&s->ev); vec_free(&s->ids); vec_free(&s->clips); vec_free(&s->ctx); vec_free(&s->scrolls);
     vec_free(&s->zones); vec_free(&s->zones_new); vec_free(&s->stops); vec_free(&s->stops_new);
-    vec_free(&s->grabs); vec_free(&s->grabs_new); vec_free(&s->texts);
+    vec_free(&s->grabs); vec_free(&s->grabs_new); vec_free(&s->covers); vec_free(&s->covers_new); vec_free(&s->texts);
     vec_free(&s->wheels); vec_free(&s->wheels_new); vec_free(&s->nodes);
     dl_free(s->base);
     arena_free(&ui->frame);
@@ -389,6 +394,8 @@ bool ui_hover_ex(UI *ui, Id id, Rect r, bool solid, bool control) {
 }
 bool ui_hover(UI *ui, Id id, Rect r) { return ui_hover_ex(ui, id, r, false, false); }
 
+static void keyed_at(UIState *s, Rect r) { s->here = s->menu_key_r = r, s->menu_key_at = s->frame; }
+Rect ui_here(UI *ui) { return ui->s->here; }
 Hit ui_hit_ex(UI *ui, Id id, Rect r, bool control) {
     UIState *s = ui->s;
     Hit h = {.hover = ui_hover_ex(ui, id, r, true, control), .focused = s->focus == id};
@@ -418,18 +425,53 @@ Hit ui_hit_ex(UI *ui, Id id, Rect r, bool control) {
         for (int i = 0; i < s->ev.n; i++) {
             Event *e = &s->ev.v[i];
             if (e->type != EV_KEY || !e->down || e->repeat || e->mods || (e->key != KEY_ENTER && e->key != KEY_SPACE)) continue;
-            if (ui_key_raw(ui, e->key, 0)) h.clicked = true;
+            if (ui_key_raw(ui, e->key, 0)) h.clicked = h.keyed = true;
         }
     }
-    if (ui_asked(ui, id, ASK_CLICK)) h.clicked = true;
+    if (ui_asked(ui, id, ASK_CLICK)) h.clicked = h.keyed = true;
     bool given = s->menu_for == id && id;
     if (given || (h.focused && !control && s->text_id != id && (ui_key_raw(ui, KEY_MENU, 0) || ui_key_raw(ui, KEY_F10, MOD_SHIFT)))) {
         h.right_clicked = true;
-        s->menu_key_r = given ? s->menu_for_r : r;
-        s->menu_key_at = s->frame;
+        keyed_at(s, given ? s->menu_for_r : r);
         s->menu_for = 0;
     }
+    if (h.keyed) keyed_at(s, r); // a menu that this opens stands here, too
     return h;
+}
+// The covers of the last whole frame that came after the first `from` of their layer
+static bool under_cover(const UIState *s, Id layer, int from, float x, float y) {
+    for (int i = from; i < s->covers.n; i++) if (s->covers.v[i].layer == layer && inside(s->covers.v[i].r, x, y)) return true;
+    return false;
+}
+bool ui_zone_open(const UIState *s, const WheelZone *z, float x, float y) { return inside(z->r, x, y) && !under_cover(s, z->layer, z->covers, x, y); }
+bool ui_hidden(const UIState *s, Id layer, int from, Rect r) {
+    for (int i = from; i < s->covers.n; i++) if (s->covers.v[i].layer == layer && rect_holds(s->covers.v[i].r, r)) return true;
+    return false;
+}
+// For what is being built now: its cover is of the last frame, and comes later in this one too
+bool ui_under(UI *ui) {
+    const UIState *s = ui->s;
+    for (int i = s->covers.n - 1; i >= 0; i--) {
+        const Cover *c = &s->covers.v[i];
+        if (c->layer != s->layer || !inside(c->r, ui->mx, ui->my)) continue;
+        for (int k = 0; k < s->covers_new.n; k++) if (s->covers_new.v[k].id == c->id) return false;
+        return true;
+    }
+    return false;
+}
+Hit ui_cover(UI *ui, Id id, Rect r) {
+    UIState *s = ui->s;
+    vec_push(&s->covers_new, ((Cover){id, s->layer, rect_and(r, ui_clip(ui))}));
+    return ui_hit(ui, id, r);
+}
+void ui_ground(UI *ui, Id id, Rect r) {
+    UIState *s = ui->s;
+    vec_push(&s->wheels_new, ((WheelZone){id, s->layer, rect_and(r, ui_clip(ui)), WZ_VIEW, s->covers_new.n}));
+}
+bool ui_reaches(UI *ui, Id id, float x, float y) {
+    const UIState *s = ui->s;
+    for (int i = 0; i < s->wheels.n; i++) if (s->wheels.v[i].id == id && s->wheels.v[i].kind == WZ_VIEW) return layer_at(ui, x, y) == s->wheels.v[i].layer && ui_zone_open(s, &s->wheels.v[i], x, y);
+    return false;
 }
 Hit ui_hit(UI *ui, Id id, Rect r) { return ui_hit_ex(ui, id, r, false); }
 void ui_cursor(UI *ui, Cursor c) { ui->s->cursor = c; }
@@ -487,7 +529,7 @@ void ui_focusable(UI *ui, Id id, Rect r) {
     if (s->focus == id) s->focus_layer = s->layer;
     for (int i = s->stops_new.n - 1; i >= 0; i--)
         if (s->stops_new.v[i].id == id) return;
-    vec_push(&s->stops_new, ((Stop){id, s->layer, s->scrolls.n ? s->scrolls.v[s->scrolls.n - 1] : 0, r, false})); // which of them are text is known at the end
+    vec_push(&s->stops_new, ((Stop){id, s->layer, s->scrolls.n ? s->scrolls.v[s->scrolls.n - 1] : 0, r, false, s->covers_new.n})); // which of them are text is known at the end
 }
 void ui_text_target(UI *ui, Id id) {
     if (!ui_is_text(ui, id)) vec_push(&ui->s->texts, id);
@@ -579,7 +621,7 @@ static void focus_step(UI *ui, int dir) {
     Id from = s->focus ? s->focus : s->tab_from;
     for (int i = 0; i < s->stops.n; i++) {
         Stop *t = &s->stops.v[i];
-        if (t->layer != scope && !(t->layer == LAYER_TOAST && scope == LAYER_BASE)) continue;
+        if ((t->layer != scope && !(t->layer == LAYER_TOAST && scope == LAYER_BASE)) || ui_hidden(s, t->layer, t->covers, t->r)) continue;
         if (first < 0) first = i;
         if (at >= 0 && next < 0) next = i;
         if (t->id == from) at = i;
@@ -606,6 +648,7 @@ bool ui_covered(UI *ui) {
     for (int i = s->ov.n - 1; i >= 0 && i + 1 > me; i--) if (!s->ov.v[i]->dead && s->ov.v[i]->kind != OV_POPUP) return true;
     return false;
 }
+bool ui_lies_over(UI *ui) { return ui_ov_top(ui) != NULL; }
 static bool under_popup(UI *ui, bool lists) { // lists: those of completions count too
     UIState *s = ui->s;
     int me = ui_layer_rank(ui, s->layer);
@@ -790,7 +833,7 @@ static bool finger_drags(UI *ui, const Event *e) { // true: taken
         const Grab *best = NULL;
         for (int i = 0; i < s->grabs.n; i++) {
             const Grab *g = &s->grabs.v[i];
-            if (g->layer == layer && gap_to(g->r, e->x, e->y) <= 10 && (!g->sideways || fabsf(e->dx) > fabsf(e->dy))) best = g;
+            if (g->layer == layer && !under_cover(s, layer, g->covers, e->x, e->y) && gap_to(g->r, e->x, e->y) <= 10 && (!g->sideways || fabsf(e->dx) > fabsf(e->dy))) best = g;
         }
         s->finger_x = e->x;
         s->finger_y = e->y;
@@ -872,11 +915,13 @@ void ui_event(UI *ui, const Event *e) {
         float x = leave ? -1e4f : e->x, y = leave ? -1e4f : e->y;
         if (drag_leaves(ui, e)) return;
         if (leave && s->active) return; // held: movement outside still counts
+        if (!leave && (x != ui->mx || y != ui->my)) s->pointed = ui_clock();
         if (!s->q.n && !s->active && !s->drag.active && !s->tracking && !e->touch && !s->finger && !s->pan_open) {
             Id layer; Zone top; bool has;
             if (look(ui, x, y, &layer, &top, &has) == s->sig && !(s->menu.owner && layer == s->menu.owner)) {
                 ui->mx = x;
                 ui->my = y;
+                if (!leave) ui->mods = e->mods;
                 redraw = false;
             }
         }
@@ -890,6 +935,14 @@ void ui_event(UI *ui, const Event *e) {
     case EV_SCROLL:
         if (e->touch && e->smooth && finger_drags(ui, e)) return;
         break;
+    case EV_CANCEL:
+        s->finger_x = s->finger_y = 0;
+        if (!s->finger_drag) break;
+        s->finger_drag = false; // what it held goes back to where it was
+        enqueue(ui, (Event){.type = EV_CANCEL, .touch = true});
+        enqueue(ui, (Event){.type = EV_BUTTON, .button = BTN_LEFT, .clicks = 1, .touch = true});
+        enqueue(ui, (Event){.type = EV_MOTION, .x = -1e4f, .y = -1e4f});
+        return;
     default: break;
     }
     Queued q = {*e, ui_clock()};
@@ -916,6 +969,7 @@ static void move_to(UI *ui, float x, float y) {
 }
 static void on_press(UI *ui, const Event *e) {
     UIState *s = ui->s;
+    s->here = rect(ui->mx, ui->my, 1, 1);
     s->kbd = false;
     s->focus_vis = false;
     s->tip_blocked = true;
@@ -1021,7 +1075,7 @@ static void take_events(UI *ui) {
         e.mimes = NULL;
         switch (e.type) {
         case EV_MOTION:
-            ui->mods = e.mods ? e.mods : ui->mods;
+            ui->mods = e.mods;
             s->finger = false; // held long enough to light up, or about to press
             if (e.x > -9000) s->touch = e.touch;
             if (e.touch && !s->active) finger_aim(ui, &e.x, &e.y);
@@ -1034,11 +1088,16 @@ static void take_events(UI *ui) {
             s->touch = e.touch;
             if (e.x < -9000) move_to(ui, e.x, e.y); // taken away by the compositor
             else if (e.touch) { e.x = ui->mx; e.y = ui->my; } // where it was taken to aim
+            const float at_x = ui->mx, at_y = ui->my;
+            const bool aimed = at_x > -9000 && e.button == BTN_LEFT && ui_toast_aimed(ui, &ui->mx, &ui->my, e.down); // for both, a button that has just moved away
             look(ui, ui->mx, ui->my, &s->hot_layer, &s->top, &s->has_top);
             if (e.down) { ui_pan_lost(ui); on_press(ui, &e); }
             else on_release(ui, &e);
+            if (aimed) ui->mx = at_x, ui->my = at_y;
+            if (aimed && e.down) s->press_x = at_x, s->press_y = at_y;
             break;
         case EV_SCROLL:
+            ui->mods = e.mods;
             if (e.x != 0 || e.y != 0) move_to(ui, e.x, e.y);
             s->touch = s->finger = e.touch;
             look(ui, ui->mx, ui->my, &s->hot_layer, &s->top, &s->has_top);
@@ -1068,8 +1127,11 @@ static void take_events(UI *ui) {
             if (!s->drag.active) {
                 drag_clear(s);
                 s->drag.active = s->drag.outside = true;
+                s->drag.unsure = false;
                 s->drag.kind[0] = 0;
             }
+            ui->mods = e.mods;
+            if (s->drag.outside) s->drag.own = e.own, s->drag.landing = e.landed;
             if (s->drag.outside && q->e.mimes) {
                 for (int i = 0; i < s->drag.mimes.n; i++) free(s->drag.mimes.v[i]);
                 s->drag.mimes.n = 0;
@@ -1078,14 +1140,36 @@ static void take_events(UI *ui) {
             move_to(ui, e.x, e.y);
             look(ui, ui->mx, ui->my, &s->hot_layer, &s->top, &s->has_top);
             break;
+        case EV_CANCEL: // as Esc for what is held, and a movement takes itself back
+            ui_pan_lost(ui);
+            s->wheel_last = 0;
+            s->finger = false;
+            if (!s->active && e.touch) { // no finger is over anything any more
+                move_to(ui, -1e4f, -1e4f);
+                look(ui, ui->mx, ui->my, &s->hot_layer, &s->top, &s->has_top);
+            }
+            if (s->drag.active && !s->drag.outside) { drag_clear(s); s->active = 0; }
+            else if (s->active && s->active_control) { s->cancelled = s->active; let_go(s); }
+            else if (s->active && s->moved) e = (Event){.type = EV_KEY, .key = KEY_ESC, .down = true}; // the views have drags of their own
+            break;
         case EV_DRAG_LEAVE:
+            if (e.landed) { s->drop_failed |= landing_take(s, e.landed, NULL); break; } // what is over the window by now is another one
             if (s->drag.outside) drag_clear(s);
             break;
         case EV_DROP:
+            if (e.landed) { // each goes to what was under it, in whatever order they come
+                u64 what = 0;
+                landing_take(s, e.landed, &what);
+                if (!what) { s->drop_lost = true; break; }
+                drag_clear(s);
+                s->drag.active = s->drag.outside = s->drag.waits = true, s->drag.meant = what;
+            }
             if (!s->drag.outside) { // our own drag that came back in, or no notice before
                 drag_clear(s);
                 s->drag.active = s->drag.outside = true;
             }
+            s->drag.own = e.own, s->drag.unsure = e.unsure;
+            ui->mods = e.mods; // as they are in this moment: Ctrl may have come since the last movement
             move_to(ui, e.x, e.y);
             look(ui, ui->mx, ui->my, &s->hot_layer, &s->top, &s->has_top);
             s->drag.drop = true;
@@ -1278,14 +1362,14 @@ void ui_begin(UI *ui) {
     ui->d = s->base;
     s->layer = LAYER_BASE;
     s->ids.n = s->clips.n = s->ctx.n = s->scrolls.n = 0;
-    s->zones_new.n = s->stops_new.n = s->wheels_new.n = s->grabs_new.n = s->texts.n = s->nodes.n = 0;
+    s->zones_new.n = s->stops_new.n = s->wheels_new.n = s->grabs_new.n = s->covers_new.n = s->texts.n = s->nodes.n = 0;
     s->pressed = s->released = s->cancelled = 0;
-    s->pan_dx = s->free_dx = s->free_dy = 0;
+    s->pan_dx = s->free_dx = s->free_dy = s->zoom_by = 0;
     s->pan_end = false;
     s->pan_lost = 0;
     s->cursor = CUR_DEFAULT;
     s->tip_new = 0;
-    s->about_owner = s->about_node = 0;
+    s->about_owner = s->about_node = s->about_rest = 0;
     s->drag.accept = NULL;
     s->toast_area_set = false;
     s->focus_at_begin = s->focus;
@@ -1293,9 +1377,10 @@ void ui_begin(UI *ui) {
     arena_reset(&ui->frame);
     dl_begin(ui->d, ui->w, ui->h, scale);
     s->sig = look(ui, ui->mx, ui->my, &s->hot_layer, &s->top, &s->has_top);
+    if (*s->drag_back.kind && !drag_own() && !s->drag.active && !s->q.n && !s->landings.n) drag_forget(s); // it was dropped somewhere, or called off
     take_events(ui);
     if (s->pan_open && s->pan_until > 0) {
-        if (ui->now >= s->pan_until) { s->pan_end = true; s->pan_open = 0; s->pan_sum = 0; }
+        if (ui->now >= s->pan_until) { s->pan_end = true; s->pan_open = 0; }
         else ui_repaint_in(ui, s->pan_until - ui->now + .002);
     }
 }
@@ -1312,6 +1397,7 @@ void ui_end(UI *ui) {
     SWAP(s->stops, s->stops_new);
     SWAP(s->wheels, s->wheels_new);
     SWAP(s->grabs, s->grabs_new);
+    SWAP(s->covers, s->covers_new);
 
     if (s->focus != s->text_id) s->text_id = 0;
     sequence_end(ui);
@@ -1331,8 +1417,16 @@ void ui_end(UI *ui) {
     if (s->drag.active) {
         if (s->drag.outside) win_drag_accept(ui->win, s->drag.accept, false);
         else s->cursor = CUR_GRABBING;
-        if (s->drag.drop) { drag_clear(s); ui_moving(ui); }
+        if (s->drag.drop) { s->drop_lost |= s->drag.waits; drag_clear(s); ui_moving(ui); }
+        if (s->drag.landing) { // the drag is over, and its data on the way
+            vec_push(&s->landings, ((typeof(*s->landings.v)){s->drag.landing, s->drag.meant}));
+            drag_clear(s);
+            ui_moving(ui);
+        }
     }
+    if (s->drop_lost) ui_toast(ui, ui_tr("It is no longer there."), NULL, NULL, NULL);
+    if (s->drop_failed) ui_toast(ui, ui_tr("This file could not be read."), NULL, NULL, NULL);
+    s->drop_lost = s->drop_failed = false;
     if (s->cursor != s->cursor_set) win_set_cursor(ui->win, s->cursor_set = s->cursor);
     bool typing = ui_typing(ui);
     if (s->ime_on && !typing) win_text_input(ui->win, false, (Rect){0}, "", 0, 0);
@@ -1367,6 +1461,7 @@ void ui_drag_begin(UI *ui, const char *kind, const void *data, size_t n, const c
     if (s->drag.active || !s->active) return;
     drag_clear(s);
     s->drag.active = true;
+    s->drag.unsure = false;
     snprintf(s->drag.kind, sizeof s->drag.kind, "%s", kind);
     snprintf(s->drag.label, sizeof s->drag.label, "%s", label ? label : "");
     int len = (int)strlen(s->drag.label);
@@ -1390,35 +1485,62 @@ static bool kind_fits(const char *have, const char *want) {
     size_t n = strlen(want);
     return n && want[n - 1] == '*' ? !strncmp(have, want, n - 1) : str_eq(have, want);
 }
+void ui_drag_drawn(UI *ui) { ui->s->drag.drawn = true; }
+static bool landing_take(UIState *s, int no, u64 *what) {
+    for (int i = 0; i < s->landings.n; i++) if (s->landings.v[i].no == no) {
+        if (what) *what = s->landings.v[i].what;
+        vec_del(&s->landings, i);
+        return true;
+    }
+    return false;
+}
+void ui_drag_back(UI *ui, const char *kind, const char *mime, const void *data, size_t n) {
+    UIState *s = ui->s;
+    snprintf(s->drag_back.kind, sizeof s->drag_back.kind, "%s", kind);
+    snprintf(s->drag_back.mime, sizeof s->drag_back.mime, "%s", mime);
+    s->drag_back.data.n = 0;
+    buf_add(&s->drag_back.data, data, n);
+}
+static void drag_forget(UIState *s) { s->drag_back.kind[0] = s->drag_back.mime[0] = 0, s->drag_back.data.n = 0; }
+static const char *drag_called(const UIState *s, const char *kind) { // as a drag from outside calls it, NULL: none can be of this kind
+    return !s->drag.outside || strchr(kind, '/') ? kind : s->drag.own && *s->drag_back.kind && str_eq(kind, s->drag_back.kind) ? s->drag_back.mime : NULL;
+}
 static const char *drag_fits(UIState *s, const char *kind) {
-    if (!s->drag.active) return NULL;
+    if (!s->drag.active || !(kind = drag_called(s, kind))) return NULL;
     if (s->drag.kind[0] && kind_fits(s->drag.kind, kind)) return s->drag.kind;
     if (s->drag.outside) for (int i = 0; i < s->drag.mimes.n; i++) if (kind_fits(s->drag.mimes.v[i], kind)) return s->drag.mimes.v[i];
     return NULL;
 }
 static bool drag_at(UI *ui, Rect r) {
     UIState *s = ui->s;
-    return s->layer == s->hot_layer && inside(rect_and(r, ui_clip(ui)), ui->mx, ui->my);
+    return s->layer == s->hot_layer && inside(rect_and(r, ui_clip(ui)), ui->mx, ui->my) && !ui_under(ui);
 }
 bool ui_drag_over(UI *ui, Rect r, const char *kind) {
     UIState *s = ui->s;
     const char *m = drag_fits(s, kind);
-    if (!m || !drag_at(ui, r)) return false;
+    if (!m) return false;
+    const u64 what = s->drop_for ? hash_bytes(&s->drop_for, sizeof s->drop_for, 77) | 1 : hash_bytes(&r, sizeof r, s->layer + 1) | 1;
+    if (s->drag.waits) return s->drag.drop && s->drag.meant == what;
+    if (!drag_at(ui, r)) return false;
+    if (s->drag.landing && !s->drag.meant) s->drag.meant = what;
     if (s->drag.outside) s->drag.accept = m;
     return true;
 }
 const void *ui_drop(UI *ui, Rect r, const char *kind, size_t *n) {
     UIState *s = ui->s;
     if (n) *n = 0;
-    if (!ui_drag_over(ui, r, kind) || !s->drag.drop || (s->drag.outside && !kind_fits(s->drag.kind, kind))) return NULL;
-    void *p = arena_alloc(&ui->frame, s->drag.data.n + 1);
-    if (s->drag.data.n) memcpy(p, s->drag.data.p, s->drag.data.n);
-    if (n) *n = s->drag.data.n;
+    if (!ui_drag_over(ui, r, kind) || !s->drag.drop || (s->drag.outside && !kind_fits(s->drag.kind, drag_called(s, kind)))) return NULL;
+    const Buf *from = s->drag.outside && !strchr(kind, '/') ? &s->drag_back.data : &s->drag.data; // our own that came back: what we remember of it
+    void *p = arena_alloc(&ui->frame, from->n + 1);
+    if (from->n) memcpy(p, from->p, from->n);
+    if (n) *n = from->n;
     s->drag.drop = false;
     drag_clear(s);
     ui_moving(ui);
     return p;
 }
+u64 ui_drop_for(UI *ui, u64 what) { const u64 was = ui->s->drop_for; ui->s->drop_for = what; return was; }
+bool ui_drop_unsure(UI *ui) { return ui->s->drag.unsure; }
 bool ui_dragging(UI *ui, const char *kind) { return drag_fits(ui->s, kind) != NULL; }
 
 // ── Screen readers and scripts ──────────────────────────────────
@@ -1430,7 +1552,7 @@ void ui_node(UI *ui, Id id, Rect r, const char *role, const char *name, const ch
     name = name ? name : "";
     value = value ? value : "";
     vec_push(&s->nodes, ((AccessNode){.id = id, .r = c, .role = role, .name = arena_strndup(a, name, strlen(name)), .value = arena_strndup(a, value, strlen(value)),
-                                      .layer = s->layer, .scroll = s->scrolls.n ? s->scrolls.v[s->scrolls.n - 1] : 0,
+                                      .layer = s->layer, .covers = s->covers_new.n, .scroll = s->scrolls.n ? s->scrolls.v[s->scrolls.n - 1] : 0,
                                       .parent = s->ctx.n && s->ctx.v[s->ctx.n - 1].ov ? s->ctx.v[s->ctx.n - 1].ov->node : 0}));
 }
 AccessNode *ui_node_last(UI *ui, Id id) {

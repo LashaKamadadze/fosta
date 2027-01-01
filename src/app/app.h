@@ -54,6 +54,7 @@ void view_palette(void);                  // palette.c
 void view_shortcuts(void);
 void view_calendar(Rect r);               // calendar.c
 void view_event_card(const CalEvent *e, bool said, Rect anchor); // also for invitations. said: it is the answer of a guest, as event_said knows it
+void letter_unpacked_along(int email, Draft *d); // of a letter that is passed on: the files that were in winmail.dat, instead of it. reader_data.c
 void event_editor_open(const CalEvent *e, i64 start, i64 end); // e NULL: new
 void view_event_editor(void);
 void view_contacts(Rect r);               // contacts.c

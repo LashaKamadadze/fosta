@@ -4,6 +4,7 @@
 #include "app/calendar.h"
 #include "app/compose.h" // uri_list_paths
 #include "app/shell.h"
+#include "base/loop.h"
 #include "sys/sys.h"
 #include <math.h>
 #include <time.h>
@@ -28,6 +29,8 @@ static struct {
     // Of everybody, as long as the contacts_stamp is the one of all_of: read from one place, for with every letter typed all of them are asked
     u64 all_of, hay_of;
     Vec(struct { int id; u32 letter; bool starred; size_t hay; }) all; // hay: where in hay his contact_hay begins
+    struct Kept { u64 since, hay_since; size_t hay; u32 hay_n, letter; bool starred, group; } *kept; // by id: made anew only for those who are different (contact_since)
+    int n_kept;
     Buf hay;             // only once somebody searches
     Vec(int) groups;
     int starred;
@@ -68,11 +71,44 @@ static void all_update(void) {
     v.all_of = contacts_stamp();
     v.all.n = v.groups.n = v.starred = 0;
     for (int i = 0, n = contact_count(); i < n; i++) {
-        const Contact *c = contact_at(i);
-        if (c->is_group) { vec_push(&v.groups, c->id); continue; }
-        vec_push(&v.all, ((typeof(*v.all.v)){c->id, contact_letter(c), c->favorite, 0}));
-        v.starred += c->favorite;
+        const int id = contact_id_at(i);
+        if (id >= v.n_kept) {
+            const int room = MAX(id + 64, v.n_kept * 2);
+            v.kept = xrealloc(v.kept, (size_t)room * sizeof *v.kept);
+            memset(v.kept + v.n_kept, 0, (size_t)(room - v.n_kept) * sizeof *v.kept);
+            v.n_kept = room;
+        }
+        struct Kept *k = &v.kept[id];
+        if (k->since != contact_since(id)) {
+            const Contact *c = contact_get(id);
+            k->since = contact_since(id), k->group = c->is_group, k->starred = c->favorite, k->letter = c->is_group ? 0 : contact_letter(c);
+        }
+        if (k->group) { vec_push(&v.groups, id); continue; }
+        vec_push(&v.all, ((typeof(*v.all.v)){id, k->letter, k->starred, 0}));
+        v.starred += k->starred;
     }
+}
+static void hay_update(void) { // what the search looks through, of those who are different now; of the others it is there still
+    if (v.hay_of == v.all_of) return;
+    v.hay_of = v.all_of;
+    size_t live = 0;
+    for (int i = 0; i < v.all.n; i++) {
+        struct Kept *k = &v.kept[v.all.v[i].id];
+        if (k->hay_since != k->since) {
+            k->hay_since = k->since, k->hay = v.hay.n;
+            contact_hay(contact_get(v.all.v[i].id), &v.hay);
+            k->hay_n = (u32)(v.hay.n - k->hay);
+        }
+        live += k->hay_n;
+    }
+    Buf fresh = {0};
+    const bool tidy = v.hay.n > 2 * live + 4096;
+    for (int i = 0; i < v.all.n; i++) {
+        struct Kept *k = &v.kept[v.all.v[i].id];
+        if (tidy) { const size_t at = fresh.n; buf_add(&fresh, v.hay.p + k->hay, k->hay_n); k->hay = at; }
+        v.all.v[i].hay = k->hay;
+    }
+    if (tidy) buf_free(&v.hay), v.hay = fresh;
 }
 static void list_update(void) {
     char key[160];
@@ -89,11 +125,7 @@ static void list_update(void) {
     typedef struct { int id; u32 letter; } Row;
     Vec(Row) part[3] = {0}; // favourites, the letters, and those without one; in a search as it is written first, then the other alphabet
     all_update();
-    if (v.search.n && v.hay_of != v.all_of) {
-        v.hay_of = v.all_of;
-        v.hay.n = 0;
-        for (int i = 0; i < v.all.n; i++) v.all.v[i].hay = v.hay.n, contact_hay(contact_get(v.all.v[i].id), &v.hay);
-    }
+    if (v.search.n) hay_update();
     Sought sought;
     sought_begin(v.search.p, &sought);
     for (int i = 0; i < v.all.n; i++) {
@@ -107,7 +139,9 @@ static void list_update(void) {
     v.letters.n = 0;
     v.favorites = part[0].n;
     for (int k = 0; k < 3; k++) { for (int i = 0; i < part[k].n; i++) vec_push(&v.ids, part[k].v[i].id), vec_push(&v.letters, part[k].v[i].letter); vec_free(&part[k]); }
-    for (int i = v.marked.n - 1; i >= 0; i--) if (!contact_get(v.marked.v[i])) vec_del(&v.marked, i);
+    int still = 0;
+    for (int i = 0; i < v.marked.n; i++) if (contact_get(v.marked.v[i])) v.marked.v[still++] = v.marked.v[i];
+    v.marked.n = still;
     if (v.open && !contact_get(v.open)) v.open = 0, v.narrow_open = false;
 }
 static int row_of(int id) { // the last one: under its letter rather than among the favourites
@@ -206,6 +240,7 @@ static void person_row(UI *ui, Rect r, const Contact *c, int index, float indent
     ui_text(ui, rect(x, r.y + 7, w, ui_line(ui, 20)), T_BODY_MED, t->text, -1, name_of(c));
     ui_text(ui, rect(x, r.y + 7 + ui_line(ui, 20), w, ui_line(ui, 17)), T_SMALL, t->text2, -1, second);
     ui_access(ui, id, r, "listitem", name_of(c), second);
+    if (v.open == c->id) ui_access_active(ui, 0, id);
     if (h.clicked) click_row(c->id, ui->mods);
     if (h.dragging && !ui_dragging(ui, "contact")) { // onto a group in the sidebar
         bool all = is_marked(c->id);
@@ -244,27 +279,45 @@ static void import_read(char **paths, int n, void *user) {
     contacts_brought(NULL, 0);
     const char *before = act_last();
     act_group_begin();
-    for (int i = 0; i < n; i++) good += contacts_bring(paths[i], err);
+    Buf bad = {0};
+    for (int i = 0; i < n; i++) {
+        *err = 0;
+        if (contacts_bring(paths[i], err)) good++;
+        else file_not_in(&bad, n, paths[i], err[0] ? err : tr("This is not a contacts file. Choose one that ends in .vcf, .csv or .ldif."));
+    }
     char said[400];
     contacts_brought(said, sizeof said);
     act_group_end(said);
-    if (!app.ui) return;
-    if (good && act_last() != before) toast_undo(); // else everybody was there already
-    else if (good) ui_toast(app.ui, said, NULL, NULL, NULL);
-    else ui_toast(app.ui, err[0] ? err : tr("This is not a contacts file. Choose one that ends in .vcf, .csv or .ldif."), NULL, NULL, NULL);
+    if (app.ui && good && act_last() != before) toast_undo(); // else everybody was there already
+    else if (app.ui && good) ui_toast(app.ui, said, NULL, NULL, NULL);
+    if (app.ui && bad.n) { if (good) shell_error(bad.p); else ui_toast(app.ui, bad.p, NULL, NULL, NULL); }
+    buf_free(&bad);
 }
+void contacts_bring_files(int account, char **paths, int n) { files_read_into(account, paths, n, import_read, NULL); }
 static void ask_import(char **paths, int n, void *user) { if (files_given(n)) files_read(paths, n, import_read, user); }
+static bool export_goes;
+enum { EXPORT_KEY = 0x9a2 };
+static void export_slow(void *user) { (void)user; if (export_goes && app.ui) ui_toast_progress(app.ui, EXPORT_KEY, tr("Exporting your contacts. This can take a while."), -1); }
+static void exported(bool ok, const char *err, void *user) {
+    (void)user;
+    export_goes = false;
+    if (!app.ui) return;
+    ui_toast_progress(app.ui, EXPORT_KEY, NULL, 2); // what it said is over
+    if (ok) ui_toast(app.ui, err[0] ? err : tr("Contacts exported"), NULL, NULL, NULL); // or what is missing
+    else ui_toast(app.ui, err[0] ? err : tr("The file could not be written. Choose another folder."), NULL, NULL, NULL);
+}
 static void ask_export(const char *path, void *user) {
     (void)user;
-    char err[256] = "";
     if (!path || !app.ui) return;
-    if (contacts_export(path, err)) ui_toast(app.ui, err[0] ? err : tr("Contacts exported"), NULL, NULL, NULL); // or what is missing
-    else ui_toast(app.ui, err[0] ? err : tr("The file could not be written. Choose another folder."), NULL, NULL, NULL);
+    if (!contacts_export_then(path, exported, NULL)) { ui_toast(app.ui, tr("Another export is still going on."), NULL, NULL, NULL); return; }
+    export_goes = true;
+    loop_timer(.6, export_slow, NULL);
+    saving_watch();
 }
 static void list_bar(UI *ui, Rect r) {
     const Theme *t = ui->t;
     Rect c = rect(r.x + 16 + shell_lead(), r.y + (BAR_H - 32) / 2, r.w - 28 - shell_lead(), 32);
-    Rect add = cut_right(&c, app.sidebar_shown && shell_lead() == 0 ? 0 : 36); // the sidebar has one while it shows
+    Rect add = cut_right(&c, (app.sidebar_shown && shell_lead() == 0) || !contacts_kept() ? 0 : 36); // the sidebar has one while it shows
     if (add.w > 0 && ui_button(ui, ID("person-new"), add, IC_PLUS, NULL, BTN_PRIMARY)) contact_editor_open(0, NULL, NULL);
     if (add.w > 0) {
         ui_tooltip(ui, ID("person-new"), add, tr("New contact|c"));
@@ -374,23 +427,35 @@ static bool group_row(UI *ui, float *y, Rect r, Icon ic, const char *name, int c
     *y += 32;
     return h.right_clicked;
 }
+static void groups_keys(UI *ui) { // the arrows walk the groups while one has the focus, as they walk the mailboxes
+    const int n = 2 + v.groups.n;
+    int at = -1, to;
+    #define GROUP_AT(i) ID("group-row%d", (i) == 0 ? G_ALL : (i) == 1 ? G_FAVORITES : v.groups.v[(i) - 2])
+    for (int i = 0; i < n; i++) if (ui_has_focus(ui, GROUP_AT(i))) at = i;
+    if ((to = at) < 0) return;
+    while (ui_key(ui, KEY_DOWN, 0)) to = MIN(to + 1, n - 1);
+    while (ui_key(ui, KEY_UP, 0)) to = MAX(to - 1, 0);
+    if (to != at) ui_focus(ui, GROUP_AT(to));
+    #undef GROUP_AT
+}
 void contacts_sidebar(Rect r) {
     UI *ui = app.ui;
     static int menu_of;
     int menu = 0;
     all_update();
+    groups_keys(ui);
     Scroll s = ui_scroll_begin(ui, ID("people-side"), r, 64 + 44 + (float)v.groups.n * 32 + 40);
     float y = r.y - *s.offset;
     group_row(ui, &y, r, IC_CONTACTS, tr("All contacts"), v.all.n, G_ALL);
     group_row(ui, &y, r, IC_STAR, tr("Favourites"), v.starred, G_FAVORITES);
-    ui_text(ui, rect(r.x + 20, y + 14, r.w - 40, 26), T_SMALL, ui->t->text2, -1, tr("Groups"));
+    if (v.groups.n || contacts_kept()) ui_text(ui, rect(r.x + 20, y + 14, r.w - 40, 26), T_SMALL, ui->t->text2, -1, tr("Groups"));
     y += 44;
     for (int i = 0; i < v.groups.n; i++) {
         const int id = v.groups.v[i]; // a drop on the row replaces the group
         const Contact *g = contact_get(id);
         if (g && group_row(ui, &y, r, IC_PEOPLE, name_of(g), g->members.n, id)) menu = id;
     }
-    if (ui_button(ui, ID("group-add"), rect(r.x + 8, y + 2, r.w - 16, 32), IC_PLUS, tr("New group"), BTN_QUIET | BTN_LEFT_ALIGN)) contacts_ask_name(0);
+    if (contacts_kept() && ui_button(ui, ID("group-add"), rect(r.x + 8, y + 2, r.w - 16, 32), IC_PLUS, tr("New group"), BTN_QUIET | BTN_LEFT_ALIGN)) contacts_ask_name(0);
     ui_scroll_end(ui, &s);
     if (menu) menu_of = menu, ui_menu_open(ui, ID("group-row-menu"), ui->mx, ui->my);
     MenuItem m[4];
@@ -411,6 +476,7 @@ static void list_view(UI *ui, Rect r) {
     if (!v.ids.n) {
         if (v.search.n) ui_empty(ui, r, IC_SEARCH, tr("Nobody found"), tr("Try part of a name, an address or a number."));
         else if (v.group) ui_empty(ui, r, IC_PEOPLE, tr("Nobody here yet"), tr("Open a contact and add it with the star or the group button."));
+        else if (!contacts_kept()) ui_empty(ui, r, IC_CONTACTS, tr("No contacts"), tr("Your mail server keeps no contacts."));
         else ui_empty(ui, r, IC_CONTACTS, tr("No contacts yet"), tr("Add someone with the plus button, or import a .vcf, .csv or .ldif file."));
         return;
     }
@@ -834,6 +900,7 @@ static void sheet_view(UI *ui, Rect r, bool single) {
 // ── Keys ────────────────────────────────────────────────────────
 static void move_open(int by) {
     if (!v.ids.n) return;
+    if (app.ui) ui_focus(app.ui, 0); // the keys are about the list now, whatever Tab had come to
     int at = row_of(v.open);
     open_one(v.ids.v[at < 0 ? 0 : CLAMP(at + by, 0, v.ids.n - 1)]);
 }
@@ -900,7 +967,6 @@ void view_contacts(Rect r) {
     }
     const Contact *c = contact_get(v.menu_for);
     if (c) person_menu(ui, fixed_id("person-menu"), c);
-    if (compose_lies_here(ui)) return;
     if (ui_drag_over(ui, whole, "text/uri-list")) ui_frame(ui, inset(whole, 4, 4), 10, 2);
     take_files(ui, whole);
 }

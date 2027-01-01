@@ -400,8 +400,10 @@ static void take(Doc *d, int about, Wire *w) {
 }
 
 static double held, held_at; // seconds the interface has stood still for boxes lately
+static double hold_most = HOLD_JOB;
+double doc_patience(double seconds) { const double was = hold_most; hold_most = seconds; return was; }
 static double may_hold(const DocBox *b) {
-    const double most = b->about == ASK_FIND ? HOLD_FIND : HOLD; // somebody types meanwhile, and what is found may come a moment after the letter: in a very long one it takes longer than a frame
+    const double most = MIN(b->about == ASK_FIND ? HOLD_FIND : HOLD, hold_most); // somebody types meanwhile, and what is found may come a moment after the letter: in a very long one it takes longer than a frame
     double now = now_s(), left = most - (now - b->asked_at);
     held = MAX(held - (now - held_at) / 10, 0), held_at = now;
     return patient ? END : left <= 0 ? 0 : CLAMP(most - held, MOMENT, left);

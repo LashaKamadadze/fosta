@@ -324,13 +324,16 @@ const char *sharer_name(const Account *a) {
     snprintf(out, sizeof out, "%.*s", at ? (int)(at - name) : (int)strlen(name), name); // some servers name an account by its address
     return out;
 }
+const char *role_title(Role role) {
+    static const char *const roles[] = {[ROLE_INBOX] = "Inbox", [ROLE_ARCHIVE] = "Archive", [ROLE_DRAFTS] = "Drafts", [ROLE_SENT] = "Sent",
+        [ROLE_TRASH] = "Trash", [ROLE_JUNK] = "Spam", [ROLE_SNOOZED] = "Snoozed", [ROLE_SCHEDULED] = "Scheduled", [ROLE_TEMPLATES] = "Templates"};
+    return role > ROLE_NONE && role < COUNT(roles) ? tr(roles[role]) : NULL;
+}
 const char *box_title(int box) {
     if (box > 0) {
-        static const char *const roles[] = {[ROLE_INBOX] = "Inbox", [ROLE_ARCHIVE] = "Archive", [ROLE_DRAFTS] = "Drafts", [ROLE_SENT] = "Sent",
-            [ROLE_TRASH] = "Trash", [ROLE_JUNK] = "Spam", [ROLE_SNOOZED] = "Snoozed", [ROLE_SCHEDULED] = "Scheduled", [ROLE_TEMPLATES] = "Templates"};
         Mailbox *b = box_get(box);
         if (!b) return "";
-        return b->role > ROLE_NONE && b->role < COUNT(roles) ? tr(roles[b->role]) : b->name;
+        return role_title(b->role) ? role_title(b->role) : b->name;
     }
     for (int i = 0; i < COUNT(smart); i++) if (smart[i].id == box) return tr(smart[i].name);
     for (int i = 0; i < saved_count(); i++) {
@@ -357,7 +360,7 @@ Icon file_icon(const char *type, const char *name) {
         {".tar", IC_FILE_ZIP}, {".xls", IC_FILE_SHEET}, {".xlsx", IC_FILE_SHEET}, {".ods", IC_FILE_SHEET}, {".csv", IC_FILE_SHEET},
         {".doc", IC_FILE_TEXT}, {".docx", IC_FILE_TEXT}, {".odt", IC_FILE_TEXT}, {".rtf", IC_FILE_TEXT}, {".txt", IC_FILE_TEXT}, {".md", IC_FILE_TEXT},
         {".c", IC_FILE_CODE}, {".h", IC_FILE_CODE}, {".py", IC_FILE_CODE}, {".js", IC_FILE_CODE}, {".json", IC_FILE_CODE}, {".html", IC_FILE_CODE},
-        {".ics", IC_CALENDAR}, {".vcf", IC_PERSON}, {".eml", IC_INBOX}, {".patch", IC_FILE_CODE}, {".diff", IC_FILE_CODE},
+        {".ics", IC_CALENDAR}, {".vcf", IC_PERSON}, {".eml", IC_INBOX}, {".msg", IC_INBOX}, {".patch", IC_FILE_CODE}, {".diff", IC_FILE_CODE},
         {".png", IC_FILE_IMAGE}, {".jpg", IC_FILE_IMAGE}, {".jpeg", IC_FILE_IMAGE}, {".webp", IC_FILE_IMAGE}, {".gif", IC_FILE_IMAGE},
     };
     if (type) {
@@ -461,7 +464,17 @@ void ask_empty(int box) {
 void ask_delete_box(int box) { ask_open(3, box); }
 void ask_delete_label(int label) { ask_open(4, label); }
 void ask_new_key(void) { ask_open(5, 0); }
-bool forms_unsaved(void) { return event_editor_unsaved() || contact_editor_unsaved() || prefs_unfinished() || exports_busy() || imports_busy() || files_reading(); }
+bool forms_unsaved(void) { return event_editor_unsaved() || contact_editor_unsaved() || prefs_unfinished() || exports_busy() || loop_asides() || imports_busy() || files_reading(); }
+// What is written where the person chose goes on beside the window. On a stick or in a network folder that may take long: it is said as long as it lasts, and then that it is there, or why not
+static int saving_timer;
+static void saving_look(void *user) {
+    saving_timer = 0;
+    if (!loop_asides() && !exports_busy()) return;
+    const bool hangs = loop_aside_hangs();
+    if (hangs && app.ui) ui_toast(app.ui, tr("Still saving. The disk answers slowly."), NULL, NULL, NULL);
+    saving_timer = loop_timer(hangs ? 5 : .7, saving_look, user);
+}
+void saving_watch(void) { if (!saving_timer) saving_timer = loop_timer(.7, saving_look, NULL); }
 void ask_quit(void) { ask_open(6, 0); }
 static void quit_sure(void *user) { (void)user; app_quit_sure(false); }
 void ask_delete(const int *emails, int n, MayNot stay, bool some) {
@@ -512,9 +525,9 @@ static void view_question(void) {
         yes = tr("Use new files");
         break;
     case 6: {
-        const bool event = event_editor_unsaved(), contact = contact_editor_unsaved(), only = !app.locked && event + contact + prefs_unfinished() + (exports_busy() > 0) + (imports_busy() > 0) + files_reading() == 1;
+        const bool event = event_editor_unsaved(), contact = contact_editor_unsaved(), only = !app.locked && event + contact + prefs_unfinished() + (exports_busy() + loop_asides() > 0) + (imports_busy() > 0) + files_reading() == 1;
         title = tr("Leave without saving?");
-        text = only && event ? tr("What you changed in this event will be lost.") : only && contact ? tr("What you changed in this contact will be lost.") : only && exports_busy() ? tr("The export is not finished. What was written so far will be thrown away.") : only && imports_busy() ? tr("The import is not finished. Letters that have not reached the server yet will be missing there.") : only && files_reading() ? tr("A file is still being read. Nothing of it has been imported yet.") : tr("What you have not saved will be lost.");
+        text = only && event ? tr("What you changed in this event will be lost.") : only && contact ? tr("What you changed in this contact will be lost.") : only && exports_busy() + loop_asides() ? tr("The export is not finished. What was written so far will be thrown away.") : only && imports_busy() ? tr("The import is not finished. Letters that have not reached the server yet will be missing there.") : only && files_reading() ? tr("A file is still being read. Nothing of it has been imported yet.") : tr("What you have not saved will be lost.");
         yes = tr("Leave");
         break;
     }
@@ -1055,23 +1068,35 @@ const char *letters_said(int n, int box, bool done) {
     else snprintf(text, sizeof text, done ? tr("Imported %d letters into %s") : tr("Importing %d letters into %s"), n, where);
     return text;
 }
-typedef struct { char **paths; void **read; int n; FilesFn then; void *user; bool demo, own; } Reads; // demo, own: what stood here when it was asked for
+// What is said of the files that did not come in, while others did: each by its name, as long as they are few
+void file_not_in(Buf *all, int files, const char *path, const char *err) {
+    const char *name = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
+    if (files < 2) { all->n = 0; buf_str(all, err); return; }
+    if (all->n > 600) { if (!str_ends(all->p, "…")) buf_str(all, " …"); return; }
+    buf_fmt(all, "%s“%.80s”: %s", all->n ? " " : "", name, err);
+}
+typedef struct { char **paths; void **read; int n; FilesFn then; void *user; bool demo, own; int calendar, people; } Reads; // what stood here when it was asked for, and where new events and contacts went then; calendar -1: nowhere
 static Vec(Reads *) reads; // the first one is being read
 static int reads_told;
 static bool is_dates(const char *path) { return str_ends(path, ".ics"); }
-static bool is_letters(const char *path) { return str_ends(path, ".eml") || str_ends(path, ".mbox"); }
-static bool is_boxed(const char *path) { return is_dates(path) || contacts_file(path); }
+static bool is_msg(const char *path) { return str_ends(path, ".msg"); }
+static bool is_letters(const char *path) { return str_ends(path, ".eml") || str_ends(path, ".mbox") || is_msg(path); }
+static bool is_boxed(const char *path) { return is_dates(path) || contacts_file(path) || is_msg(path); }
 enum { READS_KEY = 0x499 };  // of the message
 static void reads_tell(void *user) { // it takes longer than a moment
     (void)user;
     reads_told = 0;
     if (app.ui && reads.n) ui_toast_progress(app.ui, READS_KEY, tr("Reading the file"), -1);
 }
+static int meant_for;
+int files_calendar(void) { return meant_for ? meant_for : cal_default(); }
 static void reads_run(void *user) {
     Reads *r = user;
-    for (int i = 0; i < r->n; i++) r->read[i] = is_dates(r->paths[i]) ? cal_read(r->paths[i]) : contacts_file(r->paths[i]) ? contacts_bring_read(r->paths[i]) : NULL;
+    for (int i = 0; i < r->n; i++) r->read[i] = is_dates(r->paths[i]) ? cal_read(r->paths[i]) : contacts_file(r->paths[i]) ? contacts_bring_read(r->paths[i]) : is_msg(r->paths[i]) ? mail_import_read(r->paths[i]) : NULL;
 }
 static void reads_done(void *user);
+static void reads_end(void *user);
+static bool reads_bring(Reads *r);
 static void reads_begin(void) {
     if (!reads_told) reads_told = loop_timer(.4, reads_tell, NULL);
     work_post(reads_run, reads_done, reads.v[0]);
@@ -1085,34 +1110,64 @@ static void reads_done(void *user) {
     int kept = 0;
     for (int i = 0; i < r->n; i++) if (*r->paths[i]) r->paths[kept] = r->paths[i], r->read[kept++] = r->read[i]; else free(r->paths[i]); // left out
     r->n = kept;
-    for (int i = 0; i < r->n; i++) if (r->read[i]) { if (is_dates(r->paths[i])) cal_at_hand(r->paths[i], r->read[i]); else contacts_bring_at_hand(r->paths[i], r->read[i]); }
+    if (r->demo == app.demo && !(r->own && !account_first()) && reads_bring(r)) return;
+    reads_end(r);
+}
+// Very many contacts are brought in a little at a time, before `then` asks for them. Stopped, those of all files go back, and `then` is not called
+static void reads_brought(void *user, bool stopped) {
+    Reads *r = user;
+    if (stopped) {
+        for (int i = 0; i < r->n; i++) if (r->read[i]) { if (is_dates(r->paths[i])) cal_at_hand(r->paths[i], r->read[i]); else if (is_msg(r->paths[i])) mail_import_at_hand(r->paths[i], r->read[i]); else contacts_read_drop(r->read[i]); }
+        cal_at_hand(NULL, NULL), mail_import_at_hand(NULL, NULL);
+        for (int i = 0; i < r->n; i++) free(r->paths[i]);
+        r->n = 0;
+        if (app.ui) ui_toast(app.ui, tr("Stopped. Nothing was changed."), NULL, NULL, NULL);
+    }
+    reads_end(r);
+}
+static bool reads_bring(Reads *r) {
+    Vec(ContactFile *) all = {0};
+    Vec(const char *) paths = {0};
+    for (int i = 0; i < r->n; i++) if (r->read[i] && !is_dates(r->paths[i]) && !is_msg(r->paths[i])) vec_push(&all, contacts_read_in(r->read[i])), vec_push(&paths, r->paths[i]);
+    contacts_import_into(r->people); // all of them go there, also those that come later
+    const bool many = contacts_import_files(all.v, paths.v, all.n, reads_brought, r);
+    contacts_import_into(0);
+    vec_free(&all), vec_free(&paths);
+    if (many) long_shown();
+    return many;
+}
+static void reads_end(void *user) {
+    Reads *r = user;
+    if (app.locked && r->n) { loop_timer(.5, reads_end, r); return; }
+    for (int i = 0; i < r->n; i++) if (r->read[i]) { if (is_dates(r->paths[i])) cal_at_hand(r->paths[i], r->read[i]); else if (is_msg(r->paths[i])) mail_import_at_hand(r->paths[i], r->read[i]); else contacts_bring_at_hand(r->paths[i], r->read[i]); }
     vec_del(&reads, 0);
-    if (r->own && !account_first()) shell_error(tr("This account is no longer here."));
+    meant_for = r->calendar; // what is no longer there, or was not there yet, is not replaced by something else: it is said
+    contacts_import_into(r->people);
+    if (r->own && r->n && !account_first()) shell_error(tr("This account is no longer here."));
     else if (r->demo == app.demo && r->n) r->then(r->paths, r->n, r->user); // else it was meant for the demo, which is over
-    cal_at_hand(NULL, NULL), contacts_bring_at_hand(NULL, NULL);
+    meant_for = 0;
+    contacts_import_into(0);
+    cal_at_hand(NULL, NULL), contacts_bring_at_hand(NULL, NULL), mail_import_at_hand(NULL, NULL);
     for (int i = 0; i < r->n; i++) free(r->paths[i]);
     free(r->paths); free(r->read); free(r);
     if (reads.n) reads_begin();
     if (app.ui) ui_repaint(app.ui);
 }
 bool files_reading(void) { return reads.n > 0; }
-void files_read(char **paths, int n, FilesFn then, void *user) {
+void files_read(char **paths, int n, FilesFn then, void *user) { files_read_into(contacts_account(), paths, n, then, user); }
+void files_read_into(int people, char **paths, int n, FilesFn then, void *user) {
     bool any = false;
     for (int i = 0; i < n; i++) any |= is_boxed(paths[i]);
-    if (!any) { then(paths, n, user); return; }
+    if (!any) { contacts_import_into(people), then(paths, n, user), contacts_import_into(0); return; } // nothing of it takes time
     Reads *r = xcalloc(1, sizeof *r);
-    *r = (Reads){.paths = xcalloc((size_t)n, sizeof(char *)), .read = xcalloc((size_t)n, sizeof(void *)), .n = n, .then = then, .user = user, .demo = app.demo, .own = account_first()};
+    *r = (Reads){.paths = xcalloc((size_t)n, sizeof(char *)), .read = xcalloc((size_t)n, sizeof(void *)), .n = n, .then = then, .user = user, .demo = app.demo, .own = account_first(), .calendar = cal_default() ? cal_default() : -1, .people = people ? people : -1};
     for (int i = 0; i < n; i++) r->paths[i] = xstrdup(paths[i]);
     vec_push(&reads, r);
     if (reads.n == 1) reads_begin();
 }
 static void files_taken(char **paths, int count, void *user) { // one stays where one is, a word says where they are
-    int box = (int)(intptr_t)user;
-    if (box <= 0 || !box_get(box)) {
-        const Mailbox *inbox = account_first() ? box_role(account_first()->id, ROLE_INBOX) : NULL;
-        box = inbox ? inbox->id : 0;
-    }
-    char bad[256] = "";
+    const int box = (int)(intptr_t)user;
+    Buf bad = {0};
     int letters = 0, others = 0, fresh = 0, newer = 0, known = 0;
     bool people = false, mails = false;
     contacts_brought(NULL, 0);
@@ -1122,10 +1177,11 @@ static void files_taken(char **paths, int count, void *user) { // one stays wher
         const char *p = paths[i];
         char err[256] = "";
         bool mail = is_letters(p);
-        if (mail && box && mail_import(p, box, err)) letters = letters < 0 || mail_imported() < 0 ? -1 : letters + mail_imported(), mails = letters; // 0: nothing new, see mail_imports_over
-        else if (!mail && str_ends(p, ".ics") && cal_import(p, 0, err)) others++, cal_brought(&fresh, &newer, &known);
+        if (mail && !box_get(box)) file_not_in(&bad, count, p, box ? tr("The mailbox is no longer there.") : tr("Add an account first: the letters need a place on a server."));
+        else if (mail && mail_import(p, box, err)) letters = letters < 0 || mail_imported() < 0 ? -1 : letters + mail_imported(), mails = letters; // 0: nothing new, see mail_imports_over
+        else if (!mail && str_ends(p, ".ics") && cal_import(p, files_calendar(), err)) others++, cal_brought(&fresh, &newer, &known);
         else if (!mail && !str_ends(p, ".ics") && contacts_file(p) && contacts_bring(p, err)) others++, people = true;
-        else snprintf(bad, sizeof bad, "%s", err[0] ? err : tr("This file cannot be read here."));
+        else file_not_in(&bad, count, p, err[0] ? err : tr("This file cannot be read here."));
     }
     char said[900] = ""; // how many there were, and what was left out
     if (people) contacts_brought(said, 400);
@@ -1142,11 +1198,16 @@ static void files_taken(char **paths, int count, void *user) { // one stays wher
     if (!app.ui) return;
     if (act_last() != before) toast_undo_as(now);
     else if (others) ui_toast(app.ui, *said ? said : tr("Imported"), NULL, NULL, NULL);
-    if (bad[0]) shell_error(bad);
+    if (bad.n) shell_error(bad.p);
+    buf_free(&bad);
 }
 void files_dropped(const char *uris, size_t n, int box) {
     char **paths = NULL;
     const int count = uri_list_paths(uris, n, &paths);
+    if (box <= 0) { // onto no mailbox in particular: the inbox, and which one that is stands now
+        const Mailbox *inbox = account_first() ? box_role(account_first()->id, ROLE_INBOX) : NULL;
+        box = inbox ? inbox->id : 0;
+    }
     files_read(paths, count, files_taken, (void *)(intptr_t)box);
     for (int i = 0; i < count; i++) free(paths[i]);
     free(paths);
@@ -1215,6 +1276,8 @@ static void note_look(void *user) { // the letter is here, or will not come. Wha
     for (int i = 0; i < note_answers.n; i++) if (note_answers.v[i] == user) {
         const NoteAnswer *a = user;
         const Email *e = email_get(a->email);
+        const Account *in = e ? account_get(e->account) : NULL;
+        if (e && !a->sealed && now_s() < a->until && about_secret(e) == ABOUT_MISSING && in && in->sync < 1) { loop_timer(.1, note_look, user); return; } // the earlier letter may be on its way
         if (e && e->body == BODY_READY && !a->sealed && now_s() < a->until && about_secret(e) == ABOUT_UNKNOWN) {
             about_learn(e);
             e = email_get(a->email);
@@ -1280,16 +1343,21 @@ static void night_quiet(void) { // as the switch in Settings does it, and it is 
 }
 static void several_clicked(const char *action, const char *token, const char *reply, void *user);
 // Refused by the server after a press in a notification: where no window is in front it is said in one, too (444)
-static struct { int account, looks; } pressed;
+static struct { int account, looks; char *said; } pressed;
+static void pressed_read(void *user) { // the desktop has it. Where there is none it stays, for the next window or the next start
+    (void)user;
+    Account *a = account_get(pressed.account);
+    if (a) account_shown(a, pressed.said);
+}
 static void pressed_look(void *user) {
     Account *a = account_get(pressed.account);
     if (!a || app_in_front() || --pressed.looks < 0) { pressed.looks = 0; return; } // in the window the bar says it
-    bool letter;
-    char *said = account_heard(a, &letter);
-    if (!said) { loop_timer(1, pressed_look, user); return; }
+    const Heard *is = account_next(a);
+    if (!is) { loop_timer(1, pressed_look, user); return; }
     pressed.looks = 0;
-    notify(&(Note){.title = said, .body = "", .icon = brand_image(BRAND_APP, 128)}, several_clicked, NULL);
-    free(said);
+    free(pressed.said);
+    pressed.said = xstrdup(is->text);
+    notify(&(Note){.title = pressed.said, .body = "", .icon = brand_image(BRAND_APP, 128), .taken = pressed_read}, several_clicked, NULL);
 }
 static void note_clicked(const char *action, const char *token, const char *reply, void *user) {
     int id = (int)(intptr_t)user;
@@ -1352,7 +1420,7 @@ static bool notes_wait(void) {
     bool wait = false;
     for (int i = 0; fresh.n <= 3 && note_waits < TIMES && mail_online() && i < fresh.n; i++) {
         const Email *e = email_get(fresh.v[i]);
-        if (!e || email_sealed(e) || about_secret(e) != ABOUT_UNKNOWN || about_open_so_far(e)) continue;
+        if (!e || email_sealed(e) || about_secret(e) != ABOUT_UNKNOWN || about_open_so_far(e) || about_sealed_file(e)) continue;
         about_learn(e);
         wait |= !about_open_so_far(email_get(fresh.v[i]));
     }

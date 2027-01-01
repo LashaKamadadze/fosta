@@ -96,11 +96,9 @@ int LLVMFuzzerTestOneInput(const u8 *p, size_t n) {
         Rd r = pgp_rd_of(p, n);
         bool more = true;
         while (more) {
-            PgpCert *c = pgp_cert_read(&r, &more);
+            PgpCert *c = pgp_cert_read(&r, &more, NULL);
             if (!c) continue;
-            pgp_cert_judge(c, 1800000000);
             PgpCert *d = pgp_cert_merge(c, c);
-            if (d) pgp_cert_judge(d, 1800000000);
             pgp_cert_write(c, false, &b);
             Secret s;
             for (int i = 0; i < c->c.n; i++) if (c->c.v[i].key.ver) pgp_key_unlock(&c->c.v[i].key, i, NULL, &s);

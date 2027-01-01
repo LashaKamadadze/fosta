@@ -37,6 +37,7 @@ static struct {
     Vec(int) groups, were;   // which it is in here; and which it was in when the form was opened
 } ed;
 
+static u32 opened; // how often: a photo that comes late is for the contact it was dropped on
 static struct { bool open, started; int group, with; Buf name; } gn; // naming a group
 
 static Fields *fields_of(Contact *c, int kind) {
@@ -257,10 +258,17 @@ char *contact_form_text(void) {
     free(now);
     return w.b.p;
 }
+static bool nowhere(void) { // said before anybody writes something that would be lost
+    if (contacts_kept()) return false;
+    if (app.ui) ui_toast(app.ui, tr("Your mail server keeps no contacts."), NULL, NULL, NULL);
+    return true;
+}
 void contact_editor_open(int contact, const char *email, const char *name) {
     if (contact && !ed.open && contacts_only_read(&contact, 1)) return;
+    if (!contact && nowhere()) return;
     clear();
     const Contact *old = contact_get(contact);
+    opened++;
     ed.c = contact_copy(old);
     const Image *was = ed.c->photo;
     if (was) ed.c->photo = ed.own_photo = photo_cut(was, .5f, .5f, 1, was->w, was->h);
@@ -460,8 +468,10 @@ static float fields_view(UI *ui, float x, float y, float w) {
     ui_access(ui, pid, stamp, "button", tr("Choose a photo"), NULL);
     if (ph.clicked) photo_choose(got_photo, NULL);
     size_t dn;
+    ui_drop_for(ui, 6ull << 60 | opened);
     if (ui_drag_over(ui, stamp, "text/uri-list")) ui_frame(ui, stamp, 3, 2);
     const char *dropped = ui_drop(ui, stamp, "text/uri-list", &dn);
+    ui_drop_for(ui, 0);
     if (dropped) photo_drop(dropped, dn, got_photo, NULL);
     float nx = x + 90 + 20, nw = w - 110;
     Id nid = ID("ce-name");
@@ -607,6 +617,7 @@ void view_contact_editor(void) {
     bool keep = true;
     int end = 0;
     if (ui_modal_begin(ui, ID("contact-editor"), &keep, 560, h, &body)) {
+        ui_access(ui, ID("contact-editor"), body, "dialog", ed.c->id && ed.name.n ? ed.name.p : tr("New contact"), NULL);
         const bool asleep = form_asleep(ui, FORM_CONTACT, body);
         ed.started |= asleep; // no field gets the keyboard
         if (ui_key(ui, KEY_ESC, 0)) keep = false; // before the fields take it
@@ -689,6 +700,7 @@ void contacts_group_menu(UI *ui, Id owner, int contact) {
     else if (got) contact_set_group(contact, got - 1, !contact_in_group(contact, got - 1));
 }
 void contacts_ask_name(int group) {
+    if (!group && nowhere()) return;
     const Contact *g = contact_get(group);
     gn.open = true;
     gn.started = false;
@@ -717,6 +729,14 @@ bool contacts_only_read(const int *ids, int n) {
     }
     return false;
 }
+static void many_gone(Action *a, int n, bool stopped) {
+    if (stopped) { if (app.ui) ui_toast(app.ui, tr("Stopped. Nothing was changed."), NULL, NULL, NULL); return; }
+    char what[256];
+    snprintf(what, sizeof what, tr("Deleted %d contacts"), n);
+    act_group_begin();
+    act_adopt(a);
+    finished(what);
+}
 void contacts_delete(const int *ids, int n) {
     if (n < 1 || contacts_only_read(ids, n)) return;
     int *copy = arena_alloc(&app.ui->frame, (size_t)n * sizeof *copy); // ids may be the list we are about to change
@@ -726,6 +746,9 @@ void contacts_delete(const int *ids, int n) {
     char what[256];
     if (n == 1) snprintf(what, sizeof what, tr("Deleted %.160s"), c->name && *c->name ? c->name : tr("Contact"));
     else snprintf(what, sizeof what, tr("Deleted %d contacts"), n);
+    int photos = 0;
+    for (int i = 0; i < n; i++) { const Contact *x = contact_get(copy[i]); photos += x && x->photo; }
+    if (contacts_many(n, photos)) { contacts_gone_long(copy, n, many_gone); long_shown(); return; } // a little at a time
     act_group_begin();
     if (n > 1) contacts_gone(copy, n); else contact_delete(copy[0]);
     finished(what);

@@ -22,6 +22,7 @@ struct Server {
     int refusals;               // so many of them
     bool kept_one;              // it was asked to delete or to move letters, and answered with an error of that method
     bool chunks;                // answers come in pieces with their lengths, as through some proxies
+    bool line_ends;             // a letter that is taken in gets an empty line more after its head, and at the end (James)
     double cranky;              // so often one method of a request fails by itself
     bool shared;                // of W->far: it is no server of its own, but what somebody shares with ana, in her session
     i64 full;                   // it takes no letters until then

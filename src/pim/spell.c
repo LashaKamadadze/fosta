@@ -1,6 +1,7 @@
 // Spelling with the dictionaries that are installed for hunspell, and a list of
 // the user's own words. Checking may happen on any thread while another loads.
 #include "pim/spell_int.h"
+#include "base/loop.h"
 #include <dirent.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -112,13 +113,29 @@ static bool own_add(const char *w) {
     own.v[at] = xstrdup(w);
     return true;
 }
+extern __typeof(loop_timer) loop_timer __attribute__((weak)); // single tests go without
+static pthread_rwlock_t lock;
+static void own_save(void);
+static int own_no;
+static void own_again(void *user) { // a full disk may have room by now
+    (void)user;
+    pthread_rwlock_wrlock(&lock);
+    if (own_due && own_read) own_save();
+    pthread_rwlock_unlock(&lock);
+}
+static void own_saved(void *user, int why) {
+    if ((intptr_t)user != own_no) return;
+    own_due = why;
+    if (!why) return;
+    log_msg("spelling: cannot write words.txt: %s", strerror(why));
+    if (loop_timer) loop_timer(10, own_again, NULL);
+}
 static void own_save(void) {
     char path[1200];
     own_path(path);
     Buf b = {0};
     for (int i = 0; i < own.n; i++) { buf_str(&b, own.v[i]); buf_ch(&b, '\n'); }
-    own_due = !write_linked(path, b.p, b.n, 0600);
-    if (own_due) log_msg("spelling: cannot write %s", path);
+    file_later(path, b.p, b.n, 0600, own_saved, (void *)(intptr_t)++own_no);
     buf_free(&b);
 }
 static void own_load(void) { // one word to a line; may be edited by hand
@@ -127,7 +144,7 @@ static void own_load(void) { // one word to a line; may be edited by hand
     own_path(path);
     Buf b = {0};
     struct stat st;
-    const bool got = read_file(path, &b);
+    const bool got = late_read(path, &b);
     if (!got && !lstat(path, &st)) { buf_free(&b); return; } // it is there, and cannot be read just now: tried again with the next word, and not written over (646)
     own_read = true;
     if (got) {

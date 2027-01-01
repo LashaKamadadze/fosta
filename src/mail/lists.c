@@ -25,6 +25,7 @@ typedef struct {
     Vec(Answer) answers;
     Ints look; int look_at, looking; // letters whose text has to be fetched before they count
     bool cut, unseen;
+    bool behind;               // not every letter was in the index yet
 } Entry;
 enum { MAX_ENTRIES = 16 };
 static Entry entries[MAX_ENTRIES];
@@ -332,7 +333,7 @@ static void bits_grow(u64 **b, int *n, int want) {
 static void build(Entry *L) {
     if (L->ast) {
         bits_grow(&L->hits, &L->n_hits, m.n_em);
-        search_run(L->ast, L->hits);
+        L->behind = !search_run(L->ast, L->hits);
     }
     L->it.n = 0;
     L->day = today();
@@ -354,7 +355,7 @@ static void build(Entry *L) {
 }
 static void follow(Entry *L) {
     static u32 *mark; static int n_mark; static u32 stamp;
-    if (L->epoch != m.epoch || L->day != today()) { build(L); return; }
+    if (L->epoch != m.epoch || L->day != today() || (L->behind && !search_behind())) { build(L); return; }
     int from = L->journal, n_new = 0;
     if (from == m.journal.n) return;
     int span = MAX(m.n_em, m.n_th);
@@ -598,7 +599,7 @@ List mail_list(const Query *q) {
     }
     ask_again(L);
     look_on(L);
-    const bool searching = L->timer || waits(L) || L->cut || L->looking || L->look_at < L->look.n;
+    const bool searching = L->behind || L->timer || waits(L) || L->cut || L->looking || L->look_at < L->look.n;
     const bool further = more(q);
     SearchPart part = searching ? PART_NONE : part_of(L);
     if (L->ast && !asks(L) && !m.demo && (further || L->kinds & SEARCH_TEXT)) part = PART_HERE; // a saved one: the server is not asked

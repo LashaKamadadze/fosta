@@ -9,7 +9,15 @@ char *ics_file_text(const char *p, size_t n) {
     size_t zeros = 0;
     for (size_t i = 0; i < n && i < 200; i++) zeros += !p[i];
     bool wide = n >= 2 && (((u8)p[0] == 0xFF && (u8)p[1] == 0xFE) || ((u8)p[0] == 0xFE && (u8)p[1] == 0xFF) || zeros > 20);
+    Buf whole = {0};
+    if (!wide) for (size_t i = 0; i < n; i++) { // some programs fold by octets, within a letter: put together first, or it would not be UTF-8, and all of it be read as something else
+        size_t k = i + (p[i] == '\r');
+        if (i && (u8)p[i - 1] >= 0x80 && k + 2 < n && p[k] == '\n' && (p[k + 1] == ' ' || p[k + 1] == '\t') && ((u8)p[k + 2] & 0xC0) == 0x80) i = k + 1;
+        else buf_ch(&whole, p[i]);
+    }
+    if (whole.n) p = whole.p, n = whole.n;
     charset_to_utf8(wide ? "utf-16" : "us-ascii", p, n, &b);
+    buf_free(&whole);
     size_t k = 0;
     for (size_t i = 0; i < b.n; i++) if (b.p[i]) b.p[k++] = b.p[i];
     b.p[k] = 0;

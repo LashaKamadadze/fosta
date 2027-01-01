@@ -27,6 +27,12 @@ def step(what, *commands, until_=None, seconds=60):
     note(f"{what:<46} {took:7.1f} s   stuck {wall:>7} ms, its cpu {work:>7} ms")
     return check(ok, what)
 def rest(seconds): return lambda: app[0].pending() == 0
+def nobody(before):
+    """None of them is on the server any more; else who, whether they stand here too, and what was said"""
+    now = ids("ContactCard"); left = [i for i in now if i not in before]
+    names = [c.get("name", {}).get("full") for c in ana.ask("ContactCard/get", ids=left[:20])["list"]] if left else []
+    here = [p["name"] for p in app[0].json("people") if p["name"] in names] if left else []
+    check(set(now) == before, "nobody of them is on the server", (len(before), len(now), names, "here: %d" % len(here), [x.get("error") for x in app[0].model("none")["accounts"]]) if left else len(now))
 
 @test("quick")
 def people():
@@ -38,9 +44,51 @@ def people():
     step("  and on the server", until_=rest(0), seconds=600)
     now = ids("ContactCard")
     check(len(now) == len(set(now)) == len(before) + PEOPLE, "everybody once", (len(before), len(now)))
-    step("  taken back", "key ctrl+z", until_=lambda: not any(p["name"].startswith("Reader ") for p in a.json("people")) if PEOPLE <= 5000 else True)
+    step("  taken back", "key ctrl+z", until_=lambda: not any(p["name"].startswith("Reader ") for p in a.json("people")))
     step("  and on the server", until_=rest(0), seconds=600)
     check(set(ids("ContactCard")) == before, "those from before are left", len(ids("ContactCard")))
+    # Taken back while most of them are still on their way: whoever is on the server by then goes from it, and nobody comes later
+    step("  brought in again", f"drop 420 700 {DIR}/book.vcf", until_=lambda: a.tell(f'expect "Imported {PEOPLE} contacts" alert')[0])
+    until(lambda: len(ids("ContactCard")) > len(before), 60, .1); note(f"on their way still: {a.pending()}")
+    step("  taken back meanwhile", "key ctrl+z", until_=rest(0), seconds=600)
+    nobody(before)
+    if PEOPLE >= 10000: # enough time to press Stop
+        with open(DIR + "/very.vcf", "w") as f: # so many that there is time to press Stop
+            for i in range(150000): f.write(f"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Reader {i}\r\nEMAIL:p{i}@perf.example\r\nEND:VCARD\r\n")
+        a.tell("stuck"); a.do(f"drop 420 700 {DIR}/very.vcf"); there = until(lambda: a.tell('click "Stop" button')[0], 20, .01) # it shows for less than a second
+        check(there and until(lambda: a.tell('expect "Stopped. Nothing was changed." alert')[0], 60, .1), "stopped in the middle, and it is said"); a.shot("large-stopped")
+        note(f"  while it was stopped: stuck {a.tell('stuck')[1]} ms"); step("  and at rest", until_=rest(0), seconds=600)
+        nobody(before)
+    # In and out and in again, without waiting for the server: the orders of one round stand behind those of the one before
+    a.do("wait 5500"); told = lambda: a.tell(f'expect "Imported {PEOPLE} contacts" alert')[0]
+    a.do(f"drop 420 700 {DIR}/book.vcf"); until(told, 60, .1); until(lambda: a.pending() == 0, 900)
+    a.do("key ctrl+z", "wait 1500", f"drop 420 700 {DIR}/book.vcf"); check(until(told, 60, .1), "brought in while they still go", [x.get("error") for x in a.model("none")["accounts"]])
+    note(f"on their way: {a.pending()}"); step("  taken back at once", "key ctrl+z", until_=rest(0), seconds=1200); nobody(before)
+    # Killed in the middle of it: the next start says how many of how many came, and brings the rest, or takes them back
+    with open(DIR + "/four.vcf", "w") as f:
+        for i in range(4 * PEOPLE): f.write(f"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Reader {i}\r\nEMAIL:p{i}@perf.example\r\nEND:VCARD\r\n")
+    for way in ("Import the rest", "Delete them"):
+        a.do("wait 5500"); a.tell("count"); had = lambda: sum(p["name"].startswith("Reader ") for p in a.json("people"))
+        a.do(f"drop 420 700 {DIR}/four.vcf"); until(lambda: had() > 0, 60, .01); a.kill()
+        world.app[0] = a = App("one"); check(until(lambda: a.tell('expect "The import is not finished" heading')[0], 60, .1), "it is asked what becomes of it"); a.shot("large-cut-" + way.split()[0].lower())
+        came = had(); check(0 < came < 4 * PEOPLE and a.tell(f'expect "Fosta closed while contacts were being imported from “four.vcf”. {came} of {4 * PEOPLE} are here."')[0], "and how many there are", came)
+        a.do(f'click "{way}" button')
+        if way == "Import the rest": check(until(lambda: had() == 4 * PEOPLE, 120, .5), "then all of them are here, and nobody twice", had())
+        else: check(until(lambda: had() == 0, 120, .5), "then none of them is here", had())
+        step(f"  {way.lower()}: at the server as well", until_=rest(0), seconds=1800)
+        now = ids("ContactCard"); check(len(now) - len(before) == (4 * PEOPLE if way == "Import the rest" else 0), "as many at the server", (len(before), len(now)))
+        gone = [i for i in now if i not in before]
+        for i in range(0, len(gone), 400): ana.ask("ContactCard/set", destroy=gone[i:i + 400])
+        until(lambda: had() == 0, 60, .5); a.do("cmd go-contacts", "wait 300")
+    # Ended and started again while most of them are still on their way: they are shown a little at a time, and everybody arrives once
+    a.do("wait 5500"); step("  brought in again", f"drop 420 700 {DIR}/book.vcf", until_=lambda: a.tell(f'expect "Imported {PEOPLE} contacts" alert')[0])
+    until(lambda: len(ids("ContactCard")) > len(before), 60, .1); world.restart(); a = app[0]; note(f"started again, on their way still: {a.pending()}; stuck until here: {a.tell('stuck')[1]} ms")
+    step("  after a restart", until_=lambda: a.pending() == 0, seconds=600)
+    now = ids("ContactCard"); check(len(now) == len(set(now)) == len(before) + PEOPLE, "everybody once", (len(before), len(now)))
+    check(sum(p["name"].startswith("Reader ") for p in a.json("people")) == PEOPLE, "and here as well")
+    gone = [i for i in now if i not in before]
+    for i in range(0, len(gone), 400): ana.ask("ContactCard/set", destroy=gone[i:i + 400])
+    step("  all of them deleted by another computer", until_=lambda: set(ids("ContactCard")) == before and a.pending() == 0, seconds=120); a.do("wait 1500")
     a.do("cmd go-inbox")
 
 @test("quick")

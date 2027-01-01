@@ -4,7 +4,7 @@
 #include "pim/mime_code.h"
 #include <time.h>
 
-enum { MAX_CARDS = 200000, MAX_FIELDS = 200, PHOTO_SIDE = 640, MAX_EXTRAS = 200, MAX_WORDS = 4000, MAX_GROUPS = 500 };
+enum { MAX_CARDS = VCARD_MOST, MAX_FIELDS = 200, PHOTO_SIDE = 640, MAX_EXTRAS = 200, MAX_WORDS = 4000 };
 
 // ── Reading ─────────────────────────────────────────────────────
 typedef struct { char *group; int list, at; } InGroup;       // list: 0 emails, 1 phones, 2 addresses, 3 links
@@ -298,7 +298,7 @@ static void card_line(Card *d, const CardLine *l, PhotoTime *photos) {
     } else if (str_eq(n, "LABEL")) { if (!d->label) d->label = text_of(l); }
     else if (str_eq(n, "UID")) take(&d->uid, text_of(l));
     else if (str_eq(n, "KIND") || str_eq(n, "X-ADDRESSBOOKSERVER-KIND")) c->is_group = str_ieq(l->value, "group");
-    else if ((str_eq(n, "MEMBER") || str_eq(n, "X-ADDRESSBOOKSERVER-MEMBER")) && d->members.n < 100000) vec_push(&d->members, text_of(l));
+    else if ((str_eq(n, "MEMBER") || str_eq(n, "X-ADDRESSBOOKSERVER-MEMBER"))) vec_push(&d->members, text_of(l));
     else if (str_eq(n, "CATEGORIES")) { // groups; "starred" and "myContacts" are Google's own
         char *v = value_of(l), *one;
         const char *s = v;
@@ -306,7 +306,7 @@ static void card_line(Card *d, const CardLine *l, PhotoTime *photos) {
             char *t = NULL;
             take(&t, one);
             if (str_ieq(t, "starred")) c->favorite = true;
-            else if (t && !str_ieq(t, "myContacts") && !str_ieq(t, "my contacts") && strlen(t) < 200 && d->categories.n < 50) { vec_push(&d->categories, t); t = NULL; }
+            else if (t && !str_ieq(t, "myContacts") && !str_ieq(t, "my contacts")) { vec_push(&d->categories, t); t = NULL; }
             free(t);
         }
         free(v);
@@ -391,30 +391,46 @@ static void join_groups(Contact **c, Uids *u, int n) { // members by uid or addr
         }
     vec_free(&known);
 }
+typedef struct { int *at, cap, n; } Named; // places in the list of cards + 1, by the name: a file may have as many categories as cards
+static int *named_place(const Named *t, Contact *const *cards, const char *name) {
+    u32 h = 2166136261u;
+    for (const char *s = name; *s; s++) h = (h ^ (u8)(*s >= 'A' && *s <= 'Z' ? *s + 32 : *s)) * 16777619u;
+    int i = (int)(h & (u32)(t->cap - 1));
+    while (t->at[i] && !str_ieq(cards[t->at[i] - 1]->name ? cards[t->at[i] - 1]->name : "", name)) i = (i + 1) & (t->cap - 1);
+    return &t->at[i];
+}
+static void named_add(Named *t, Contact *const *cards, int card) {
+    if (2 * (t->n + 1) > t->cap) {
+        Named more = {.cap = MAX(64, t->cap * 2)};
+        more.at = xcalloc((size_t)more.cap, sizeof *more.at);
+        for (int i = 0; i < t->cap; i++) if (t->at[i]) *named_place(&more, cards, cards[t->at[i] - 1]->name ? cards[t->at[i] - 1]->name : "") = t->at[i], more.n++;
+        free(t->at), *t = more;
+    }
+    int *at = named_place(t, cards, cards[card]->name ? cards[card]->name : "");
+    if (!*at) *at = card + 1, t->n++; // the first one of this name
+}
 static void add_categories(void *cards_, void *uids_) { // each is a group, that of the file if it has one of this name
     Vec(Contact *) *cards = cards_;
     Vec(Uids) *uids = uids_;
     const int n = cards->n;
-    Vec(int) groups = {0};
-    for (int i = 0; i < n; i++) if (cards->v[i]->is_group && groups.n < MAX_GROUPS) vec_push(&groups, i);
+    Named groups = {0};
+    for (int i = 0; i < n; i++) if (cards->v[i]->is_group) named_add(&groups, cards->v, i);
     for (int i = 0; i < n; i++) for (int k = 0; k < uids->v[i].categories.n; k++) {
         const char *name = uids->v[i].categories.v[k];
-        int g = 0;
-        while (g < groups.n && !str_ieq(cards->v[groups.v[g]]->name, name)) g++;
-        if (g == groups.n) {
-            if (g >= MAX_GROUPS) continue;
+        int *at = groups.cap ? named_place(&groups, cards->v, name) : NULL, g = at ? *at - 1 : -1;
+        if (g < 0) {
             Contact *c = xcalloc(1, sizeof *c);
             c->is_group = true, c->name = xstrdup(name);
             vec_push(cards, c);
             vec_push(uids, (Uids){0});
-            vec_push(&groups, cards->n - 1);
+            named_add(&groups, cards->v, g = cards->n - 1);
         }
-        Contact *c = cards->v[groups.v[g]];
+        Contact *c = cards->v[g];
         bool in = c == cards->v[i];
         for (int j = c->members.n; j-- > 0 && !in;) in = c->members.v[j] == -1 - i;
         if (!in) vec_push(&c->members, -1 - i);
     }
-    vec_free(&groups);
+    free(groups.at);
 }
 // In what the lines are written that are no UTF-8 and do not say it. All of them together tell more than each alone. Whoever asks
 // for one himself writes it before the first card (VCARD_AS), and is not asked
@@ -426,30 +442,21 @@ static void find_set(const char *text, size_t len) {
     if (plain && !strcasestr(text, "quoted-printable")) return;
     LineReader r = {text, text + len};
     CardLine l = {0};
-    Buf all = {0}, one = {0};
-    Vec(u64) words = {0}; // a name stands in N and in FN, a street in twenty cards: that says it no better than once
-    bool others = false, begun = false;
-    while (all.n < ENOUGH && ics_line_next(&r, &l)) {
+    Buf one = {0};
+    CharsetWords words = {0};
+    bool begun = false;
+    while (words.all.n < ENOUGH && ics_line_next(&r, &l)) {
         begun |= str_eq(l.name, "BEGIN");
         if (!begun && str_eq(l.name, VCARD_AS)) { snprintf(taken.set, sizeof taken.set, "%.15s", l.value); break; }
         if (ics_line_param(&l, "CHARSET") || (plain && !quoted(&l))) continue;
         one.n = 0;
         raw_value(&l, &one);
-        const bool good = str_eq(charset_likely(one.p, one.n), "utf-8");
-        if (!good) for (size_t at = 0, k; at < one.n; at += k + 1) { // what parts them is no second byte of any set
-            for (k = 0; at + k < one.n && !strchr(" ,;\r\n", one.p[at + k]); k++) {}
-            const u64 h = hash_bytes(one.p + at, k, 1);
-            bool known = !k || str_eq(charset_likely(one.p + at, k), "utf-8");
-            for (int i = 0; i < words.n && !known; i++) known = words.v[i] == h;
-            if (!known) vec_push(&words, h), buf_add(&all, one.p + at, k), buf_ch(&all, '\n');
-        }
-        else for (size_t i = 0; i < one.n && !others; i++) others = (u8)one.p[i] >= 0x80;
+        charset_words_add(&words, one.p, one.n);
     }
-    if (all.n) snprintf(taken.set, sizeof taken.set, "%s", charset_guess(all.p, all.n, others, &taken.sure));
+    if (words.all.n) snprintf(taken.set, sizeof taken.set, "%s", charset_of_words(&words, 0, &taken.sure));
     file_charset = taken.set;
     ics_line_free(&l);
-    buf_free(&all), buf_free(&one);
-    vec_free(&words);
+    buf_free(&one), vec_free(&words.seen);
 }
 int vcard_parse(const char *p, size_t n, Contact ***out) {
     // Every line may have its own character set, so the bytes stay as they are
@@ -471,7 +478,8 @@ int vcard_parse(const char *p, size_t n, Contact ***out) {
         bool begin = more && str_eq(l.name, "BEGIN") && str_ieq(l.value, "VCARD"), end = !more || (str_eq(l.name, "END") && str_ieq(l.value, "VCARD"));
         if (begin && d.c && str_eq(l.name, "BEGIN")) { inner++; continue; }
         if (end && more && inner) { inner--; continue; }
-        if (begin && cards.n < MAX_CARDS) d.c = xcalloc(1, sizeof *d.c);
+        if (begin && cards.n >= MAX_CARDS) taken.cut = true;
+        else if (begin) d.c = xcalloc(1, sizeof *d.c);
         else if (end && d.c) {
             if (card_end(&d)) {
                 vec_push(&cards, d.c);
@@ -503,7 +511,7 @@ int vcard_parse(const char *p, size_t n, Contact ***out) {
 }
 
 // ── Writing ─────────────────────────────────────────────────────
-typedef struct { Buf *out; int version, groups; } Writer;
+typedef struct { Buf *out; int version, groups; PhotoFn photo; } Writer;
 static bool ascii(const char *s) { for (; *s; s++) if ((u8)*s >= 127 || (u8)*s < 32) return false; return true; }
 static void put(Writer *w, const char *name, const char *escaped) { // name with its parameters
     Buf b = {0};
@@ -563,11 +571,10 @@ static void put_fields(Writer *w, const Field *f, int n, const char *name, const
         buf_free(&b);
     }
 }
-bool (*vcard_photo)(const void *im, Buf *file);
 static void put_photo(Writer *w, const Image *im) {
     if (!im || im->w <= 0 || im->h <= 0) return;
     Buf file = {0}, b = {0};
-    const bool own = vcard_photo && vcard_photo(im, &file) && file.n > 8 && file.n <= 1 << 20, jpeg = own && !memcmp(file.p, "\xFF\xD8\xFF", 3);
+    const bool own = w->photo && w->photo(im, &file) && file.n > 8 && file.n <= 1 << 20, jpeg = own && !memcmp(file.p, "\xFF\xD8\xFF", 3);
     const bool given = jpeg || (own && !memcmp(file.p, "\x89PNG", 4));
     const char *type = jpeg ? "JPEG" : "PNG";
     Image *small = NULL;
@@ -620,8 +627,8 @@ static void put_name(Writer *w, const char *name) { // the last word is taken fo
     free(family);
     free(given);
 }
-void vcard_write_version(const Contact *const *c, int n, int version, Buf *out) {
-    Writer w = {.out = out, .version = version == 21 || version == 40 ? version : 30};
+void vcard_write_with(const Contact *const *c, int n, int version, PhotoFn photo, Buf *out) {
+    Writer w = {.out = out, .photo = photo, .version = version == 21 || version == 40 ? version : 30};
     if (!out->p) buf_add(out, "", 0);
     Vec(Known) ids = {0}; // for the members of groups
     for (int i = 0; i < n; i++) vec_push(&ids, ((Known){(u64)c[i]->id, i}));
@@ -664,4 +671,5 @@ void vcard_write_version(const Contact *const *c, int n, int version, Buf *out) 
     }
     vec_free(&ids);
 }
+void vcard_write_version(const Contact *const *c, int n, int version, Buf *out) { vcard_write_with(c, n, version, NULL, out); }
 void vcard_write(const Contact *const *c, int n, Buf *out) { vcard_write_version(c, n, 30, out); } // the one that everybody reads

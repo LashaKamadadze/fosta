@@ -3,6 +3,7 @@
 #include "app/calendar.h"
 #include "app/reader.h"
 #include "app/shell.h"
+#include "sys/a11y.h"
 #include <math.h>
 
 enum { MIN_W = 240, MAX_W = 480, USUAL_W = 300 };
@@ -16,6 +17,7 @@ static struct {
     int turn;           // asked for by the command, for the next frame: 1 the other way round, 2 open
     float w, seen;      // as wide as it was set; as wide as it is now
     Rect r;             // where it stands, w 0: nowhere
+    Rect stood;         // and stood in the last frame: the keys are given out before it is drawn
     Day now, shows;     // the day it was when we last looked; the month in the popup
     u64 about; Day went, back; // the invitation it has gone to, the day of that, and where it was before
 } b;
@@ -51,13 +53,15 @@ void beside_toggle(void) {
     if (app.ui) ui_repaint(app.ui);
 }
 bool beside_shown(void) { return b.r.w > 0; }
+bool beside_over(void) { return b.over; }
+float beside_seen(void) { return b.r.w > 0 && !b.over ? b.seen : 0; }
 bool beside_wanted(void) { return b.over || (b.fits && b.on); }
 bool beside_shut(void) {
     const bool was = b.over;
     b.over = false;
     return was;
 }
-bool beside_has_keys(void) { return b.r.w > 0 && !app_lent() && ui_focus_within(app.ui, b.r); }
+bool beside_has_keys(void) { return b.stood.w > 0 && !app_lent() && ui_focus_within(app.ui, b.stood); }
 bool beside_new_event(void) {
     if (!b.r.w || app.view != VIEW_MAIL || app_lent()) return false;
     lend();
@@ -73,6 +77,12 @@ void beside_show(Span s) {
     give_back();
 }
 
+void beside_imported(void) {
+    i64 at;
+    const CalEvent *e = event_get(imported_first(&at));
+    if (e) beside_show(span_of(at, at + e->end - e->start, e->all_day, NULL));
+}
+
 // ── Its place ───────────────────────────────────────────────────
 static void opened(void) { // today first; an open invitation is looked at anew
     lend();
@@ -82,6 +92,7 @@ static void opened(void) { // today first; an open invitation is looked at anew
     grid_scroll_to(-1);
     give_back();
 }
+static void told_of(bool on) { a11y_say(arena_printf(&app.ui->frame, "%s: %s", tr(cmd_info(CMD_BESIDE)->name), on ? tr("On") : tr("Off")), false); } // the keyboard is with the letters, so nothing else tells it
 float beside_cut(Rect *r, float need) {
     UI *ui = app.ui;
     static bool begun;
@@ -95,9 +106,11 @@ float beside_cut(Rect *r, float need) {
         if (on && !b.on) opened();
         b.on = on;
         setting_set("calendar.beside", on ? "yes" : NULL);
+        told_of(on);
     } else if (turn) {
         b.over = turn == 2 || !b.over;
         if (b.over) opened(), b.focus = true;
+        else told_of(false);
     }
     if (b.fits) b.over = false;
     const float shown = ui_anim(ui, ID("beside shown"), b.fits && b.on, b.fits ? .16f : 0);
@@ -137,10 +150,12 @@ static void follow_letter(void) {
 }
 static void which_day(UI *ui, Rect head) { // the small month hangs from the name of the day
     const Id id = ID("beside month");
-    if (cal.pick) b.shows = cal.day, ui_popup_open(ui, id, head);
+    const bool fresh = cal.pick;
+    if (fresh) b.shows = cal.day, ui_popup_open(ui, id, head);
     cal.pick = false;
     Rect body;
     if (!ui_popup_begin(ui, id, MINI_W + 24, MINI_H + 24, &body)) return;
+    if (fresh) mini_month_focus(ui, ID("beside mini"), cal.day);
     const Day got = mini_month(ui, ID("beside mini"), body.x + 12, body.y + 12, &b.shows, cal.day, cal.day, cal.day, false);
     ui_popup_end(ui);
     if (got == INT32_MIN) return;
@@ -176,56 +191,59 @@ static void column(UI *ui, Rect r) {
     char name[96];
     day_text_long(name, sizeof name, cal.day);
     ui_focusable(ui, day, hours);
-    if (b.focus) ui_focus(ui, day);
+    if (b.focus) ui_focus(ui, day), a11y_say(name, false); // Orca names the drawer, and calls this a "grouping"
     b.focus = false;
     ui_access(ui, day, hours, "group", name, NULL);
     cal.new_at = head;
-    cal.chosen_id = 0;
+    cal.chosen_id = cal.day_id = 0;
     cal_planner(ui, r, 0);
     if (ui_has_focus(ui, day) && cal.chosen_id) ui_access_active(ui, day, cal.chosen_id);
     if (!cal.event && ui_focus_visible(ui, day)) ui_focus_ring(ui, inset(hours, 2, 2), 6);
     which_day(ui, rect(head.x + 56, head.y, MIN(head.w - 56, 180), head.h - 4));
-    if (!ui_focus_within(ui, whole)) return;
+    cal_take_files(ui, whole, inset(whole, 2, 2), 0);
+    if (!b.over && !ui_focus_within(ui, whole)) return;
     cal_keys(ui);
     if (ui_typing(ui) || !ui_key(ui, KEY_ESC, 0)) return;
+    if (b.over) told_of(false);
     b.over = false;
     if (app.thread) reader_focus(); else list_focus();
 }
 void beside_away(void) { b.away = true; }
-void beside_view(void) {
+static void planner(void) {
     UI *ui = app.ui;
     const bool came = b.away; // from the calendar: what hangs open there stays there. Here it would take the first click
     b.away = false;
     ui_push_id(ui, ID("beside"));
     lend();
     if (b.r.w > 0) column(ui, b.r);
+    b.stood = b.r;
     if (!came) cal_card_view(), cal_quick_view();
     give_back();
     ui_pop_id(ui);
 }
+void beside_view(void) { if (!b.over) planner(); }
 void beside_edge(Rect r, float need) { // r: all that it shares with the mail
     UI *ui = app.ui;
     const Id id = ID("beside split");
     const Rect at = rect(b.r.x - 1, r.y, 2, r.h);
-    const float left = ui_splitter_to(ui, id, at, r.w - b.seen, MAX(need, r.w - MAX_W), r.w - MIN_W, r.w - USUAL_W), w = r.w - left;
+    const float w = ui_splitter_right(ui, id, at, b.seen, MIN_W, MIN(MAX_W, r.w - need), USUAL_W);
     ui_access(ui, id, at, "splitter", tr("Width of the calendar"), NULL);
-    if (fabsf(w - b.seen) < 1) return;
-    b.w = w;
-    setting_set("calendar.beside_w", arena_printf(&ui->frame, "%.0f", (double)w));
-    ui_repaint(ui);
+    if (fabsf(w - b.seen) >= 1) {
+        b.w = w;
+        setting_set("calendar.beside_w", arena_printf(&ui->frame, "%.0f", (double)w));
+        ui_repaint(ui);
+    }
+    if (ui_let_go(ui, id)) settings_now(); // now, and not in a moment that may not come
 }
 void beside_drawer(Rect r) {
     UI *ui = app.ui;
-    if (app.view != VIEW_MAIL) b.over = false, b.r = (Rect){0};
-    const float open = ui_anim(ui, ID("beside over"), b.over, .18f);
-    if (open <= 0) return;
-    const float w = MIN(b.w + 24, r.w - 56);
-    dl_rect(ui->d, r, with_alpha(0xFF0A0F16, .5f * open), 0);
-    const Hit h = ui_hit(ui, ID("beside ground"), r);
-    b.r = rect(r.x + r.w - w * open, r.y, w, r.h);
-    dl_shadow(ui->d, b.r, 0, 28, 0, ui->t->shadow);
-    ui_hit(ui, ID("beside sheet"), b.r); // what lies under it stays out of reach
-    if (h.clicked) b.over = false;
+    if (app.view != VIEW_MAIL) b.over = false, b.r = b.stood = (Rect){0};
+    if (!ui_drawer_begin(ui, ID("beside over"), &b.over, r, MIN(b.w + 24, r.w - 56), true, &b.r)) return;
+    ui_access(ui, ID("beside over"), b.r, "dialog", tr(cmd_info(CMD_BESIDE)->name), NULL);
+    planner();
+    beside_button(r);
+    commands_keys_over();
+    ui_modal_end(ui);
 }
 
 // ── An event about a letter ─────────────────────────────────────
@@ -250,7 +268,7 @@ void cal_event_from(const int *emails, int n, const Span *s) {
         if (!e || (e->flags & F_DRAFT && !(x->flags & F_DRAFT)) || (x->date >= e->date && !(x->flags & F_DRAFT))) e = x;
     }
     if (!e) return;
-    if (!cal_default()) { ui_toast(app.ui, tr("Add a calendar first. The ones you have are read-only."), NULL, NULL, NULL); return; }
+    if (!cal_default()) { ui_toast(app.ui, cal_nowhere(), NULL, NULL, NULL); return; }
     Span when;
     if (s) when = *s;
     else { // the next half hour of the day that is looked at

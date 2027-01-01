@@ -31,6 +31,7 @@ static struct {
     int guest_row;
     Day pick_shows;
     int picking;                // 1 start, 2 end
+    bool pick_fresh;            // it has just been opened: the keyboard goes there
     int scroll_to_guests;
     double turned;              // when saving came to mean something else for the guests, without the person: follow
     bool invite;                // Send invitations was pressed in the list of guests
@@ -132,7 +133,7 @@ static char *state_text(bool told) { // two of these are equal when nothing chan
     CalEvent *e = event_copy(ed.e);
     collect(e);
     Buf b = {0};
-    buf_fmt(&b, "%s|%s|%s|%s|%s|%s|%s|%lld|%lld|%d|%d|%d", told ? "" : ed.from, e->title, e->place, e->notes, told ? "" : e->url, e->zone ? e->zone : "", e->rrule ? e->rrule : "",
+    buf_fmt(&b, "%s|%s|%s|%s|%s|%s|%s|%lld|%lld|%d|%d|%d", told ? "" : ed.from, e->title, e->place, e->notes, e->url, e->zone ? e->zone : "", e->rrule ? e->rrule : "",
             (long long)e->start, (long long)e->end, e->all_day, !told && e->busy, told ? 0 : e->calendar);
     for (int i = 0; i < e->guests.n; i++) buf_fmt(&b, "|%s%s", e->guests.v[i].email, told && e->guests.v[i].optional ? "?" : "");
     for (int i = 0; i < e->alarms.n && !told; i++) buf_fmt(&b, "|%d", e->alarms.v[i]);
@@ -434,7 +435,7 @@ char *event_form_of(const CalEvent *e) {
     return text;
 }
 void event_editor_open(const CalEvent *e, i64 start, i64 end) {
-    if (!e && !cal_default()) { if (app.ui) ui_toast(app.ui, tr("Add a calendar first. The ones you have are read-only."), NULL, NULL, NULL); return; }
+    if (!e && !cal_default()) { if (app.ui) ui_toast(app.ui, cal_nowhere(), NULL, NULL, NULL); return; }
     fill(e, start, end);
     ed.open = true;
     ed.started = ed.shut = ed.waiting = ed.back = false;
@@ -594,6 +595,7 @@ static void picker(UI *ui) {
     bool timed = !ed.s.all_day;
     if (!ui_popup_begin(ui, id, MINI_W + 24 + (timed ? 108 : 0), MINI_H + 24, &body)) return;
     bool start = ed.picking == 1;
+    if (ed.pick_fresh) mini_month_focus(ui, ID("ed-month"), start ? ed.s.first : ed.s.last), ed.pick_fresh = false;
     Day d = start ? ed.s.first : ed.s.last, got = mini_month(ui, ID("ed-month"), body.x + 12, body.y + 12, &ed.pick_shows, d, ed.s.first, ed.s.last, false);
     int minute = start ? ed.s.from : ed.s.to;
     bool done = false;
@@ -647,7 +649,7 @@ static void time_field(UI *ui, Rect r, bool start) {
     if (got & (FIELD_BLUR | FIELD_ENTER) && !(start ? ed.start_bad : ed.end_bad)) show_times();
     Rect pick = rect(r.x + r.w - 32, r.y + (r.h - 28) / 2, 28, 28);
     if (ui_icon_button(ui, ID("ed-pick%d", start), pick, IC_CALENDAR, tr(start ? "Choose when it starts" : "Choose when it ends"), BTN_SMALL)) {
-        ed.picking = start ? 1 : 2;
+        ed.picking = start ? 1 : 2, ed.pick_fresh = true;
         ed.pick_shows = start ? ed.s.first : ed.s.last;
         ui_popup_open(ui, ID("ed-pick"), r);
         float *off = ui_scroll_offset(ui, ID("ed-times%d", ed.picking));
@@ -795,7 +797,6 @@ static void repeat_rows(Form *f) {
 }
 
 // ── Guests, and when they have time ─────────────────────────────
-enum { MAX_BUSY = 64 };
 typedef enum { KNOWN, ASKED, UNKNOWN } Knowing;
 // The hours are taken by the very event that is being edited: the guest was asked to it before
 static bool this_event(const char *email, i64 from, i64 to) {
@@ -807,12 +808,13 @@ static bool this_event(const char *email, i64 from, i64 to) {
     return false;
 }
 // What is known about somebody, email NULL: about me. The server's word, or else the events we share
-static int busy_spans(const char *email, Day d, Span *out, Knowing *how) {
+static int busy_spans(const char *email, Day d, Span **spans, Knowing *how) { // all of them: the one that is left out would be the clash
     const Busy *v = NULL;
     const Calendar *c = cal_get(ed.e->calendar);
     int n = email ? guest_busy(c ? c->account : 0, email, day_at(d, 0, zone_arg()), day_at(d + 1, 0, zone_arg()), &v) : GUEST_UNKNOWN, k = 0;
     *how = n >= 0 || !email ? KNOWN : n == GUEST_ASKED ? ASKED : UNKNOWN;
-    for (int i = 0; i < n && k < MAX_BUSY; i++) {
+    Span *out = *spans = arena_alloc(&app.ui->frame, (size_t)(MAX(n, 0) + 1) * sizeof *out);
+    for (int i = 0; i < n; i++) {
         if (this_event(email, v[i].from, v[i].to)) continue;
         Span s = span_of(v[i].from, v[i].to, false, zone_arg());
         if (s.first <= d && s.last >= d) out[k++] = (Span){d, d, s.first < d ? 0 : s.from, s.last > d ? DAY_MIN : s.to, false};
@@ -820,7 +822,8 @@ static int busy_spans(const char *email, Day d, Span *out, Knowing *how) {
     if (n >= 0) return k;
     Item *it;
     int m = items_between(d - 1, d + 1, &it);
-    for (int i = 0; i < m && k < MAX_BUSY; i++) {
+    out = *spans = arena_alloc(&app.ui->frame, (size_t)(m + 1) * sizeof *out);
+    for (int i = 0; i < m; i++) {
         const CalEvent *e = it[i].e;
         if (e->all_day || !e->busy || e->id == ed.e->id || (!email && event_look(e) == LOOK_DECLINED)) continue;
         bool with = !email;
@@ -845,7 +848,7 @@ static void free_busy(Form *f) {
     float nw = 116, h = 20 + (float)rows * 26;
     Rect r = line(f, IC_NONE, h + 34), bars = rect(r.x + nw, r.y + 20, r.w - nw, (float)rows * 26);
     float per = bars.w / (float)(hi - lo);
-    Span busy[8][MAX_BUSY];
+    Span *busy[8];
     int n[8], heard = 0, asked_for = 0; // guests of whom something is known, or soon will be
     for (int m = lo; m <= hi; m += 120) {
         char c[16];
@@ -856,11 +859,18 @@ static void free_busy(Form *f) {
     }
     Id id = ID("ed-free");
     Hit hit = ui_hit(ui, id, bars);
+    ui_focusable(ui, id, bars);
+    if (ui_has_focus(ui, id)) {
+        ui_access_quiet(ui, ID("ed-understood")); // the new time is read out from the bars already
+        // To the next quarter of an hour, or the one before: 10:07 becomes 10:15 or 10:00, as a click would have it
+        const int to = ui_key(ui, KEY_LEFT, 0) ? (ed.s.from + 14) / 15 * 15 - 15 : ui_key(ui, KEY_RIGHT, 0) ? ed.s.from / 15 * 15 + 15 : -1;
+        if (to >= 0) set_start(ed.s.first, MIN(to, MAX(0, DAY_MIN - len))), show_times();
+    }
     for (int i = 0; i < rows; i++) {
         const Guest *g = asked[i];
         Knowing how;
         float y = bars.y + (float)i * 26;
-        n[i] = busy_spans(g ? g->email : NULL, ed.s.first, busy[i], &how);
+        n[i] = busy_spans(g ? g->email : NULL, ed.s.first, &busy[i], &how);
         heard += g && (how == KNOWN || n[i]);
         asked_for += how == ASKED;
         if (g) {
@@ -884,9 +894,12 @@ static void free_busy(Form *f) {
     dl_rect(ui->d, mine, with_alpha(clash ? t->warn : t->accent, .14f), 5);
     if (clash) dl_border(ui->d, mine, t->warn, 5, 1.5f);
     else ui_frame(ui, mine, 5, 1.5f);
-    ui_access(ui, id, bars, "slider", tr("When everyone is free"), NULL);
+    if (ui_focus_visible(ui, id)) ui_focus_ring(ui, bars, 6);
+    char from[16];
+    clock_text(from, sizeof from, ed.s.from);
+    ui_access(ui, id, bars, "slider", tr("When everyone is free"), from);
     if (hit.hover) ui_cursor(ui, CUR_POINTER);
-    if (hit.held || hit.clicked) {
+    if (hit.held || (hit.clicked && !hit.keyed)) {
         // Point at a gap: it goes there
         int m = lo + snap((int)((ui->mx - bars.x) / per) - len / 2, 15);
         set_start(ed.s.first, CLAMP(m, 0, MAX(0, DAY_MIN - len)));
@@ -1076,6 +1089,25 @@ static void reminder_rows(Form *f) {
 }
 
 // ── The dialog ──────────────────────────────────────────────────
+static void remark(Form *f, Id id, const char *text) { // in full, below the line that it is about
+    UI *ui = app.ui;
+    const TextStyle st = ui_type(ui, T_SMALL);
+    Rect r = line(f, IC_NONE, 20);
+    r.h = MAX(20, dl_paragraph(NULL, st, r, ui_line(ui, 18), 3, 0, text, -1));
+    dl_paragraph(ui->d, st, r, ui_line(ui, 18), 3, ui->t->text2, text, -1);
+    ui_access(ui, id, r, "status", text, NULL);
+    f->y += r.h - 20;
+}
+static bool comes_twice(Day d, int minute) {
+    if (ed.s.all_day) return false;
+    const Span one = {.first = d, .last = d, .from = minute, .to = minute};
+    i64 t, end;
+    span_times(one, false, zone_arg(), &t, &end);
+    int a[6], b[6];
+    zone_from_utc(zone_arg(), t, a);
+    for (int by = 1800; by <= 7200; by += 1800) { zone_from_utc(zone_arg(), t + by, b); if (!memcmp(a, b, sizeof a)) return true; }
+    return false;
+}
 static float fields(UI *ui, float x, float y, float w) {
     const Theme *t = ui->t;
     Form f = {ui, x, w, y};
@@ -1104,6 +1136,9 @@ static float fields(UI *ui, float x, float y, float w) {
         if (r.h > 20) f.y += r.h - 20, dl_paragraph(ui->d, st, r, ui_line(ui, 18), 3, t->text2, text, -1); // it is there to be checked: in full
         else r.h = 20, ui_text(ui, r, T_SMALL, t->text2, -1, text);
         ui_access(ui, ID("ed-understood"), r, "status", text, NULL);
+        if (comes_twice(ed.s.first, ed.s.from) || comes_twice(ed.s.last, ed.s.to)) { // the server is told what the clock shows, and that cannot say which of the two it is (804)
+            remark(&f, ID("ed-twice"), tr("The clocks go back that night, so this time comes twice. The first one is meant."));
+        }
     }
     f.y -= 4;
     r = line(&f, IC_NONE, 28);
@@ -1170,6 +1205,7 @@ void view_event_editor(void) {
     int end = 0; // 1 save, 2 throw away
     const Asks how = asks();
     if (ui_modal_begin(ui, ID("event-editor"), &keep, w, h, &body)) {
+        ui_access(ui, ID("event-editor"), body, "dialog", ed.e->id ? event_title(ed.e) : tr("New event"), NULL);
         const bool asleep = form_asleep(ui, FORM_EVENT, body);
         if (ui_key(ui, KEY_ESC, 0)) keep = false; // before the fields take it
         Rect head = cut_top(&body, head_h), foot = cut_bottom(&body, foot_h);

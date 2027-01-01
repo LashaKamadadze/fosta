@@ -1,0 +1,51 @@
+# Ctrl and the wheel, and two fingers, over a letter and over a file: in the main window and in one of their own
+size 1280 1300 1
+wait 300
+key /
+type Flight KO 214
+key enter
+wait 500
+click 420 160
+wait 700
+check letter Your ticket to Lisbon
+check zoom 100
+hold ctrl
+scroll 940 500 0 -80
+check zoom 108
+scroll 940 500 0 80
+check zoom 100
+hold
+scroll 940 500 0 -80
+wait 200
+check zoom 100
+# the ticket itself
+click "ticket K7M2QX.pdf"
+wait 700
+hold ctrl
+scroll 640 500 0 -80
+check zoom 108
+scroll 640 500 0 80
+check zoom 100
+hold
+key esc
+wait 300
+# the same letter in its own window
+dclick "Kolkheti Air, Your ticket to Lisbon"
+check windows 2
+window 1
+wait 700
+hold ctrl
+scroll 400 500 0 -80
+check zoom 108
+scroll 400 500 0 80
+check zoom 100
+hold
+scroll 400 500 0 2000
+wait 200
+click "ticket K7M2QX.pdf"
+wait 700
+hold ctrl
+scroll 400 400 0 -80
+check zoom 108
+scroll 400 400 0 80
+check zoom 100

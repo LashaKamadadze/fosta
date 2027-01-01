@@ -48,6 +48,39 @@ expect "45 min, in 3 hours"
 X
 at Europe/Berlin "2026-10-25 01:00" $gb "$dir/twice.txt"
 
+# A time of that hour cannot say which of the two it is, neither here nor at the server: the form says which one is meant (804). Not in the hour after it, nor where the clocks do not change
+cat >"$dir/which.txt" <<'X'
+size 1280 900 1
+cmd go-calendar
+wait 300
+key c
+wait 200
+type Watch 25 October 02:30
+click "More details"
+wait 400
+expect "The clocks go back that night, so this time comes twice. The first one is meant."
+click "Starts" text
+key ctrl+a
+type 25 October 03:30
+wait 300
+absent "The clocks go back that night, so this time comes twice. The first one is meant."
+click "Starts" text
+key ctrl+a
+type 25 October 01:30
+wait 200
+click "Ends" text
+key ctrl+a
+type 02:15
+wait 300
+expect "The clocks go back that night, so this time comes twice. The first one is meant."
+click "All day"
+wait 300
+absent "The clocks go back that night, so this time comes twice. The first one is meant."
+X
+at Europe/Berlin "2026-10-24 10:00" $gb "$dir/which.txt"
+sed -e '/^expect "The clocks/d; s/^absent "The clocks/never "The clocks/' "$dir/which.txt" >"$dir/never.txt"
+at Asia/Tbilisi "2026-10-24 10:00" $gb "$dir/never.txt"
+
 # Late in the evening the next half hour is tomorrow's, and an event that is given only its hour is an hour long
 cat >"$dir/late.txt" <<'X'
 size 1280 800 1
@@ -99,6 +132,22 @@ expect "Friday 12 March, 04:30 to 05:00" label
 expect "Gate 4"
 X
 at Europe/Berlin "2026-12-25 04:00" $gb "$dir/given.txt" "$dir/early.ics"
+
+# On the first of a month the postmark of today is whole, also around a single digit in the first column
+for scale in 1 2; do
+printf 'size 1280 800 %s\ntheme dark\ncmd go-calendar\nwait 300\nkey d\nwait 400\nshot %s/first.png\n' $scale "$dir" >"$dir/first.txt"
+at Asia/Tbilisi "2026-06-01 12:00" $gb "$dir/first.txt"
+python3 -B - "$here/../tools" "$dir/first.png" $scale <<'X' || { bad=$((bad + 1)); echo "FAILED  the ring of today is cut, scale $scale"; }
+import sys
+sys.path.insert(0, sys.argv[1])
+from wl_lab import read_png
+w, h, px = read_png(sys.argv[2])
+s = int(sys.argv[3])
+bright = [x / s for x in range(290 * s, 360 * s) if sum(px(x, 94 * s)) > 450]
+left, right = min(bright), max(x for x in bright if x < 344)
+sys.exit(w != 1280 * s or not 32 <= right - left <= 38)
+X
+done
 
 at America/New_York "2027-03-14 01:55" $us "$here/calendar.txt"
 at Europe/Berlin "2027-03-28 01:50" $gb "$here/calendar.txt"

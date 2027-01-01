@@ -1,4 +1,4 @@
-// uses: base/base.c mail/parts.c crypto/*.c draw/inflate.c pim/pgp.c pim/pgp_[eikmprs]*.c pim/mime*.c pim/charset.c pim/smime*.c mail/plain.c
+// uses: base/base.c mail/parts.c crypto/*.c draw/inflate.c pim/pgp.c pim/pgp_[eikmprsw]*.c pim/mime*.c pim/charset.c pim/smime*.c mail/plain.c
 // OpenPGP: published vectors, letters made by GnuPG and Sequoia (tests/pgp/make-fixtures.sh), and our own way there and back.
 #include "mail/parts.h"
 #include "pim/pgp_int.h"
@@ -421,7 +421,7 @@ static void autocrypt(void) {
     for (int i = 0; i < 3; i++) {
         const char *who = i == 2 ? "bad@x.ge" : "eto@x.ge";
         Buf v = {0};
-        pgp_autocrypt_set(true, i == 0);
+        pgp_autocrypt_set(true, i == 0, NULL);
         CHECK(pgp_generate("Eto", who, NULL, err) && pgp_autocrypt_header(who, &v) && v.n < 1500);
         buf_fmt(&f[i], "Autocrypt: %s\r\n", v.p);
         if (!i) {
@@ -434,23 +434,23 @@ static void autocrypt(void) {
         CHECK(pgp_delete(k.fingerprint));
         buf_free(&v);
     }
-    pgp_autocrypt_set(false, false);
+    pgp_autocrypt_set(false, false, NULL);
     CHECK(!pgp_autocrypt_header("nino@x.ge", &sig));
     // "Do not send it" cannot be written: that is said, and it is not sent all the same
-    pgp_autocrypt_set(true, false);
+    pgp_autocrypt_set(true, false, NULL);
     CHECK(pgp_autocrypt_header("nino@x.ge", &sig));
     sig.n = 0;
     // It says no, and cannot be read just now: the key stays here (650)
     char said[200];
     snprintf(said, sizeof said, "%s/keys/autocrypt", dir_data());
-    CHECK(pgp_autocrypt_set(false, false) && !chmod(said, 0));
+    CHECK(pgp_autocrypt_set(false, false, NULL) && !chmod(said, 0));
     if (geteuid()) CHECK(!pgp_autocrypt_header("nino@x.ge", &sig));
-    CHECK(!chmod(said, 0600) && pgp_autocrypt_set(true, false));
+    CHECK(!chmod(said, 0600) && pgp_autocrypt_set(true, false, NULL));
     no_file = "/autocrypt";
-    CHECK(!pgp_autocrypt_set(false, false) && !pgp_autocrypt_header("nino@x.ge", &sig));
+    CHECK(!pgp_autocrypt_set(false, false, NULL) && !pgp_autocrypt_header("nino@x.ge", &sig));
     no_file = NULL;
-    CHECK(pgp_autocrypt_set(false, false) && !pgp_autocrypt_header("nino@x.ge", &sig));
-    pgp_autocrypt_set(true, false);
+    CHECK(pgp_autocrypt_set(false, false, NULL) && !pgp_autocrypt_header("nino@x.ge", &sig));
+    pgp_autocrypt_set(true, false, NULL);
     CHECK(!pgp_autocrypt_header("rusa@x.ge", &sig)); // not ours
 
     // What must not count
@@ -475,7 +475,7 @@ static void autocrypt(void) {
     // Never without being asked
     CHECK(!pgp_find("eto@x.ge", &k) && !pgp_crypt_ready(CRYPT_PGP, eto, err) && !pgp_encrypt("x", 1, eto, NULL, NULL, &for_eto, err));
     CHECK(advises("eto@x.ge", false, AC_POSSIBLE));
-    pgp_autocrypt_set(true, true);
+    pgp_autocrypt_set(true, true, NULL);
     CHECK(advises("eto@x.ge", false, AC_SUGGEST) && advises("who@x.ge", false, AC_NONE));
     mail_seen("eto@x.ge", now - 10 * 86400, "", ""); // writes without a key now
     CHECK(advises("eto@x.ge", false, AC_DOUBTFUL) && advises("eto@x.ge", true, AC_SUGGEST));
@@ -575,7 +575,7 @@ static void autocrypt(void) {
     CHECK(pgp_find("eto@x.ge", &k) && pgp_delete(k.fingerprint));
     pgp_autocrypt_forget("ETO@x.ge");
     CHECK(!pgp_autocrypt_peer("eto@x.ge", &p));
-    pgp_autocrypt_set(true, false);
+    pgp_autocrypt_set(true, false, NULL);
     for (int i = 0; i < 3; i++) buf_free(&f[i]);
     buf_free(&signed_by); buf_free(&sig); buf_free(&for_eto); buf_free(&eto_key[0]); buf_free(&eto_key[1]); buf_free(&b); buf_free(&raw);
 }
@@ -615,7 +615,8 @@ static bool st_late(const char *addr, const void *p, size_t n) {
 }
 static bool st_waits(int i, Buf *out) { if (!st_open || i >= COUNT(note)) return false; if (note[i].text) buf_str(out, note[i].text); return true; }
 static int notes_left(void) { int n = 0; for (int i = 0; i < COUNT(note); i++) n += note[i].addr != NULL; return n; }
-static const PeerStore STORE = {st_is_open, st_get, st_put, st_clear, st_is_sure, st_late, st_waits};
+static bool st_noted(void) { st_sure += st_open && !st_full; return st_open && !st_full; }
+static const PeerStore STORE = {st_is_open, st_get, st_put, st_clear, st_is_sure, st_noted, st_late, st_waits};
 static void as_after_a_start(void) { // what was only in memory is gone
     pgp_autocrypt_store(NULL);
     for (int i = 0; i < held.n; i++) peer_free(&held.v[i]);

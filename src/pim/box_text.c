@@ -217,11 +217,11 @@ void box_do_ics(const u8 *p, size_t n, Buf *out) {
     CalEvent **v = NULL;
     char method[16] = "";
     int k = ics_parse((const char *)p, n, &v, method);
-    put_str(out, method);
+    put_str(out, method), put_i64(out, *ics_cut());
     put_i64(out, k);
     for (int i = 0; i < k; i++) {
         const CalEvent *e = v[i];
-        put_str(out, e->uid); put_str(out, e->title); put_str(out, e->place); put_str(out, e->notes); put_str(out, e->url); put_str(out, e->zone); put_str(out, e->rrule);
+        put_str(out, e->uid); put_str(out, e->title); put_str(out, e->place); put_str(out, e->notes); put_str(out, e->url); put_str(out, e->zone); put_str(out, e->zone_odd); put_str(out, e->rrule);
         put_i64(out, e->start); put_i64(out, e->end); put_i64(out, e->recurrence);
         put_i64(out, e->all_day); put_i64(out, e->busy); put_i64(out, e->cancelled); put_i64(out, e->my_status); put_i64(out, e->sequence); put_i64(out, CLAMP(e->stamp, 0, LATEST));
         put_i64(out, e->exdates.n); for (int j = 0; j < e->exdates.n; j++) put_i64(out, e->exdates.v[j]);
@@ -234,7 +234,7 @@ void box_do_ics(const u8 *p, size_t n, Buf *out) {
 }
 static CalEvent *get_event(In *r) {
     CalEvent *e = xcalloc(1, sizeof *e);
-    e->uid = get_line(r); e->title = get_line(r); e->place = get_line(r); e->notes = get_str(r, false); e->url = get_line(r); e->zone = get_line(r); e->rrule = get_str(r, false);
+    e->uid = get_line(r); e->title = get_line(r); e->place = get_line(r); e->notes = get_str(r, false); e->url = get_line(r); e->zone = get_line(r); e->zone_odd = get_line(r); e->rrule = get_str(r, false);
     e->start = get_in(r, EARLIEST, LATEST); e->end = get_in(r, EARLIEST, LATEST); e->recurrence = get_in(r, EARLIEST, LATEST);
     e->all_day = get_bool(r); e->busy = get_bool(r); e->cancelled = get_bool(r); e->my_status = (int)get_in(r, 0, 3); e->sequence = (int)get_in(r, INT32_MIN, INT32_MAX); e->stamp = get_in(r, 0, LATEST);
     for (int n = get_count(r, 8); n-- > 0 && !r->bad;) vec_push(&e->exdates, get_in(r, EARLIEST, LATEST));
@@ -250,6 +250,7 @@ int ics_from_box(const Buf *b, CalEvent ***out, char method[16]) {
     In r = {b->p, b->p + b->n, false};
     Vec(CalEvent *) v = {0};
     char *m = get_str(&r, false);
+    *ics_cut() = get_bool(&r);
     for (int n = get_count(&r, 100); n-- > 0 && !r.bad;) vec_push(&v, get_event(&r));
     bool ok = !r.bad && r.p == r.end && m;
     if (method) snprintf(method, 16, "%s", ok ? m : "");
@@ -262,6 +263,7 @@ int ics_foreign(const char *p, size_t n, CalEvent ***out, char method[16], doubl
     Buf b = {0};
     *out = NULL;
     if (method) *method = 0;
+    *ics_cut() = false;
     int k = n <= 250u << 20 && box_work(JOB_ICS, p, n, seconds, &b) ? ics_from_box(&b, out, method) : -1;
     buf_free(&b);
     return k;
@@ -285,7 +287,7 @@ void vcard_box(BoxEnd *end, const u8 *p, size_t n) {
     Contact **v = NULL;
     int k = vcard_parse((const char *)p, n, &v);
     Buf b = {0};
-    put_i64(&b, k), put_str(&b, vcard_set()->set), put_i64(&b, vcard_set()->sure);
+    put_i64(&b, k), put_str(&b, vcard_set()->set), put_i64(&b, vcard_set()->sure), put_i64(&b, vcard_set()->cut);
     for (int i = 0; i < k; i++) {
         put_contact(&b, v[i]);
         vcard_contact_free(v[i]);
@@ -318,7 +320,7 @@ static int vcards_from_box(In *r, int *all, int have, void *to) { // one answer;
         char *set = get_line(r);
         snprintf(vcard_set()->set, sizeof vcard_set()->set, "%.15s", set ? set : "");
         free(set);
-        vcard_set()->sure = get_bool(r);
+        vcard_set()->sure = get_bool(r), vcard_set()->cut = get_bool(r);
     }
     while (!r->bad && r->p < r->end && t->n < *all) vec_push(t, get_contact(r, *all));
     return !r->bad && r->p == r->end && (t->n > have || !*all);

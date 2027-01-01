@@ -114,7 +114,8 @@ typedef struct {
     const char *eku;               // letters: s(erver), c(lient), m(ail), a(ny), o(csp)
     const char *permit, *exclude;  // name constraints, like san; "/CN" for a directory name
     bool unknown_critical, unknown_plain, twice, ski, must_staple;
-    const char *place;             // where the list of what was withdrawn is: addresses, " " between those of one place, "|" between places
+    const char *place, *fresh;     // where the list of what was withdrawn is, and what has changed since. "|" between places, " " in one: an address, /CN a name in the directory, ~CN one
+                                   // relative to the issuer (alone), !CN who else keeps the list, #12 only the reasons 1 and 2
 } Spec;
 static void der_general(Buf *b, const char *list, bool tree) {
     while (list && *list) {
@@ -137,11 +138,36 @@ static void der_general(Buf *b, const char *list, bool tree) {
         if (tree) der_close(b, at);
     }
 }
-static UNUSED void der_urls(Buf *b, const char *s) { // the fullName of a place: up to "|"
-    size_t p = der_open(b, 0xA0), f = der_open(b, 0xA0);
-    while (*s && *s != '|') { size_t n = strcspn(s, " |"); der_put(b, 0x86, s, n); s += n + (s[n] == ' '); }
-    der_close(b, f);
-    der_close(b, p);
+static UNUSED void der_reasons(Buf *b, int tag, const char *digits) {
+    u8 v[3] = {0};
+    for (; *digits >= '1' && *digits <= '8'; digits++) v[1 + (*digits - '0') / 8] |= (u8)(0x80 >> (*digits - '0') % 8);
+    const int n = v[2] ? 3 : 2;
+    while (v[0] < 7 && !(v[n - 1] >> v[0] & 1)) v[0]++;
+    der_put(b, tag, v, (size_t)n);
+}
+static UNUSED void der_place(Buf *b, const char *s) { // the fields of a DistributionPoint, up to "|"
+    size_t n = strcspn(s, "|"), p = 0, f = 0;
+    char *in = strndup(s, n), *by = NULL, *why = NULL;
+    for (char *save, *w = strtok_r(in, " ", &save); w; w = strtok_r(NULL, " ", &save)) {
+        if (*w == '!') { by = w + 1; continue; }
+        if (*w == '#') { why = w + 1; continue; }
+        if (!p) p = der_open(b, 0xA0), f = der_open(b, *w == '~' ? 0xA1 : 0xA0);
+        if (*w == '~') { Buf whole = {0}; der_name(&whole, w + 1); buf_add(b, whole.p + 4, whole.n - 4); buf_free(&whole); } // what is in its one SET
+        else if (*w == '/') { size_t d = der_open(b, 0xA4); der_name(b, w + 1); der_close(b, d); }
+        else der_put(b, 0x86, w, strlen(w));
+    }
+    if (p) der_close(b, f), der_close(b, p);
+    if (why) der_reasons(b, 0x81, why);
+    if (by) { size_t c = der_open(b, 0xA2), d = der_open(b, 0xA4); der_name(b, by); der_close(b, d); der_close(b, c); }
+    free(in);
+}
+static UNUSED void ext_places(Buf *t, int id, const char *places) {
+    size_t e[2], a;
+    ext_open(t, e, id, false);
+    a = der_open(t, 0x30);
+    for (const char *p = places; *p; p += strcspn(p, "|"), p += *p == '|') { size_t one = der_open(t, 0x30); der_place(t, p); der_close(t, one); }
+    der_close(t, a);
+    ext_close(t, e);
 }
 static UNUSED Buf cert_make(const Spec *s) {
     Buf t = {0}, c = {0}, sig = {0};
@@ -218,13 +244,8 @@ static UNUSED Buf cert_make(const Spec *s) {
             der_close(&t, a);
             ext_close(&t, e);
         }
-        if (s->place) {
-            ext_open(&t, e, 31, false);
-            a = der_open(&t, 0x30);
-            for (const char *p = s->place; *p; p += strcspn(p, "|"), p += *p == '|') { size_t one = der_open(&t, 0x30); der_urls(&t, p); der_close(&t, one); }
-            der_close(&t, a);
-            ext_close(&t, e);
-        }
+        if (s->place) ext_places(&t, 31, s->place);
+        if (s->fresh) ext_places(&t, 46, s->fresh);
         if (s->must_staple) {
             a = der_open(&t, 0x30);
             PUT(&t, 6, "\x2b\x06\x01\x05\x05\x07\x01\x18");
@@ -260,9 +281,11 @@ typedef struct {
     const char *issuer;
     const Key *by;
     i64 from, to;                  // seconds from now
-    struct { const Buf *of; int reason; i64 when; int odd; } gone[6]; // when: seconds from now; reason -1: none given; odd: the number of an extension that it has as well, critical
-    const char *place;             // it is only for this one
-    bool people, authorities, attributes, partly, indirect, delta, v1, endless, relative, unknown, unknown_critical, twice; // and what else a list can say
+    struct { const Buf *of; int reason; i64 when; int odd; const char *issuer; } gone[6]; // when: seconds from now; reason -1: none given; odd: the number of an extension that it has as well, critical; issuer: of whom it is, as the entry says
+    const char *place;             // it is only for this one: as in Spec
+    const char *partly, *fresh;    // it is only for these reasons, "12"; where its deltas are
+    int number, base;              // number 0: 7, -1: none; base: it is a delta to the list of that number
+    bool people, authorities, attributes, indirect, v1, endless, unknown, unknown_critical, twice; // and what else a list can say
 } Crl;
 static UNUSED Buf crl_make(const Crl *l) {
     Buf t = {0}, c = {0}, sig = {0};
@@ -281,10 +304,11 @@ static UNUSED Buf crl_make(const Crl *l) {
             size_t one = der_open(&t, 0x30);
             der_put(&t, 2, x.serial.p, x.serial.n);
             der_time(&t, now + l->gone[i].when);
-            if (l->gone[i].reason >= 0 || l->gone[i].odd) {
+            if (l->gone[i].reason >= 0 || l->gone[i].odd || l->gone[i].issuer) {
                 size_t x0 = der_open(&t, 0x30);
                 if (l->gone[i].reason >= 0) { ext_open(&t, e, 21, false); der_put(&t, 0x0A, (u8[]){(u8)l->gone[i].reason}, 1); ext_close(&t, e); }
                 if (l->gone[i].odd) { ext_open(&t, e, l->gone[i].odd, true); PUT(&t, 0x30, ""); ext_close(&t, e); }
+                if (l->gone[i].issuer) { ext_open(&t, e, 29, true); size_t g = der_open(&t, 0x30), d = der_open(&t, 0xA4); der_name(&t, l->gone[i].issuer); der_close(&t, d); der_close(&t, g); ext_close(&t, e); }
                 der_close(&t, x0);
             }
             der_close(&t, one);
@@ -293,16 +317,16 @@ static UNUSED Buf crl_make(const Crl *l) {
     }
     if (!l->v1) {
         size_t e0 = der_open(&t, 0xA0), e1 = der_open(&t, 0x30);
-        for (int i = 0; i < 1 + l->twice; i++) { ext_open(&t, e, 20, false); PUT(&t, 2, "\x07"); ext_close(&t, e); }
-        if (l->delta) { ext_open(&t, e, 27, true); PUT(&t, 2, "\x06"); ext_close(&t, e); }
-        if (l->place || l->people || l->authorities || l->attributes || l->partly || l->indirect || l->relative) {
+        for (int i = 0; i < 1 + l->twice; i++) if (l->number >= 0) { ext_open(&t, e, 20, false); der_put(&t, 2, (u8[]){(u8)(l->number ? l->number : 7)}, 1); ext_close(&t, e); }
+        if (l->base) { ext_open(&t, e, 27, true); der_put(&t, 2, (u8[]){(u8)l->base}, 1); ext_close(&t, e); }
+        if (l->fresh) ext_places(&t, 46, l->fresh);
+        if (l->place || l->people || l->authorities || l->attributes || l->partly || l->indirect) {
             ext_open(&t, e, 28, true);
             a = der_open(&t, 0x30);
-            if (l->place) der_urls(&t, l->place);
-            if (l->relative) { size_t p = der_open(&t, 0xA0); PUT(&t, 0xA1, "\x30\x00"); der_close(&t, p); }
+            if (l->place) der_place(&t, l->place);
             if (l->people) PUT(&t, 0x81, "\xFF");
             if (l->authorities) PUT(&t, 0x82, "\xFF");
-            if (l->partly) PUT(&t, 0x83, "\x06\x40");
+            if (l->partly) der_reasons(&t, 0x83, l->partly);
             if (l->indirect) PUT(&t, 0x84, "\xFF");
             if (l->attributes) PUT(&t, 0x85, "\xFF");
             der_close(&t, a);

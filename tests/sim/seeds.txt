@@ -1,4 +1,4 @@
-# Seeds that are run every time (sim list; the gate does it before the fresh ones): the number, "files", "moves" or "moves+encrypt" if SIM_FILES=1, SIM_MOVES=1, or that and SIM_ENCRYPT=1 belong to it, and
+# Seeds that are run every time (sim list; the gate does it before the fresh ones): the number, "files", "moves" or "moves+encrypt" if SIM_FILES=1, SIM_MOVES=1, or that and SIM_ENCRYPT=1 (or SIM_BUSY=1, "moves+busy"), or "busy" if SIM_BUSY=1 alone, belong to it, and
 # what they stand for. Each was found by putting the old fault back (its line in mutants.txt), and broke a rule with it. When src/ or the person changes, a seed may play
 # another story, and then proves nothing about its fault: mutate.sh finds a new one
 808             522: a letter on the wire can be taken back
@@ -14,3 +14,22 @@
 306323   moves  a copy that an earlier run has ordered is refused, and nobody is told
 5027510  moves  an order that knows the new letter by its name comes before one that was given earlier, and that one undoes it
 5102806  moves+encrypt  the old letter stays, for somebody has moved it there, and the list does not show it
+10060    moves  after a kill a letter is shown where it was brought, though it had gone on from there and that order was done
+32384    moves  after a power cut a letter is shown nowhere: that it had come was not on the disk, that the order was over was
+9109135  moves+encrypt  after a kill the letter itself is taken for a copy of it that was called off, and is shown nowhere
+94       moves+busy  while the server is given a rest the worker turns round and round, for something has arrived that it does not take
+101113077 moves  a letter is brought and trashed, and the program ends before it is in our own store: shown where it was brought to, for the order that trashed it was forgotten
+101004337 moves  after a power cut an order that has done its work looks for its letter only where it put it: it had gone on, and the order waited for ever
+103128822 moves  a power cut brings back an order that was done: the letter is gone, and another one that is as long and came in the same second was moved instead
+101066938 moves  an order that waited for the disk is forgotten in the middle of a round, the queue moves up by one, and the next order is left out: two stars in the wrong order
+102040326 moves  refused, and killed before it was told: the next run said nothing, for the letter had come there only a moment before
+106071055 moves+encrypt by way of two accounts: after a start it is shown as the first one knew it, without the star that it got in the second
+143130963 moves  an order whose line broke is carried out between two questions about it: what it made was taken for somebody else's, and left
+141043757 moves  the mark of a letter was taken off before it was certain that its order is over: a power cut brought the order back, and the letter was in no list
+145020234 moves  two letters have one Message-ID and one size: the star went to the other one
+149111966 moves+busy a copy that is there already, by its mark, was shown a second time after the start
+162003711 moves  brought, and deleted again before its order was over: after the start a second one was made
+211072427 moves  trashed in the account it was brought to, and then taken back: it was looked for only where it had been put first, and stayed in the trash
+213085375 moves  it has come there and lies elsewhere by now: not known by its mark, and shown twice
+218107224 moves+busy by way of three accounts: after a start it is shown as the first one knew it, without the star that it got in the second
+700001023 busy  a minute of trouble, and then the first answer leaves one out: a draft that the person deletes is given up, though nobody has changed it
