@@ -1946,6 +1946,7 @@ static void files(void) {
         buf_free(&there);
         bool about_letter;
         free(account_heard(account_of(its), &about_letter));
+        free(account_of(its)->error), account_of(its)->error = NULL;
         vec_del(&whole, 1);
     }
     CHECK(mail_export(whole.v, whole.n, AT("never.mbox"), true, err));
@@ -10440,13 +10441,104 @@ static void answer_in_theirs(void) {
     vec_free(&e.guests);
     kept_none();
 }
+// Two addresses of ours are invited. Hers asks only the one; in our own calendar both stand, and the other one has answered already
+static void answer_as_shown(void) {
+    for (int way = 0; way < 3; way++) { // all of it, one day alone, all with its days
+        mail_init(false);
+        model_account(1, "me@post.example");
+        vec_push(&account_of(1)->identities, ((Identity){.id = xstrdup("i1"), .name = xstrdup("Me"), .email = xstrdup("me@post.example")}));
+        vec_push(&account_of(1)->identities, ((Identity){.id = xstrdup("i2"), .name = xstrdup("Work"), .email = xstrdup("work@post.example")}));
+        model_account(3, "ana2@post.example"); account_of(3)->parent = 1;
+        Calendar *own = model_calendar(1, "home"), *hers = model_calendar(3, "hers");
+        own->is_default = true;
+        model_changed(CH_CALENDAR);
+        CalEvent e = kiln("shown", 2);
+        vec_push(&e.guests, ((Guest){.name = "Work", .email = "work@post.example"}));
+        e.calendar = own->id;
+        const int ours = event_save(&e, 0, 0);
+        const i64 day = e.start + 86400;
+        CalEvent *t = model_event(3, "x1");
+        const int id = t->id;
+        t->uid = xstrdup("shown"), t->title = xstrdup("Kiln"), t->start = e.start, t->end = e.end, t->zone = xstrdup("UTC"), t->rrule = xstrdup(e.rrule), t->calendar = hers->id;
+        vec_push(&t->guests, ((Guest){xstrdup("Ana"), xstrdup("ana@else.example"), 1, true}));
+        vec_push(&t->guests, ((Guest){.name = xstrdup("Work"), .email = xstrdup("work@post.example")}));
+        hers->readonly = true;
+        ops_clear();
+        CHECK(way == 1 ? event_answer_day(id, day, 2, NULL) : way ? event_answer_all(id, 2, NULL) : event_answer(id, 2, NULL)); // the private one has said that already
+        const Op *o = op_last(OP_SEND);
+        CHECK(o && strstr(o->json, "From: Work <work@post.example>") && strstr(o->json, "ATTENDEE;CN=Work"));
+        const CalEvent *is = event_get(way == 1 ? event_find(1, "shown", day) : ours);
+        CHECK(is && is->guests.n == 3 && is->guests.v[2].status == 2 && is->guests.v[1].status == 2 && event_day_said(event_get(id), day) == 2);
+        CHECK(way == 1 ? event_answer_day(id, day, 1, NULL) : way ? event_answer_all(id, 1, NULL) : event_answer(id, 1, NULL));
+        is = event_get(way == 1 ? event_find(1, "shown", day) : ours);
+        CHECK(is->guests.v[2].status == 1 && is->guests.v[1].status == 2);
+        vec_free(&e.guests);
+        kept_none();
+    }
+}
+// No to one day; then a newer invitation to the series comes with that day in it, where nothing is answered yet, and the series is accepted from that letter
+static void newer_then_all(void) {
+    #define NEWER(seq, stamp) "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:newer\r\nSEQUENCE:" seq "\r\nDTSTAMP:" stamp "\r\nSUMMARY:Kiln\r\nDTSTART:20310303T100000Z\r\nDTEND:20310303T110000Z\r\nRRULE:FREQ=DAILY;COUNT=9\r\n" ME \
+        "BEGIN:VEVENT\r\nUID:newer\r\nSEQUENCE:" seq "\r\nDTSTAMP:" stamp "\r\nSUMMARY:Kiln\r\nRECURRENCE-ID:20310305T100000Z\r\nDTSTART:20310305T1" seq "0000Z\r\nDTEND:20310305T180000Z\r\n" ME "END:VCALENDAR\r\n"
+    #define ME "ORGANIZER:mailto:ana@else.example\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@post.example\r\nEND:VEVENT\r\n"
+    const i64 day = time_parse_iso("2031-03-05T10:00:00Z");
+    for (int readonly = 0; readonly < 2; readonly++) for (int no = 0; no < 2; no++) {
+        mail_init(false);
+        model_account(1, "me@post.example");
+        Calendar *c = model_calendar(1, "home");
+        c->is_default = true;
+        model_changed(CH_CALENDAR);
+        CalEvent *a = cal_asked(cal_letter(NEWER("4", "20260101T000000Z")));
+        CHECK(event_answer_to(a, 1, NULL));
+        c->readonly = readonly;
+        const int own = event_find(1, "newer", day);
+        if (no) CHECK(event_answer(own, 2, NULL) && posts_day("Declined: Kiln", "20310305T100000") == 1);
+        ops_clear();
+        CalEvent *b = cal_asked(cal_letter(NEWER("5", "20260102T000000Z")));
+        CHECK(event_answer_to(b, 1, NULL));
+        const int letters = posts_day("Accepted: Kiln", "20310305T100000");
+        CHECK(letters == no || (printf("    readonly %d, a no before %d: %d letters about that day\n", readonly, no, letters), false));
+        if (!readonly) CHECK(event_get(event_find(1, "newer", day))->my_status == 1);
+        event_free(a), event_free(b);
+        kept_none();
+    }
+    #undef ME
+    #undef NEWER
+}
+// An answer for one day in a calendar that we only read is one to what it was: a longer meeting is another question, a new title is none
+static void said_of_what_it_was(void) {
+    mail_init(false);
+    model_account(1, "me@post.example");
+    Calendar *c = model_calendar(1, "home");
+    c->is_default = true;
+    model_changed(CH_CALENDAR);
+    CalEvent e = kiln("long", 1);
+    const int in = event_save(&e, 0, 0);
+    const i64 day = e.start + 86400;
+    c->readonly = true;
+    CHECK(event_answer_day(in, day, 2, NULL) && event_day_said(event_get(in), day) == 2);
+    set_str(&event_get(in)->title, "Kiln, big"), model_calendar(1, "home");
+    CHECK(event_day_said(event_get(in), day) == 2);
+    event_get(in)->end += 1800, model_calendar(1, "home");
+    CHECK(event_day_said(event_get(in), day) == -1);
+    ops_clear();
+    CHECK(event_answer_day(in, day, 1, NULL) && posts_day("Accepted: Kiln, big", "20310304T100000") == 1 && event_day_said(event_get(in), day) == 1); // the others have a yes, but of this one the organiser has the no
+    ops_clear();
+    CHECK(event_answer_day(in, day, 1, NULL) && !op_last(OP_SEND));
+    CHECK(event_answer_day(in, day, 2, NULL));
+    event_get(in)->end += 1800, model_calendar(1, "home");
+    ops_clear();
+    CHECK(event_answer_all(in, 1, NULL) && posts_day("Accepted: Kiln, big", "20310304T100000") == 1 && event_day_said(event_get(in), day) == 1);
+    vec_free(&e.guests);
+    kept_none();
+}
 int main(int argc, char **argv) {
     setenv("TZ", "Asia/Tbilisi", 1);
     setvbuf(stdout, NULL, _IOLBF, 0);
     loop_init();
     if (argc > 1 && str_eq(argv[1], "hung")) { mail_init(true); hung(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "cards")) { mail_init(true); whole_cards(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
-    if (argc > 1 && str_eq(argv[1], "answers")) { answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); letter_then_all(); letter_day_readonly(); back_of_an_older(); answer_in_theirs(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
+    if (argc > 1 && str_eq(argv[1], "answers")) { answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); letter_then_all(); letter_day_readonly(); back_of_an_older(); answer_in_theirs(); answer_as_shown(); newer_then_all(); said_of_what_it_was(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "other")) { other_account(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "index")) { index_beside(); no_number(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "mbox")) { brought_back(); mbox_marks(); mbox_there(); mbox_waits(); mbox_strange(); mbox_round(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
@@ -10500,7 +10592,7 @@ int main(int argc, char **argv) {
     account_leaves(); nobody_is_told(); undo_among_others(); beside_the_shown(); undo_stories(); out_of_files(); out_of_letters(); said_in_letters(); cal_dues(); series_changed(); days_asked_for(); who_hears(); since_then(); stories(); whole_calendars();
     own_order(); copies_late();
     sealed_letters(); one_line_each(); answers_as_oneself(); whom_it_goes_to(); preferred_address(); bodies(); only_here();
-    numbers(); saved_version(); out_while_read(); note_lags(); index_beside(); order_gone(); still_held(); doubt_without_order(); answer_again(); answer_back(); answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); letter_then_all(); letter_day_readonly(); back_of_an_older(); answer_in_theirs(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); import_cut_off(); undone_and_dead(); undone_and_saved_since(); undone_and_its_file(); note_of_before(); whose_copy(); undone_by_order(); no_second_try(); not_to_all(); no_sent_there(); joined_again(); in_the_calendar(); not_read_yet(); order_lost(); opens_unsent(); by_itself_and_killed(); let_be_and_back(); one_letter(); refused_after_doubt(); taken_back_twice(); at_once(); files_with_it(); brought_back(); mbox_marks(); mbox_there(); mbox_waits(); mbox_strange(); mbox_round(); no_archive(); photos_asked(); no_number(); two_lunches(); let_be_and_moved(); draft_told_again(); draft_goes();
+    numbers(); saved_version(); out_while_read(); note_lags(); index_beside(); order_gone(); still_held(); doubt_without_order(); answer_again(); answer_back(); answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); letter_then_all(); letter_day_readonly(); back_of_an_older(); answer_in_theirs(); answer_as_shown(); newer_then_all(); said_of_what_it_was(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); import_cut_off(); undone_and_dead(); undone_and_saved_since(); undone_and_its_file(); note_of_before(); whose_copy(); undone_by_order(); no_second_try(); not_to_all(); no_sent_there(); joined_again(); in_the_calendar(); not_read_yet(); order_lost(); opens_unsent(); by_itself_and_killed(); let_be_and_back(); one_letter(); refused_after_doubt(); taken_back_twice(); at_once(); files_with_it(); brought_back(); mbox_marks(); mbox_there(); mbox_waits(); mbox_strange(); mbox_round(); no_archive(); photos_asked(); no_number(); two_lunches(); let_be_and_moved(); draft_told_again(); draft_goes();
     large();
     address_book();
     vec_free(&whole); vec_free(&up); vec_free(&ops); vec_free(&kept_keys); vec_free(&kept_json);

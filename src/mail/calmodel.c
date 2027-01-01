@@ -1790,7 +1790,7 @@ static bool answered(int id, const CalEvent *asked, int status, const char *comm
     const Guest *shown = asked ? event_me(asked) : NULL, *to = e ? organiser(e) : NULL, *me = !e ? NULL : shown ? guest_of(e, shown->email) : event_me(e); // the one that the card shows, and no other
     if (!me || e->cancelled) return false; // nobody accepts what is called off
     if (shut(e) && !m.demo) return note_answer(e, asked && !e->recurrence ? asked->recurrence : 0, asked, status, comment, fresh); // the server would refuse it
-    if (!fresh && me->status == status && (shown || e->my_status == status) && !(comment && *comment)) { was_said = true; return to && addr_valid(to->email); } // it has been said
+    if (!fresh && me->status == status && (shown || speaks || e->my_status == status) && !(comment && *comment)) { was_said = true; return to && addr_valid(to->email); } // it has been said
     char *email = xstrdup(me->email);
     status_set(e, email, status);
     if (untold_at(id) >= 0) vec_del(&untold, untold_at(id)); // from now on the organiser counts on it
@@ -1813,11 +1813,11 @@ static bool answered(int id, const CalEvent *asked, int status, const char *comm
 // A calendar that nobody may write to, a colleague's that we only see, does not say what we have answered. Where one of our own has the same meeting, that one says it: an answer given here is one
 // to that (own_copy). Else it is noted, all of a meeting in one list: a line with the day (0: all of it), the answer, what the event said itself then, and when that is over. Answer 0: the
 // letter that said it was taken back, and nobody knows what holds
-typedef struct { i64 day, until; int said; u32 mark; } Said; // mark: 0, of a day that is like the others. Else of what its own event said: when that says something else it is the newer one
+typedef struct { i64 day, until; int said; u32 mark; } Said; // mark: even, of a day that is like the others: from when to when it was. Else of what its own event said: when that says something else it is the newer one
 static bool shut(const CalEvent *e) { const Calendar *c = cal_get(e->calendar); return c && c->readonly; }
 static bool own_one(const CalEvent *x, const char *me, const Guest *to) { // in a calendar of our own, and the same one of us is asked by the same
     const Account *a = account_of(account_of_event(x));
-    return a && !a->parent && !shut(x) && guest_of(x, me) && same_mail(organiser(x), to);
+    return a && !a->parent && !shut(x) && me_in_account(a->id, me) && guest_of(x, me) && same_mail(organiser(x), to);
 }
 static const CalEvent *own_copy(const CalEvent *e, i64 day) { // day: of a series; then it is that day by itself or the series that has it. NULL: there is none
     const Guest *me = shut(e) ? event_me(e) : NULL, *to = organiser(e);
@@ -1853,6 +1853,7 @@ static const char *said_next(const char *s, Said *x) { // what comes after this 
 }
 static bool said_find(const char *s, i64 day, Said *x) { while ((s = said_next(s, x))) if (x->day == day) return true; return false; }
 static u32 said_mark(const CalEvent *e) { const Guest *me = event_me(e); return (u32)hash_bytes(&(i64[]){e->start, e->end, me ? me->status : 0}, 3 * sizeof(i64), 11) | 1; }
+static u32 day_mark(const CalEvent *e, i64 day) { return (u32)hash_bytes(&(i64[]){day, day + e->end - e->start}, 2 * sizeof(i64), 11) & ~1u; }
 static struct { char **of; int n; u64 version; } noted; // by the event, as the lists are on the disk: each is read once until something changes, for the calendar asks in every frame
 static void said_forget(void) { for (int i = 0; i < noted.n; i++) free(noted.of[i]); free(noted.of); memset(&noted, 0, sizeof noted); }
 static void said_write(const char *key, const char *s, const Said *x) { // what is over goes, and at the start of the program the list with its last line (jmap.c)
@@ -1883,8 +1884,8 @@ static const char *said_list(const CalEvent *e) { // NULL: there is none
 static int said_there(const CalEvent *e, i64 day, const char *s) { // by this list
     Said x;
     if (day && !e->recurrence && event_series(e)) {
-        if (said_find(s, day, &x) && !x.mark) return exception_at(e, day) ? -1 : x.said;
         if (s && exception_at(e, day)) return -1;
+        if (said_find(s, day, &x) && x.mark == day_mark(e, day)) return x.said; // a longer one is another question
     }
     return said_find(s, e->recurrence, &x) && x.mark == said_mark(e) ? x.said : -1;
 }
@@ -1893,16 +1894,25 @@ int event_day_said(const CalEvent *e, i64 day) {
     const CalEvent *own = own_copy(e, e->recurrence || event_series(e) ? day : 0);
     return own ? guest_of(own, event_me(e)->email)->status : said_there(e, day, said_list(e));
 }
+static const char *speak(const char *who) { // gives back who spoke before. The lists are those of one of us
+    const char *was = speaks;
+    speaks = who;
+    said_forget();
+    return was;
+}
 static bool note_answer(const CalEvent *e, i64 day, const CalEvent *asked, int status, const char *comment, bool fresh) { // to an event there. day: of a series that one alone; asked: the letter that it was given to
     const Guest *shown = asked ? event_me(asked) : NULL, *to = organiser(e), *me = shown ? guest_of(e, shown->email) : event_me(e);
     char key[40], *s = said_days(e, me, key);
     const int said = said_there(e, day, s);
+    const i64 alone = day ? day : e->recurrence;
+    Said o;
+    fresh |= alone && said_find(s, alone, &o) && o.said != status; // also to what it was before: the organiser has that
     if (!me || (!fresh && (said < 0 ? me->status : said) == status && !(comment && *comment))) { free(s); was_said = me; return me && to && addr_valid(to->email); }
     const CalEvent plain = plain_day(e, day);
     CalEvent *d = asked ? event_copy(asked) : event_copy(day ? &plain : e);
     if (day) d->recurrence = day;
     const bool told = reply_send(d, account_of_guest(e), me, status, comment);
-    if (told && s) said_write(key, s, &(Said){day ? day : e->recurrence, day ? day + e->end - e->start : all_over(e), status, day ? 0 : said_mark(e)});
+    if (told && s) said_write(key, s, &(Said){day ? day : e->recurrence, day ? day + e->end - e->start : all_over(e), status, day ? day_mark(e, day) : said_mark(e)});
     for (int i = 0; asked && i < invites.n; i++) if (invites.v[i]->event && one_answer(invites.v[i]->event, asked)) status_set(invites.v[i]->event, me->email, status);
     changed();
     free(s);
@@ -1925,7 +1935,7 @@ static bool days_answered(int id, int status, const char *comment) {
         const int said = event_day_said(x, x->recurrence);
         if ((said < 0 ? guest_of(x, who)->status : said) != status) vec_push(&own, i);
     }
-    speaks = who; // another one of us who is asked that day answers for himself
+    const char *was = speak(who); // another one of us who is asked that day answers for himself
     for (int i = 0; i < own.n; i++) {
         const bool goes = answered(own.v[i], NULL, status, comment, false);
         answer_became(event_get(own.v[i]), goes), told |= goes;
@@ -1934,18 +1944,27 @@ static bool days_answered(int id, int status, const char *comment) {
     Said x;
     for (const char *s = notes; (s = said_next(s, &x));) {
         const CalEvent plain = plain_day(e, x.day);
-        if (!x.day || x.mark || x.said == status || plain.end <= now || !has_day(e, x.day) || has_time(e, x.day) || exception_at(e, x.day) || own_copy(e, x.day)) continue;
+        if (!x.day || x.mark & 1 || x.said == status || plain.end <= now || !has_day(e, x.day) || has_time(e, x.day) || exception_at(e, x.day) || own_copy(e, x.day)) continue;
         const bool goes = note_answer(e, x.day, NULL, status, comment, false);
         answer_became(&plain, goes), told |= goes;
     }
-    speaks = NULL;
+    speak(was);
     free(notes), free(who);
     vec_free(&own);
     return told;
 }
+// Given to our own copy: as the one of us who is asked in that on the screen. In ours another one may be asked as well, and have answered already
+static bool own_answer(const CalEvent *e, const CalEvent *own, i64 day, bool all, int status, const char *comment) {
+    char *who = xstrdup(event_me(e)->email);
+    const char *was = speak(who);
+    const bool told = day && !own->recurrence ? event_answer_day(own->id, day, status, comment) : all ? event_answer_all(own->id, status, comment) : event_answer(own->id, status, comment);
+    speak(was);
+    free(who);
+    return told;
+}
 bool event_answer(int id, int status, const char *comment) {
     const CalEvent *e = event_get(id), *own = e ? own_copy(e, 0) : NULL;
-    if (own) return own->recurrence == e->recurrence ? event_answer(own->id, status, comment) : event_answer_day(own->id, e->recurrence, status, comment);
+    if (own) return own_answer(e, own, e->recurrence, false, status, comment);
     last = (AnswerWent){0}, was_said = false;
     const bool told = answered(id, NULL, status, comment, false);
     if (told && event_get(id)) answer_became(event_get(id), true);
@@ -1953,7 +1972,7 @@ bool event_answer(int id, int status, const char *comment) {
 }
 bool event_answer_all(int id, int status, const char *comment) {
     const CalEvent *e = event_get(id), *own = e && !e->recurrence ? own_copy(e, 0) : NULL;
-    if (own) return event_answer_all(own->id, status, comment);
+    if (own) return own_answer(e, own, 0, true, status, comment);
     if (e && e->recurrence) return event_answer(id, status, comment);
     last = (AnswerWent){0}, was_said = false;
     const bool told = answered(id, NULL, status, comment, false), said = was_said;
@@ -1968,7 +1987,7 @@ bool event_answer_day(int id, i64 day, int status, const char *comment) { // as 
     if (!e || e->recurrence || !has_day(e, day) || has_time(e, day)) return false;
     const CalEvent *x = exception_at(e, day), *own = x ? NULL : own_copy(e, day);
     if (x) return event_answer(x->id, status, comment);
-    if (own) return own->recurrence ? event_answer(own->id, status, comment) : event_answer_day(own->id, day, status, comment);
+    if (own) return own_answer(e, own, day, false, status, comment);
     last = (AnswerWent){0}, was_said = false;
     const CalEvent plain = plain_day(e, day);
     const Guest *me = event_me(e);
@@ -2144,8 +2163,12 @@ static void days_follow(const CalEvent *asked, int id, int status, const char *c
         d->calendar = series->calendar;
         d->alarms.n = 0;
         for (int k = 0; k < ours->alarms.n; k++) vec_push(&d->alarms, ours->alarms.v[k]);
+        int told = 0; // to an earlier version: that is not our answer any more, and the organiser may have it still
         for (int b = 0; b < n; b++) { // the same version: what another one of us has answered for that day stands
-            if (before[b]->recurrence != d->recurrence || version_order(d, before[b])) continue;
+            if (before[b]->recurrence != d->recurrence) continue;
+            const Guest *was = we && same_mail(organiser(before[b]), organiser(d)) ? guest_of(before[b], we->email) : NULL;
+            if (was && was->status) told = was->status;
+            if (version_order(d, before[b])) continue;
             for (int k = 0; k < d->guests.n; k++) {
                 const Guest *there = guest_of(before[b], d->guests.v[k].email);
                 if (there && there->status && me_in_account(account_of_event(before[b]), there->email)) d->guests.v[k].status = there->status, d->my_status = before[b]->my_status;
@@ -2153,7 +2176,8 @@ static void days_follow(const CalEvent *asked, int id, int status, const char *c
         }
         const Guest *me = event_me(d);
         if (me && we && !d->cancelled && str_ieq(me->email, we->email)) { // not one that is called off, nor another one of us
-            const bool other = me->status && me->status != status;
+            const int said = me->status ? me->status : told;
+            const bool other = said && said != status;
             if (!other || d->end > clock_now()) status_set(d, me->email, status); // what is over stays as it was told
             if (other && d->end > clock_now()) vec_push(&news, event_copy(d));
         }
@@ -2178,6 +2202,8 @@ static void days_noted_follow(const CalEvent *asked, const CalEvent *series, int
         const Guest *me = event_me(d), *there = guest_of(on, me->email);
         int said = event_day_said(on, d->recurrence);
         if (said < 0 && x && there) said = there->status;
+        Said o;
+        if (said <= 0 && said_find(said_list(on), d->recurrence, &o)) said = o.said; // to an earlier version of it
         if (!there || said <= 0 || said == status) continue;
         const bool goes = note_answer(on, x ? 0 : d->recurrence, d, status, comment, false);
         answer_day(goes ? last.told : last.missed, goes ? &last.n_told : &last.n, d);
@@ -2258,9 +2284,9 @@ bool event_answer_as(const CalEvent *asked, const CalEvent *shown, int status, c
     char *who = me ? xstrdup(me->email) : NULL;
     CalEvent *as = event_copy(asked);
     if (me && !guest_of(as, me->email)) vec_push(&as->guests, ((Guest){.name = dup_or(me->name), .email = xstrdup(me->email), .optional = me->optional}));
-    speaks = who;
+    speak(who);
     const bool told = answer_all(as, status, comment);
-    speaks = NULL;
+    speak(NULL);
     event_free(as);
     free(who);
     return told;

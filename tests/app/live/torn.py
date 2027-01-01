@@ -52,7 +52,9 @@ def dead_at_the_nth_write():
         a, z, seen = die_at_growth(d, line, nth); grown = {f: (a.get(f, 0), z[f]) for f in z if z[f] != a.get(f, 0)}
         time.sleep(1.5); went = at_beka(s) - before # it may have been on its way when it was killed
         steps = {f: [b - a for a, b in frames(os.path.join(data(d), f), x)] for f, (x, y) in grown.items()}
-        if tear and not went:
+        late = tear and (went or in_sent(s)) # the server had it before the kill came: no power cut takes back what the disk had to say before that, and what it is then is judged below
+        if late: note(f"{name}: too late to be torn")
+        elif tear:
             # The order and what the outbox says of it are one frame, and the longest. Before it may stand that the letter counts as sent (1107); behind it, in the same moment, what the worker noted before anything went
             # on the wire (1123, 1293). So it is not the last one that is torn, but that one: what stands before it is there, and what came after it is not
             own = steps.get("local.log", []); at = own.index(max(own)) if own else 0
@@ -64,7 +66,7 @@ def dead_at_the_nth_write():
                 for f in all if p.endswith("/fosta-open") else (): f.endswith(".line") and os.unlink(os.path.join(p, f))
         d.start(); quiet(d); doubt, what = judge(d, name, order, s, before)
         note(f"{name}: {seen} writes, {grown}, frames {steps}, {'in doubt as before' if doubt else 'done'} {what}")
-        if tear and not went: check(doubt, f"{name}: the torn step has not happened at all", what)
+        if tear and not late: check(doubt, f"{name}: the torn step has not happened at all", what)
         d.quit(); d.start(); quiet(d); judge(d, name, order, s, before, ", one more start")
         if sealed: sealed_doubt.closed(w, f"{name}: nothing in the open")
         if doubt: d.do(line); quiet(d); time.sleep(3); check(not entries(d, s) and in_sent(s) == 1 and (at_beka(s) - before if order == "let-be" else came(s, before)) == (order != "let-be"), f"{name}: chosen again, it is done", (entries(d, s), in_sent(s), at_beka(s) - before))
