@@ -955,7 +955,7 @@ static int export_missing(void) { int n = 0; for (int i = 0; i < box_count(); i+
 static void beside_done(void *user, bool ok, const char *err) { // the contacts, or a calendar
     (void)user;
     if (!ok && !*data.broke) snprintf(data.broke, sizeof data.broke, "%s", err);
-    else if (ok && *err) snprintf(data.err, sizeof data.err, "%s", err); // what is missing in it
+    else if (ok && *err) { const size_t n = strlen(data.err); snprintf(data.err + n, sizeof data.err - n, "%s%s", n ? " " : "", err); } // what is missing in it
 }
 static void book_done(bool ok, const char *err, void *user) { beside_done(user, ok, err); }
 static void export_begin(void *user) { // each has its place now
@@ -980,8 +980,8 @@ static void export_begin(void *user) { // each has its place now
     vec_free(&p->v), vec_free(&p->names), free(p);
     if (over) return;
     data.total = letters;
-    if (ok && (exports_busy() || loop_asides())) { // the letters come from the server, one after the other
-        if (app.ui) ui_toast(app.ui, tr("Exporting your letters. This can take a while."), NULL, NULL, NULL);
+    if (ok) { // the letters come from the server, one after the other. Also when nothing is on its way any more: what the last one has to say may still come (export_look)
+        if (app.ui && (exports_busy() || loop_asides())) ui_toast(app.ui, tr("Exporting your letters. This can take a while."), NULL, NULL, NULL);
         loop_timer(.3, export_look, NULL);
         return;
     }

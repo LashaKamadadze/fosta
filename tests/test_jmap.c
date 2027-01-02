@@ -65,8 +65,9 @@ static atomic_int log_slow; // so many milliseconds until it is certain
 static void loose_add(off_t at, size_t n) { pthread_mutex_lock(&loose_mu); if (n_loose == COUNT(loose_)) memmove(loose_, loose_ + 1, sizeof *loose_ * (size_t)--n_loose); loose_[n_loose].at = at, loose_[n_loose++].n = n; pthread_mutex_unlock(&loose_mu); }
 static int loose_now(void) { pthread_mutex_lock(&loose_mu); const int n = n_loose; pthread_mutex_unlock(&loose_mu); return n; }
 static void loose_sure(int n) { pthread_mutex_lock(&loose_mu); n = MIN(n, n_loose); memmove(loose_, loose_ + n, sizeof *loose_ * (size_t)(n_loose - n)); n_loose -= n; pthread_mutex_unlock(&loose_mu); }
+static atomic_int mail_slow; // the same of mail-N.log
 static atomic_bool local_unsure; // local.log cannot be made certain just now, everything else can
-int fdatasync(int fd) { if ((atomic_load(&store_unsure) && is_mail(fd)) || (atomic_load(&local_unsure) && is_log(fd))) { errno = EIO; return -1; } if (!gone_already()) mail_synced(fd); if (is_log(fd) && !gone_already()) { const int n = loose_now(); usleep((unsigned)atomic_load(&log_slow) * 1000); if (!gone_already()) atomic_store(&log_sure, atomic_load(&log_end)), loose_sure(n); } return hang(); }
+int fdatasync(int fd) { if ((atomic_load(&store_unsure) && is_mail(fd)) || (atomic_load(&local_unsure) && is_log(fd))) { errno = EIO; return -1; } if (atomic_load(&mail_slow) && is_mail(fd)) usleep((unsigned)atomic_load(&mail_slow) * 1000); if (!gone_already()) mail_synced(fd); if (is_log(fd) && !gone_already()) { const int n = loose_now(); usleep((unsigned)atomic_load(&log_slow) * 1000); if (!gone_already()) atomic_store(&log_sure, atomic_load(&log_end)), loose_sure(n); } return hang(); }
 static atomic_int no_room; // so often a new file did not get its words
 static bool new_file(int fd) { char at[40], to[1100]; snprintf(at, sizeof at, "/proc/self/fd/%d", fd); const ssize_t n = readlink(at, to, sizeof to - 1); to[MAX(n, 0)] = 0; return strstr(to, "/out/") != NULL; }
 static bool refused(int fd) { struct stat st; return (atomic_load(&no_space) || (atomic_load(&no_files) && new_file(fd))) && !fstat(fd, &st) && S_ISREG(st.st_mode); }
@@ -10999,7 +11000,7 @@ static void taken_home_again(int other) {
         const int temp = 3070 + way;
         snprintf(uid, sizeof uid, "home%d", way); snprintf(ref, sizeof ref, "#%d", temp); snprintf(mine, sizeof mine, "h%d", way); snprintf(theirs, sizeof theirs, "t%d", way);
         card_at("A", mine, uid);
-        if (way == THERE_BEFORE) card_at("Q", theirs, uid), LOCKED(S.card.one_uid = true);
+        if (way == THERE_BEFORE) card_at("Q", theirs, uid), (void)LOCKED(S.card.one_uid = true);
         for (double end = now_s() + 20; now_s() < end;) { char *a = engine_object(id, "ContactCard", mine), *b = way == THERE_BEFORE ? engine_object(other, "ContactCard", theirs) : xstrdup(""); const bool both = a && b; free(a), free(b); if (both) break; engine_sync(); wait_ms(100); }
         WAIT(BOTH, 20);
         M.failed = 0;
@@ -13951,6 +13952,26 @@ static int across_worse(void) { // what goes wrong between two accounts when the
     printf(bad ? "%d wrong\n" : "worse: good\n", bad);
     return bad != 0;
 }
+static void power_cut(void) { // of what was written into local.log and is not certain it leaves the last, and takes all before it
+    PAIR(P.down = true); // nor does anything more reach the server
+    writes_are(0);
+    engine_stop(); model_clear(); loop_step(0);
+    writes_are(-1);
+    PAIR(P.down = false);
+    atomic_store(&log_slow, 0);
+    atomic_store(&mail_slow, 0);
+    char path[1100];
+    snprintf(path, sizeof path, "%s/local.log", dir_data());
+    const int fd = open(path, O_WRONLY);
+    static const char none[8192];
+    enum { HEAD_ = 28 }; // as where a sector ends behind it: with the head gone as well, nothing after it would be read either, and the order would still stand
+    for (int i = 0; i + 1 < n_loose; i++) CHECK(loose_[i].n > HEAD_ && loose_[i].n <= sizeof none && syscall(SYS_pwrite64, fd, none, loose_[i].n - HEAD_, loose_[i].at + HEAD_) == (long)loose_[i].n - HEAD_);
+    close(fd);
+    n_loose = 0;
+}
+static bool order_kept(int account, u64 k) { char key[60]; snprintf(key, sizeof key, "op/%d/%llu", account, (unsigned long long)k); return jmap_db_has(jmap_ops_db(), key); }
+static u64 order_last(void) { Buf b = {0}; const u64 k = jmap_db_get(jmap_ops_db(), "op-last", &b) ? strtoull(b.p, NULL, 10) : 0; buf_free(&b); return k; }
+static void orders_over(int account, u64 k, int most) { for (const double end = now_s() + most; now_s() < end && (order_kept(account, k) || !jmap_db_kept(jmap_ops_db()));) usleep(500); CHECK(!order_kept(account, k)); } // the window stands still, so that nothing else is written
 static int across(void) {
     extern atomic_int jmap_poll, jmap_busy, jmap_linger;
     char is[20] = "";
@@ -14076,24 +14097,84 @@ static int across(void) {
         atomic_store(&log_slow, 500);
         for (double end = now_s() + 20; now_s() < end && (jmap_db_has(jmap_ops_db(), order) || !jmap_db_kept(jmap_ops_db()));) usleep(500); // the window stands still, so that nothing else is written
         CHECK(!jmap_db_has(jmap_ops_db(), order));
-        PAIR(P.down = true); // nor does anything more reach the server
-        writes_are(0);
-        engine_stop(); model_clear(); loop_step(0);
-        writes_are(-1);
-        PAIR(P.down = false);
-        atomic_store(&log_slow, 0);
-        char path[1100];
-        snprintf(path, sizeof path, "%s/local.log", dir_data());
-        const int fd = open(path, O_WRONLY);
-        static const char none[8192];
-        enum { HEAD_ = 28 }; // as where a sector ends behind it: with the head gone as well, nothing after it would be read either, and the order would still stand
-        for (int i = 0; i + 1 < n_loose; i++) CHECK(loose_[i].n > HEAD_ && loose_[i].n <= sizeof none && syscall(SYS_pwrite64, fd, none, loose_[i].n - HEAD_, loose_[i].at + HEAD_) == (long)loose_[i].n - HEAD_);
-        close(fd);
-        n_loose = 0;
+        power_cut();
         engine_start();
         WAIT(account_get(other_) && account_get(other_)->state == ACC_OK && pair_quiet() && !pair_marks(1, n, NULL) && pair_star(1, n), 30);
         CHECK((!pair_marks(1, n, NULL) && pair_star(1, n) && !M.failed && pair_has(1, n, 'e') == 1 && pair_has(0, n, 'i') == k) || (printf("    marks %d, star %d, told %d: %s\n", pair_marks(1, n, NULL), pair_star(1, n), M.failed, M.refused), false));
     }
+    jmap_settle = 1;
+    printf("  a letter is deleted there before the order that brought it is over, and a power cut leaves only that the deletion is: it does not come once more\n");
+    PAIR((pair_put(0, 18, 'i'), true));
+    engine_sync();
+    WAIT(pair_quiet() && pair_mail_of(me_, 18), 20);
+    pair_id(0, 18, is);
+    atomic_store(&store_unsure, true); // so the order does not end
+    pair_brings(me_, other_, is, 18, 718, "e", "i", false);
+    WAIT(pair_has(1, 18, 'e') == 1, 20);
+    wait_ms(1000);
+    const u64 brings = order_last();
+    PAIR(P.mute_set = 1);
+    atomic_store(&store_unsure, false);
+    atomic_store(&mail_slow, 800);
+    o = pair_op(OP_DESTROY, other_, "#718"); op_id(o, &o->remove, &o->n_remove, other_, "e"); engine_push(o);
+    const u64 deletes = order_last();
+    WAIT(!pair_has(1, 18, 0), 20);
+    atomic_store(&log_slow, 2000);
+    usleep(100000);
+    char is9[20] = "";
+    pair_id(0, 9, is9);
+    o = pair_op(OP_KEYWORDS, me_, is9); op_word(o, &o->add, &o->n_add, "$flagged"); engine_push(o); // something else is written down in between
+    orders_over(other_, deletes, 20);
+    CHECK(order_kept(other_, brings));
+    power_cut();
+    PAIR(P.mute_set = 0);
+    engine_start();
+    WAIT(account_get(other_) && account_get(other_)->state == ACC_OK && pair_quiet(), 30);
+    wait_ms(4000);
+    WAIT(pair_quiet(), 30);
+    CHECK((!pair_has(1, 18, 0) && !pair_has(0, 18, 0)) || (printf("    here %d, there %d\n", pair_has(0, 18, 0), pair_has(1, 18, 0)), false));
+    printf("  only the order knows the letter, and that server has made it four bytes longer: it is no other mailbox for that\n");
+    PAIR((pair_put(0, 16, 'i'), P.odd = 16, true));
+    engine_sync();
+    WAIT(pair_quiet() && pair_mail_of(me_, 16), 20);
+    pair_id(0, 16, is);
+    M.failed = 0;
+    PAIR(P.down = true);
+    {
+        char text[300], json[300], ref[16] = "#716", name[60];
+        pair_text(16, text);
+        o = op_new(OP_BRING, other_);
+        op_id(o, &o->add, &o->n_add, other_, "e");
+        op_moves(o, me_, is);
+        snprintf(json, sizeof json, "{\"subject\":\"Letter 16\",\"size\":%zu,\"date\":1709618828,\"boxes\":[\"i\"],\"on\":[],\"off\":[]}", strlen(text));
+        o->temp = 716, o->json = xstrdup(json);
+        engine_push(o);
+        Buf last_ = {0}, was_ = {0}, now_ = {0};
+        if (jmap_db_get(jmap_ops_db(), "op-last", &last_)) snprintf(name, sizeof name, "op/%d/%.20s", other_, last_.p);
+        o = pair_op(OP_KEYWORDS, other_, ref); op_word(o, &o->add, &o->n_add, "$flagged"); engine_push(o);
+        wait_ms(300);
+        CHECK(jmap_db_get(jmap_ops_db(), name, &was_));
+        const char *yet = was_.p ? strstr(was_.p, "\"tried\":false") : NULL;
+        CHECK(yet);
+        if (yet) buf_fmt(&now_, "%.*s\"tried\":true%s", (int)(yet - was_.p), was_.p, yet + 13), jmap_db_put(jmap_ops_db(), name, now_.p, now_.n);
+        pthread_mutex_lock(&P.mu); // it has got there
+        PairMail *there = pair_put(1, 16, 'e');
+        snprintf(there->mark, 48, "$fosta-came-%llx", strtoull(last_.p ? last_.p : "0", NULL, 10));
+        snprintf(is, sizeof is, "p%d", there->id);
+        pthread_mutex_unlock(&P.mu);
+        snprintf(name, sizeof name, "op-ref/%d/%s", other_, ref), snprintf(json, sizeof json, "%lld %s", (long long)time(NULL), is);
+        jmap_db_put(jmap_ops_db(), name, json, strlen(json)); // and that is all that is known of it
+        jmap_db_commit(jmap_ops_db(), true);
+        buf_free(&last_); buf_free(&was_); buf_free(&now_);
+    }
+    writes_are(0);
+    engine_stop(); model_clear(); loop_step(0);
+    writes_are(-1);
+    PAIR(P.down = false);
+    engine_start();
+    WAIT(account_get(other_) && account_get(other_)->state == ACC_OK && pair_quiet() && pair_star(1, 16) && !pair_marks(1, 16, NULL), 40);
+    CHECK((!M.failed && pair_has(1, 16, 'e') == 1 && !pair_has(0, 16, 0) && pair_star(1, 16)) || (printf("    told %d times: %s; there %d, here %d, star %d\n", M.failed, M.refused, pair_has(1, 16, 'e'), pair_has(0, 16, 0), pair_star(1, 16)), false));
+    jmap_settle = settle;
     printf("  a star that was set before our own store had the letter does not come back when it is taken away, though the disk is full\n");
     PAIR((pair_put(0, 12, 'i'), true));
     engine_sync();

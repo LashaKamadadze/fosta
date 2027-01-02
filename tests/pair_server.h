@@ -18,6 +18,7 @@ static struct {
     const char *mute; int mutes; // this method is done, and nobody hears a word of it
     void (*at_set)(void); int at_who; bool at_move; // once, at the next Email/set of this person, under mu. at_move: that puts something elsewhere
     const char *watch; int reads; // so often this letter of the first person was asked for
+    int odd;                   // this letter has no Message-ID, and is four bytes longer with the second person
     int vanish;                // this letter is deleted by another program as soon as it has been seen here
     int refuses;               // so often it refuses to put a letter elsewhere, for good: the whole method, and not a word about the letter
     char box[400]; int boxes, box_state; // so many mailboxes were made: "New", or one with a role
@@ -37,7 +38,8 @@ static PairMail *pair_find(int who, const char *id) { for (int i = 0; id && i < 
 static int pair_has(int who, int n, char box) { int k = 0; pthread_mutex_lock(&P.mu); for (int i = 0; i < P.of[who].n; i++) k += !P.of[who].v[i].gone && P.of[who].v[i].n == n && (!box || P.of[who].v[i].box == box); pthread_mutex_unlock(&P.mu); return k; }
 static bool pair_star(int who, int n) { bool is = false; pthread_mutex_lock(&P.mu); for (int i = 0; i < P.of[who].n; i++) is |= !P.of[who].v[i].gone && P.of[who].v[i].n == n && P.of[who].v[i].star; pthread_mutex_unlock(&P.mu); return is; }
 static bool pair_told(int who, const PairMail *m, const char *id) { return P.busy && who == P.who && (!P.busy_n || (m ? m->n == P.busy_n : id == NULL)); }
-static void pair_mail(JW *w, const PairMail *m) {
+static i64 pair_size(int who, int n) { char text[300]; pair_text(n, text); return (i64)strlen(text) + (who && n == P.odd ? 4 : 0); }
+static void pair_mail(JW *w, int who, const PairMail *m) {
     char text[300], id[20];
     pair_text(m->n, text);
     snprintf(id, sizeof id, "p%d", m->id);
@@ -45,9 +47,9 @@ static void pair_mail(JW *w, const PairMail *m) {
     jw_kstr(w, "id", id); jw_kstr(w, "blobId", id); jw_kstr(w, "threadId", id);
     jw_key(w, "mailboxIds"); jw_obj(w); jw_kbool(w, (char[]){m->box, 0}, true); jw_end_obj(w);
     jw_key(w, "keywords"); jw_obj(w); if (m->star) jw_kbool(w, "$flagged", true); if (*m->mark) jw_kbool(w, m->mark, true); jw_end_obj(w);
-    jw_kint(w, "size", (i64)strlen(text)); jw_kstr(w, "receivedAt", "2024-03-05T06:07:08Z");
+    jw_kint(w, "size", pair_size(who, m->n)); jw_kstr(w, "receivedAt", "2024-03-05T06:07:08Z");
     snprintf(id, sizeof id, "n%d@x.ge", m->named ? m->named : m->n);
-    jw_key(w, "messageId"); jw_arr(w); jw_str(w, id); jw_end_arr(w);
+    jw_key(w, "messageId"); if (m->n == P.odd) jw_null(w); else { jw_arr(w); jw_str(w, id); jw_end_arr(w); }
     snprintf(id, sizeof id, "Letter %d", m->n);
     jw_kstr(w, "subject", id); jw_kstr(w, "sentAt", "2024-03-05T06:07:08Z"); jw_kstr(w, "preview", "Words");
     jw_key(w, "from"); jw_raw(w, "[{\"name\":\"Nino\",\"email\":\"nino@x.ge\"}]"); jw_key(w, "to"); jw_raw(w, "[{\"name\":null,\"email\":\"me@x.ge\"}]");
@@ -101,9 +103,8 @@ static void pair_method(JW *w, int who, const char *name, const Json *args, cons
         jw_kstr(w, "queryState", state); jw_kbool(w, "canCalculateChanges", false); jw_kint(w, "position", from); jw_key(w, "ids"); jw_arr(w);
         for (int i = 0; i < P.of[who].n; i++) {
             const PairMail *m = &P.of[who].v[i];
-            char text[300], id[20];
-            pair_text(m->n, text);
-            const i64 size = (i64)strlen(text);
+            char id[20];
+            const i64 size = pair_size(who, m->n);
             if (m->gone || (box && *box != m->box) || size < json_int(f, "minSize", 0) || size >= json_int(f, "maxSize", 1 << 30) || json_get(f, "header") || (json_get(f, "hasKeyword") && !str_eq(json_str(f, "hasKeyword"), m->mark))) continue;
             snprintf(id, sizeof id, "p%d", m->id);
             if (all >= from && all < to) jw_str(w, id);
@@ -112,7 +113,7 @@ static void pair_method(JW *w, int who, const char *name, const Json *args, cons
         jw_end_arr(w); jw_kint(w, "total", all);
     } else if (str_eq(name, "Email/get")) {
         jw_kstr(w, "state", state); jw_key(w, "list"); jw_arr(w);
-        for (const Json *x = ids ? ids->child : NULL; x; x = x->next) if (pair_find(who, x->str)) pair_mail(w, pair_find(who, x->str));
+        for (const Json *x = ids ? ids->child : NULL; x; x = x->next) if (pair_find(who, x->str)) pair_mail(w, who, pair_find(who, x->str));
         jw_end_arr(w); jw_key(w, "notFound"); jw_arr(w);
         for (const Json *x = ids ? ids->child : NULL; x; x = x->next) if (!pair_find(who, x->str)) jw_str(w, x->str);
         jw_end_arr(w);

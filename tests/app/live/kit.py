@@ -36,6 +36,8 @@ def check(ok, what, detail=""):
         where = [f for f in traceback.extract_stack()[:-1] if "/live/" in f.filename][-1]
         print(f"    NOT  {what}  ({os.path.basename(where.filename)}:{where.lineno}) {str(detail)[:600]}", flush=True)
     return bool(ok)
+lacks = []  # what this machine does not have, so that a test has nothing to look at
+def passed_over(why): lacks.append(why); note(why)
 def note(text):
     notes.append((current[0], text))
     print(f"    {text}", flush=True)
@@ -308,5 +310,5 @@ def run(names):
     print(f"\n{len(results) - len(bad)} of {len(results)} held")
     for name, _, what, detail in bad:
         print(f"  {name}: {what}  {str(detail)[:200]}")
-    if not results: print("FAILED  nothing was looked at: no test has such a name")
-    return 1 if bad or not results else 0
+    if not results and not lacks: print("FAILED  nothing was looked at: no test has such a name")
+    return 1 if bad or not (results or lacks) else 0

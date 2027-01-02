@@ -946,6 +946,8 @@ static void what_is_asked(void) {
     w = awaited("leaf@x.test", id);
     CHECK(w.is == LIST_OFF && lists_mean(&w) == LISTS_CLEAR && seals("leaf@x.test"), "%d", w.is);
     smime_lists_allow(true);
+    HAPPENS((w = smime_list_of("leaf@x.test", id), w.is == LIST_GOOD)); // he is looked at once more now, and that has to be over before it is counted again
+    CHECK(w.is == LIST_GOOD, "%d", w.is);
     // More people than are remembered at a time would be pushed out by each other, and be unknown for ever
     enum { MANY = 600 };
     static char ids[MANY][65];
@@ -970,7 +972,7 @@ static void what_is_asked(void) {
         if (!open) break;
         usleep(20000);
     }
-    CHECK(!open && asked == 1, "of %d people %d were still not known after %.1f s of work", MANY, open, work_s() - from);
+    CHECK(!open && asked == 1, "of %d people %d were still not known after %.1f s of work, asked %d times", MANY, open, work_s() - from, asked);
     for (int i = 0; i < MANY; i++) forget_it(ids[i]);
     smime_cert_id(c, id), forget_it(id), forget_it(idc);
     buf_free(&clean);

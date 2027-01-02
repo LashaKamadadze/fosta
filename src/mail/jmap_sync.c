@@ -1943,7 +1943,10 @@ static void letter_look(Acc *a, const Json *e, Found *f) {
             char ref[16];
             snprintf(ref, sizeof ref, "#%d", o->temp);
             char *its = jmap_ref_find(a, ref);
-            if (str_eq(its, id) && (k = json_parse(&arena, o->json, strlen(o->json)))) letter_is(e, json_str(k, "mid"), (u64)json_int(k, "size", 0), json_int(k, "date", 0), f);
+            if (str_eq(its, id) && (k = json_parse(&arena, o->json, strlen(o->json)))) { // its length is that of the old account: this one may have given it other line ends, and is no other mailbox for that
+                const i64 there = json_int(e, "size", 0), was = json_int(k, "size", 0);
+                letter_is(e, json_str(k, "mid"), (u64)(!json_str(k, "mid") && jmap_as_long(there, was) ? there : was), json_int(k, "date", 0), f);
+            }
             free(its);
         }
         for (int i = 0; !k && i < a->ops.n; i++) {
@@ -2839,6 +2842,7 @@ void *jmap_worker_main(void *user) {
                             ? tr("The key to your saved mail is gone from the keyring. Nothing is saved, and letters still waiting from last time cannot be sent. If it does not come back, delete everything in the settings, under About, and sign in again.")
                             : jmap_key_file() ? tr("The file with the passwords does not open, so nothing is saved, and letters still waiting from last time are not sent. The settings say more, under Accounts.")
                             : jmap_key_full() ? tr("The disk is full. Nothing is kept on this computer until there is room on it.") // no keyring to unlock (564)
+                            : jmap_key_known() ? NULL // another one has just found it: the next round says how it is
                             : tr("Your keyring is locked, so nothing is saved, and letters still waiting from last time are not sent. Unlock it, then check for mail."));
                     }
                     const PutOff pause = jmap_ops_put_off(a);

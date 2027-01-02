@@ -2798,8 +2798,7 @@ bool engine_draft_waits(int account, const char *mark, Draft *out) {
     // What was only in memory lies sealed beside the order, and goes with it: as soon as the letter is saved once more. So the letter has its bytes at once, and not their name
     for (int i = 0; i < out->files.n; i++) {
         OutFile *f = &out->files.v[i];
-        const char *from = draft_from(f);
-        if (f->blob || f->data.n || !f->size || (from && !access(from, R_OK))) continue;
+        if (f->blob || f->data.n || !f->size || (f->path && f->stamp && draft_stamp(f->path) == f->stamp)) continue; // of one that has been read already only its sum says whether it is another one by now
         char name[80];
         Buf b = {0};
         snprintf(name, sizeof name, "%d/%llu/%d", account, is->key, i); // jmap_kept_name

@@ -82,7 +82,12 @@ bool sent_opens(const Draft *d) { return opening && str_eq(d->letter, opening); 
 static int went_up; static const Composer *went_home; UNUSED void files_home(Composer *c) { went_home = c; }
 void files_upload(Composer *c) { went_up += went_home == c; } // after that
 void draft_file_out(Draft *d, int i) { OutFile *f = &d->files.v[i]; free(f->name), free(f->type), free(f->blob), free(f->mark); vec_del(&d->files, i); }
-void draft_free(Draft *d) { free(d->subject), free(d->mark), free(d->html), free(d->text); *d = (Draft){0}; }
+void draft_free(Draft *d) {
+    for (int i = 0; i < d->files.n; i++) { OutFile *f = &d->files.v[i]; free(f->name), free(f->type), free(f->cid), free(f->path), free(f->blob), free(f->error), free(f->kept), free(f->was), free(f->mark), free(f->sha), buf_free(&f->data); }
+    vec_free(&d->files);
+    free(d->identity), free(d->from), free(d->subject), free(d->mark), free(d->html), free(d->text);
+    *d = (Draft){0};
+}
 void taking_add(Composer *c, int number, const char *mark, int in) { if (number) { vec_push(&c->taking, number); vec_push(&c->was, ((Was){xstrdup(mark), in})); } }
 static char withdrawn[200]; // the marks that were asked away
 static UNUSED char kept_letter[17]; static UNUSED int kept_rev;
@@ -103,14 +108,16 @@ static int saved_rev;
 static const char *saved_letter; static char older_letter[17]; // whose it is; NULL: of any
 UNUSED int draft_saved_rev(const char *l) { return *l && (!saved_letter || str_eq(l, saved_letter)) ? saved_rev : 0; }
 UNUSED char *draft_saved_mark(const char *l) { (void)l; return NULL; }
+static bool saved_unsent; UNUSED bool draft_saved_unsent(const char *l) { return saved_unsent && draft_saved_rev(l) > 0; }
 static bool newest_here; // it waits in our own queue
 UNUSED static int waits_over; UNUSED void draft_waits_over(void) { waits_over++; }
+static const char *newest_at = "/nonexistent/scan.pdf"; static u64 newest_unread, newest_sum; // where it was attached; the stamp of it, when nobody had read it; its sum, when it had been
 static const char *newest_file; static bool newest_kept; // and it has this file (its mark), of which nothing lies beside the order; kept: there is the sealed copy
 UNUSED bool draft_waits_here(int a_, const char *mark_, Draft *out) {
     (void)a_; (void)mark_;
     if (!newest_here) return false;
     *out = (Draft){.account = 1, .mark = xstrdup("m1"), .subject = xstrdup("Newest"), .html = xstrdup("<p>the newest words</p>")};
-    if (newest_file) vec_push(&out->files, ((OutFile){.name = xstrdup("scan.pdf"), .type = xstrdup("application/pdf"), .size = 5, .mark = xstrdup(newest_file), .was = xstrdup("/nonexistent/scan.pdf"), .kept = newest_kept ? xstrdup("#kept/back/here") : NULL}));
+    if (newest_file) vec_push(&out->files, ((OutFile){.name = xstrdup("scan.pdf"), .type = xstrdup("application/pdf"), .size = 5, .mark = xstrdup(newest_file), .was = newest_unread ? NULL : xstrdup(newest_at), .path = newest_unread ? xstrdup(newest_at) : NULL, .stamp = newest_unread, .sum = newest_sum, .kept = newest_kept ? xstrdup("#kept/back/here") : NULL}));
     return true;
 }
 bool mail_kept_there(const char *kept) { return kept && str_eq(kept, "#kept/back/here"); }
@@ -440,6 +447,32 @@ int main(void) {
         for (int i = app.composers.n; i-- > 0;) keep_drop(app.composers.v[i]->num), app.composers.v[i]->dead = true;
         settle();
     }
+    // The same, and another file lies by now where that one was attached, as long as it is: the bytes that the older copy has are not let go for it. Nor is the one there taken for it
+    for (int way = 0; way < 4; way++) { // 1, 3: nobody had read it yet when the run ended; 2, 3: it is still the same one
+        next_start(); CHECK(!system(wipe_all));
+        char at[300];
+        snprintf(at, sizeof at, "%s/replaced.pdf", getenv("HOME"));
+        CHECK(write_file(at, "bytes", 5, 0600));
+        const u64 stamp = draft_stamp(at);
+        Composer *older = letter("Not newest, and its file");
+        older->d.mark = xstrdup("m1"), older->d.rev = 4;
+        snprintf(older->d.letter, sizeof older->d.letter, "0000000000000d1%d", way);
+        OutFile f = {.name = xstrdup("scan.pdf"), .type = xstrdup("application/pdf"), .size = 5, .mark = xstrdup("abcdefabcdefabcdefabcdefabcdefabcdef")};
+        buf_add(&f.data, "bytes", 5);
+        vec_push(&older->d.files, f);
+        keep_write(older); settle();
+        if (way < 2) CHECK(!unlink(at) && write_file(at, "other", 5, 0600) && draft_stamp(at) != stamp);
+        saved_rev = 8, newest_here = true, newest_file = older->d.files.v[0].mark, newest_kept = false, loaded = true, newest = 2;
+        newest_at = at, newest_unread = way & 1 ? stamp : 0, newest_sum = way & 1 ? 0 : draft_sum(&older->d.files.v[0]);
+        next_start(); keep_restore(); settle();
+        const Composer *is = NULL;
+        for (int i = 0; i < app.composers.n; i++) if (str_eq(app.composers.v[i]->d.subject, "Newest")) is = app.composers.v[i];
+        const OutFile *o = is && is->d.files.n == 1 ? &is->d.files.v[0] : NULL;
+        CHECK(o && (way == 3 ? o->path && !o->data.n : o->data.n == 5 && !memcmp(o->data.p, "bytes", 5) && !o->path));
+        saved_rev = 0, newest_here = false, newest_file = NULL, loaded = false, newest = 0, newest_at = "/nonexistent/scan.pdf", newest_unread = newest_sum = 0;
+        for (int i = app.composers.n; i-- > 0;) keep_drop(app.composers.v[i]->num), app.composers.v[i]->dead = true;
+        settle(), unlink(at);
+    }
     // The older copy had opened beside the newer one and was written down, and the power takes the note of the newer one: the letter opens as itself, and not that one beside it (833043586)
     for (int way = 0; way < 2; way++) { // 1: somebody has written on in it: both are there
         next_start(); CHECK(!system(wipe_all));
@@ -450,6 +483,22 @@ int main(void) {
         letter_beside(b->d.letter, 5), b->d.rev = 5, b->held = way ? 0 : 5, b->beside = xstrdup("m7"), keep_write(b), settle();
         next_start(); keep_restore(); settle();
         CHECK(opened_times("Itself, and beside itself") == 1 + way);
+        for (int i = app.composers.n; i-- > 0;) keep_drop(app.composers.v[i]->num), app.composers.v[i]->dead = true;
+        settle();
+    }
+
+    // Send was pressed, the program ended before the letter could go, and the slow disk has only an older copy: what was saved last says it, and so does the letter that opens, beside the newer one or with its words (848041222)
+    for (int way = 0; way < 4; way++) { // 1, 3: Send had not been pressed; 2, 3: the newest version waits here
+        next_start(); CHECK(!system(wipe_all));
+        Composer *older = letter("Older than Send");
+        older->d.encrypt = false, older->d.mark = xstrdup("m1"), older->d.rev = 4;
+        snprintf(older->d.letter, sizeof older->d.letter, "00000000000000f%d", way);
+        keep_write(older); settle();
+        snprintf(older_letter, sizeof older_letter, "%s", older->d.letter), saved_letter = older_letter;
+        saved_rev = 8, saved_unsent = !(way & 1), newest_here = way > 1;
+        next_start(); keep_restore(); settle();
+        CHECK(app.composers.n == 1 && app.composers.v[0]->unsent == (way & 1 ? UNSENT_NOT : UNSENT_SAY) && !!app.composers.v[0]->beside == (way < 2));
+        saved_rev = 0, saved_unsent = newest_here = false, saved_letter = NULL;
         for (int i = app.composers.n; i-- > 0;) keep_drop(app.composers.v[i]->num), app.composers.v[i]->dead = true;
         settle();
     }

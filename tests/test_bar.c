@@ -23,7 +23,8 @@ static bool unwritten;
 static bool bar_unwritten(void) { return unwritten; }
 #define pgp_withdrawn_unwritten bar_unwritten
 static bool locked, no_room;
-static bool bar_locked(void) { return locked; }
+static int key_comes; // after so many questions. 0: it does not
+static bool bar_locked(void) { const bool was = locked; if (key_comes && !--key_comes) locked = no_room = false; return was; }
 static bool bar_no_room(void) { return no_room; }
 #define mail_locked bar_locked
 #define mail_key_full bar_no_room
@@ -83,6 +84,13 @@ int main(void) {
         CHECK(str_starts(says, first) && strstr(says, "Somebody has withdrawn a key, and that could not be written down."), "%d: %s", i, says);
     }
     a->state = ACC_OK, locked = no_room = unwritten = false;
+    // The disk was full, and a worker finds the key while the bar is being made: nobody is told of a keyring that is locked. There may be none at all
+    for (int i = 1; i < 3; i++) {
+        locked = true, no_room = i == 2, key_comes = i;
+        const char *says = bar();
+        CHECK(i == 1 ? !*says : str_starts(says, "The disk is full."), "%d: %s", i, says);
+        key_comes = 0, locked = no_room = false;
+    }
     // who is away (1: the first, 2: the second), whether by a proxy, so many letters wait; what the bar has to say, and what it must not
     static const struct { int away, by, letters; const char *says, *also, *never; } CASES[] = {
         {0, 0, 0, NULL, NULL, NULL},

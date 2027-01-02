@@ -169,6 +169,7 @@ static bool banner_locked(Banner *b) { // a keyring that is closed, or gone with
         return true;
     }
     bool lost = mail_key_lost();
+    if (!mail_locked()) return false; // the key came between these questions, which have all been answered with no for that
     *b = (Banner){IC_KEY, t->warn, and_withdrawn(lost ? tr("The key to the mail kept on this computer is gone. Nothing new is kept until you begin new files.")
         : tr("Your keyring is locked. Until you unlock it nothing is kept on this computer, and letters written earlier are not sent.")), lost ? tr("Use new files") : tr("Unlock"), lost ? 3 : 2, false};
     return true;

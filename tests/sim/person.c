@@ -1626,6 +1626,7 @@ static int named_in(const char *text) { for (int i = 0; V && i < V->letters; i++
 void __real_account_say(Account *a, const char *what);
 void __wrap_account_say(Account *a, const char *what) { // each sentence, also when the next one takes its place at once. It excuses the letters that it is about, and no others
     __real_account_say(a, what);
+    if (what && str_ifind(what, "gone back to an older state")) wrong("the person is told that the server has gone back to an older state, and no server here ever does"); // then all that waits for it is given up
     if (!V || !what) return;
     const int i = named_in(what), n = atoi(what);
     const bool no = str_ifind(what, "could not be moved") || str_ifind(what, "could not be copied") || str_ifind(what, "cannot say whether a copy");
@@ -1885,6 +1886,7 @@ static void chooses(int what) {
     else if (n % 2) engine_add_account("dato@example.org", "Dato Test", "http://localhost:8080/jmap/session", "dato", "dato-secret", false);
     else if (dato()) account_remove(dato()->id);
     C->acting = 0;
+    if (what == C_LOCK && W->disk.full_until > W->now) return; // the disk may have refused it by now, while the passphrase was still being turned into its key: he hears of that in a moment (lock_told)
     if (!stands(what, n)) wrong("%s does not stand at once at choice %d", C_NAMES[what], n);
 }
 static void looks_after(void) {

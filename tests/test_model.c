@@ -5149,7 +5149,9 @@ static void undone_and_saved_since(void) {
         snprintf(key, sizeof key, "op-saved/%s", letter);
         draft_save(&later), draft_save_now(&later);
         char *same = engine_load_blob(key);
-        CHECK(same);
+        CHECK(same && !draft_saved_unsent(letter));
+        later.unsent = true, draft_save(&later), draft_save_now(&later);
+        CHECK(draft_saved_unsent(letter) && draft_saved_rev(letter) == 9); // and Send had been pressed
         draft_free(&later);
         const int out = mail_send(&d, 30), temp = op_last(OP_SEND)->temp;
         if (way == 4) model_sent(temp, SENT_DOUBT, "Nobody knows.");
@@ -5173,7 +5175,7 @@ static void undone_and_saved_since(void) {
         }
         char *own = mark_beside(mark, 7);
         CHECK(outbox_count() == 1 && mail_unsend(outbox_at(0).id, &back) && str_eq(back.mark, older ? own : mark) && str_eq(back.letter, letter) && back.rev == 7);
-        draft_free(&back);
+        draft_free(&back), draft_free(&d);
         free(own), free(mark), free(disk);
         mail_shutdown(); ops_clear();
         for (int i = 0; i < kept_keys.n; i++) { free(kept_keys.v[i]); free(kept_json.v[i]); }
@@ -5182,13 +5184,18 @@ static void undone_and_saved_since(void) {
 }
 // The letter in the outbox is to be encrypted, and the order that takes its open draft away is lost: the draft is asked away again. Not one that was saved later, nor of a letter without Encrypt, nor where a file of it may be only in there
 static void open_left_over(void) {
-    for (int way = 0; way < 5; way++) { // 0: an older open one; 1: a later one; 2: it is this very line; 3: no Encrypt; 4: a file is nowhere else
+    for (int way = 0; way < 6; way++) { // 0: an older open one; 1: a later one; 2: it is this very line; 3: no Encrypt; 4: a file is nowhere else; 5: nor that one, and another file lies by now where it was attached
+        *sealed_mark = 0; // of the way before: else none after the first is asked away in any case
         mail_init(false);
         model_account(1, "me@post.example");
         Draft d = {.account = 1, .subject = xstrdup("In the open before"), .html = xstrdup("<p>x</p>"), .rev = 7, .encrypt = way != 3};
         addr_push(&d.to, NULL, "you@post.example");
         draft_name(&d);
         if (way == 4) vec_push(&d.files, ((OutFile){.name = xstrdup("a.odt"), .type = xstrdup("x/y"), .path = xstrdup("/nonexistent/a.odt"), .size = 2540}));
+        char at[40] = "/tmp/fosta-replaced-XXXXXX";
+        const int other = way == 5 ? mkstemp(at) : -1;
+        if (way == 5) CHECK(other >= 0 && write(other, "other", 5) == 5);
+        if (way == 5) vec_push(&d.files, ((OutFile){.name = xstrdup("a.odt"), .type = xstrdup("x/y"), .was = xstrdup(at), .size = 5, .sum = 12345}));
         char key[40], note[90], own[40];
         snprintf(own, sizeof own, "%s", d.mark);
         snprintf(key, sizeof key, "op-saved/%s", d.letter), snprintf(note, sizeof note, "%lld %d %s", (long long)clock_now(), way == 1 ? 9 : 4, way == 2 ? own : "0123456789abcdef01234567");
@@ -5206,7 +5213,8 @@ static void open_left_over(void) {
         ops_clear(); // once is enough
         outbox_check();
         CHECK(!op_last(OP_WITHDRAW));
-        free(disk);
+        if (other >= 0) close(other), unlink(at);
+        free(disk), draft_free(&d);
         mail_shutdown(); ops_clear();
         for (int i = 0; i < kept_keys.n; i++) { free(kept_keys.v[i]); free(kept_json.v[i]); }
         kept_keys.n = kept_json.n = 0;
@@ -6571,6 +6579,7 @@ static void joined_again(void) {
         free(disk);
         const int number = mail_posted_join(&copy);
         keep_now();
+        if (way < IN_DOUBT) CHECK((mail_unsent(&copy) == 1) == (way == NOT_WRITTEN)); // he took it back himself, or the program did: only that is said at the next start, should this run end first
         disk = engine_load_blob("outbox");
         const char *said = account_get(1)->error;
         CHECK((said && strstr(said, "cannot tell whether it arrived")) == (way == IN_DOUBT));

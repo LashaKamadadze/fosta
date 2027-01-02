@@ -278,6 +278,14 @@ static bool saved_same(const Draft *d) { // does what was saved last say the sam
     free(is);
     return same;
 }
+bool draft_saved_unsent(const char *letter) {
+    char key[40], word[8] = "";
+    saved_key(letter, key);
+    char *is = !m.demo && *letter ? engine_load_blob(key) : NULL;
+    const bool unsent = is && sscanf(is, "%*d %*d %*60s %*x %7s", word) == 1 && str_eq(word, "unsent");
+    free(is);
+    return unsent;
+}
 int draft_saved_rev(const char *letter) {
     char key[40];
     saved_key(letter, key);
@@ -319,8 +327,8 @@ static void open_send(void *user) {
     o->waiting++;
     if (m.demo || !*op->draft->letter) { send_op(op); return; }
     // Which version it is, in one record with the order: the composer's copy may be an older one, when the disk was full or slow, and then it may not take the place of this one after the next start
-    char key[40], rev[140];
-    saved_key(op->draft->letter, key), snprintf(rev, sizeof rev, "%lld %d %.60s %llx", (long long)clock_now(), op->draft->rev, op->draft->mark ? op->draft->mark : "", (unsigned long long)draft_says(&o->last)); // the time: notes_over
+    char key[40], rev[150];
+    saved_key(op->draft->letter, key), snprintf(rev, sizeof rev, "%lld %d %.60s %llx%s", (long long)clock_now(), op->draft->rev, op->draft->mark ? op->draft->mark : "", (unsigned long long)draft_says(&o->last), o->last.unsent ? " unsent" : ""); // the time: notes_over
     engine_push_with(op, key, rev);
 }
 static Vec(char *) unused; // marks of this run under which nothing was saved yet: there is nothing to look for
@@ -1024,7 +1032,7 @@ static void posted_not(const Out *o, Op *op) { // op: what takes it back, or NUL
     char key[40], text[80];
     Posted p;
     const bool newer = !m.demo && posted_get(o->d.letter, &p) && p.rev > o->d.rev; // a later version goes instead of it, and the note is about that
-    posted_key(o->d.letter, key), posted_text((Posted){by_itself || o->itself ? -2 : -1, 0, o->d.rev, o->d.files.n, .doubt = o->failed && o->doubt}, text);
+    posted_key(o->d.letter, key), posted_text((Posted){o->itself ? -2 : -1, 0, o->d.rev, o->d.files.n, .doubt = o->failed && o->doubt}, text);
     if (!newer && o->failed && o->doubt && *o->d.letter && !m.demo) loop_timer(2, doubt_read, xstrdup(o->d.letter));
     if (newer && op) send_op(op);
     else if (newer) {}
@@ -1401,7 +1409,7 @@ int mail_send_instead(const Draft *d, bool *after) {
     return id;
 }
 static void unsend_out(Out *o, Draft *out) {
-    o->itself = by_itself;
+    o->itself = by_itself && (!o->undone || o->itself); // he had taken it back himself, and only the copy of it is brought together with that now: then nobody tells him at the next start that the program did it (878048012)
     if (!m.demo) undone_keep(o), o->finished = 0;
     Op *op = o->failed ? NULL : op_new(OP_UNSEND, o->d.account);
     if (op) op->temp = o->temp, taken_note(o->temp, o->d.subject), draft_marks(&o->d), files_first(&o->d, op);
@@ -1851,9 +1859,7 @@ static void open_left(void *user) {
         bool goes = mark && !str_eq(mark, d->mark) && !draft_was_sealed(mark);
         for (int k = 0; k < d->files.n && goes; k++) {
             const OutFile *f = &d->files.v[k];
-            const char *from = draft_from(f);
-            struct stat st;
-            goes = !f->size || f->data.n || mail_kept_there(f->kept) || mail_kept_there(f->blob) || engine_back_has(d->letter, d->rev, k) || (from && !stat(from, &st));
+            goes = !f->size || f->data.n || mail_kept_there(f->kept) || mail_kept_there(f->blob) || engine_back_has(d->letter, d->rev, k); // where it was taken from another one may lie by now
         }
         if (goes) {
             char key[40];

@@ -367,25 +367,29 @@ static void set_beside(Found *f) {
     }
 }
 // The run ended before the bytes of a file stood beside the order, as on a slow disk: then they are in the sealed copy, or this older copy of the letter has them, and it goes as soon as the newer words are written
+// Where it was taken from another file may lie by now. Of one that has been read already only its sum says that, and nobody reads it here: it gets what the older copy has in any case, and that is used as soon as the other does not fit (photo_waits)
 static void files_join(Draft *to, Draft *from) {
     for (int i = 0; i < to->files.n; i++) {
         OutFile *f = &to->files.v[i];
-        const char *at = f->path ? f->path : f->was;
-        if (f->blob || f->data.n || !f->size || (at && !access(at, R_OK))) continue;
-        if (f->kept && mail_kept_there(f->kept)) { f->blob = f->kept, f->kept = NULL, f->blob_in = to->account, f->progress = 1; continue; }
-        for (int j = 0; j < from->files.n; j++) {
+        if (f->blob || f->data.n || !f->size || (f->path && f->stamp && draft_stamp(f->path) == f->stamp)) continue;
+        for (int j = 0; j < from->files.n && !(f->kept && mail_kept_there(f->kept)); j++) {
             OutFile *o = &from->files.v[j];
-            if (!f->mark || !str_eq(o->mark, f->mark) || o->size != f->size || (o->sum && f->sum && o->sum != f->sum) || !(o->data.n || o->blob)) continue;
+            const u64 sum = o->data.n ? draft_sum(o) : o->sum;
+            if (!f->mark || !str_eq(o->mark, f->mark) || o->size != f->size || (sum && f->sum && sum != f->sum) || !(o->data.n || o->blob)) continue;
             f->data = o->data, o->data = (Buf){0};
             if (o->blob) f->blob = o->blob, o->blob = NULL, f->blob_in = o->blob_in, f->progress = 1, memcpy(f->store, o->store, sizeof f->store);
             break;
         }
+        const char *at = f->path ? f->path : f->was;
+        if (!f->blob && !f->data.n && f->kept && mail_kept_there(f->kept) && ((f->path && f->stamp) || !at || access(at, R_OK))) f->blob = f->kept, f->kept = NULL, f->blob_in = to->account, f->progress = 1; // else it is asked for when what lies there does not fit
+        if ((f->blob || f->data.n) && f->path) free(f->was), f->was = f->path, f->path = NULL; // not the one that lies there
     }
 }
 // The newest version has not left this computer yet: it waits in our own queue for a connection. Then the letter opens with those words, and nothing opens beside it: with Encrypt on that version must not go at all
 static void take_newest(Kept *k_) {
     const int there = k_->d.mark && *k_->d.letter && !draft_was_sealed(k_->d.mark) ? draft_saved_rev(k_->d.letter) : 0;
     if (there <= k_->d.rev) return;
+    k_->unsent |= draft_saved_unsent(k_->d.letter); // Send was pressed after this copy was written, and the program ended before the letter could go: the slow disk had room for no copy that says so, and he would take it for sent
     char *mark = draft_saved_mark(k_->d.letter);
     Draft is = {0};
     if (draft_waits_here(k_->d.account, mark ? mark : k_->d.mark, &is)) {

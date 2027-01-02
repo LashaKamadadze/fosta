@@ -76,6 +76,7 @@ void compose_save(Composer *c) {
     keep_write(c);
     c->kept_name = keep_name(c);
     if (!c->held && !c->d.encrypt && account_get(c->d.account) && mail_online()) c->went_out = true;
+    c->d.unsent = c->sends || (c->unsent && c->unsent != UNSENT_SAID); // as keep_write has it
     if (!c->held && !c->d.encrypt && !links_wait(c)) draft_save(&c->d); // else it would become a second draft: watch() saves it in a moment
     c->dirty = false;
     c->saved_once = true;

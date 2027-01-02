@@ -345,6 +345,7 @@ typedef struct {
     char *mark;             // names this letter for good, also over a crash: each version of its draft carries it to the server (draft_name)
     char letter[17];        // the same letter on this computer: it stays when Encrypt gives it another mark. rev: how often it was written down here
     int rev;
+    bool unsent;            // Send was pressed, and it has not gone: for draft_save, which notes it with the version that it gives to the server (draft_saved_unsent)
 } Draft;
 void draft_free(Draft *d);
 void draft_file_out(Draft *d, int i);
@@ -364,6 +365,7 @@ void draft_name(Draft *d);                      // gives it a mark, if it has no
 char *draft_saved_mark(const char *letter);   // and its mark, malloc'd; NULL: not known
 void draft_waits_over(void);                   // nobody asks for these any more: they leave the memory
 bool draft_waits_here(int account, const char *mark, Draft *out); // the newest version of it has not left yet: this is the draft in its order. out is empty before
+bool draft_saved_unsent(const char *letter);   // and was Send pressed then, and the letter had not gone (Draft.unsent)?
 int draft_saved_rev(const char *letter);       // the version of it (Draft.rev) that was given last to be saved among the drafts on the server, in this run or an earlier one; 0: none, or it was taken from there
 int draft_find(int account, const char *mark);  // the newest version of that draft, as an email; 0: not here, or not loaded yet
 // No open version of it may stay on the server, nor go there: what waits is not sent, what is there is looked for by the

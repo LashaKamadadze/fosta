@@ -930,6 +930,7 @@ static void one_step_only(void) {
     for (int i = 1; i <= 300; i++) as_one(s, i, 100);
     atomic_store(&stop_it, true);
     pthread_join(t, NULL);
+    CHECK(jmap_late_through()), jmap_db_tidy(s); // on a quick disk the other thread has written so much that the store would be written anew when it is closed, and the steps would be gone that are looked at
     for (int i = 300; i <= 304; i++) { if (i > 300) as_one(s, i, 100); CHECK(jmap_late_through()); } // each a frame of its own: a disk that is behind gets what waits as one
     jmap_db_close(s);
     // The file ends at any byte whatever: all of a step, or nothing of it

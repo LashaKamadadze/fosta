@@ -105,9 +105,9 @@ static void away_out(void) {
     for (int i = 0; i < box_count() && !from; i++) if (box_at(i)->role == ROLE_INBOX) from = box_at(i);
     const int moved = mail_list(&(Query){.box = from->id, .account = from->account}).v[0];
     act_move((int[]){moved}, 1, box_create(from->account, "Made meanwhile", 0));
-    char lost[200], counted[100];
-    snprintf(lost, sizeof lost, "%s", cal_at(0)->name);
-    cal_delete(cal_at(0)->id, false);
+    char lost[200], too[200], counted[100];
+    snprintf(lost, sizeof lost, "%s", cal_at(0)->name), snprintf(too, sizeof too, "%s", cal_at(1)->name);
+    for (int i = 0; i < 2; i++) cal_delete(cal_at(0)->id, false);
     CHECK(now_s() - at < .5);
     bool said = false;
     for (const double end = now_s() + 2.3; now_s() < end && (at = now_s());) run(.02), most = MAX(most, now_s() - at), said |= says("Still saving. The disk answers slowly.");
@@ -127,7 +127,7 @@ static void away_out(void) {
     CHECK(COMES(ui_access_find(app.ui, "plan.txt", NULL, &(Rect){0})));
     snprintf(counted, sizeof counted, "Exported %d letters", all);
     CHECK(COMES(!exports_busy() && !loop_asides()) && COMES(says(counted)) && files_in(away) > cal_count());
-    CHECK(says_too(lost, "is not there any more"));
+    CHECK(says_too(lost, "is not there any more") && says_too(too, lost));
     // It answers with an error: nobody knows what lies there, and nothing is written
     const int had = files_in(away);
     quiet_out();

@@ -1162,7 +1162,7 @@ static void mail_changed(Acc *a, const Op *o, const char *jid, const Strs *lies)
             char ref[16];
             snprintf(ref, sizeof ref, "#%d", in->temp);
             char *is = in->type == OP_BRING ? jmap_ref_find(a, ref) : NULL;
-            if (str_eq(is, jid)) jmap_ref_mark(a, "ended", in->temp, jid);
+            if (str_eq(is, jid)) jmap_ref_mark(a, "ended", in->temp, jid), jmap_db_commit(jmap_ops_db(), true); // for certain: a power cut that took it, and left that our order is over, would have the letter brought once more
             free(is);
         }
         return;

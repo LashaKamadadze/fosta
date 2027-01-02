@@ -38,6 +38,6 @@ def one(after): # the chip answers so many seconds after the end has begun; None
     check(ok, "signed in at the next start"); a.quit()
 @test("486")
 def ended_while_the_chip_works():
-    if not os.path.exists("/dev/tpmrm0"): note("this machine has no chip, or it is hidden: nothing to be seen here"); return
+    if not os.path.exists("/dev/tpmrm0"): passed_over("this machine has no chip, or it is hidden: nothing to be seen here"); return
     one(None); one(2.5)
 if __name__ == "__main__": sys.exit(kit.run(sys.argv[1:]))
