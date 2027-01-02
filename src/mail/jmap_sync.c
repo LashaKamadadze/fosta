@@ -2366,7 +2366,7 @@ static Net other_letters(Acc *a, bool host, bool *other) {
         jmap_strs_free(&more);
     }
     int asked = 0; // those of which something is known: no other one says anything
-    for (int i = 0; i < ids.n && !f.shut; i++) asked += jmap_set_has(&a->known[T_EMAIL], ids.v[i]) && !ours_to_go(a, ids.v[i]);
+    for (int i = 0; i < ids.n && !f.shut; i++) asked += jmap_set_has(&a->known[T_EMAIL], ids.v[i]) && !ours_to_go(a, ids.v[i]) && !jmap_goes_soon(a, ids.v[i]); // nor does one that is going: a power cut may have taken the word that it has gone already
     // An error, or refused as a whole: nobody knows, and it is asked again before anything is done: it may be starting. Then one broken letter may spoil the answer for all, or their names may be
     // what it stumbles over, so they are asked for one by one, and without. Under another name it is another one where most of them are not there, or where what we call letters is not even a name
     // (821). If nothing is to be had nobody takes it for the one or the other: no mail could come from there anyway (911), and nothing is done to any letter

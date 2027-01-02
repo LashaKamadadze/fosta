@@ -1687,6 +1687,22 @@ void model_outgoing(int account, int temp, const Draft *d, i64 made, i64 when, c
         disk_soon();
         return;
     }
+    // "Send again", and the power has taken the record with the outbox and the order, and left what was written of the order next: the outbox still has the letter as it was before, in doubt mostly. It is that one,
+    // by its number and its version, and not a second one beside it, where "Send again" would send it a third time. Not of answers to an invitation, which have their own way (undone_once): two of them may have one number
+    for (int i = 0; i < outbox.n && *d->letter && *d->letter != ANSWER_NAME; i++) {
+        Out *is = outbox.v[i];
+        if (is->temp >= temp || is->d.account != account || is->d.rev != d->rev || is->filed || is->sent_off || !str_eq(is->d.letter, d->letter)) continue;
+        out_unshow(is);
+        is->temp = temp, is->ordered = is->old = true, is->failed = is->doubt = is->undone = is->itself = false;
+        is->when = when ? when : made, is->d.send_at = d->send_at;
+        set_str(&is->error, NULL);
+        if (!is->d.sealed && d->sealed) is->d.sealed = xstrdup(d->sealed), is->words_only = false;
+        keep(KEEP_OUTBOX);
+        keep_now();
+        disk_soon();
+        touch(CH_OUTBOX);
+        return;
+    }
     Out *o = xcalloc(1, sizeof *o);
     draft_copy(&o->d, d);
     model_answer_name(&o->d, o->d.sealed);

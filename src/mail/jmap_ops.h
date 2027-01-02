@@ -74,6 +74,7 @@ void jmap_bring_say(u64 gen, u64 uid, Brought how, const char *why); // from any
 void jmap_leaving_add(const Acc *to, const Rec *r);
 void jmap_leaving_end(int to, u64 key);                  // key 0: all that were to go there
 bool jmap_leaving(int from, const char *box);            // box NULL: any
+bool jmap_goes_soon(Acc *a, const char *id);    // on its way into another account, or to be deleted, also by an order that the worker has not taken yet
 void jmap_leaving_named(int to, u64 key, const char *jid); // "#17" has its id by now
 void jmap_leaving_handed(int to, u64 key);               // jmap_leaving_end does nothing for this one: its end is that the old account has the order to delete it
 Net jmap_held_touch(Acc *a);                             // moved or deleted while it waits to be sent: then it is not sent

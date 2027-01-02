@@ -248,12 +248,11 @@ int disk_sync(Fd *f) {
     return 0;
 }
 int disk_allocate(Fd *f, off_t to) { // all of it, or nothing
-    Ino *i = ino(f->ino);
-    turn();
-    if ((size_t)to <= i->now.n) return 0;
-    if (disk_full() && D.room < (size_t)to - i->now.n) { step("full", (i64)to, 0); errno = ENOSPC; return -1; }
+    turn(); // somebody else may make a file in it, and all of them lie elsewhere then: none is held over a turn
+    if ((size_t)to <= ino(f->ino)->now.n) return 0;
+    if (disk_full() && D.room < (size_t)to - ino(f->ino)->now.n) { step("full", (i64)to, 0); errno = ENOSPC; return -1; }
     Strike h = effect("allocate", 0);
-    put(i, "", 0, (size_t)to);
+    put(ino(f->ino), "", 0, (size_t)to);
     effect_end(h);
     return 0;
 }
