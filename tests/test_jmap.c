@@ -4060,7 +4060,7 @@ static void refused_drafts(void) { // whatever the server says to a draft, its w
     static const char *const SAYS[] = {"{\"type\":\"tooLarge\"}", "{\"type\":\"overQuota\"}", "{\"type\":\"forbidden\"}", "{\"type\":\"invalidProperties\",\"properties\":[\"mailboxIds\"],\"description\":\"mailboxId drafts does not exist.\"}", "{\"type\":\"serverFail\"}"};
     static const char *const NAME = "998877665544332211009988";
     WAIT(settled(), 10);
-    int pause = atomic_exchange(&jmap_pause, 1), temp = 5000;
+    int pause = atomic_exchange(&jmap_pause, 1), temp = 5400; // not those of undone_in_time: what becomes of a letter is noted by its number (without), and one of those that are taken back there would be taken for one that is sent here
     for (int i = 0; i < COUNT(SAYS); i++) {
         LOCKED(S.no_draft = SAYS[i]);
         refusal.n = M.failed = 0;
@@ -11253,6 +11253,74 @@ static int moves_back_beside(void) {
         const int there_ = count_beside("Q", uid);
         CHECK((!count_beside("A", uid) && whole == 1 && there_ == 1 + (way != MADE) && !M.failed) || (printf("    the power went, %d: %d where it was, %d in the other, %d of them it, told %d %s\n", way, count_beside("A", uid), there_, whole, M.failed, M.refused), false));
     }
+    { // it has moved without a line, and the program was started again: from there on only its order has all of it. It can go on into a third account as it is, and with what was changed since
+        card_at("A", "g1", "goeson");
+        more_beside("\"mine\":true");
+        for (double end = now_s() + 20; now_s() < end;) { char *is = engine_object(id, "ContactCard", "g1"); const bool whole = is && strstr(is, "\"mine\""); free(is); if (whole) break; engine_sync(); wait_ms(100); }
+        WAIT(BOTH, 20);
+        LOCKED(S.down = 1000000);
+        wait_ms(50);
+        engine_push(moves_beside(4050, id, other, "ContactCard", "g1"));
+        engine_push(card_changes(other, "#4050", "{\"since\":true}"));
+        wait_ms(200);
+        again();
+        WAIT(contact_named("goeson"), 5);
+        char *is = engine_object_goes(other, "ContactCard", "#4050"), *event = engine_object_goes(other, "CalendarEvent", "#4050");
+        CHECK((is && strstr(is, "\"uid\":\"goeson\"") && strstr(is, "\"mine\":true") && strstr(is, "\"since\":true") && !event) || (printf("    goes on: %s\n", is ? is : "nobody has it"), false));
+        free(is), free(event);
+        LOCKED(S.down = 0);
+        engine_sync();
+        WAIT(BOTH, 20);
+        wait_ms(300);
+        CHECK(count_beside("Q", "goeson") == 1 && !count_beside("A", "goeson"));
+    }
+    for (int way = 0; way < 2; way++) { // the version before this one wrote the end of a move in two records, and was killed between them; at the next start it was taken back, and killed again. That deletion is older than
+        // the undo, and is not what the person wants. 0: the undo has no number yet
+        char uid[16], mine[8], theirs[8], key[60];
+        const int temp = 4060 + way;
+        snprintf(uid, sizeof uid, "older%d", way); snprintf(mine, sizeof mine, "o%d_", way); snprintf(theirs, sizeof theirs, "oq%d", way);
+        card_at("A", mine, uid);
+        here_beside(id, "ContactCard", mine);
+        WAIT(BOTH, 20);
+        M.failed = 0;
+        LOCKED(S.down = 1000000);
+        wait_ms(50);
+        engine_push(moves_beside(temp, id, other, "ContactCard", mine));
+        wait_ms(100);
+        card_at("Q", theirs, uid);
+        Buf b = {0}, n = {0};
+        CHECK(jmap_db_get(jmap_ops_db(), "op-last", &b));
+        const unsigned long long at = b.p ? strtoull(b.p, NULL, 10) : 0;
+        b.n = 0;
+        snprintf(key, sizeof key, "op/%d/%llu", other, at);
+        CHECK(jmap_db_get(jmap_ops_db(), key, &b));
+        char *tried = b.p ? strstr(b.p, "\"tried\":false") : NULL;
+        CHECK(tried);
+        if (!tried) return 1;
+        Arena arena = {0};
+        const Json *was = json_parse(&arena, b.p, b.n);
+        buf_fmt(&n, "{\"ours\":\"%s\",%.*s\"tried\":true%s", theirs, (int)(tried - b.p - 1), b.p + 1, tried + 13);
+        jmap_db_put(jmap_ops_db(), key, n.p, n.n);
+        n.n = 0;
+        buf_fmt(&n, "{\"op\":\"del\",\"temp\":0,\"jids\":[\"%s\"],\"own\":true,\"whose\":\"%s\",\"quiet\":true,\"kind\":\"ContactCard\"}", mine, json_str(was, "fromWhose"));
+        snprintf(key, sizeof key, "op/%d/%llu", id, at + 1);
+        jmap_db_put(jmap_ops_db(), key, n.p, n.n);
+        n.n = 0;
+        buf_fmt(&n, "{\"op\":\"del\",\"temp\":%d,\"jids\":[\"%s\"],\"own\":true,\"whose\":\"%s\",\"quiet\":true,\"back\":true,\"kind\":\"ContactCard\"}", way ? temp : 0, theirs, json_str(was, "whose"));
+        snprintf(key, sizeof key, "op/%d/%llu", other, at + 2);
+        jmap_db_put(jmap_ops_db(), key, n.p, n.n);
+        jmap_db_commit(jmap_ops_db(), true);
+        arena_free(&arena), buf_free(&b), buf_free(&n);
+        writes_are(0);
+        engine_stop(); model_clear(); loop_step(0);
+        writes_are(-1);
+        engine_start();
+        LOCKED(S.down = 0);
+        engine_sync();
+        WAIT(BOTH, 20);
+        wait_ms(500);
+        CHECK((count_beside("A", uid) == 1 && !count_beside("Q", uid)) || (printf("    of the version before, two records, and then taken back, %d: %d where it was, %d in the other, told %d %s\n", way, count_beside("A", uid), count_beside("Q", uid), M.failed, M.refused), false));
+    }
     writes_are(0);
     engine_stop(); model_clear(); loop_step(0);
     writes_are(-1);
@@ -14423,7 +14491,7 @@ static void one_part(int n) {
     loop_step(0);
     model_clear();
 }
-static const char *const OTHERS[] = {"undone", "worse", "across", "files", "uids", "very", "way", "late", "nothing", "closing", "single", "pages", "peers", "list", "lost", "removed", "marks", "onecard", "photos", "cards", "news", "strange", "proved", "availability", "old one", "old two"}; // the long ones first
+static const char *const OTHERS[] = {"undone", "worse", "across", "files", "uids", "very", "way", "late", "nothing", "closing", "single", "pages", "peers", "list", "lost", "removed", "marks", "beside", "older", "record", "emptied", "onecard", "photos", "cards", "news", "strange", "proved", "availability", "old one", "old two"}; // the long ones first
 static struct { const char *self, *dir; atomic_int next; pthread_mutex_t mu; } side = {.mu = PTHREAD_MUTEX_INITIALIZER};
 static void *side_run(void *none) {
     for (int i; (i = atomic_fetch_add(&side.next, 1)) < PARTS + COUNT(OTHERS);) {
@@ -14474,7 +14542,7 @@ int main(int argc, char **argv) {
         jmap_busy = 0;
     }
     // These parts work in the folder that they are given, delete accounts and mail there, and are told apart by their name. Begun by hand without one that would be the person's own
-    static const char *const GIVEN[] = {"pages", "files", "list", "lost", "marks", "peers", "photos", "cards", "removed", "single", "old", "across", "worse"};
+    static const char *const GIVEN[] = {"pages", "files", "list", "lost", "marks", "beside", "peers", "photos", "cards", "removed", "single", "old", "across", "worse"};
     for (int i = 0; argc > 1 && i < COUNT(GIVEN); i++) if (str_eq(argv[1], GIVEN[i])) {
         const char *d = getenv("XDG_DATA_HOME"), *c = getenv("XDG_CACHE_HOME");
         if (!d || !c || !str_starts(d, "/tmp/") || !str_starts(c, "/tmp/")) { printf("%s: give it an XDG_DATA_HOME and an XDG_CACHE_HOME of its own under /tmp\n", argv[1]); return 2; }
@@ -14554,7 +14622,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && str_eq(argv[1], "cut")) { setting_up(); first_sync(); full_and_cut(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "cut: good\n", bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "nospace")) { setting_up(); first_sync(); full_anywhere(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "nospace: good\n", bad); return bad != 0; }
     if (WALKS || (argc > 1 && str_eq(argv[1], "walk"))) { setting_up(); first_sync(); files_walk(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "walk: good\n", bad); return bad != 0; }
-    if (argc > 1 && str_eq(argv[1], "undone")) { setting_up(); first_sync(); undone_in_time(); undone_and_cut(); one_look(); refused_drafts(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "undone: good\n", bad); return bad != 0; }
+    if (argc > 1 && str_eq(argv[1], "in time")) { setting_up(); first_sync(); undone_in_time(); undone_and_cut(); one_look(); refused_drafts(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "in time: good\n", bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "again")) { setting_up(); first_sync(); one_gesture(); certain_after_a_round(); never_again(); notes_of_old(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "again: good\n", bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "marked")) { setting_up(); first_sync(); marked(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "marked: good\n", bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "record")) { setting_up(); first_sync(); record_of_another(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "record: good\n", bad); return bad != 0; }

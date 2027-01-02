@@ -67,6 +67,7 @@ char *engine_by_uid(int account, const char *uid, bool by_now); // the contact's
 bool engine_all_shown(int account);              // all that lies on the disk is here, and what an earlier run has made
 char *engine_named(int account, const char *ref); // "#17": the id that the server has given it; NULL: none yet
 char *engine_object(int account, const char *kind, const char *jid); // as the server last told it, JSON; NULL: not known
+char *engine_object_goes(int account, const char *kind, const char *jid); // also of one that is only on its way there, by our name for it ("#17"): as its order has it
 // What is on its way from `to` into `account` under the name `jid` ("#17") is called off; the jid it still has in `to`, or NULL: too late, or never
 char *engine_move_back(int account, const char *kind, const char *jid, int to); // kind "Email": a letter (OP_BRING)
 bool engine_comes(int account, const char *jid); // is this a letter on its way from another account?

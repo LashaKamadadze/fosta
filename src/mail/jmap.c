@@ -2066,6 +2066,22 @@ char *engine_object(int account, const char *kind, const char *jid) {
     arena_free(&arena);
     return b.p;
 }
+char *engine_object_goes(int account, const char *kind, const char *jid) { // after a start nobody else has the whole of it: made anew out of what is shown it would get another uid, and lose the rest
+    Acc *a = engine_is_demo() ? NULL : acc_of(account);
+    if (!a || !jid || *jid != '#') return engine_object(account, kind, jid);
+    Buf b = {0};
+    Arena arena = {0};
+    for (int i = 0; i < a->shadows.n; i++) {
+        const Shadow *s = &a->shadows.v[i];
+        if (s->type != OP_PUT || s->temp != atoi(jid + 1) || !str_eq(s->kind, kind) || !s->json) continue;
+        Json list = {.type = J_ARR, .child = (Json *)waiting_object(&arena, s), .len = 1};
+        const Json *now = list.child ? under_ops(a, &arena, str_eq(kind, "ContactCard") ? T_CONTACT : T_EVENT, &list)->child : NULL;
+        if (now && now->type == J_OBJ) json_write(now, &b);
+        break;
+    }
+    arena_free(&arena);
+    return b.p;
+}
 char *engine_move_back(int account, const char *kind, const char *jid, int to) {
     Acc *a = engine_is_demo() ? NULL : acc_of(account);
     const bool letter = str_eq(kind, "Email");
@@ -3576,12 +3592,12 @@ static void notes_over(void *run) {
         jmap_strs_free(&old_notes);
     }
 }
-static bool taken_home(const Found *made) { // is that move called off? Then nothing gives its deletion again, and what is to be deleted where it was is meant so: by the person, or by a later move. Without a number: of the version before (adopt)
+static bool taken_home(const Found *made, u64 before) { // was that move called off before this? Then nothing gives its deletion again, and what is to be deleted where it was is meant so: by the person, or by a later move. An older one is the move's own. Without a number: of the version before (adopt)
     char ref[16];
     snprintf(ref, sizeof ref, "#%d", made->rec->op->temp);
     for (int i = 0; i < found.n; i++) {
         const Op *o = found.v[i].rec->op;
-        if (found.v[i].account == made->account && (jmap_calls_off(found.v[i].rec, made->rec) || (o->type == OP_DEL && o->back && o->n && !o->temp && str_eq(o->kind, made->rec->op->kind) && (str_eq(o->jids[0], ref) || str_eq(o->jids[0], made->rec->ours))))) return true;
+        if (found.v[i].account == made->account && found.v[i].key < before && (jmap_calls_off(found.v[i].rec, made->rec) || (o->type == OP_DEL && o->back && o->n && !o->temp && str_eq(o->kind, made->rec->op->kind) && (str_eq(o->jids[0], ref) || str_eq(o->jids[0], made->rec->ours))))) return true;
     }
     return false;
 }
@@ -3669,7 +3685,7 @@ void jmap_run_unlocked(Acc *none, Post *p) {
         bool again = false;
         for (int k = 0; k < found.n && o->type == OP_DEL && o->quiet && !o->back && o->n == 1 && !again && jmap_set_has(&leaves, o->jids[0]); k++) {
             const Rec *m = found.v[k].rec;
-            again = m->op->type == OP_PUT && !m->refusal && m->op->from == found.v[i].account && found.v[k].key < found.v[i].key && str_eq(m->op->kind, o->kind) && str_eq(m->op->from_jid, o->jids[0]) && !taken_home(&found.v[k]);
+            again = m->op->type == OP_PUT && !m->refusal && m->op->from == found.v[i].account && found.v[k].key < found.v[i].key && str_eq(m->op->kind, o->kind) && str_eq(m->op->from_jid, o->jids[0]) && !taken_home(&found.v[k], found.v[i].key);
         }
         if (!again) { i++; continue; }
         char key[60];

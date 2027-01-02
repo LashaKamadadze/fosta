@@ -350,6 +350,37 @@ static void set_beside(Found *f) {
         kept_free(k_);
         vec_del(&f->v, i);
     }
+    for (int i = f->v.n; i-- > 0;) { // the run before had opened it beside the newer one, and nobody has written on in it. Now the letter opens as itself, with these words or with newer ones, for a power cut took the note of the newer one, or brought back its order: then this older copy is not needed beside it
+        Kept *k_ = &f->v.v[i];
+        bool twice = false;
+        for (int j = 0; j < f->v.n && k_->held && !twice; j++) {
+            Draft *d = &f->v.v[j].d;
+            char own[17];
+            snprintf(own, sizeof own, "%s", d->letter);
+            letter_beside(own, k_->held);
+            twice = j != i && *d->letter && str_eq(own, k_->d.letter);
+        }
+        if (!twice) continue;
+        push_job(JOB_REMOVE, NULL, k_->path, false, 0), k_->path = NULL;
+        kept_free(k_);
+        vec_del(&f->v, i);
+    }
+}
+// The run ended before the bytes of a file stood beside the order, as on a slow disk: then they are in the sealed copy, or this older copy of the letter has them, and it goes as soon as the newer words are written
+static void files_join(Draft *to, Draft *from) {
+    for (int i = 0; i < to->files.n; i++) {
+        OutFile *f = &to->files.v[i];
+        const char *at = f->path ? f->path : f->was;
+        if (f->blob || f->data.n || !f->size || (at && !access(at, R_OK))) continue;
+        if (f->kept && mail_kept_there(f->kept)) { f->blob = f->kept, f->kept = NULL, f->blob_in = to->account, f->progress = 1; continue; }
+        for (int j = 0; j < from->files.n; j++) {
+            OutFile *o = &from->files.v[j];
+            if (!f->mark || !str_eq(o->mark, f->mark) || o->size != f->size || (o->sum && f->sum && o->sum != f->sum) || !(o->data.n || o->blob)) continue;
+            f->data = o->data, o->data = (Buf){0};
+            if (o->blob) f->blob = o->blob, o->blob = NULL, f->blob_in = o->blob_in, f->progress = 1, memcpy(f->store, o->store, sizeof f->store);
+            break;
+        }
+    }
 }
 // The newest version has not left this computer yet: it waits in our own queue for a connection. Then the letter opens with those words, and nothing opens beside it: with Encrypt on that version must not go at all
 static void take_newest(Kept *k_) {
@@ -363,6 +394,7 @@ static void take_newest(Kept *k_) {
         is.id = is.draft_email = 0, is.reply_to_email = k_->d.reply_to_email, is.forward_email = k_->d.forward_email; // the numbers are of another run
         if (!is.mark) is.mark = xstrdup(mark ? mark : k_->d.mark);
         if (!str_eq(is.mark, k_->d.mark)) vec_push(&k_->was, ((Was){xstrdup(k_->d.mark), k_->d.account}));
+        files_join(&is, &k_->d);
         draft_free(&k_->d);
         k_->d = is;
         free(k_->links[LINK_SAVED]), k_->links[LINK_SAVED] = NULL;
@@ -382,7 +414,7 @@ static void bring_back(void *user) {
             loop_timer(.05, bring_back, f);
             return;
         }
-        for (int i = 0; i < f->v.n && is <= 0; i++) if (f->v.v[i].called) mail_unsend_unsure(&f->v.v[i].d); // it takes nothing at all, or not in all that time: then it opens, and that is said
+        for (int i = 0; i < f->v.n && is <= 0; i++) if (f->v.v[i].called) mail_unsend_unsure(&f->v.v[i].d, is < 0); // it takes nothing at all, or not in all that time: then it opens, and that is said
         calls_off = NULL;
     }
     bool first = !f->called && f->v.n && !mail_read(); // the outbox comes first, and a letter that was just taken back out of it: one_of_each

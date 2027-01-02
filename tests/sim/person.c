@@ -305,7 +305,9 @@ static Composer *open_letter(const Letter *l) {
     for (int i = 0; i < app.composers.n; i++) { Composer *c = app.composers.v[i]; if (!c->dead && c->sent_at <= 0 && its(l, c->subject.p)) return c; }
     return NULL;
 }
+static bool opens_soon; // in this life he has read that the disk is slow, and that a letter opens in a moment: also while something else kept him
 static void sees(void) { // what stands at a letter that was sent, also while he is busy with the next one
+    opens_soon |= there("The disk is slow. The letter opens in a moment.", "alert", 0);
     for (int i = 0; i < P->letters; i++) {
         Letter *l = &P->l[i];
         const Composer *c = l->state == L_PRESSED ? open_letter(l) : NULL;
@@ -454,6 +456,7 @@ static const char *untrue(const char *text, Letter *l) { // NULL: it is so. l: w
     if (SAYS("is no longer there") || SAYS("file is no longer on the server")) return any_there ? "it is" : NULL;
     if (SAYS("keyring is locked")) return "there is no keyring here";
     if (SAYS("the disk is full and cannot note it")) return W->met[F_FULL] ? NULL : "it never was"; // (1125)
+    if (SAYS("called this letter off, but the disk is slow")) return W->met[F_FULL] || W->met[F_SLOW] || W->mood.hiccups ? NULL : "the disk was well";
     if (SAYS("has not noted yet that a file was taken out")) return W->met[F_FULL] || W->met[F_SLOW] || W->mood.hiccups ? NULL : "the disk was well";
     if (SAYS("has not noted yet that Encrypt is on")) return W->met[F_FULL] || W->met[F_SLOW] || W->mood.hiccups ? NULL : "the disk was well";
     if (SAYS("is not saved on the disk yet")) return W->met[F_FULL] || W->met[F_SLOW] || W->mood.hiccups || W->mood.slowness > 1 ? NULL : "the disk was well";
@@ -495,7 +498,7 @@ static void hears(Letter *l, const char *text) {
     for (int i = 0; i < n; i++) if (heard[i] == key) return;
     if (n < COUNT(heard)) heard[n++] = key;
     say("person: is told: %s", text);
-    for (int i = 0; i < P->letters; i++) if (strstr(text, "the disk is full and cannot note it") && strstr(text, P->l[i].subject)) P->l[i].told_unsure |= 1u << (version_in(&P->l[i], strstr(text, P->l[i].subject)) - 1); // of that version, and no other
+    for (int i = 0; i < P->letters; i++) if ((strstr(text, "the disk is full and cannot note it") || strstr(text, "the disk is slow and has not noted it yet")) && strstr(text, P->l[i].subject)) P->l[i].told_unsure |= 1u << (version_in(&P->l[i], strstr(text, P->l[i].subject)) - 1); // of that version, and no other
     for (int i = 0; i < P->letters; i++) P->l[i].told_open |= strstr(text, "has not noted yet that Encrypt is on") && strstr(text, P->l[i].subject) && P->l[i].state == L_WRITING && P->l[i].on;
     for (int i = 0; i < P->letters; i++) if (strstr(text, "The connection broke while this letter was being sent") && strstr(text, P->l[i].subject)) P->l[i].told_doubt = W->now;
     OutItem old;
@@ -1298,9 +1301,12 @@ static void looks(Letter *l) {
     beside_is(l);
     if (open_letter(l) || l->state == L_PRESSED || l->ever) lives(2 + 3 * W->mood.secret_slow); // the outbox may be read a little later than the letters that were open
     // It was on its way when he looked, and has been called off since, for only the copy has its file: it opens when the disk has noted that, and he is told so
-    bool soon = false;
-    for (const double from = now_s(); now_s() < from + (soon ? 60 : 4) && l->state == L_PRESSED && !open_letter(l) && !in_outbox(l, NULL) && !has_it(l) && !app_run.quitting; settle(.05)) soon |= there("The disk is slow. The letter opens in a moment.", "alert", 0);
+    for (const double from = now_s(); now_s() < from + (opens_soon ? 60 : 4) && l->state == L_PRESSED && !open_letter(l) && !in_outbox(l, NULL) && !has_it(l) && !app_run.quitting;) settle(.05);
     if (app_run.quitting || l->both) return;
+    for (int i = owed->n; i-- > 0;) { // the older copy lay open beside that draft, and now the letter itself is open with all of its words: from here on it is the one that he goes on with, and its draft goes its ways
+        const Composer *c = open_letter(l);
+        if (c && !c->beside && str_eq(owed->v[i].subject, l->subject) && words_open(l) >= owed->v[i].typed) owed->v[i] = owed->v[--owed->n];
+    }
     twice_open(l);
     OutItem o = {0};
     const bool out = in_outbox(l, &o), was_back = l->state == L_WRITING && l->ever && (l->ver > 1 || go_of(l)->back); // taken back in the life before, and that was seen

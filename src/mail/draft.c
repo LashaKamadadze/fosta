@@ -734,7 +734,7 @@ bool draft_from_email(int id, Draft *out) {
 
 // ── The outbox ──────────────────────────────────────────────────
 // The engine holds a letter until its time; here is the list of what waits.
-typedef struct { int id, temp; Draft d; i64 when; bool filed, sent_off, failed, doubt, old; char *error, *to, *answers, *forwards; int answers_in, forwards_in, shown; bool linked, arrived, undone, itself, begun, partly, there, ordered, words_only; char *as, *own; i64 made, until; int finished; bool behind; } Out; // own: its Message-ID, or what that begins with up to the @ (lies_in_sent). until: when it was last written down that it may go: a run that ended after that did not send it, as far as we know (633). ordered: this run has an order for it, or is making one. words_only: an answer to an invitation from an earlier version, whose finished message was not kept (635). begun: it leaves in several parts, and somebody has one; partly: To and Cc have it, only copies for Bcc are in doubt, and shown is the letter that lies in Sent, by its id "as"; there: this run has seen it, so when it is gone somebody has deleted it; finished: the number under which it came into doubt last, by which the engine has its finished message; undone: taken back in the moment the program ended; filed: the person has let it be, and it is on its way into Sent: it waits for nobody any more; shown: its email; linked: that lies in the conversation it answers; arrived: the server's own is here instead; old: from an earlier run, and then the jids of what it answers and forwards, and in which accounts
+typedef struct { int id, temp; Draft d; i64 when; bool filed, sent_off, failed, doubt, old; char *error, *to, *answers, *forwards; int answers_in, forwards_in, shown; bool linked, arrived, undone, itself, begun, partly, there, ordered, words_only; char *as, *own; i64 made, until; int finished; bool behind, looked; } Out; // looked: see open_left; own: its Message-ID, or what that begins with up to the @ (lies_in_sent). until: when it was last written down that it may go: a run that ended after that did not send it, as far as we know (633). ordered: this run has an order for it, or is making one. words_only: an answer to an invitation from an earlier version, whose finished message was not kept (635). begun: it leaves in several parts, and somebody has one; partly: To and Cc have it, only copies for Bcc are in doubt, and shown is the letter that lies in Sent, by its id "as"; there: this run has seen it, so when it is gone somebody has deleted it; finished: the number under which it came into doubt last, by which the engine has its finished message; undone: taken back in the moment the program ended; filed: the person has let it be, and it is on its way into Sent: it waits for nobody any more; shown: its email; linked: that lies in the conversation it answers; arrived: the server's own is here instead; old: from an earlier run, and then the jids of what it answers and forwards, and in which accounts
 static Vec(Out *) outbox;
 static Out *out_find(int id) { for (int i = 0; i < outbox.n; i++) if (outbox.v[i]->id == id) return outbox.v[i]; return NULL; }
 void model_draft_files(int account, int temp, const char *const *names, int n) {
@@ -1365,8 +1365,8 @@ const char *mail_unsend_why(void) {
     return unsend_rests ? tr(unsend_rests) : unsend_no == TAKEN_NO_LINE ? tr("The server has this letter and will send it at its time. Without a connection it cannot be taken back.")
          : unsend_no == TAKEN_TOO_LATE ? tr("It is just being sent, and cannot be taken back any more.") : tr("Too late: the letter has been sent.");
 }
-void mail_unsend_unsure(const Draft *d) {
-    letter_say(account_of(d->account), d->subject, tr("You took this letter back, but the disk is full and cannot note it. Keep Fosta open until there is room, or the letter may still be sent."));
+void mail_unsend_unsure(const Draft *d, bool full) {
+    letter_say(account_of(d->account), d->subject, !full ? tr("Fosta called this letter off, but the disk is slow and has not noted it yet. Keep Fosta open for a while, or the letter may still be sent.") : tr("You took this letter back, but the disk is full and cannot note it. Keep Fosta open until there is room, or the letter may still be sent."));
 }
 static void unsend_out(Out *o, Draft *out);
 bool mail_unsend(int id, Draft *out) {
@@ -1836,6 +1836,33 @@ static bool like_answer(const Draft *d) {
     return is && d->plain && !d->html && d->to.n == 1 && !d->cc.n && !d->bcc.n && !d->files.n && !d->sign && !d->encrypt;
 }
 void model_answer_name(Draft *d, const char *message) { if (message && *d->letter != ANSWER_NAME && like_answer(d) && event_answer_name(message, d->letter)) d->rev = 0; }
+// It is to be encrypted, and of the time before Encrypt was on a version was saved in the open. The order to take that one away went long before this letter into the outbox; but the power can take one frame of
+// the log and leave those after it, and then the open one goes up, or stays there, and nobody knows of it. Which one was saved last stands with the letter until it is taken away (saved_key), so it is ordered again. Not
+// one that was saved later: that is the letter as it goes on (out_older). Nor where a file of this one is not here: it may be only in there
+static void open_left(void *user) {
+    (void)user;
+    for (int i = 0; i < outbox.n && !m.demo; i++) {
+        Out *o = outbox.v[i];
+        const Draft *d = &o->d;
+        if (o->looked || !o->old || !d->encrypt || !account_of(d->account)) continue;
+        o->looked = true;
+        const int rev = draft_saved_rev(d->letter);
+        char *mark = rev && rev < d->rev ? draft_saved_mark(d->letter) : NULL;
+        bool goes = mark && !str_eq(mark, d->mark) && !draft_was_sealed(mark);
+        for (int k = 0; k < d->files.n && goes; k++) {
+            const OutFile *f = &d->files.v[k];
+            const char *from = draft_from(f);
+            struct stat st;
+            goes = !f->size || f->data.n || mail_kept_there(f->kept) || mail_kept_there(f->blob) || engine_back_has(d->letter, d->rev, k) || (from && !stat(from, &st));
+        }
+        if (goes) {
+            char key[40];
+            take_back(d->account, 0, 0, mark, true, NULL);
+            saved_key(d->letter, key), engine_save_blob(key, NULL);
+        }
+        free(mark);
+    }
+}
 void outbox_load(const Json *j) {
     // Beyond the last one kept, and beyond all that the engine has found on the disk (model_temp_used): a run that was killed
     // gave out more of them than it could write here. None may name a second thing
@@ -1877,7 +1904,7 @@ void outbox_load(const Json *j) {
         vec_push(&outbox, o);
     }
     undone_once();
-    if (outbox.n && !m.demo) disk_soon(); // likewise
+    if (outbox.n && !m.demo) disk_soon(), loop_timer(0, open_left, NULL); // likewise
 }
 // The server's copy of it, by its Message-ID and by nothing else: an answer from a moment before, to the same person and with the same subject, is another letter, and this one would be lost without a word.
 // An earlier version of the program wrote none down: then nobody knows, and the person is asked
@@ -1895,6 +1922,7 @@ static bool lies_in_sent(const Out *o) {
 // Letters of an earlier run that wait, and the engine has neither an order for them nor news. Those that lie in Sent went out while that run was ending.
 // Of all others the order was lost, as by a power cut (578, 582): nobody says that such a letter has gone, it stays and the person is asked
 void outbox_check(void) {
+    open_left(NULL);
     for (int i = 0; i < outbox.n && !m.demo; i++) { // of an earlier run, as soon as its account and what it answers are here
         Out *o = outbox.v[i];
         if (o->partly) { out_show(o); continue; }

@@ -123,8 +123,9 @@ char *engine_by_uid(int a, const char *u, bool by_now) { (void)a; (void)by_now; 
 bool all_shown;
 bool engine_all_shown(int a) { (void)a; return all_shown; }
 char *engine_named(int a, const char *ref) { (void)a; return object_there ? object_there("name", ref) : NULL; }
-char *engine_object(int a, const char *k, const char *j) { (void)a; return object_there ? object_there(k, j) : NULL; }
+char *engine_object(int a, const char *k, const char *j) { (void)a; return object_there && *j != '#' ? object_there(k, j) : NULL; }
 static bool goes_already; // a letter has set out for the other account: it cannot be called off any more
+char *engine_object_goes(int a, const char *k, const char *j) { (void)a; return object_there ? object_there(k, j) : NULL; } // this one knows names of ours as well
 char *engine_move_back(int a, const char *k, const char *j, int to) {
     for (int i = 0; str_eq(k, "Email") && !goes_already && i < ops.n; i++) {
         Op *o = ops.v[i];
@@ -1626,6 +1627,42 @@ static void moving_in(void) {
     photo_given(c[1], 0x3366CC);
     touch(CH_CONTACTS);
     object_there = moving;
+}
+// It was moved here without a line, and the program was started again: nobody but its order has the whole of it. Moved on into a third account it keeps its uid, and what is not shown here
+#define CARD_COMES "{\"@type\":\"Card\",\"version\":\"1.0\",\"uid\":\"goes-1\",\"kind\":\"individual\",\"name\":{\"full\":\"Goes On\"},\"x.example:hidden\":\"stays\"}"
+#define EVENT_COMES "{\"@type\":\"Event\",\"uid\":\"goes-2\",\"title\":\"Goes on\",\"start\":\"2031-03-03T10:00:00\",\"timeZone\":\"Asia/Tbilisi\",\"duration\":\"PT1H\",\"x.example:hidden\":\"stays\"}"
+static char *waiting_there(const char *kind, const char *jid) { return str_eq(jid, "#77") ? xstrdup(str_eq(kind, "ContactCard") ? CARD_COMES : EVENT_COMES) : NULL; }
+static void goes_on_after_a_start(void) {
+    Arena a = {0};
+    ContactPhoto photo;
+    mail_shutdown(); mail_init(false);
+    model_account(1, "me@post.example"); model_account(2, "other@post.example");
+    Contact *c = model_contact(1, "#77");
+    jmap_contact_from_json(json_parse(&a, CARD_COMES, strlen(CARD_COMES)), c, &photo);
+    for (int i = 1; i < 3; i++) { Calendar *k = model_calendar(i, "k"); set_str(&k->name, "Calendar"); k->visible = true; }
+    CalEvent *e = model_event(1, "#77");
+    e->calendar = model_calendar(1, "k")->id;
+    CHECK(jmap_event_from_json(json_parse(&a, EVENT_COMES, strlen(EVENT_COMES)), e, NULL, NULL));
+    touch(CH_CONTACTS | CH_CALENDAR);
+    object_there = waiting_there;
+    ops_clear();
+    Contact t = *c;
+    t.account = 2;
+    contact_save(&t);
+    CalEvent *v = event_copy(event_get(e->id));
+    v->calendar = model_calendar(2, "k")->id;
+    event_save(v, 0, 0);
+    event_free(v);
+    int all_of_it = 0;
+    for (int i = 0; i < ops.n; i++) if (ops.v[i]->type == OP_PUT && ops.v[i]->account == 2 && str_eq(ops.v[i]->from_jid, "#77")) {
+        const Json *j = json_parse(&a, ops.v[i]->json, strlen(ops.v[i]->json));
+        all_of_it += str_eq(json_str(j, "x.example:hidden"), "stays") && (str_eq(json_str(j, "uid"), "goes-1") || str_eq(json_str(j, "uid"), "goes-2"));
+    }
+    CHECK(all_of_it == 2);
+    object_there = NULL;
+    arena_free(&a);
+    act_reset(); ops_clear();
+    mail_shutdown(); mail_init(false); model_account(1, "me@post.example");
 }
 static void whole_cards(void) {
     char err[256] = "", path[300];
@@ -5138,6 +5175,38 @@ static void undone_and_saved_since(void) {
         CHECK(outbox_count() == 1 && mail_unsend(outbox_at(0).id, &back) && str_eq(back.mark, older ? own : mark) && str_eq(back.letter, letter) && back.rev == 7);
         draft_free(&back);
         free(own), free(mark), free(disk);
+        mail_shutdown(); ops_clear();
+        for (int i = 0; i < kept_keys.n; i++) { free(kept_keys.v[i]); free(kept_json.v[i]); }
+        kept_keys.n = kept_json.n = 0;
+    }
+}
+// The letter in the outbox is to be encrypted, and the order that takes its open draft away is lost: the draft is asked away again. Not one that was saved later, nor of a letter without Encrypt, nor where a file of it may be only in there
+static void open_left_over(void) {
+    for (int way = 0; way < 5; way++) { // 0: an older open one; 1: a later one; 2: it is this very line; 3: no Encrypt; 4: a file is nowhere else
+        mail_init(false);
+        model_account(1, "me@post.example");
+        Draft d = {.account = 1, .subject = xstrdup("In the open before"), .html = xstrdup("<p>x</p>"), .rev = 7, .encrypt = way != 3};
+        addr_push(&d.to, NULL, "you@post.example");
+        draft_name(&d);
+        if (way == 4) vec_push(&d.files, ((OutFile){.name = xstrdup("a.odt"), .type = xstrdup("x/y"), .path = xstrdup("/nonexistent/a.odt"), .size = 2540}));
+        char key[40], note[90], own[40];
+        snprintf(own, sizeof own, "%s", d.mark);
+        snprintf(key, sizeof key, "op-saved/%s", d.letter), snprintf(note, sizeof note, "%lld %d %s", (long long)clock_now(), way == 1 ? 9 : 4, way == 2 ? own : "0123456789abcdef01234567");
+        mail_send(&d, 30);
+        keep_now();
+        char *disk = engine_load_blob("outbox");
+        mail_shutdown(); ops_clear();
+        engine_save_blob("outbox", disk), engine_save_blob(key, note);
+        mail_init(false);
+        model_account(1, "me@post.example");
+        disk_through();
+        outbox_check();
+        const Op *o = op_last(OP_WITHDRAW);
+        CHECK(!!o == !way && (!o || (str_eq(o->name, "0123456789abcdef01234567") && str_eq(sealed_mark, o->name))) && outbox_count() == 1);
+        ops_clear(); // once is enough
+        outbox_check();
+        CHECK(!op_last(OP_WITHDRAW));
+        free(disk);
         mail_shutdown(); ops_clear();
         for (int i = 0; i < kept_keys.n; i++) { free(kept_keys.v[i]); free(kept_json.v[i]); }
         kept_keys.n = kept_json.n = 0;
@@ -10686,7 +10755,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     loop_init();
     if (argc > 1 && str_eq(argv[1], "hung")) { mail_init(true); hung(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
-    if (argc > 1 && str_eq(argv[1], "cards")) { mail_init(true); whole_cards(); strange_cards(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
+    if (argc > 1 && str_eq(argv[1], "cards")) { mail_init(true); goes_on_after_a_start(); whole_cards(); strange_cards(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "answers")) { answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); letter_then_all(); letter_day_readonly(); back_of_an_older(); answer_in_theirs(); answer_as_shown(); newer_then_all(); said_of_what_it_was(); longer_then_all(); day_put_back(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "other")) { other_account(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "index")) { index_beside(); no_number(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
@@ -10696,7 +10765,7 @@ int main(int argc, char **argv) {
     // ONLY=1: these alone. STORIES=n: so many; STORY=n: that one, with every order it makes
     if (getenv("ONLY") && str_eq(getenv("ONLY"), "2")) { undo_among_others(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (getenv("ONLY")) { undo_stories(); undo_among_others(); beside_the_shown(); series_changed(); days_asked_for(); who_hears(); since_then(); box_to_come(); box_just_made(); rules_follow(); let_be_and_back(); stories(); whole_calendars(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
-    mail_init(true); whole_cards(); strange_cards(); mail_shutdown();
+    mail_init(true); goes_on_after_a_start(); whole_cards(); strange_cards(); mail_shutdown();
     unanswered();
     other_account();
     double t = cpu();
@@ -10741,7 +10810,7 @@ int main(int argc, char **argv) {
     account_leaves(); nobody_is_told(); undo_among_others(); beside_the_shown(); undo_stories(); out_of_files(); out_of_letters(); said_in_letters(); cal_dues(); series_changed(); days_asked_for(); who_hears(); since_then(); stories(); whole_calendars();
     own_order(); copies_late();
     sealed_letters(); one_line_each(); answers_as_oneself(); whom_it_goes_to(); preferred_address(); bodies(); only_here();
-    numbers(); saved_version(); out_while_read(); note_lags(); index_beside(); order_gone(); still_held(); doubt_without_order(); answer_again(); answer_back(); answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); letter_then_all(); letter_day_readonly(); back_of_an_older(); answer_in_theirs(); answer_as_shown(); newer_then_all(); said_of_what_it_was(); longer_then_all(); day_put_back(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); import_cut_off(); undone_and_dead(); undone_and_saved_since(); undone_and_its_file(); note_of_before(); whose_copy(); undone_by_order(); no_second_try(); not_to_all(); no_sent_there(); joined_again(); in_the_calendar(); not_read_yet(); order_lost(); opens_unsent(); by_itself_and_killed(); let_be_and_back(); one_letter(); refused_after_doubt(); taken_back_twice(); at_once(); files_with_it(); brought_back(); mbox_marks(); mbox_there(); mbox_waits(); mbox_strange(); mbox_round(); no_archive(); photos_asked(); no_number(); two_lunches(); let_be_and_moved(); draft_told_again(); draft_goes();
+    numbers(); saved_version(); out_while_read(); note_lags(); index_beside(); order_gone(); still_held(); doubt_without_order(); answer_again(); answer_back(); answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); letter_then_all(); letter_day_readonly(); back_of_an_older(); answer_in_theirs(); answer_as_shown(); newer_then_all(); said_of_what_it_was(); longer_then_all(); day_put_back(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); import_cut_off(); undone_and_dead(); undone_and_saved_since(); open_left_over(); undone_and_its_file(); note_of_before(); whose_copy(); undone_by_order(); no_second_try(); not_to_all(); no_sent_there(); joined_again(); in_the_calendar(); not_read_yet(); order_lost(); opens_unsent(); by_itself_and_killed(); let_be_and_back(); one_letter(); refused_after_doubt(); taken_back_twice(); at_once(); files_with_it(); brought_back(); mbox_marks(); mbox_there(); mbox_waits(); mbox_strange(); mbox_round(); no_archive(); photos_asked(); no_number(); two_lunches(); let_be_and_moved(); draft_told_again(); draft_goes();
     large();
     address_book();
     vec_free(&whole); vec_free(&up); vec_free(&ops); vec_free(&kept_keys); vec_free(&kept_json);

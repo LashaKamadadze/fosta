@@ -426,7 +426,7 @@ static int members_of; // whose group it is: the id of a stranger would name som
 // The whole card, with what other programs have written into it. The contact has it itself when it was changed here and nothing has come
 // from the server since; that may not have gone out yet, so the engine cannot know. Of one that is only in the demo it is made up
 static char *card_of(const Contact *c) {
-    char *card = c->card ? xstrdup(c->card) : engine_object(c->account, "ContactCard", c->jid);
+    char *card = c->card ? xstrdup(c->card) : engine_object_goes(c->account, "ContactCard", c->jid);
     return card ? card : contact_to_json(c, NULL);
 }
 static const char *member_uid(int id) { // by which every program knows somebody in a group

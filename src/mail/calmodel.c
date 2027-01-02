@@ -362,7 +362,7 @@ static Op *kev_move(CalEvent *n, const CalEvent *old) {
     Op *o = op_new(OP_PUT, there);
     o->kind = xstrdup("CalendarEvent");
     batch_forget(here, old->jid);
-    char *was = engine_move_back(here, o->kind, old->jid, there), *raw = engine_object(was ? there : here, o->kind, was ? was : old->jid), *patch;
+    char *was = engine_move_back(here, o->kind, old->jid, there), *raw = was ? engine_object(there, o->kind, was) : engine_object_goes(here, o->kind, old->jid), *patch;
     Arena a = {0};
     CalEvent known = {0};
     if (was) {

@@ -2278,6 +2278,7 @@ const TrPair tr_ka[] = {
     {"Mail for %s cannot be fetched just now. Fosta keeps trying.", "ფოსტა ვერ მოდის, ანგარიში: %s. Fosta ცდას განაგრძობს."},
     {"The key to the mail kept on this computer is gone. Nothing new is kept until you begin new files.", "ამ კომპიუტერში შენახული ფოსტის გასაღები დაიკარგა. სანამ ახალ ფაილებს არ დაიწყებთ, ახალი აღარაფერი ინახება."},
     {"Your keyring is locked. Until you unlock it nothing is kept on this computer, and letters written earlier are not sent.", "პაროლების საცავი დაკეტილია. სანამ არ გახსნით, ამ კომპიუტერში არაფერი ინახება და ადრე დაწერილი წერილები არ იგზავნება."},
+    {"Fosta called this letter off, but the disk is slow and has not noted it yet. Keep Fosta open for a while, or the letter may still be sent.", "Fosta-მ ამ წერილის გაგზავნა გააუქმა, მაგრამ დისკი ნელია და ეს ჯერ არ ჩაუწერია. ცოტა ხანს ნუ დახურავთ Fosta-ს, თორემ წერილი შეიძლება მაინც გაიგზავნოს."},
     {"You took this letter back, but the disk is full and cannot note it. Keep Fosta open until there is room, or the letter may still be sent.", "ეს წერილი უკან დააბრუნეთ, მაგრამ დისკი სავსეა და ამის ჩაწერა ვერ ხერხდება. სანამ ადგილი არ გათავისუფლდება, ნუ დახურავთ Fosta-ს, თორემ წერილი შეიძლება მაინც გაიგზავნოს."},
     {"The disk is full. Letters wait here until there is room on it.", "დისკი სავსეა. სანამ მასზე ადგილი არ გათავისუფლდება, წერილები აქ დაელოდება."},
     {"The disk is full. Nothing is kept on this computer until there is room on it.", "დისკი სავსეა. სანამ მასზე ადგილი არ გათავისუფლდება, ამ კომპიუტერში არაფერი ინახება."},

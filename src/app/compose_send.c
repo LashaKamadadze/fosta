@@ -423,7 +423,7 @@ static void back_opens(void *p, int certain) {
     if (!certain) { if (!b->said && app.ui) ui_toast(app.ui, tr("The disk is slow. The letter opens in a moment."), NULL, NULL, NULL); return; }
     if (b->said) { if (app.ui) ui_toast(app.ui, certain > 0 ? b->said : tr("You took this letter back, but the disk is full and cannot note it. Keep Fosta open until there is room, or the letter may still be sent."), NULL, NULL, NULL); }
     else {
-        if (certain < 0) mail_unsend_unsure(&b->d);
+        if (certain < 0) mail_unsend_unsure(&b->d, true);
         const bool busy = now_s() - b->at > .5 && (app.locked || compose_busy(NULL)); // somebody writes something else by now: the next key is not meant for this one
         Composer *c = busy ? compose_aside(&b->d) : compose_open(&b->d);
         c->taken_back = b->taken_back, c->touched = c->dirty = true;

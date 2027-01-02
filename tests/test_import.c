@@ -82,6 +82,12 @@ static void quiet_out(void) { // until nothing is said any more of an export bef
     double since = now_s();
     COMES((says("Exported ") || says("Another export") ? (since = now_s()) : 0, now_s() - since > .5));
 }
+static bool says_too(const char *text, const char *and) { // anywhere in one message
+    int n;
+    const AccessNode *v = ui_access_nodes(app.ui, &n);
+    for (int i = 0; i < n; i++) if (str_eq(v[i].role, "alert") && strstr(v[i].name, text) && strstr(v[i].name, and)) return true;
+    return false;
+}
 static void away_out(void) {
     char path[400];
     Buf b = {0};
@@ -91,7 +97,17 @@ static void away_out(void) {
     CHECK(!mkdir(away, 0700));
     slow = true;
     double at = now_s(), most = 0;
+    int all = 0;
+    for (int i = 0; i < box_count(); i++) all += mail_list(&(Query){.box = box_at(i)->id, .account = box_at(i)->account}).n;
     export_to(away, NULL);
+    // Meanwhile a letter goes into a mailbox that was made after it began, and a calendar is deleted: the one is in it all the same, and of the other it is said
+    const Mailbox *from = NULL;
+    for (int i = 0; i < box_count() && !from; i++) if (box_at(i)->role == ROLE_INBOX) from = box_at(i);
+    const int moved = mail_list(&(Query){.box = from->id, .account = from->account}).v[0];
+    act_move((int[]){moved}, 1, box_create(from->account, "Made meanwhile", 0));
+    char lost[200], counted[100];
+    snprintf(lost, sizeof lost, "%s", cal_at(0)->name);
+    cal_delete(cal_at(0)->id, false);
     CHECK(now_s() - at < .5);
     bool said = false;
     for (const double end = now_s() + 2.3; now_s() < end && (at = now_s());) run(.02), most = MAX(most, now_s() - at), said |= says("Still saving. The disk answers slowly.");
@@ -109,7 +125,9 @@ static void away_out(void) {
     CHECK(now_s() - at < 1 && !by_window && !ui_access_find(app.ui, "plan.txt", NULL, &(Rect){0}));
     slow = false;
     CHECK(COMES(ui_access_find(app.ui, "plan.txt", NULL, &(Rect){0})));
-    CHECK(COMES(!exports_busy() && !loop_asides()) && COMES(says("Exported ")) && files_in(away) > cal_count());
+    snprintf(counted, sizeof counted, "Exported %d letters", all);
+    CHECK(COMES(!exports_busy() && !loop_asides()) && COMES(says(counted)) && files_in(away) > cal_count());
+    CHECK(says_too(lost, "is not there any more"));
     // It answers with an error: nobody knows what lies there, and nothing is written
     const int had = files_in(away);
     quiet_out();

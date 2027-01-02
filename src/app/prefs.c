@@ -970,7 +970,8 @@ static void export_begin(void *user) { // each has its place now
     for (int i = 0; i < p->v.n && ok && p->demo == app.demo; i++) { // what has gone meanwhile is left out
         const OutPlace *at = &p->v.v[i];
         if (at->ids) letters += at->n, ok = mail_export(at->ids, at->n, at->file, true, err);
-        else if (at->calendar) { if (cal_get(at->calendar)) cal_export(at->calendar, at->file, beside_done, NULL); }
+        else if (at->calendar && cal_get(at->calendar)) cal_export(at->calendar, at->file, beside_done, NULL);
+        else if (at->calendar) { char gone[400]; snprintf(gone, sizeof gone, tr("“%.200s” is not there any more."), at->name); beside_done(NULL, true, gone); }
         else if (!contacts_export_then(at->file, book_done, NULL)) beside_done(NULL, false, tr("Another export is still going on."));
     }
     const bool over = p->demo != app.demo; // it was meant for the demo, or for what came after it
@@ -993,8 +994,9 @@ static void export_write(void) {
     for (int i = 0; i < account_count(); i++) for (int k = 0; k < box_count(); k++) {
         const Account *a = account_at(i);
         const Mailbox *b = box_at(k);
+        if (b->account != a->id) continue;
         const List l = mail_list(&(Query){.box = b->id, .account = a->id});
-        if (b->account != a->id || !l.n) continue;
+        if (!l.n) continue;
         int *ids = xmalloc((size_t)l.n * sizeof *ids);
         memcpy(ids, l.v, (size_t)l.n * sizeof *ids);
         Buf name = {0};
@@ -1035,11 +1037,12 @@ static void export_gather(void *user) {
 void export_to(const char *path, void *user) {
     (void)user;
     if (!path || exports_busy()) { if (path && app.ui) ui_toast(app.ui, tr("Another export is still going on."), NULL, NULL, NULL); return; }
-    snprintf(data.dir, sizeof data.dir, "%s", path);
+    if (snprintf(data.dir, sizeof data.dir, "%s", path) >= (int)sizeof data.dir) { export_said(false, 0, ""); return; } // cut off it would be another folder
     export_gather(NULL);
 }
 static void export_look(void *user) {
-    if (exports_busy() || loop_asides()) { loop_timer(.3, export_look, user); return; }
+    if (exports_busy() || loop_asides()) { loop_timer(.3, export_look, NULL); return; }
+    if (!user) { loop_timer(.05, export_look, &data); return; } // what the last of them has to say comes a turn after it is through
     if (*data.broke) export_said(false, data.total, data.broke);
     else if (exports_bad() == data.left) export_said(true, data.total, ""); // else the account says what is missing
 }

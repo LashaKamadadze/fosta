@@ -105,7 +105,15 @@ UNUSED int draft_saved_rev(const char *l) { return *l && (!saved_letter || str_e
 UNUSED char *draft_saved_mark(const char *l) { (void)l; return NULL; }
 static bool newest_here; // it waits in our own queue
 UNUSED static int waits_over; UNUSED void draft_waits_over(void) { waits_over++; }
-UNUSED bool draft_waits_here(int a_, const char *mark_, Draft *out) { (void)a_; (void)mark_; if (!newest_here) return false; *out = (Draft){.account = 1, .mark = xstrdup("m1"), .subject = xstrdup("Newest"), .html = xstrdup("<p>the newest words</p>")}; return true; }
+static const char *newest_file; static bool newest_kept; // and it has this file (its mark), of which nothing lies beside the order; kept: there is the sealed copy
+UNUSED bool draft_waits_here(int a_, const char *mark_, Draft *out) {
+    (void)a_; (void)mark_;
+    if (!newest_here) return false;
+    *out = (Draft){.account = 1, .mark = xstrdup("m1"), .subject = xstrdup("Newest"), .html = xstrdup("<p>the newest words</p>")};
+    if (newest_file) vec_push(&out->files, ((OutFile){.name = xstrdup("scan.pdf"), .type = xstrdup("application/pdf"), .size = 5, .mark = xstrdup(newest_file), .was = xstrdup("/nonexistent/scan.pdf"), .kept = newest_kept ? xstrdup("#kept/back/here") : NULL}));
+    return true;
+}
+bool mail_kept_there(const char *kept) { return kept && str_eq(kept, "#kept/back/here"); }
 bool mail_kept(void) { return written; }
 bool mail_to_disk(void) { syncs++; return certain; }
 bool mail_read(void) { return has_read; }
@@ -115,7 +123,7 @@ int mail_unsent(const Draft *copy) { (void)copy; return unsent_; }
 static int joins; // the number that it is taken back under
 static bool on_way; static int unsures; // the outbox still had an order for it
 OutItem outbox_last(const char *l, int before) { (void)before; return on_way && posted && str_eq(l, posted) ? (OutItem){.id = 1, .state = 1} : (OutItem){0}; }
-void mail_unsend_unsure(const Draft *d) { (void)d; unsures++; }
+void mail_unsend_unsure(const Draft *d, bool full) { (void)d, (void)full; unsures++; }
 int mail_posted_join(Draft *copy) { if (!joins || !mail_posted(copy)) return 0; free(copy->mark), copy->mark = xstrdup("later"); return joins; }
 void mail_files_back(Draft *copy) { (void)copy; }
 static char aside_there[80]; // the sealed copy that is on the disk
@@ -408,6 +416,40 @@ int main(void) {
         for (int i = 0; i < app.composers.n; i++) { if (str_eq(app.composers.v[i]->d.subject, "Newest")) is = app.composers.v[i]; CHECK(!str_eq(app.composers.v[i]->d.subject, "Not newest")); }
         CHECK(is && str_eq(is->d.mark, "m1") && !is->beside && !is->held && is->d.encrypt == way && is->d.rev > 8 && str_ifind(is->d.html, "newest words") && !strstr(said, "A newer version"));
         saved_rev = 0, newest_here = false, loaded = false, newest = 0, mails[2].jid = "draft-2";
+        for (int i = app.composers.n; i-- > 0;) keep_drop(app.composers.v[i]->num), app.composers.v[i]->dead = true;
+        settle();
+    }
+
+    // The newest version waits here, and its order has not the bytes of a file yet: the sealed copy has them, or the older copy that came back does (837024200)
+    for (int way = 0; way < 2; way++) {
+        next_start();
+        Composer *older = letter("Not newest, with a file");
+        older->d.mark = xstrdup("m1"), older->d.rev = 4;
+        snprintf(older->d.letter, sizeof older->d.letter, "00000000000000d%d", way);
+        OutFile f = {.name = xstrdup("scan.pdf"), .type = xstrdup("application/pdf"), .size = 5, .mark = xstrdup("abcdefabcdefabcdefabcdefabcdefabcdef")};
+        buf_add(&f.data, "bytes", 5);
+        vec_push(&older->d.files, f);
+        keep_write(older); settle();
+        saved_rev = 8, newest_here = true, newest_file = older->d.files.v[0].mark, newest_kept = !way, loaded = true, newest = 2;
+        next_start(); keep_restore(); settle();
+        const Composer *is = NULL;
+        for (int i = 0; i < app.composers.n; i++) if (str_eq(app.composers.v[i]->d.subject, "Newest")) is = app.composers.v[i];
+        CHECK(is && is->d.files.n == 1);
+        if (is && is->d.files.n) CHECK(way ? is->d.files.v[0].data.n == 5 && !memcmp(is->d.files.v[0].data.p, "bytes", 5) : str_eq(is->d.files.v[0].blob, "#kept/back/here"));
+        saved_rev = 0, newest_here = false, newest_file = NULL, loaded = false, newest = 0;
+        for (int i = app.composers.n; i-- > 0;) keep_drop(app.composers.v[i]->num), app.composers.v[i]->dead = true;
+        settle();
+    }
+    // The older copy had opened beside the newer one and was written down, and the power takes the note of the newer one: the letter opens as itself, and not that one beside it (833043586)
+    for (int way = 0; way < 2; way++) { // 1: somebody has written on in it: both are there
+        next_start(); CHECK(!system(wipe_all));
+        Composer *a = letter("Itself, and beside itself"), *b = letter("Itself, and beside itself");
+        snprintf(a->d.letter, sizeof a->d.letter, "00000000000000e1"), snprintf(b->d.letter, sizeof b->d.letter, "00000000000000e1");
+        a->d.mark = xstrdup("m7"), b->d.mark = xstrdup("m8"), a->d.encrypt = b->d.encrypt = false;
+        a->d.rev = 4, keep_write(a), settle();
+        letter_beside(b->d.letter, 5), b->d.rev = 5, b->held = way ? 0 : 5, b->beside = xstrdup("m7"), keep_write(b), settle();
+        next_start(); keep_restore(); settle();
+        CHECK(opened_times("Itself, and beside itself") == 1 + way);
         for (int i = app.composers.n; i-- > 0;) keep_drop(app.composers.v[i]->num), app.composers.v[i]->dead = true;
         settle();
     }

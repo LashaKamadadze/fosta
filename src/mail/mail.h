@@ -378,7 +378,7 @@ int mail_send(const Draft *d, double undo_seconds); // returns an outbox id; cop
 const char *mail_unsend_why(void);              // why it said no just now, a sentence
 u64 mail_certain_when(void);                   // has all of it brought to the disk: what was done until now is there for certain from this on (never 0),
 int mail_certain(u64 when);                    // is it now? -1: the disk took nothing, and it is tried again. Nothing is called sent or not sent before a power cut could no more turn it round. Never waits
-void mail_unsend_unsure(const Draft *d);        // it was taken back, and the disk took nothing: that is said (1125)
+void mail_unsend_unsure(const Draft *d, bool full); // it was taken back, and the disk took nothing: that is said (1125). Not full: called off at the start, and the disk has not answered yet
 bool mail_unsend(int outbox, Draft *out);       // within the time, before send_at, and as long as it failed or its account has no connection
 int mail_posted_join(Draft *copy);        // the outbox has a later version of it, which lacks the bytes of a file that this copy has: it becomes that version, with them, and is taken back. The number of that (mail_have_again), or 0
 bool mail_posted(const Draft *copy);        // the letter of this copy was sent: it lies in the outbox, or has gone. May take it back from there, when the copy has more than that
