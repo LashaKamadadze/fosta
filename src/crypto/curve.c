@@ -4,7 +4,7 @@
 
 // ── Numbers modulo 2^255 - 19, in five limbs of 51 bits ─────────
 // What fe_mul, fe_square and fe_sub return has limbs below 2^51 + 2^13. They take
-// limbs up to 2^54, so results may be added up to three times without a carry.
+// limbs up to 2^54 (what fe_sub takes away: up to 8 p, 2^54 - 152), so results may be added up to three times without a carry.
 typedef struct { u64 v[5]; } Fe;
 #define M51 0x7ffffffffffff
 
@@ -94,7 +94,7 @@ static Fe fe_invert(Fe a) { // a^(p - 2), so 0 gives 0
 }
 
 // ── X25519 ──────────────────────────────────────────────────────
-void x25519(u8 out[32], const u8 scalar[32], const u8 point[32]) {
+CLEAN_VOID(x25519, BELOW_16K, (u8 out[32], const u8 scalar[32], const u8 point[32]), (out, scalar, point)) {
     u8 k[32];
     memcpy(k, scalar, 32);
     k[0] &= 248;
@@ -117,10 +117,9 @@ void x25519(u8 out[32], const u8 scalar[32], const u8 point[32]) {
     fe_swap(&z2, &z3, ct_mask(swapped));
     fe_store(out, fe_mul(x2, fe_invert(z2)));
     wipe(k, sizeof k);
-    wipe_stack();
 }
 void x25519_base(u8 out[32], const u8 scalar[32]) { x25519(out, scalar, (const u8[32]){9}); }
-bool x25519_shared(u8 out[32], const u8 scalar[32], const u8 point[32]) {
+CLEAN(bool, x25519_shared, BELOW_16K, (u8 out[32], const u8 scalar[32], const u8 point[32]), (out, scalar, point)) {
     x25519(out, scalar, point);
     return !ct_equal(out, (const u8[32]){0}, 32);
 }
@@ -149,7 +148,7 @@ static Ed ed_double(const Ed *p) {
     Fe e = fe_sub(fe_square(fe_add(p->x, p->y)), sum), g = fe_sub(b, a), f = fe_sub(g, fe_add(zz, zz));
     return ed_finish(e, f, g, fe_sub((Fe){}, sum));
 }
-// Not inlined, so that wipe_stack reaches its tables
+// Not inlined, so that its tables lie below whoever wipes (CLEAN)
 __attribute__((noinline)) static Ed ed_mul(const u64 k[4], const Ed *p) {
     Ed table[16] = {{{}, {{1}}, {{1}}, {}}}, r = table[0];
     for (int i = 1; i < 16; i++) table[i] = ed_add(&table[i - 1], p);
@@ -233,17 +232,14 @@ static void ed_secret(const u8 seed[32], u8 h[64], u64 s[4], u8 pub[32]) {
     Ed a = ed_mul(s, &ED_BASE);
     ed_store(pub, &a);
 }
-void ed25519_public(u8 pub[32], const u8 seed[32]) {
+CLEAN_VOID(ed25519_public, BELOW_16K, (u8 pub[32], const u8 seed[32]), (pub, seed)) {
     u8 h[64];
     u64 s[4];
     ed_secret(seed, h, s, pub);
     wipe(h, sizeof h);
     wipe(s, sizeof s);
-    wipe_stack();
 }
-// The public key is worked out again: signing with a wrong one would give the secret away
-void ed25519_sign(u8 sig[64], const void *msg, size_t n, const u8 seed[32], const u8 pub[32]) {
-    (void)pub;
+__attribute__((noinline)) static void ed_sign(u8 sig[64], const void *msg, size_t n, const u8 seed[32]) {
     static const u64 one[4] = {1};
     u8 h[64], a[32], nonce_point[32];
     u64 s[4], nonce[4], plain[4], k[4];
@@ -264,7 +260,11 @@ void ed25519_sign(u8 sig[64], const void *msg, size_t n, const u8 seed[32], cons
     wipe(nonce, sizeof nonce);
     wipe(plain, sizeof plain);
     wipe(&r, sizeof r);
-    wipe_stack();
+}
+// The public key is worked out again: signing with a wrong one would give the secret away
+CLEAN_VOID(ed25519_sign, BELOW_16K, (u8 sig[64], const void *msg, size_t n, const u8 seed[32], const u8 pub[32]), (sig, msg, n, seed, pub)) {
+    (void)pub;
+    ed_sign(sig, msg, n, seed);
 }
 bool ed25519_verify(const u8 sig[64], const void *msg, size_t n, const u8 pub[32]) {
     static const u64 one[4] = {1};
@@ -458,7 +458,7 @@ static bool scalar_load(const Group *c, u64 k[6], const u8 *in) {
     return good != 0;
 }
 
-bool ec_public(Curve id, u8 *point, const u8 *scalar) {
+CLEAN(bool, ec_public, BELOW_16K, (Curve id, u8 *point, const u8 *scalar), (id, point, scalar)) {
     Group c;
     u64 k[6] = {}, x[6], y[6];
     Pt r;
@@ -473,10 +473,9 @@ bool ec_public(Curve id, u8 *point, const u8 *scalar) {
         wipe(&r, sizeof r);
     }
     wipe(k, sizeof k);
-    wipe_stack();
     return ok;
 }
-bool ecdh(Curve id, u8 *out, const u8 *scalar, const u8 *point, size_t pn) {
+CLEAN(bool, ecdh, BELOW_16K, (Curve id, u8 *out, const u8 *scalar, const u8 *point, size_t pn), (id, out, scalar, point, pn)) {
     Group c;
     u64 k[6] = {}, x[6];
     Pt r;
@@ -490,7 +489,6 @@ bool ecdh(Curve id, u8 *out, const u8 *scalar, const u8 *point, size_t pn) {
         wipe(&r, sizeof r);
     }
     wipe(k, sizeof k);
-    wipe_stack();
     return ok;
 }
 
@@ -562,10 +560,11 @@ static void nonces_mix(Nonces *d, u8 tag, const u8 *data, size_t n) {
     hmac(d->kind, d->key, d->len, d->v, d->len, d->v);
     wipe(t, sizeof t);
 }
-bool ecdsa_sign(Curve id, const u8 *hash, size_t hn, const u8 *scalar, Buf *sig_der) {
+CLEAN(bool, ecdsa_sign, BELOW_16K, (Curve id, const u8 *hash, size_t hn, const u8 *scalar, Buf *sig_der), (id, hash, hn, scalar, sig_der)) {
     Group c;
     Pt point;
     u64 d[6] = {}, z[6], k[6] = {}, r[6], s[6], t[6];
+    WIPE_AFTER(point); WIPE_AFTER(d); WIPE_AFTER(k); WIPE_AFTER(t);
     group_start(&c, id);
     if (!scalar_load(&c, d, scalar)) return false;
     size_t size = (size_t)c.size;
@@ -573,6 +572,7 @@ bool ecdsa_sign(Curve id, const u8 *hash, size_t hn, const u8 *scalar, Buf *sig_
 
     Nonces g = {.kind = hn == 20 ? 160 : hn == 32 ? 256 : hn == 48 ? 384 : hn == 64 ? 512 : c.size * 8};
     u8 seed[96], out[128];
+    WIPE_AFTER(g); WIPE_AFTER(seed); WIPE_AFTER(out);
     g.len = (size_t)g.kind / 8;
     memset(g.v, 1, sizeof g.v);
     big_to_bytes(seed, size, d);
@@ -607,13 +607,5 @@ bool ecdsa_sign(Curve id, const u8 *hash, size_t hn, const u8 *scalar, Buf *sig_
     der_add_number(der, &n, s, c.size);
     der[1] = (u8)(n - 2);
     buf_add(sig_der, der, n);
-    wipe(d, sizeof d);
-    wipe(k, sizeof k);
-    wipe(t, sizeof t);
-    wipe(&point, sizeof point);
-    wipe(&g, sizeof g);
-    wipe(seed, sizeof seed);
-    wipe(out, sizeof out);
-    wipe_stack();
     return true;
 }

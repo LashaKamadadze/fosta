@@ -142,9 +142,10 @@ def answered_without_a_connection():
     a.shot("ines-4-all-mail")
     a.quit()
     a = app[0] = App("one")  # she looks again the next morning
-    a.do("wait 1500", "cmd go-sent", "wait 500", 'click "To Beka, Dinner on Friday" listitem', "wait 800", 'click "Take back" button', "wait 600", "check writing 1")
+    before = int(a.tell("check writing 0")[0] is False)  # "Not yet" of the test before was open when the program ended, and is open again
+    a.do("wait 1500", "cmd go-sent", "wait 500", 'click "To Beka, Dinner on Friday" listitem', "wait 800", 'click "Take back" button', "wait 600", f"check writing {before + 1}")
     a.shot("ines-5-taken-back")
-    a.do('absent "To Beka, Dinner on Friday" listitem', "type At eight, rather. ", "wait 300", "key ctrl+enter", "wait 800", "check writing 0", 'expect "To Beka, Dinner on Friday" listitem')
+    a.do('absent "To Beka, Dinner on Friday" listitem', "type At eight, rather. ", "wait 300", "key ctrl+enter", "wait 800", f"check writing {before}", 'expect "To Beka, Dinner on Friday" listitem')
     server("start")
     becomes(lambda: beka.email("Re: Dinner on Friday") is not None, "it goes out when the server is back", 60)
     time.sleep(3)

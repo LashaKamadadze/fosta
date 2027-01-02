@@ -1,16 +1,30 @@
 // Autocrypt, level 1 (autocrypt.org): keys that travel in the letters themselves.
-// What is known of somebody is one file, keys/peers/HASH, apart from the key ring.
+// What is known of somebody is one entry in the sealed store of the mail, apart from the key ring: together they say with
+// whom the person has to do. As long as that store is closed what is learnt stays in memory, and joins it when it opens.
+// Earlier versions kept files in the clear, keys/peers/HASH: they are read, and go as soon as they are in the store for certain.
 #include "pim/pgp_int.h"
+#include <dirent.h>
+#include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <unistd.h>
 
 enum { OLD = 35 * 86400 }; // no key in his letters for so long: maybe he uses another program now
-typedef struct { char *addr; i64 seen, time, gossip_time; bool mutual; char accepted[65]; Buf key, gossip; } Peer;
-static pthread_mutex_t peer_lock = PTHREAD_MUTEX_INITIALIZER; // around reading, changing and writing
+typedef struct { char *addr; i64 seen, time, gossip_time; bool mutual, afresh; i64 at; char accepted[65]; Buf key, gossip; } Peer; // Learnt while the store was closed: at, when; afresh, he was forgotten, and what is in the store does not count
+static pthread_mutex_t peer_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP; // around reading, changing and writing
 
-// ── On disk ─────────────────────────────────────────────────────
+// ── Where it is kept ────────────────────────────────────────────
+static const PeerStore *store; // all of this is under peer_lock
+static Vec(Peer) held;         // learnt while the store was closed
+enum { HELD_MAX = 2000 };
+static bool all_forgotten;     // while it was closed
+static const void *learnt_in;  // held and store are those of this place (dirs_here): what a thread of the demo learns after its end is not wanted
+static atomic_int unwritten; // what was chosen and could not be written: 4, and 1 to send, 2 to prefer. Letters are made on other threads
+static bool files_looked;      // for those of earlier versions, in this run
+
 static void lower(char *s) { for (; *s; s++) if (*s >= 'A' && *s <= 'Z') *s += 32; }
+static void peers_dir(char *out, size_t max) { snprintf(out, max, "%s/keys/peers", dir_data()); }
 static void peer_path(const char *addr, char *out, size_t max) {
     u8 h[32];
     char hex[65];
@@ -19,52 +33,197 @@ static void peer_path(const char *addr, char *out, size_t max) {
     snprintf(out, max, "%s/keys/peers/%s", dir_data(), hex);
 }
 static void peer_free(Peer *p) { free(p->addr); buf_free(&p->key); buf_free(&p->gossip); }
-static bool peer_load(const char *email, Peer *p) {
-    char path[4096];
-    Buf b = {0};
-    *p = (Peer){.addr = xstrdup(email)};
-    lower(p->addr);
-    peer_path(p->addr, path, sizeof path);
-    bool ok = read_file(path, &b) && b.n && str_starts(b.p, "fosta-peer 1\n");
-    for (char *s = ok ? b.p : NULL, *next; s; s = next) {
+static bool peer_read(Buf *b, Peer *p) { // p->addr NULL: whoever it is about
+    bool ok = b->n && str_starts(b->p, "fosta-peer 1\n");
+    for (char *s = ok ? b->p : NULL, *next; s; s = next) {
         next = strchr(s, '\n');
         if (next) *next++ = 0;
         char *v = strchr(s, ' ');
         if (!v) continue;
         *v++ = 0;
-        if (str_eq(s, "addr")) ok = str_eq(v, p->addr);
+        if (str_eq(s, "addr")) { if (!p->addr) p->addr = xstrdup(v); ok = str_eq(v, p->addr); }
         else if (str_eq(s, "seen")) p->seen = atoll(v);
         else if (str_eq(s, "time")) p->time = atoll(v);
         else if (str_eq(s, "gossip-time")) p->gossip_time = atoll(v);
         else if (str_eq(s, "mutual")) p->mutual = *v == '1';
+        else if (str_eq(s, "at")) p->at = atoll(v);
+        else if (str_eq(s, "afresh")) p->afresh = *v == '1';
         else if (str_eq(s, "accepted")) snprintf(p->accepted, sizeof p->accepted, "%.64s", v);
         else if (str_eq(s, "key")) base64_decode(v, strlen(v), &p->key);
         else if (str_eq(s, "gossip")) base64_decode(v, strlen(v), &p->gossip);
     }
+    return ok && p->addr;
+}
+static void peer_write(const Peer *p, Buf *b) {
+    buf_fmt(b, "fosta-peer 1\naddr %s\nseen %lld\ntime %lld\nmutual %d\n", p->addr, (long long)p->seen, (long long)p->time, p->mutual);
+    if (p->accepted[0]) buf_fmt(b, "accepted %s\n", p->accepted);
+    if (p->key.n) { buf_str(b, "key "); base64_encode(p->key.p, p->key.n, false, b); buf_ch(b, '\n'); }
+    if (p->gossip.n) { buf_fmt(b, "gossip-time %lld\ngossip ", (long long)p->gossip_time); base64_encode(p->gossip.p, p->gossip.n, false, b); buf_ch(b, '\n'); }
+}
+static void late_put(const Peer *p) { // it is in memory already: if the disk does not take it, that is all there is
+    Buf b = {0};
+    if (!store) return;
+    peer_write(p, &b);
+    buf_fmt(&b, "at %lld\nafresh %d\n", (long long)time(NULL), p->afresh);
+    store->late(p->addr, b.p, b.n);
+    buf_free(&b);
+}
+static bool stored_put(const Peer *p) {
+    Buf b = {0};
+    peer_write(p, &b);
+    const bool ok = store->put(p->addr, b.p, b.n);
     buf_free(&b);
     return ok;
 }
-static bool peer_save(const Peer *p) {
+static bool stored_or_file(Peer *p) { // p->addr says whom; without a store only a file
     char path[4096];
-    snprintf(path, sizeof path, "%s/keys/peers", dir_data());
-    if (!make_dirs(path)) return false;
-    peer_path(p->addr, path, sizeof path);
     Buf b = {0};
-    buf_fmt(&b, "fosta-peer 1\naddr %s\nseen %lld\ntime %lld\nmutual %d\n", p->addr, (long long)p->seen, (long long)p->time, p->mutual);
-    if (p->accepted[0]) buf_fmt(&b, "accepted %s\n", p->accepted);
-    if (p->key.n) { buf_str(&b, "key "); base64_encode(p->key.p, p->key.n, false, &b); buf_ch(&b, '\n'); }
-    if (p->gossip.n) { buf_fmt(&b, "gossip-time %lld\ngossip ", (long long)p->gossip_time); base64_encode(p->gossip.p, p->gossip.n, false, &b); buf_ch(&b, '\n'); }
-    bool ok = write_file(path, b.p, b.n, 0600);
+    bool ok = store && store->open() && store->get(p->addr, &b);
+    if (!ok) peer_path(p->addr, path, sizeof path), ok = read_file(path, &b);
+    ok = ok && peer_read(&b, p);
     buf_free(&b);
     return ok;
+}
+static Peer *held_find(const char *addr) { for (int i = 0; i < held.n; i++) if (str_eq(held.v[i].addr, addr)) return &held.v[i]; return NULL; }
+static void copy_buf(Buf *to, const Buf *from) { to->n = 0; if (from->n) buf_add(to, from->p, from->n); else buf_free(to); }
+static void peer_copy(Peer *to, const Peer *from) {
+    peer_free(to);
+    *to = *from;
+    to->addr = xstrdup(from->addr);
+    to->key = to->gossip = (Buf){0};
+    copy_buf(&to->key, &from->key);
+    copy_buf(&to->gossip, &from->gossip);
+}
+// What was learnt meanwhile, on top of what was known before: the newer letter counts, and a yes stays a yes
+static void peer_join(Peer *p, const Peer *m) {
+    if (m->time && m->time >= p->time) copy_buf(&p->key, &m->key), p->time = m->time, p->mutual = m->mutual;
+    if (m->gossip_time > p->gossip_time) copy_buf(&p->gossip, &m->gossip), p->gossip_time = m->gossip_time;
+    if (m->accepted[0]) memcpy(p->accepted, m->accepted, sizeof p->accepted);
+    p->seen = MAX(p->seen, m->seen);
+}
+static bool is_peer_file(const char *name) { return strlen(name) >= 64 && strspn(name, "0123456789abcdefABCDEF") >= 64 && (!name[64] || str_starts(name + 64, ".new")); } // with what a crash has left half-written
+static void files_gone(void) {
+    char dir[4096], path[4200];
+    peers_dir(dir, sizeof dir);
+    DIR *d = opendir(dir);
+    if (!d) return;
+    for (struct dirent *e; (e = readdir(d));) if (is_peer_file(e->d_name) && snprintf(path, sizeof path, "%s/%s", dir, e->d_name) < (int)sizeof path) unlink(path);
+    closedir(d);
+    if (rmdir(dir)) sync_path(dir);
+    snprintf(path, sizeof path, "%s/keys", dir_data());
+    sync_path(path);
+}
+static bool files_there(void) { char dir[4096]; peers_dir(dir, sizeof dir); return !access(dir, F_OK); } // of an earlier version
+static bool files_taken(void) { // true: each of them is in the store now, or what is there is newer. One that cannot be read just now stays
+    char dir[4096], path[4200];
+    bool all = true;
+    peers_dir(dir, sizeof dir);
+    DIR *d = opendir(dir);
+    if (!d) return errno == ENOENT;
+    for (struct dirent *e; all && (e = readdir(d));) {
+        if (!is_peer_file(e->d_name) || e->d_name[64] || snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path) continue;
+        Buf b = {0}, there = {0};
+        Peer p = {0};
+        if (!read_file(path, &b)) all = false;
+        else if (peer_read(&b, &p) && !store->get(p.addr, &there)) all = stored_put(&p);
+        buf_free(&b);
+        buf_free(&there);
+        peer_free(&p);
+    }
+    closedir(d);
+    return all;
+}
+#define EVERYBODY "*" // forgotten while the store was closed
+static bool join(const Peer *m) {
+    Peer p = {.addr = xstrdup(m->addr)};
+    if (!m->afresh && !stored_or_file(&p)) peer_free(&p), p = (Peer){.addr = xstrdup(m->addr)};
+    peer_join(&p, m);
+    const bool ok = p.time || p.gossip_time ? stored_put(&p) : store->put(p.addr, NULL, 0); // now it can be told: of who never sent a key nothing is kept (803)
+    peer_free(&p);
+    return ok;
+}
+static void waited(void) { // what earlier runs have learnt while the store was closed all the time, one after the other: each of them knew nothing of those before (800).
+    // This run may be among them; what it has in memory says the same, and is joined below
+    Vec(Peer) v = {0};
+    Buf b = {0};
+    i64 all = 0;
+    for (int i = 0; b.n = 0, store->waits(i, &b); i++) {
+        Peer p = {0};
+        if (!peer_read(&b, &p)) { peer_free(&p); continue; }
+        if (str_eq(p.addr, EVERYBODY)) all = MAX(all, p.at);
+        vec_push(&v, p);
+    }
+    buf_free(&b);
+    bool ok = !all || store->clear();
+    if (ok && all) files_gone(); // first: what comes now must not find an old yes in them
+    for (int i = 0; i < v.n && ok; i++) if (!str_eq(v.v[i].addr, EVERYBODY) && v.v[i].at > all) ok = join(&v.v[i]);
+    ok = ok && (!v.n || store->noted()); // what comes after it in the same log is never there without it
+    for (int i = 0; i < v.n; i++) { if (ok) store->late(v.v[i].addr, NULL, 0); peer_free(&v.v[i]); }
+    vec_free(&v);
+}
+static bool opened(void) { // is the store there? What waited for it goes in first
+    if (!store || !store->open()) return false;
+    waited();
+    if (all_forgotten && !(store->clear() && store->noted())) return true;
+    if (all_forgotten) files_gone(), store->late(EVERYBODY, NULL, 0), all_forgotten = false;
+    if (held.n) {
+        bool ok = true;
+        for (int i = 0; i < held.n && ok; i++) ok = join(&held.v[i]);
+        if (ok && store->noted()) { for (int i = 0; i < held.n; i++) store->late(held.v[i].addr, NULL, 0), peer_free(&held.v[i]); vec_free(&held); }
+    }
+    if (!files_looked && !files_there()) files_looked = true;
+    if (!files_looked && files_taken() && store->sure()) files_gone(), files_looked = true; // in this order: a power cut leaves both, or the sealed one
+    return true;
+}
+void pgp_autocrypt_store(const PeerStore *s) {
+    pthread_mutex_lock(&peer_lock);
+    store = s;
+    files_looked = false;
+    opened();
+    pthread_mutex_unlock(&peer_lock);
+}
+void pgp_autocrypt_anew(void) {
+    pthread_mutex_lock(&peer_lock);
+    for (int i = 0; i < held.n; i++) peer_free(&held.v[i]); // of the person's own it has been written down (late_put)
+    vec_free(&held);
+    store = NULL;
+    learnt_in = dirs_here();
+    all_forgotten = files_looked = false;
+    atomic_store(&unwritten, 0);
+    pthread_mutex_unlock(&peer_lock);
+}
+static bool peer_load(const char *email, Peer *p) {
+    *p = (Peer){.addr = xstrdup(email)};
+    lower(p->addr);
+    pthread_mutex_lock(&peer_lock);
+    const bool there = opened();
+    const Peer *m = held_find(p->addr);
+    bool ok = !(m && m->afresh) && !(all_forgotten && !there) && stored_or_file(p);
+    if (m) { if (!ok) peer_copy(p, m); else peer_join(p, m); ok = m->seen || m->time || m->gossip_time; }
+    pthread_mutex_unlock(&peer_lock);
+    return ok;
+}
+static bool peer_save(const Peer *p) {
+    if (learnt_in != dirs_here()) return false;
+    if (opened()) return stored_put(p) && store->noted();
+    Peer *m = held_find(p->addr);
+    if (!m) {
+        if (held.n >= HELD_MAX) return false;
+        vec_push(&held, ((Peer){0}));
+        m = &held.v[held.n - 1];
+    }
+    const bool afresh = m->afresh;
+    peer_copy(m, p);
+    m->afresh = afresh;
+    late_put(m);
+    return true;
 }
 static PgpCert *key_of(const Buf *raw) {
     if (!raw->n) return NULL;
     Rd r = pgp_rd_of(raw->p, raw->n);
     bool more;
-    PgpCert *c = pgp_cert_read(&r, &more);
+    PgpCert *c = pgp_cert_read(&r, &more, NULL);
     if (c && (more || r.bad || pgp_cert_is_secret(c))) { pgp_cert_free(c); return NULL; }
-    if (c) pgp_cert_judge(c, time(NULL));
     return c;
 }
 static void name_of(const PgpCert *c, char out[72]) { pgp_hex_of(c->c.v[0].key.fpr, c->c.v[0].key.fpr_n, out, 72); }
@@ -96,7 +255,8 @@ PgpCert *pgp_peer_cert(const char *email, bool accepted) {
 // ── Reading the field ───────────────────────────────────────────
 // "addr=a@b; prefer-encrypt=mutual; keydata=..."
 static bool read_field(const char *v, char addr[320], bool *mutual, Buf *key) {
-    bool ok = strlen(v) < 200000, have = false;
+    const bool small = strlen(v) < 200000; // a larger one is not kept. What it withdraws is heard all the same (key_of)
+    bool ok = true, have = false;
     *addr = 0;
     *mutual = false;
     key->n = 0;
@@ -118,7 +278,7 @@ static bool read_field(const char *v, char addr[320], bool *mutual, Buf *key) {
     lower(addr);
     if (!ok || !have || !strchr(addr, '@')) return false;
     PgpCert *c = key_of(key);
-    ok = c && c->c.v[0].key.bound;
+    ok = c && small && c->c.v[0].key.bound;
     pgp_cert_free(c);
     return ok;
 }
@@ -154,7 +314,7 @@ void pgp_autocrypt_seen(const char *headers) {
         p.mutual = mutual;
         p.time = t;
     }
-    if ((known || change) && t > p.seen) { p.seen = t; change = true; }
+    if ((known || change || (store && !store->open())) && t > p.seen) { p.seen = t; change = true; } // closed: nobody can tell whether he is known
     if (change) peer_save(&p);
     peer_free(&p);
     pthread_mutex_unlock(&peer_lock);
@@ -192,20 +352,31 @@ void pgp_gossip_seen(const char *outer, const char *inner) {
 // ── Writing it ──────────────────────────────────────────────────
 static void settings_path(char *out, size_t max) { snprintf(out, max, "%s/keys/autocrypt", dir_data()); }
 void pgp_autocrypt_get(bool *send, bool *prefer) {
+    const int now = atomic_load(&unwritten);
+    if (now) { *send = now & 1, *prefer = now & 2; return; }
     char path[4096];
     Buf b = {0};
     settings_path(path, sizeof path);
-    bool there = read_file(path, &b) && b.n >= 2;
-    *send = !there || b.p[0] == '1';
+    errno = 0;
+    const bool read = late_read(path, &b), there = read && b.n >= 2;
+    *send = there ? b.p[0] == '1' : !read && errno == ENOENT; // what cannot be read may say no (650)
     *prefer = there && b.p[1] == '1';
     buf_free(&b);
 }
-void pgp_autocrypt_set(bool send, bool prefer) {
+static void (*set_failed)(void);
+static void set_done(void *user, int why) { // user: which choice it was
+    int is = (int)(intptr_t)user;
+    if (!why) atomic_compare_exchange_strong(&unwritten, &is, 0);
+    else if (set_failed) set_failed();
+}
+bool pgp_autocrypt_set(bool send, bool prefer, void (*failed)(void)) {
     char path[4096];
-    snprintf(path, sizeof path, "%s/keys", dir_data());
-    make_dirs(path);
     settings_path(path, sizeof path);
-    write_file(path, (char[]){send ? '1' : '0', prefer ? '1' : '0', '\n'}, 3, 0600);
+    set_failed = failed;
+    const int is = 4 | send | prefer << 1;
+    atomic_store(&unwritten, is);
+    file_later(path, (char[]){send ? '1' : '0', prefer ? '1' : '0', '\n'}, 3, 0600, set_done, (void *)(intptr_t)is);
+    return !atomic_load(&unwritten);
 }
 // The least that works: the primary key, one user id, one subkey to encrypt to, each with the signature that counts
 static bool small_key(const PgpCert *c, const char *email, Buf *out) {
@@ -334,13 +505,25 @@ bool pgp_autocrypt_accept(const char *const *to) {
     return ok;
 }
 void pgp_autocrypt_forget(const char *email) {
-    char path[4096], *a = xstrdup(email);
-    lower(a);
-    peer_path(a, path, sizeof path);
     pthread_mutex_lock(&peer_lock);
-    unlink(path);
+    const bool there = opened();
+    if (!email) {
+        for (int i = 0; i < held.n; i++) { if (store) store->late(held.v[i].addr, NULL, 0); peer_free(&held.v[i]); }
+        vec_free(&held);
+        if (!there) late_put(&(Peer){.addr = (char *)EVERYBODY, .afresh = true});
+        all_forgotten = !there || !(store->clear() && store->noted());
+        files_gone();
+    } else {
+        char path[4096], *a = xstrdup(email);
+        lower(a);
+        for (int i = held.n; i-- > 0;) if (str_eq(held.v[i].addr, a)) { peer_free(&held.v[i]); vec_del(&held, i); }
+        if (there) store->put(a, NULL, 0), store->noted();
+        else vec_push(&held, ((Peer){.addr = xstrdup(a), .afresh = true})), late_put(&held.v[held.n - 1]);
+        peer_path(a, path, sizeof path);
+        file_later(path, NULL, 0, 0, NULL, NULL);
+        free(a);
+    }
     pthread_mutex_unlock(&peer_lock);
-    free(a);
 }
 
 // ── The setup message ───────────────────────────────────────────
@@ -361,7 +544,7 @@ bool pgp_autocrypt_is_setup(const Mime *m, char begin[8]) {
     if (hint) sscanf(hint + 17, " %7[0-9]", begin);
     return p;
 }
-bool pgp_autocrypt_setup(const Mime *m, const char *code, char err[CRYPT_ERR]) {
+CLEAN(bool, pgp_autocrypt_setup, BELOW_256K, (const Mime *m, const char *code, char err[CRYPT_ERR]), (m, code, err)) {
     char begin[8], digits[64];
     int n = 0;
     err[0] = 0;
@@ -373,7 +556,7 @@ bool pgp_autocrypt_setup(const Mime *m, const char *code, char err[CRYPT_ERR]) {
         digits[n++] = *s;
     }
     digits[n] = 0;
-    if (n != 44) { CRYPT_SAY(err, tr("The code has 36 digits, in nine groups of four.")); return false; }
+    if (n != 44) { wipe(digits, sizeof digits); CRYPT_SAY(err, tr("The code has 36 digits, in nine groups of four.")); return false; }
     CryptoResult r;
     Mime data = {.type = (char *)"application/octet-stream", .body = p->body};
     pgp_open(&data, digits, &r);

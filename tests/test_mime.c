@@ -1,5 +1,8 @@
 // uses: base/base.c pim/mime.c pim/mime_code.c pim/mime_head.c pim/mime_write.c pim/charset.c mail/plain.c
+#include <sys/stat.h>
+#include <unistd.h>
 #include "pim/mime_code.h"
+bool draft_bytes(const OutFile *f, Buf *out); bool draft_bytes(const OutFile *f, Buf *out) { return read_file(f->path, out); } // the door, which has a test of its own (test_compose.c)
 
 static int bad, checks;
 #define CHECK(x) (checks++, (x) ? 0 : (bad++, printf("%s:%d: %s\n", __FILE__, __LINE__, #x)))
@@ -188,6 +191,28 @@ static void test_charsets(void) {
     CHARSET("shift_jis", "\x93\xFA\x80\x96\x7B", "日\uFFFD本");
     CHARSET(NULL, "caf\xE9", "café");
     CHARSET("us-ascii", "ქ", "ქ");
+    // Nothing says what it is, or something else than it is (770)
+    CHARSET("us-ascii", "\xCF\xF0\xE8\xE2\xE5\xF2, \xEA\xE0\xEA \xE4\xE5\xEB\xE0?", "Привет, как дела?");
+    CHARSET("utf-8", "\xCF\xF0\xE8\xE2\xE5\xF2, \xEA\xE0\xEA \xE4\xE5\xEB\xE0?", "Привет, как дела?");
+    CHARSET("us-ascii", "\xF0\xD2\xC9\xD7\xC5\xD4, \xCB\xC1\xCB \xC4\xC5\xCC\xC1?", "Привет, как дела?");
+    CHARSET("us-ascii", "Il a \xE9t\xE9 tr\xE8s f\xE2" "ch\xE9, \xE0 No\xEBl, o\xF9 \xE7" "a?", "Il a été très fâché, à Noël, où ça?");
+    CHARSET("us-ascii", "Gr\xFC\xDF" "e aus K\xF6ln, sch\xF6ne \xDC" "berraschung f\xFCr \xC4rzte", "Grüße aus Köln, schöne Überraschung für Ärzte");
+    static const char greek[] = "\xCA\xE1\xEB\xE7\xEC\xDD\xF1\xE1, \xF4\xE9 \xEA\xDC\xED\xE5\xE9\xF2 \xF3\xDE\xEC\xE5\xF1\xE1;", few[] = "\xCF\xF0";
+    CHECK(!charset_guess_cyrillic(greek, sizeof greek - 1) && !charset_guess_cyrillic(few, 2) && !charset_guess_cyrillic("", 0)); // never what is only possible
+}
+static void test_flowed(void) { // 762, 768
+    char *t = mime_unflow("Dear Ana,\n\nthis is one \nlong line.\n From here\n> one \n> two\n>> deep \nmine\n-- \nMe \n");
+    SAME(t, "Dear Ana,\n\nthis is one long line.\nFrom here\n> one two\n>> deep \nmine\n-- \nMe "); free(t);
+    Draft d = {.plain = true, .text = "Look:\n-- https://example.com/a/very/long/path/that/goes/on/and/on/and/does/not/end/before/the/line/ends\nMy answer is no."};
+    Buf b = {0};
+    mime_build(&d, NULL, &b);
+    CHECK(strstr(b.p, "\r\n-- https://example.com") && !strstr(b.p, "\r\n-- \r\n"));
+    buf_free(&b);
+    Email e; // the footer of a list is not the whole letter (766)
+    Mime *m = open_letter("Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/html\n\n<p>The zebrafinch</p>\n--b\nContent-Type: text/plain\n\nThe list\n--b--", &e);
+    CHECK(strstr(e.text, "zebrafinch") && strstr(e.text, "The list") && strstr(e.html, "The list")); free_email(&e); mime_free(m);
+    m = open_letter("Content-Type: text/plain; charset=koi8-r\n\nПривет\n", &e); // the label lies
+    SAME(e.text, "Привет\n"); free_email(&e); mime_free(m);
 }
 
 // ── Whole letters ───────────────────────────────────────────────
@@ -289,7 +314,7 @@ static void test_build(void) {
     buf_str(&eml.data, "Subject: x\n\nინ\n");
     vec_push(&d.files, img); vec_push(&d.files, pdf); vec_push(&d.files, eml);
     Buf out = {0};
-    mime_build(&d, &me, &out);
+    CHECK(mime_build(&d, &me, &out) == -1);
     for (const char *s = out.p; *s;) { // the limits of RFC 5322: lines and clean ends
         size_t n = strcspn(s, "\n");
         CHECK(n && s[n - 1] == '\r' && s[n] == '\n');
@@ -393,9 +418,32 @@ static void test_lines(void) {
     CHECK(str_eq(e.from.v[0].name, "Eve I agree -- Evil") && str_eq(e.to.v[0].name, "ecilA") && str_eq(e.subject, "One Two Three") && str_eq(e.files.v[0].name, "a bfdp.exe"));
     free_email(&e); mime_free(m);
 }
+// A file that is read only now: it is there and whole, or the one who sends hears which one is not. Never an empty one in its place, or another than was attached (705)
+static void files_whole(void) {
+    char dir[] = "/tmp/fosta-whole-XXXXXX", path[60];
+    CHECK(mkdtemp(dir) != NULL);
+    snprintf(path, sizeof path, "%s/plan.pdf", dir);
+    enum { THERE, SHORTER, LONGER, EMPTY, GONE, FOLDER, WAYS };
+    for (int inside = 0; inside < 2; inside++) for (int way = 0; way < WAYS; way++) { // inside: a picture in the text
+        static const char *const HAS[] = {"the plan", "the pl", "the plan, and more", ""};
+        if (way < GONE) CHECK(write_file(path, HAS[way], strlen(HAS[way]), 0600));
+        if (way == FOLDER) CHECK(!mkdir(path, 0700));
+        Draft d = {.html = "<p>x <img src=\"cid:p@x\"></p>", .text = "x"};
+        vec_push(&d.files, ((OutFile){.name = "first.txt", .type = "text/plain", .size = 3}));
+        buf_str(&d.files.v[0].data, "one");
+        vec_push(&d.files, ((OutFile){.name = "plan.pdf", .type = "application/pdf", .path = path, .size = 8, .cid = inside ? "p@x" : NULL}));
+        Buf out = {0};
+        CHECK(mime_build(&d, NULL, &out) == (way == THERE ? -1 : 1));
+        CHECK((strstr(out.p, "dGhlIHBsYW4=") != NULL) == (way == THERE));
+        buf_free(&out); buf_free(&d.files.v[0].data); vec_free(&d.files);
+        if (way == FOLDER) rmdir(path); else unlink(path);
+    }
+    rmdir(dir);
+}
 int main(void) {
+    files_whole();
     test_lines();
-    test_words(); test_params(); test_addrs(); test_dates(); test_charsets(); test_nested(); test_damage(); test_build(); test_noise();
+    test_words(); test_params(); test_addrs(); test_dates(); test_charsets(); test_flowed(); test_nested(); test_damage(); test_build(); test_noise();
     printf("mime: %d checks, %d bad\n", checks, bad);
     return bad != 0;
 }

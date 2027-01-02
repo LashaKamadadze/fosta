@@ -1,0 +1,5 @@
+# size 1000 800
+click "Giorgi, me, Bookshelf"
+wait 300
+key ctrl+shift+\
+wait 1500

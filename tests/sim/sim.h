@@ -38,7 +38,7 @@ enum { PLANS = 5 };
 // What a power cut leaves, by the file system (README.md). FS_ANY: only what POSIX promises
 typedef enum { FS_EXT4, FS_BTRFS, FS_ANY, FS_COUNT } Fs;
 extern const char *const FS_NAMES[FS_COUNT];
-typedef struct { bool used, dir, dirty; int mode; i64 mtime, dirtied, synced; Bytes now, kept; } Ino; // synced: brought to the disk last, 0 never
+typedef struct { bool used, dir, dirty, ram; int mode; i64 mtime, dirtied, synced; Bytes now, kept; } Ino; // synced: brought to the disk last, 0 never. ram: it lies in $XDG_RUNTIME_DIR, which is memory: never full nor slow, there after a kill, and gone when the power goes
 typedef struct { char *path; int ino; } Name;
 typedef struct { Name *v; int n, cap; } Names;
 typedef struct { i64 at; char *path, *to; int ino; bool noted; } NameOp; // to: renamed; ino < 0: gone; noted: stands in btrfs's log, which the next fsync of whatever file brings
@@ -61,7 +61,7 @@ typedef struct Wire {
     i64 up_at, down_at;    // when the last piece arrives: they do not overtake each other
     bool asking;           // a request is under way
     Fault fault; size_t fault_at; int fault_arg; // of this request
-    bool stream;           // an event stream
+    bool stream, far;      // an event stream; of W->far
     u32 owed; bool pushing;  // which states it has not been told of yet
     int asked;             // so many requests so far on this one
     int serving;           // events of the server's work that are still to come for it
@@ -74,6 +74,7 @@ typedef struct { i64 at; u64 order; EvKind kind; int wire; size_t n; void *data;
 
 typedef struct Server Server; // jmap.c
 typedef struct Person Person; // person.c
+typedef struct Moves Moves;   // person.c
 
 typedef struct {
     u64 seed, chance[R_COUNT];
@@ -82,13 +83,23 @@ typedef struct {
     u64 hash, steps, threads, switches;
     int effects, armed_at;           // armed_at: the number of the effect from which plans count; -1 not yet
     i64 ended; bool ended_full;      // the life before this one; and the disk was full then
+    i64 first_end;                   // of the lives since the person was there last: some are over before he can look
     i64 log_sure, began;             // when the power went last: local.log was certain up to there; when this life began
-    i64 cuts[8], sures[8]; int n_cuts; // when the power went, and log_sure then
+    i64 starts[32], ends[32]; int hows[32]; // when each life began and ended, and how
+    i64 cuts[8], sures[8], lit[8]; int n_cuts; // when the power went, and log_sure then, and since when that run had been there
     int life, last_end;              // last_end: how the life before this one ended
     u8 kinds[4096]; int met[F_KINDS]; // what each effect after the arming was: 'd' of the disk, 's' on the wire, 'r' the first of a request; and the faults that were met
     int only_fs;                     // SIM_FS: power cuts of this file system only, + 1
+    int at;                          // SIM_AT=sent, back or gone: the power goes in the very moment in which "Sent to" is said, a letter opens again after Undo, or the person deletes his file. 1, 2, 3
+    bool all_choices;                // SIM_CHOICES=1: every run is about the settings, the lock and the list of accounts (choices_play in person.c)
+    bool all_moves;                  // SIM_MOVES=1: every run is about letters that go from one account into another (moves_play in person.c)
     bool all_encrypt;                // SIM_ENCRYPT=1: every run is about the open version of a letter that is encrypted now
     bool all_files;                  // SIM_FILES=1: files in every run
+    bool all_photos;                 // SIM_PHOTOS=1: and each is a photo that says where it was taken, which may never leave this computer
+    bool all_full;                  // SIM_FULL=1: after Send the server has no time, then the disk becomes full, an answer is lost, and the program is killed
+    bool all_closes;                 // SIM_CLOSES=1: until the trouble is over the server closes the connection after every answer, and says so
+    bool all_slow;                   // SIM_SLOW=1: in every run the disk is slow for a while, and mostly the program dies or the power goes meanwhile
+    bool all_busy; i64 busy_from, busy_to; // SIM_BUSY=1: the server says for up to five minutes, and to everything, that it is busy. That costs the person no order
     bool all_rot;                    // SIM_ROT=1: every run is killed once, and then the file with the letters cannot be read
     bool loud, quiet_faults;         // loud: the log; quiet_faults: no more of them, the rest is for coming to an end
     Plan plan[PLANS];
@@ -99,8 +110,10 @@ typedef struct {
     u64 order;
     i64 down_until;                  // no network
     int requests;
+    i64 refused;                     // when it last would not take a letter, because a file in it had been forgotten, or for what else
+    bool key_old;                    // a power cut brought back the secrets of before: a key made since is gone
     i64 bad_wire, bad_server;        // when something went wrong last on the way to the server; and when it last said that it cannot or will not
-    Server *server;
+    Server *server, *far;            // far: another server, or somebody's account at the first one, see Server.shared. Only where letters move
     Person *person;
     char *known;                     // known.txt: what the program is known to do wrong. Counted, and the run goes on
     int knowns; char known_what[300];
@@ -122,6 +135,8 @@ extern bool sim_on;                  // false: the functions of libc are the rea
 void order_begin(void);              // this thread is the first one
 void turn(void);                     // others may come first
 void pass_time(i64 ns);              // it took so long, and others go on meanwhile
+bool window_up(void);                // the program has one, and is not ending (person.c)
+void still_disk(i64 from);           // and it was the disk that was waited for, since then
 bool sleep_on(const void *what, i64 until); // until somebody calls rouse(what), or the time (0: for ever); false: the time
 void rouse(const void *what, bool all);
 void due_run(void);                  // what the world has to do by now
@@ -155,6 +170,7 @@ void wire_answer(Wire *w, const void *p, size_t n, bool last); // the server spe
 void wire_life_over(void);
 Wire *wire_of(int id);
 void server_new(void);
+void server_far(bool shared);        // the other one
 void server_post(int n);              // so many letters from somebody else come into the inbox
 void server_bytes(Wire *w);          // more has come
 void server_gone(Wire *w);

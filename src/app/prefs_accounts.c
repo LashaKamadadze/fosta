@@ -46,6 +46,7 @@ static void identity_write(void) {
     if (!a || !addr_valid(text(&ac.id_email))) return; // stays dirty, the page says why
     Buf html = {0};
     if (!editor_empty(ac.sig)) editor_html(ac.sig, &html);
+    if (cfg.photo_place) photo_places_in_text(&html); // a signature goes to the server, and into every letter
     Identity i = {.id = ac.identity, .name = (char *)text(&ac.id_name), .email = (char *)text(&ac.id_email), .signature_html = html.p};
     Identity *old = NULL;
     for (int k = 0; k < a->identities.n; k++) if (ac.identity && str_eq(a->identities.v[k].id, ac.identity)) old = &a->identities.v[k];
@@ -173,7 +174,7 @@ static const char *state_text(const Account *a, Color *c) {
         return tr("Connected");
     case ACC_CONNECTING: return tr("Connecting");
     case ACC_OFFLINE: *c = t->warn; return tr("Offline. It will connect again by itself");
-    case ACC_AUTH: *c = t->danger; return tr("The server did not accept the password");
+    case ACC_AUTH: *c = t->danger; return mail_key_file() ? tr("The file with the passwords does not open") : a->error && *a->error ? a->error : tr("The server did not accept the password");
     case ACC_ERROR: *c = t->danger; return a->error && *a->error ? a->error : tr("The connection does not work");
     }
     return "";
@@ -219,17 +220,20 @@ static void shared_page(Account *a) {
 }
 const char *account_lost(int id) { // (446)
     UI *ui = app.ui;
-    int letters = 0, changes = 0, *open = arena_alloc(&ui->frame, (size_t)(app.composers.n + 1) * sizeof(int));
+    int letters = 0, changes = 0, later = 0, *open = arena_alloc(&ui->frame, (size_t)(app.composers.n + 1) * sizeof(int));
     for (int i = 0; i < app.composers.n; i++) open[i] = app.composers.v[i]->d.draft_email; // these stay open, unless everything goes
     for (int i = 0; i < account_count(); i++) {
         const Account *a = account_at(i);
-        if (id ? a->id == id : !a->parent) letters += account_unsent(a->id, open, id ? app.composers.n : 0), changes += account_waiting(a->id);
+        if (id ? a->id == id : !a->parent) letters += account_unsent(a->id, open, id ? app.composers.n : 0), changes += account_waiting(a->id), later += account_held(a->id);
     }
     const char *one = !letters ? "" : letters == 1 ? tr("1 letter has not been sent yet and will be lost.") : arena_printf(&ui->frame, tr("%d letters have not been sent yet and will be lost."), letters);
     const char *file = (id ? exports_from(id) : exports_busy()) ? tr("The export is not finished. What was written so far will be thrown away.") : "";
     if (*file) one = *one ? arena_printf(&ui->frame, "%s %s", one, file) : file;
-    if (!changes) return one;
-    const char *two = changes == 1 ? tr("1 change is not on the server yet and will be lost.") : arena_printf(&ui->frame, tr("%d changes are not on the server yet and will be lost."), changes);
+    const char *two = !changes ? "" : changes == 1 ? tr("1 change is not on the server yet and will be lost.") : arena_printf(&ui->frame, tr("%d changes are not on the server yet and will be lost."), changes);
+    if (*two) one = *one ? arena_printf(&ui->frame, "%s %s", one, two) : two;
+    if (!later) return one;
+    two = later == 1 ? tr("1 scheduled letter is on the server and will still be sent at its time. If you do not want that, take it back first.")
+        : arena_printf(&ui->frame, tr("%d scheduled letters are on the server and will still be sent at their time. If you do not want that, take them back first."), later);
     return *one ? arena_printf(&ui->frame, "%s %s", one, two) : two;
 }
 static void account_page(Account *a) {

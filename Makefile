@@ -8,10 +8,23 @@
 B ?= build
 CC = gcc
 CFLAGS = -std=gnu23 -O2 -g -Wall -Wextra -Wshadow -Wno-missing-field-initializers -Isrc -MMD -MP
+CFLAGS += -ffile-prefix-map=$(CURDIR)=. # the debug information does not say in whose folder it was built
 LDFLAGS =
+# It reads what strangers send. So memory begins as zeros, a check that fails ends the program, and nobody jumps to where nothing begins.
+# In every build, so that the tests see what is shipped
+ARCH := $(firstword $(subst -, ,$(shell $(CC) -dumpmachine)))
+CFLAGS += -fPIE -fno-strict-aliasing -ftrivial-auto-var-init=zero -fstrict-flex-arrays=3 -fstack-protector-strong -fstack-clash-protection -fno-strict-overflow
+# Also the gaps in a struct and the rest of a union. gcc 15 and later; clang does not know it
+CFLAGS += $(shell $(CC) -fzero-init-padding-bits=all -E -x c /dev/null >/dev/null 2>&1 && echo -fzero-init-padding-bits=all)
+CFLAGS += $(if $(filter x86_64,$(ARCH)),-fcf-protection=full) $(if $(filter aarch64,$(ARCH)),-mbranch-protection=standard)
+CFLAGS += -fzero-call-used-regs=used # no function leaves in a register what it had there: see regs_wipe
+LDFLAGS += -pie -Wl,-z,relro,-z,now,-z,noexecstack
 ifdef SAN
 CFLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer -O1
 LDFLAGS += -fsanitize=address,undefined
+else
+CFLAGS += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3
+CFLAGS += -fno-asynchronous-unwind-tables -fno-unwind-tables # nothing here unwinds; a debugger reads the debug information
 endif
 # The same code as above, so that what the tests see is what we ship; only the linker packs it tighter
 ifdef RELEASE
@@ -30,8 +43,12 @@ $(B)/%.o: src/%.c
 R = $(B)/release
 release:
 	+$(MAKE) B=$(R)/obj RELEASE=1 $(R)/obj/fosta
+ifdef NOSTRIP # whoever packs it takes the debug information out
+	cp $(R)/obj/fosta $(R)/fosta
+else
 	objcopy --only-keep-debug $(R)/obj/fosta $(R)/fosta.debug
 	objcopy --strip-all --add-gnu-debuglink=$(R)/fosta.debug $(R)/obj/fosta $(R)/fosta
+endif
 
 # A test names the source files it needs in its first line: // uses: base/base.c draw/*.c
 # They are compiled once and shared by all tests; SAN=1 keeps its own set.
@@ -42,9 +59,11 @@ $(TO)/%.o: src/%.c
 USES = $(shell head -n1 tests/test_$(T).c | sed 's,^// uses:,,')
 TOBJ = $(patsubst src/%.c,$(TO)/%.o,$(wildcard $(addprefix src/,$(USES))))
 ifdef T
-$(TO)/tests/$(T): tests/test_$(T).c $(TOBJ) $(wildcard tests/*.h)
+# One that is made of another test (#include "test_jmap.c") is built anew with it
+WITH := $(addprefix tests/,$(shell sed -n 's/^\#include "\(test_.*\.c\)".*/\1/p' tests/test_$(T).c))
+$(TO)/tests/$(T): tests/test_$(T).c $(TOBJ) $(wildcard tests/*.h) $(WITH)
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter-out %.h,$^) $(LIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_$(T).c $(TOBJ) $(LIBS)
 test-one: $(TO)/tests/$(T)
 	$(TO)/tests/$(T)
 endif
@@ -55,7 +74,7 @@ TESTS := $(patsubst tests/test_%.c,%,$(wildcard tests/test_*.c))
 test:
 	@$(MAKE) -s -j$(JOBS) -k test-objects || true
 	@mkdir -p $(TO)/log; rm -f $(TO)/log/*; printf '%s\n' $(TESTS) | xargs -P$(PAR) -I% sh -c \
-	  '$(MAKE) -s B=$(B) SAN=$(SAN) T=% test-one >$(TO)/log/% 2>&1 && mv $(TO)/log/% $(TO)/log/%.ok || { mv $(TO)/log/% $(TO)/log/%.bad; echo "FAILED %"; tail -5 $(TO)/log/%.bad; }'
+	  '$(MAKE) -s B=$(B) SAN=$(SAN) T=% test-one >$(TO)/log/% 2>&1 && mv $(TO)/log/% $(TO)/log/%.ok || { mv $(TO)/log/% $(TO)/log/%.bad; echo "FAILED %"; grep -E "^(tests/| *line [0-9])" $(TO)/log/%.bad | head -20; grep -vE "^make" $(TO)/log/%.bad | tail -20; }'
 	@echo "$$(ls $(TO)/log/*.ok 2>/dev/null | wc -l) passed, $$(ls $(TO)/log/*.bad 2>/dev/null | wc -l) failed"; ! ls $(TO)/log/*.bad >/dev/null 2>&1
 test-objects: $(SRC:src/%.c=$(TO)/%.o)
 clean:

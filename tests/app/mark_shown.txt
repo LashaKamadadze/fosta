@@ -1,0 +1,28 @@
+# "Mark all as read" is about the list that stands there: a label, a search, one part of the inbox. Undo and the number say the same
+size 1440 1700 1
+wait 300
+key /
+type from:nino
+key enter
+wait 300
+cmd mark-all-read
+check undo Marked 1 letter as read
+key ctrl+z
+key esc
+key esc
+click "Money" treeitem
+wait 200
+# None of these three is unread: nothing is offered, and the key does nothing
+cmd mark-all-read
+click "All inboxes" treeitem
+click "Sort and view"
+click "Split the inbox"
+click "Newsletters" tab
+wait 200
+cmd mark-all-read
+check undo Marked 1 conversation as read
+click "All" tab
+wait 200
+cmd mark-all-read
+check undo Marked 11 conversations as read
+quit

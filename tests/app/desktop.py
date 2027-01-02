@@ -2,7 +2,9 @@
 and addresses, light and dark, starting at login. Run by desktop.sh.
 What waits for somebody else's change is printed as OPEN and only fails with
 STRICT=1."""
+import hashlib
 import os
+import subprocess
 import sys
 import time
 import traceback
@@ -273,27 +275,256 @@ def test_colours(d):
     holds(soon(lambda: at() == (0x17, 0x20, 0x2C), 3), 'and dark again')
 
 
+def belongings(d):
+    """What is the person's: settings, keys, lock, words, the start at login, each with what is in it and when it was written"""
+    out = {}
+    for top in ('config', 'data', 'cache', 'home'):
+        for at, dirs, files in os.walk(d.path(top)):
+            for n in dirs + files:
+                p = os.path.join(at, n)
+                if 'fontconfig' in p: continue  # not ours: other programs of the desktop write it when they first start
+                out[os.path.relpath(p, d.dir)] = 'folder' if n in dirs else (hashlib.sha256(open(p, 'rb').read()).hexdigest(), os.stat(p).st_mtime_ns, oct(os.stat(p).st_mode))
+    return out
+
+
+def person(d, lock=False):
+    """Somebody who has used Fosta before, without an account just now"""
+    def put(name, text):
+        os.makedirs(os.path.dirname(d.path(name)), exist_ok=True)
+        open(d.path(name), 'w').write(text)
+        os.chmod(d.path(name), 0o600)
+    put('config/fosta/settings', '# mine\ntheme = light\ntext_scale = 1.15\nclock = 12\nmine.own = yes\n')
+    put('config/fosta/allowed-senders', '# Pictures in letters from these senders load without asking\n@far.example\n')
+    put('config/fosta/words.txt', 'kvali\n')
+    put('config/autostart/ge.fosta.Mail.desktop', '[Desktop Entry]\nType=Application\nName=Fosta\nExec=fosta\n')
+    put('data/fosta/keys/autocrypt', '11\n')
+    put('data/fosta/keys/0123456789ABCDEF0123456789ABCDEF01234567.pgp', 'not a key that anybody could read, but mine')
+    put('data/fosta/emoji', '3\n')
+    if lock:
+        salt = bytes(range(16))
+        put('data/fosta/lock', 'pbkdf2-sha256 1000 %s %s\n' % (salt.hex(), hashlib.pbkdf2_hmac('sha256', b'real one', salt, 1000).hex()))
+
+
+def differ(was, now):
+    return ', '.join(sorted(k for k in was.keys() | now.keys() if was.get(k) != now.get(k)))
+
+
+def test_demo_alone(d):
+    """--demo: whatever is turned, made or deleted in it stays in it, and goes with it"""
+    desktop(d)
+    d.ask('start_secrets()')
+    person(d, lock=True)
+    was = belongings(d)
+    p = d.fosta('--demo')
+    d.see('New letter')  # it is not locked: that lock is not the demo's
+    own = d.path('run/fosta-open/%d-0' % p.pid)
+    holds(os.path.isdir(own + '/config'), 'it has folders of its own')
+    holds('text_scale = 1.15' in open(own + '/config/settings').read(), 'and begins with the settings of the person')
+    d.press('Settings')
+    holds(d.see('Start when you log in', 'switch') and not d.find('Start when you log in', 'switch')[3] & 1 << 4, 'nothing in it starts at login')
+    d.press('Start when you log in', 'switch')
+    d.press('Start without a window', 'switch')
+    holds(soon(lambda: os.path.exists(own + '/config/autostart/ge.fosta.Mail.desktop')), 'what it writes for the login lies there')
+    d.press('Look', 'page tab')
+    d.press('Dark')
+    holds(soon(lambda: 'theme = dark' in open(own + '/config/settings').read()), 'its settings are written there')
+    holds(not d.has('ge.fosta.Mail'), 'it is not taken for the running Fosta')
+    q = d.fosta('--calendar')  # the real one starts beside it, and is locked
+    holds(soon(lambda: d.has('ge.fosta.Mail')) and q.poll() is None, 'the real one starts beside it')
+    holds(soon(lambda: d.find('Unlock')), 'and is locked')
+    holds(d.stop(q) == 0, 'the real one ends')
+    now = belongings(d)
+    for k in ('cache/fosta', 'cache/fosta/fonts', 'data/fosta/local.log', 'data/fosta/letters'):
+        now.pop(k, None)  # of the real one
+    d.press('About', 'page tab')
+    holds(d.stop(p) == 0, 'the demo ends')
+    holds(not differ(was, now), 'nothing of the person has changed: ' + differ(was, now))
+    holds(not os.path.exists(own), 'and nothing is left of the demo')
+    holds(d.ask('len(secrets.items), secrets.prompts') == '(0, 0)', 'the keyring was left alone')
+
+
+def test_look_around(d):
+    """Looking around, and then a real account: a passphrase, a key, a word and a sender are of the demo, and the real ones are there again"""
+    d.ask('start_secrets()')
+    d.ask('secrets.lock(False)')
+    person(d, lock=True)
+    was = belongings(d)
+    script = d.path('script.txt')
+    open(script, 'w').write(LOOK.replace('P12', os.path.join(os.path.dirname(os.path.abspath(__file__)), '../pgp/fix/lia.p12')))
+    r = subprocess.run([d.program, '--headless', script, 'mailto:nino@post.example?subject=Before'], env=dict(d.env, FOSTA_HOME_OK='1', FOSTA_PATIENCE='5'), capture_output=True, text=True, timeout=120)
+    holds(r.returncode == 0, 'the script: ' + (r.stdout + r.stderr)[-600:])
+    now = belongings(d)
+    for k in ('cache/fosta', 'cache/fosta/fonts', 'data/fosta/accounts.json', 'data/fosta/local.log', 'data/fosta/key.public', 'data/fosta/key.check', 'data/fosta/secrets', 'data/fosta/secrets/where', 'data/fosta/secrets/where.lock'):
+        now.pop(k, None)  # of the real one, which begins and ends here
+    holds(not differ(was, now), 'nothing of the person has changed: ' + differ(was, now))
+    holds(not [n for n in os.listdir(d.path('run/fosta-open')) if n[0].isdigit()], 'and nothing is left of the demo')
+    holds('smime' not in d.ask('[i.attrs for i in secrets.items.values()]'), 'the keyring was left alone: ' + d.ask('[i.attrs for i in secrets.items.values()]'))
+
+
+LOOK = '''
+expect "Unlock"
+type real one
+key enter
+wait 600
+absent "Unlock"
+click "Look around first"
+expect "New letter"
+# What was begun before is there; what is written now is the demo's
+expect "Subject" text
+cmd settings
+click "Look" tab
+click "Dark"
+check theme dark
+# A passphrase, and the lock that comes of it
+click "Privacy" tab
+scroll 640 400 0 2000
+wait 300
+click "Set a passphrase"
+type demo phrase
+key tab
+type demo phrase
+key enter
+expect "Lock now"
+click "Lock now"
+expect "Unlock"
+type demo phrase
+key enter
+wait 2500
+absent "Unlock"
+# A key
+cmd settings
+click "Privacy" tab
+wait 200
+scroll 800 500 0 3000
+wait 300
+click "Create" button
+wait 200
+scroll 800 500 0 3000
+wait 300
+click "Passphrase" password
+type abc defg
+click "The same again" password
+type abc defg
+key enter
+wait 3000
+absent "Create the key"
+expect "Open" button
+# A certificate with its secret key, whose seal goes into a keyring: in the demo not into the person's
+drop "Add a key you have" label P12
+expect "Passphrase of the file" password
+click "Passphrase of the file" password
+type pw
+key enter
+expect "Added the certificate"
+scroll 800 500 0 3000
+expect "lia@"
+click "Accounts" tab
+click "Add an account"
+expect "Another account"
+type ana@example.com
+click "Set up by hand"
+wait 500
+click "Server" text
+type 127.0.0.1:1
+key tab
+key tab
+type not a real one
+wait 300
+click "Sign in"
+wait 3000
+expect "Sign in"
+# The demo is over: the person's own settings, and the letter from before, with nothing of the demo in it
+check theme light
+check writing 1
+print over
+click "Another address"
+wait 300
+click "Look around first"
+expect "New letter"
+check theme light
+cmd settings
+click "Privacy" tab
+scroll 640 400 0 2000
+wait 300
+expect "Set a passphrase"
+quit
+'''
+
+
+def test_password_copied(d):
+    """Beside Fosta runs a real program that keeps all that is ever copied (cliphist, by wl-paste --watch). A password that is copied out of Fosta it does not get. One that
+    another program copied it has before Fosta sees anything of it, and it keeps it when the clipboard is emptied afterwards: that Fosta empties it would take back nothing"""
+    desktop(d)
+    def run(cmd):  # wl-copy goes on in the background, and must not hold our end of a pipe
+        with open(d.path('said'), 'w+') as f:
+            subprocess.run(cmd, shell=True, env=d.env, stdout=f, stderr=subprocess.DEVNULL, timeout=20)
+            f.seek(0)
+            return f.read()
+    d.running.append(subprocess.Popen(['wl-paste', '--watch', 'cliphist', 'store'], env=d.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    kept = lambda word: any(line.split('\t', 1)[-1].strip() == word for line in run('cliphist list').splitlines())
+    d.fosta()
+    d.see('Welcome to Fosta')
+    until(d.windows, 8, 'the window')
+    focus = lambda n: d.at(d.owner, n[4], 'GrabFocus', None, 'Component')
+
+    def write(field, words):
+        """Into this field, and it stands there: on a busy machine a key may come before the field has the focus"""
+        for _ in range(6):
+            focus(field())
+            run('wtype -M ctrl a -m ctrl; wtype "%s"' % words)
+            if soon(lambda: field() and field()[2] == words, 3): return
+        raise Failed('"%s" cannot be written' % words)
+
+    def copied(field, words, write=False):
+        for _ in range(6):
+            focus(field())
+            if write: run('wtype -M ctrl a -m ctrl; wtype "%s"' % words)
+            run('wtype -M ctrl a -m ctrl; wtype -M ctrl c -m ctrl')
+            if soon(lambda: run('wl-paste -n') == words, 3): return True
+        return False
+    write(lambda: d.find('Your email address', 'entry'), 'ana@mail.localhost')  # leads nowhere but to this computer
+    d.press('Continue')
+    d.see('Try again', 'button', 30)
+    d.press('Set up by hand')
+    name, secret = lambda: d.find('Your name', 'entry'), lambda: d.find('Password', 'password text')  # which never tells what is in it
+    d.see('Your name', 'entry')
+    write(name, 'Ana Marble')
+    holds(copied(name, 'Ana Marble') and soon(lambda: kept('Ana Marble')), 'what is copied goes into the history: that one runs')
+    d.press('Show password')
+    holds(copied(secret, 'geheim-7-words', write=True), 'the password that is shown can be copied: ' + run('wl-paste -n'))
+    run('printf after-it | wl-copy')  # the history has gone on since
+    holds(soon(lambda: kept('after-it')) and not kept('geheim-7-words'), 'but the history does not get it: ' + run('cliphist list'))
+    run('printf from-elsewhere | wl-copy')
+    holds(soon(lambda: kept('from-elsewhere')), 'one that another program copied is in the history at once, before anybody pastes it')
+    run('wl-copy --clear')
+    holds(soon(lambda: run('wl-paste -n') == '') is not None and kept('from-elsewhere'), 'and it stays there when the clipboard is emptied')
+    run('printf from-a-manager | wl-copy --sensitive')
+    there = soon(lambda: run('wl-paste -n') == 'from-a-manager')
+    run('printf last-of-all | wl-copy')
+    holds(there and soon(lambda: kept('last-of-all')) and not kept('from-a-manager'), 'only who copies can say that it is a secret')
+
+
 def test_login(d):
     desktop(d)
     p = begin(d)
-    file = d.path('config/autostart/ge.fosta.Mail.desktop')
+    file = d.path('run/fosta-open/%d-0/config/autostart/ge.fosta.Mail.desktop' % p.pid)  # what is turned on while looking around stays there
     line = lambda: next((l[5:].strip() for l in open(file) if l.startswith('Exec=')), '') if os.path.exists(file) else ''
     d.press('Settings')
     d.press('Start when you log in', 'switch')
     holds(soon(lambda: line() == 'fosta'), 'an autostart file: ' + line())
     d.press('Start without a window', 'switch')
     holds(soon(lambda: line() == 'fosta --hidden'), 'that starts it hidden: ' + line())
+    args = line().split()[1:]
+    d.press('Start when you log in', 'switch')
+    holds(soon(lambda: not os.path.exists(file)), 'and off again')
+    holds(not os.path.exists(d.path('config/autostart')), 'nothing of it is where the desktop looks')
     holds(d.stop(p) == 0, 'it ends well when told to')
     d.ask('watcher.items.clear()')
-    p = d.fosta(*line().split()[1:])
+    p = d.fosta(*args)
     holds(soon(lambda: d.ask('len(watcher.items)') == '1') and not d.windows() and p.poll() is None, 'started at login: an icon and no window')
     d.ask('item.open(watcher.items[-1])')
     d.ask('item.sni.call_activate(0, 0)')
     holds(soon(d.windows), 'a click opens the window')
-    d.press('Look around first')
-    d.press('Settings')
-    d.press('Start when you log in', 'switch')
-    holds(soon(lambda: not os.path.exists(file)), 'and off again')
 
 
 def test_activation(d):
@@ -362,7 +593,8 @@ def test_locked(d):
     holds(soon(still, 40), 'to the last letter')
     holds(d.stop(p) == 0, 'it ends well')
     handed = d.path('run/fosta-open')
-    holds(not os.path.isdir(handed) or not os.listdir(handed), 'and leaves nothing that it handed out')
+    left = [os.path.relpath(os.path.join(at, n), handed) for at, dirs, files in os.walk(handed) for n in dirs + files]
+    holds(not left, 'and leaves nothing that it handed out: ' + ', '.join(left))
 
 
 def test_first_letter(d):

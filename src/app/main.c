@@ -8,7 +8,6 @@
 #include <signal.h>
 #include <unistd.h>
 
-#define VERSION "0.1"
 
 static const char *private_dir;
 static int gone(const char *path, const struct stat *st, int kind, struct FTW *at) { (void)st, (void)kind, (void)at; return remove(path); }
@@ -39,7 +38,7 @@ static void on_signal_fd(int fd, int revents, void *user) {
 }
 
 static const char help[] =
-    APP_NAME " " VERSION ", mail for Wayland\n\n"
+    APP_NAME " " APP_VERSION ", mail for Wayland\n\n"
     "fosta [options] [mailto:address] [file ...]\n\n"
     "  --compose            start with a new letter\n"
     "  --calendar           start with the calendar\n"
@@ -50,7 +49,7 @@ static const char help[] =
     "  --headless SCRIPT    no window; run the commands in SCRIPT (see docs/headless.md in the source)\n"
     "  --scale S            scale of the headless window\n"
     "  --version, --help\n\n"
-    "Files: .eml and .mbox are imported, .ics too, and address books as .vcf, .csv or\n"
+    "Files: .eml, .msg and .mbox are imported, .ics too, and address books as .vcf, .csv or\n"
     ".ldif; any other file is attached to a new letter.\n";
 
 int main(int argc, char **argv) {
@@ -61,7 +60,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *value = i + 1 < argc ? argv[i + 1] : NULL;
         if (str_eq(a, "--help") || str_eq(a, "-h")) return fputs(help, stdout), 0;
-        if (str_eq(a, "--version")) return puts(APP_NAME " " VERSION), 0;
+        if (str_eq(a, "--version")) return puts(APP_NAME " " APP_VERSION), 0;
         if (str_eq(a, "--demo")) demo = true;
         else if (str_eq(a, "--hidden")) app_run.hidden = true;
         else if (str_eq(a, "--compose") || str_eq(a, "--calendar")) continue;
@@ -79,6 +78,7 @@ int main(int argc, char **argv) {
     app_run.headless = script != NULL;
     self_lock();
     if (app_run.headless) private_home();
+    else if (demo) demo_home_begin(); // so the fence below leaves the person's own folders outside
     char handed[1000];
     handed_dir(handed, sizeof handed);
     const char *const ours[] = {dir_config(), dir_data(), dir_cache(), handed};
@@ -102,6 +102,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    mail_files_begin(); // before anybody reads a file: the settings, the lock
     settings_load();
     if (theme) app_run.look = str_eq(theme, "light") ? 1 : str_eq(theme, "dark") ? 2 : 3;
     else if (app_run.headless) app_run.look = 2;
@@ -113,5 +114,7 @@ int main(int argc, char **argv) {
     if (app_run.headless) script_run(script);
     else loop_run();
     app_end();
+    mail_files_end(5);
+    loop_asides_end(5); // what is just being saved where the person chose
     return 0;
 }

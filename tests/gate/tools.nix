@@ -9,6 +9,12 @@ linkFarm "fosta-gate-tools" {
   openssl = openssl;
   gnupg = gnupg; # these two open what we have encrypted: tests/app/audit/bcc_alone.py
   rsop = rsop;
+  sequoia-sq = sequoia-sq; # with gnupg, rsop, openssl and these: tests/pgp/interop.sh, interop-smime.sh
+  nss = nss.tools;
+  java = jdk_headless;
+  bcprov = fetchurl { url = "https://repo1.maven.org/maven2/org/bouncycastle/bcprov-jdk18on/1.87/bcprov-jdk18on-1.87.jar"; hash = "sha256-EtLT3YKp7BXpLsfHlD7mT2CXxtwSwH6YTxaTt3Vluao="; };
+  bcpkix = fetchurl { url = "https://repo1.maven.org/maven2/org/bouncycastle/bcpkix-jdk18on/1.87/bcpkix-jdk18on-1.87.jar"; hash = "sha256-pEviZg1y7YhnM3K4zC1TolparycSL7gD7ZPwcUdTaqE="; };
+  bcutil = fetchurl { url = "https://repo1.maven.org/maven2/org/bouncycastle/bcutil-jdk18on/1.87/bcutil-jdk18on-1.87.jar"; hash = "sha256-r0bdOBVT/cRmzQwY+L8hRMfby3M37uPhbKsV6WYT3fA="; };
   poppler = poppler-utils;
   curl = curl;
   jq = jq;

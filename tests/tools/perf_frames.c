@@ -1,5 +1,5 @@
 // What a frame costs: the whole program, headless, with a clock that moves 1/120 s from frame to frame.
-//   perf_frames [scene ...]      scenes: list letter scroll long compose big pages (default: all of them)
+//   perf_frames [scene ...]      scenes: list beside letter scroll long compose big pages (default: all of them)
 // Built by perf.sh, which leaves src/app/main.c out of the link: this file brings it along.
 // For each scene: wall time of a frame (half of them, 99 of 100, the worst), processor time of the interface thread,
 // the part that is painting, frames over 8.3 ms, and instructions and cycles of all threads, which hardly depend on what else the machine does.
@@ -219,6 +219,26 @@ static void scene_list(void) {
     for (int i = 0; i < 240; i++) { headless_event(app.win, &(Event){.type = EV_MOTION, .x = list_x, .y = 100 + (float)(i * 3)}); one(); }
     end();
 }
+static void scene_beside(void) { // the same with the calendar beside the mail: compare with "list" and "letter"
+    cmd_run(CMD_BESIDE);
+    rest(.5);
+    begin("list, a calendar beside it");
+    scroll(list_x, 500, 300, 24);
+    scroll(list_x, 500, 300, -24);
+    end();
+    begin("pointer over that list");
+    for (int i = 0; i < 240; i++) { headless_event(app.win, &(Event){.type = EV_MOTION, .x = list_x, .y = 100 + (float)(i * 3)}); one(); }
+    end();
+    begin("letters opened beside it");
+    for (int i = 0; i < 10; i++) open_thread(row_thread(row_nth(i))), frames(60);
+    end();
+    close_letter();
+    begin("the calendar shut and opened");
+    for (int i = 0; i < 6; i++) cmd_run(CMD_BESIDE), frames(40);
+    end();
+    cmd_run(CMD_BESIDE);
+    rest(.4);
+}
 static void scene_letter(void) {
     begin("letters opened, with postmark");
     for (int i = 0; i < 10; i++) {
@@ -353,7 +373,7 @@ static void scene_pages(void) {
 }
 
 static const struct { const char *name; void (*run)(void); } scenes[] = {
-    {"list", scene_list}, {"letter", scene_letter}, {"scroll", scene_scroll}, {"long", scene_long}, {"compose", scene_compose}, {"pages", scene_pages}, {"big", scene_big}};
+    {"list", scene_list}, {"beside", scene_beside}, {"letter", scene_letter}, {"scroll", scene_scroll}, {"long", scene_long}, {"compose", scene_compose}, {"pages", scene_pages}, {"big", scene_big}};
 static char **chosen;
 static void drive(void *user) {
     (void)user;

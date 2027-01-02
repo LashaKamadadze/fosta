@@ -19,6 +19,7 @@ def ending(code):
         except ValueError: name = "?"
         return f"SIGNAL {n} {name}"
     return f"exit {code}" + (", as when it is asked to end: by quit, or by a SIGTERM" if not code else "")
+DOWN = ("scroll 650 400 0 2000", "scroll 750 900 0 2000", "wait 300")  # to the end of a page of the settings, in whatever window
 born = time.time()
 def stopped(*_):
     # As process 1 of a name space of its own (isolated.sh) this one would not even notice a SIGTERM, but the program ends with it, and
@@ -35,6 +36,8 @@ def check(ok, what, detail=""):
         where = [f for f in traceback.extract_stack()[:-1] if "/live/" in f.filename][-1]
         print(f"    NOT  {what}  ({os.path.basename(where.filename)}:{where.lineno}) {str(detail)[:600]}", flush=True)
     return bool(ok)
+lacks = []  # what this machine does not have, so that a test has nothing to look at
+def passed_over(why): lacks.append(why); note(why)
 def note(text):
     notes.append((current[0], text))
     print(f"    {text}", flush=True)
@@ -59,12 +62,14 @@ def same(fn, want, what, seconds=8):
 
 # ── The server, past the program ────────────────────────────────
 USING = ["urn:ietf:params:jmap:" + c for c in ("core", "mail", "submission", "vacationresponse", "sieve", "quota", "calendars", "contacts", "principals")]
+OTHER = os.environ.get("SERVER_IS", "")    # another server than Stalwart: tests/others
 class Server:
     def __init__(self, user):
         self.user = user
-        self.auth = "Basic " + base64.b64encode(f"{user}:{user}-secret".encode()).decode()
-        self.session = json.loads(self.http("/jmap/session"))
+        self.auth = "Basic " + base64.b64encode(f"{user}{'@example.org' if OTHER else ''}:{user}-secret".encode()).decode()
+        self.session = json.loads(self.http("/jmap/" if OTHER == "cyrus" else "/jmap/session"))
         self.using = [u for u in USING if u in self.session["capabilities"]]
+        if OTHER: self.using += [u for u in self.session["capabilities"] if "cyrusimap" in u or "james" in u]
         self.id = self.session["primaryAccounts"]["urn:ietf:params:jmap:mail"]
     def http(self, path, body=None, kind="application/json"):
         r = urllib.request.Request(path if path.startswith("http") else URL + path, data=body, headers={"Authorization": self.auth, "Content-Type": kind})
@@ -74,12 +79,12 @@ class Server:
             raise RuntimeError(f"{e.code}: {e.read()[:300]}") from None
     def ask(self, method, **args):
         body = {"using": self.using, "methodCalls": [[method, {"accountId": self.id, **args}, "0"]]}
-        name, answer = json.loads(self.http("/jmap/", json.dumps(body).encode()))["methodResponses"][0][:2]
+        name, answer = json.loads(self.http("/jmap" if OTHER == "james" else "/jmap/", json.dumps(body).encode()))["methodResponses"][0][:2]
         if name == "error":
             raise RuntimeError(f"{method}: {answer}")
         return answer
     def boxes(self):
-        return self.ask("Mailbox/get", ids=None)["list"]
+        return [{"role": None, "parentId": None, **b} for b in self.ask("Mailbox/get", ids=None)["list"]]  # James leaves out what is null
     def box(self, name=None, role=None, parent=None):
         for b in self.boxes():
             if (role and b["role"] == role) or (name and b["name"] == name and (parent is None or b["parentId"] == parent)):
@@ -91,8 +96,10 @@ class Server:
         if full:
             props += ["attachments", "textBody", "htmlBody", "bodyValues", "headers", "bodyStructure"]
         out = []
-        for i in range(0, len(ids), 100):
-            out += self.ask("Email/get", ids=ids[i:i + 100], properties=props, **({"fetchAllBodyValues": True} if full else {}))["list"]
+        step = 5 if OTHER == "james" and full else 100
+        for i in range(0, len(ids), step):
+            out += self.ask("Email/get", ids=ids[i:i + step], properties=props, **({"fetchAllBodyValues": True} if full else {}))["list"]
+        if OTHER: out = [{**dict.fromkeys(props), "keywords": {}, "attachments": [], **e} for e in out]
         for e in out: # Stalwart 1 marks every letter by itself: $hasattachment, $hasnoattachment
             if "keywords" in e: e["keywords"] = {k: v for k, v in e["keywords"].items() if not k.startswith("$has")}
         return [e for e in out if subject is None or e["subject"] == subject]
@@ -133,7 +140,7 @@ def deliver(to, subject, text="A few words.\n", frm="Outside <outside@example.ne
 
 def server(cmd):
     env = {k: v for k, v in os.environ.items() if k not in ("SSL_CERT_FILE", "HOME")}
-    subprocess.run([TOP + "/tests/stalwart/server.sh", cmd, os.environ["DIR"]], check=True, env={**env, "HOME": DIR})
+    subprocess.run([f"{TOP}/tests/others/{OTHER}.sh" if OTHER else TOP + "/tests/stalwart/server.sh", cmd, os.environ["DIR"]], check=True, env={**env, "HOME": DIR})
 
 # ── The program ─────────────────────────────────────────────────
 class App:
@@ -147,7 +154,7 @@ class App:
             with open(self.home + "/config/fosta/settings", "w") as f:
                 f.write("undo_send = 3\n")
         self.log = open(f"{self.home}/log-{App.count}.txt", "w+b")
-        env = {**os.environ, "HOME": self.home, "FOSTA_HOME_OK": "1", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent", "FOSTA_LOG": "1", "TZ": "Asia/Tbilisi",
+        env = {**os.environ, "HOME": self.home, "FOSTA_HOME_OK": "1", "DBUS_SESSION_BUS_ADDRESS": os.environ.get("APP_BUS", "unix:path=/nonexistent"), "FOSTA_LOG": "1", "TZ": "Asia/Tbilisi",
                "XDG_CONFIG_HOME": self.home + "/config", "XDG_DATA_HOME": self.home + "/data", "XDG_CACHE_HOME": self.home + "/cache", "XDG_RUNTIME_DIR": self.home}
         env.pop("WAYLAND_DISPLAY", None)
         self.started = time.time()
@@ -303,4 +310,5 @@ def run(names):
     print(f"\n{len(results) - len(bad)} of {len(results)} held")
     for name, _, what, detail in bad:
         print(f"  {name}: {what}  {str(detail)[:200]}")
-    return 1 if bad else 0
+    if not results and not lacks: print("FAILED  nothing was looked at: no test has such a name")
+    return 1 if bad or not (results or lacks) else 0

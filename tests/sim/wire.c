@@ -28,6 +28,7 @@ static void asks(Wire *w, const void *q, size_t n) { // a request begins
         w->fault = kinds[dice(R_FAULT, COUNT(kinds))], w->fault_arg = dice(R_FAULT, 1 << 16);
     }
     const char *id = memmem(q, n, "EmailSubmission/set", 19) ? memmem(q, n, "\"emailId\":\"m", 12) : NULL;
+    if (!id && memmem(q, n, "\"emailId\":\"#e\"", 14) && (id = memmem(q, n, "\"destroy\":[\"m", 13))) id++; // made anew in the same request, in the place of this one
     w->sends = id ? person_sends(atoi(id + 12)) : 0, w->plain = false;
     W->met[w->fault]++;
     if (w->fault) W->bad_wire = W->now;
@@ -128,6 +129,7 @@ void sock_closed(Fd *f) {
     Wire *w = wire_of(f->wire);
     if (!w) return;
     say("wire %d: closed by the program", w->id);
+    if (w->fault == F_REQ_SILENT || w->mute) W->bad_wire = W->now; // only now has it given up waiting for an answer
     w->program_gone = true;
     due_add(later(&w->up_at, way()), EV_BREAKS, w->id, 1, NULL);
 }

@@ -446,6 +446,118 @@ def app_touch():
     prog.stop(); server.stop(); screen.stop(); s.end()
 
 
+def settings_of(run):
+    """What the demo has written down: in a folder of its own beside the files it hands out (demo_home.c)"""
+    found = [os.path.join(d, f) for d, _, files in os.walk(run) for f in files if f == "settings"]
+    return "".join(open(f).read() for f in found)
+
+
+def beside_touch():
+    """The day beside the mail by finger, and a letter that leaves the window with the mouse and comes back onto a time. Pictures: WORK/bt-*.png (KEEP=1)."""
+    s = Session("beside-touch", size=(1400, 900))
+    screen, finger, run = touch_screen(s)
+    server, env = nested_sway(s, run, "")
+    subprocess.run(["swaymsg", "output * mode 1400x900"], env=env, capture_output=True)
+    prog = Program(wrap + [os.path.join(build, "fosta"), "--demo", "--theme", "dark"], env, "fosta")
+    time.sleep(3)
+    s.env = env
+    shots = {}
+
+    def look(name):
+        time.sleep(0.5); p = s.shot("bt-" + name); shots[name] = open(p, "rb").read()
+        return read_png(p)
+    w, h, px = look("start")
+    check((w, h) == (1400, 900), f"the inner screen is {w}x{h}")
+
+    def tap(x, y): finger(f"down 1 {x} {y}", "up 1")
+
+    def slide(x, y, dx, dy, steps=12):
+        finger(f"down 1 {x} {y}")
+        for i in range(1, steps + 1): finger(f"move 1 {x + dx * i // steps} {y + dy * i // steps}"); time.sleep(0.016)
+        finger("up 1")
+    # A swipe over a letter that nobody finishes: taken away by the compositor, or by a second finger
+    def rows(name): px = look(name)[2]; return [px(x, y) for x in range(252, 600, 9) for y in range(90, 700, 7)]
+    was = rows("rows")
+    for how in ("cancel",), ("down 2 300 600", "up 2", "up 1"):
+        finger("down 1 560 300")
+        for i in range(1, 13): finger(f"move 1 {560 - 20 * i} 300"); time.sleep(0.016)
+        finger(*how); time.sleep(1.2)
+        check(rows("taken-" + how[0].split()[0]) == was, "nothing came of a swipe that ended with " + how[0])
+    # A letter that is held and carried onto the trash, and then the second finger: it is where it was
+    finger("down 1 440 300"); time.sleep(0.9)
+    for i in range(1, 17): finger(f"move 1 {440 - 340 * i // 16} {300 + 212 * i // 16}"); time.sleep(0.02)
+    time.sleep(0.3); finger("down 2 800 600"); time.sleep(0.1); finger("up 1", "up 2"); time.sleep(1.2)
+    check(rows("carried") == was, "nothing came of a letter that was carried when a second finger came")
+    shots.clear(); look("start")
+    tap(w - 28, 26); time.sleep(0.6); look("open")
+    slide(w - 60, 700, -180, 0); time.sleep(0.6); look("next-day")
+    slide(w - 240, 700, 180, 0); time.sleep(0.6); look("day-before")
+    slide(w - 120, 700, 0, -200); time.sleep(2.5); look("scrolled")
+    finger(f"down 1 {w - 200} 500", f"down 2 {w - 100} 500")  # two fingers apart: taller hours
+    for i in range(1, 13): finger(f"move 1 {w - 200 - 4 * i} {500 - 10 * i}", f"move 2 {w - 100 + 4 * i} {500 + 10 * i}"); time.sleep(0.016)
+    finger("up 1", "up 2"); look("pinched")
+    tap(w - 120, 850); time.sleep(0.5); look("new-event")
+    tap(w - 700, 300); time.sleep(0.5); look("shut")
+    names = list(shots)
+    check(all(shots[a] != shots[b] for a, b in zip(names, names[1:])), "every gesture changes something: " + str([a for a, b in zip(names, names[1:]) if shots[a] == shots[b]]))
+    now = settings_of(run)
+    check("calendar.beside = yes" in now, "the button opened it")
+    tall = re.search(r"calendar.hour = (\d+)", now)
+    check(tall and int(tall[1]) > 60, "the hours have grown: " + str(tall and tall[1]))
+    check(prog.p.poll() is None, "the program is still there")
+    prog.stop(); server.stop(); screen.stop(); s.end()
+
+
+def drag_back():
+    """A letter out of the window and in again, with a real compositor: it is a letter still, and falls on a time"""
+    s = Session("drag-back", 'for_window [app_id="ge.fosta.Mail"] floating enable\n', size=(1700, 1000))
+    prog = Program(wrap + [os.path.join(build, "fosta"), "--demo", "--theme", "dark"], s.env, "fosta"); time.sleep(3)
+    s.msg('[app_id="ge.fosta.Mail"] resize set 1400 900, move position 20 20'); time.sleep(1)
+    h = s.hands
+    h.at(20 + 1400 - 28, 20 + 26); h.click(); time.sleep(0.8); s.shot("db-open")
+    h.at(440, 390); time.sleep(0.4); h.do("button 272 1"); time.sleep(0.15)
+    h.path(440, 390, 1600, 500, 24); time.sleep(1.2); s.shot("db-out")
+    h.path(1600, 500, 1300, 700, 16); time.sleep(0.6); a = open(s.shot("db-back"), "rb").read()
+    h.do("button 272 0"); time.sleep(1); b = open(s.shot("db-dropped"), "rb").read()
+    check(a != b, "it was taken")
+    w, hh, px = read_png(s.shot("db-form"))
+    check(sum(px(20 + 30, 20 + 26)) < 400, "the form of the event lies over the window: the yellow button is dim")
+    check(prog.p.poll() is None, "the program is still there")
+    prog.stop(); s.end()
+
+
+def drag_ctrl():
+    """Ctrl goes down when a letter that has come back rests over a mailbox: then it is copied there, and stays where it was"""
+    s = Session("drag-ctrl", 'for_window [app_id="ge.fosta.Mail"] floating enable\n', size=(1700, 1000))
+    prog = Program(wrap + [os.path.join(build, "fosta"), "--demo", "--theme", "dark"], s.env, "fosta"); time.sleep(3)
+    s.msg('[app_id="ge.fosta.Mail"] resize set 1400 900, move position 20 20'); time.sleep(1)
+    h = s.hands
+
+    def rows(name): px = read_png(s.shot("dc-" + name))[2]; return [px(x, y) for x in range(400, 620, 4) for y in range(270, 780, 3)]  # beside the shadow of the menu
+    def onto_house(name, ctrl):
+        h.at(440, 390); time.sleep(0.4); h.do("button 272 1"); time.sleep(0.15)
+        h.path(440, 390, 1600, 500, 24); time.sleep(1.2)
+        h.path(1600, 500, 100, 660, 16); time.sleep(0.5)
+        if ctrl: h.do("mods 4 0 0 0"); time.sleep(0.3)
+        if ctrl: h.do("button 272 0", "mods 0 0 0 0")  # let go of in the same moment
+        else: h.do("button 272 0")
+        time.sleep(1.2)
+        if not ctrl: h.at(900, 950); time.sleep(.8)
+        return rows(name)
+    def house(name): h.at(100, 660); h.click(); h.at(900, 950); time.sleep(1); is_ = rows(name); h.at(100, 92); h.click(); h.at(900, 950); time.sleep(1); return is_
+    empty = house("house"); was = rows("before")
+    # sway says only after the drop what is down: it is asked. Nothing has happened yet; "Copy to a mailbox" is the second
+    check(onto_house("asked", True) == was, "with Ctrl nothing happens before somebody says so")
+    h.do("tap 108", "tap 108", "tap 28"); h.at(900, 950); time.sleep(1.2)
+    check(rows("copied") == was, "a copy: the letter is still in the list")
+    there = house("house-copied"); check(there != empty, "and it is in the other mailbox as well")
+    onto_house("moved", False)
+    if rows("asked-too") == was: h.do("tap 108", "tap 28"); h.at(900, 950); time.sleep(1.2)
+    check(rows("moved") != was, "without Ctrl it is gone from there")
+    check(prog.p.poll() is None, "the program is still there")
+    prog.stop(); s.end()
+
+
 def touch_drag():
     """Moving the window and dragging into another program, by finger. sway allows neither to anybody
     (it takes a move only from a mouse button, and its touch grab leaves the drag where it began), weston does."""
@@ -567,4 +679,4 @@ def shapes():
 
 
 run_all({"gtk": lambda: toolkit("gtk", "wl_gtk.py"), "qt": lambda: toolkit("qt", "wl_qt.py"), "app": app, "clipboard": clipboard, "labwc": labwc, "app_bar": app_bar, "weston": weston,
-         "touch": touch, "touch_drag": touch_drag, "app_touch": app_touch, "outputs": outputs, "seats": seats, "shapes": shapes})
+         "touch": touch, "touch_drag": touch_drag, "app_touch": app_touch, "beside_touch": beside_touch, "drag_back": drag_back, "drag_ctrl": drag_ctrl, "outputs": outputs, "seats": seats, "shapes": shapes})

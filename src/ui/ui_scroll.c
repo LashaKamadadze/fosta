@@ -52,7 +52,7 @@ Scroll ui_scroll_begin(UI *ui, Id id, Rect view, float content) {
     }
     advance(ui, c);
     c->offset = c->shown = ui_snap(ui, (float)c->pos);
-    vec_push(&s->wheels_new, ((WheelZone){id, s->layer, rect_and(view, ui_clip(ui)), WZ_SCROLL}));
+    vec_push(&s->wheels_new, ((WheelZone){id, s->layer, rect_and(view, ui_clip(ui)), WZ_SCROLL, s->covers_new.n}));
     ui_push_clip(ui, view, 0);
     vec_push(&s->scrolls, id);
     return (Scroll){view, content, &c->offset, id, ui_clip(ui)};
@@ -67,7 +67,7 @@ void ui_scroll_end(UI *ui, Scroll *sc) {
     Rect v = sc->view;
 
     // Something carried to the edge moves the content along
-    if (s->drag.active && s->hot_layer == s->layer && inside(v, ui->mx, ui->my) && max > 0) {
+    if (s->drag.active && s->hot_layer == s->layer && inside(v, ui->mx, ui->my) && !ui_under(ui) && max > 0) {
         float up = v.y + 36 - ui->my, down = ui->my - (v.y + v.h - 36), pull = up > 0 ? -up : down > 0 ? down : 0;
         if (pull != 0) {
             c->mode = SC_REST;
@@ -105,7 +105,7 @@ void ui_scroll_end(UI *ui, Scroll *sc) {
     float a = ui_anim(ui, ui_sub(sc->id, 'v'), show, show ? .1f : .25f), wide = ui_anim(ui, ui_sub(sc->id, 'w'), h.hover || h.held, .14f);
     if (a <= 0) return;
     top = v.y + 3 + (track - len) * (float)(c->pos / max);
-    if (a > .5f) vec_push(&s->grabs_new, ((Grab){s->layer, rect(v.x + v.w - 14, top, 14, len), false}));
+    if (a > .5f) vec_push(&s->grabs_new, ((Grab){s->layer, rect(v.x + v.w - 14, top, 14, len), false, s->covers_new.n}));
     float w = 4 + 3 * wide;
     if (wide > 0) dl_rect(ui->d, rect(v.x + v.w - w - 3 + wide - 1, v.y + 2, w + 2, v.h - 4), with_alpha(ui->t->text, .07f * wide * a), w / 2 + 1);
     dl_rect(ui->d, rect(v.x + v.w - w - 3 + wide, top, w, len), with_alpha(ui->t->text, a * (h.held ? .55f : h.hover ? .45f : .32f)), w / 2);
@@ -164,8 +164,8 @@ static WheelZone *zone_for(UI *ui, bool side, float dy) { // the innermost that 
     WheelZone *any = NULL;
     for (int i = s->wheels.n - 1; i >= 0; i--) {
         WheelZone *z = &s->wheels.v[i];
-        if (z->layer != s->hot_layer || !inside(z->r, ui->mx, ui->my)) continue;
-        if (side ? z->kind != WZ_SCROLL : can_move(ui, z, dy)) return z;
+        if (z->layer != s->hot_layer || !ui_zone_open(s, z, ui->mx, ui->my)) continue;
+        if (side ? z->kind == WZ_BOTH || z->kind == WZ_SIDE : can_move(ui, z, dy)) return z;
         if (!side && z->kind == WZ_SCROLL && !any) any = z;
     }
     return any;
@@ -204,14 +204,20 @@ void ui_pan_lost(UI *ui) {
     UIState *s = ui->s;
     if (!s->pan_open) return;
     s->pan_lost = s->pan_open;
-    s->pan_back = s->pan_dx - s->pan_sum;
     s->pan_open = 0;
-    s->pan_dx = s->pan_sum = 0;
+    s->pan_dx = 0;
     ui_moving(ui);
 }
 void ui_wheel_event(UI *ui, const Event *ev, double t) {
     UIState *s = ui->s;
     Event e = *ev;
+    for (int i = s->wheels.n - 1; i >= 0 && e.mods & MOD_CTRL; i--) {
+        const WheelZone *z = &s->wheels.v[i];
+        if (z->kind != WZ_ZOOM || z->layer != s->hot_layer || !ui_zone_open(s, z, ui->mx, ui->my)) continue;
+        s->zoom_by = (s->zoom_target == z->id && s->zoom_by > 0 ? s->zoom_by : 1) * ui_zoom_of(&e);
+        s->zoom_target = z->id;
+        return;
+    }
     if (e.touch && (e.mods & MOD_CTRL)) return; // a pinch that no view wanted
     if (e.touch && !e.stop && e.dx == 0 && e.dy == 0) { // a finger comes down: what glides under it stops
         s->wheel_last = 0;
@@ -219,7 +225,7 @@ void ui_wheel_event(UI *ui, const Event *ev, double t) {
         ui_pan_lost(ui);
         for (int i = 0; i < s->wheels.n; i++) {
             const WheelZone *z = &s->wheels.v[i];
-            ScrollState *c = z->kind == WZ_SCROLL && z->layer == s->hot_layer && inside(z->r, ui->mx, ui->my) ? ui_state_find(ui, ui_sub(z->id, 'S')) : NULL;
+            ScrollState *c = z->kind == WZ_SCROLL && z->layer == s->hot_layer && ui_zone_open(s, z, ui->mx, ui->my) ? ui_state_find(ui, ui_sub(z->id, 'S')) : NULL;
             if (!c || c->mode != SC_FLING) continue;
             c->mode = SC_REST;
             c->vel = 0;
@@ -258,26 +264,33 @@ void ui_wheel_event(UI *ui, const Event *ev, double t) {
     else if (w) s->free_dy += e.dy;
     if (p && p->kind == WZ_SIDE) {
         s->pan_dx += e.dx;
-        s->pan_sum += e.dx;
         s->pan_open = p->id;
         s->pan_until = e.smooth ? 0 : t + .3;
-        if (e.stop) { s->pan_end = true; s->pan_open = 0; s->pan_sum = 0; }
+        if (e.stop) { s->pan_end = true; s->pan_open = 0; }
     }
     else if (p) s->free_dx += e.dx;
     if (e.stop) s->wheel_last = 0;
 }
-float ui_pan_x(UI *ui, Id id, Rect r, bool *end) {
+float ui_zoom_of(const Event *e) { return e->dy == 0 ? 1 : e->smooth || e->touch ? powf(1.0022f, -e->dy) : e->dy < 0 ? 1.08f : 1 / 1.08f; }
+float ui_zoom(UI *ui, Id id, Rect r) {
     UIState *s = ui->s;
-    vec_push(&s->wheels_new, ((WheelZone){id, s->layer, rect_and(r, ui_clip(ui)), WZ_SIDE}));
+    vec_push(&s->wheels_new, ((WheelZone){id, s->layer, rect_and(r, ui_clip(ui)), WZ_ZOOM, s->covers_new.n}));
+    const float by = s->zoom_target == id && s->zoom_by > 0 && !ui_covered(ui) ? s->zoom_by : 1;
+    if (s->zoom_target == id) s->zoom_by = 0;
+    return by;
+}
+float ui_pan_x(UI *ui, Id id, Rect r, PanEnd *end) {
+    UIState *s = ui->s;
+    vec_push(&s->wheels_new, ((WheelZone){id, s->layer, rect_and(r, ui_clip(ui)), WZ_SIDE, s->covers_new.n}));
     if (s->pan_open == id && ui_covered(ui)) ui_pan_lost(ui);
     bool mine = s->pan_target == id && !ui_covered(ui), lost = s->pan_lost == id;
-    if (end) *end = lost || (mine && s->pan_end);
-    return (mine ? s->pan_dx : 0) + (lost ? s->pan_back : 0);
+    if (end) *end = lost ? PAN_LOST : mine && s->pan_end ? PAN_LIFTED : PAN_GOES;
+    return mine ? s->pan_dx : 0;
 }
 bool ui_wheel(UI *ui, Rect r, float *dx, float *dy) {
     UIState *s = ui->s;
     Id id = ui_sub(hash_bytes(&r, sizeof r, s->layer), 'W');
-    vec_push(&s->wheels_new, ((WheelZone){id, s->layer, rect_and(r, ui_clip(ui)), WZ_BOTH}));
+    vec_push(&s->wheels_new, ((WheelZone){id, s->layer, rect_and(r, ui_clip(ui)), WZ_BOTH, s->covers_new.n}));
     float x = s->pan_target == id ? s->free_dx : 0, y = s->wheel_target == id ? s->free_dy : 0;
     if (dx) *dx = x;
     if (dy) *dy = y;
@@ -298,14 +311,20 @@ static WheelZone *key_zone(UI *ui) {
         scope = o->id;
         break;
     }
-    for (int i = 0; i < s->stops.n; i++) if (s->stops.v[i].id == s->focus && s->focus) near = s->stops.v[i].scroll;
+    int on = 0; // what has the focus lies on a cover, like a letter that is being written: nothing under that is meant
+    for (int i = 0; i < s->stops.n; i++) {
+        const Stop *t = &s->stops.v[i];
+        if (!s->focus || t->id != s->focus) continue;
+        near = t->scroll;
+        for (int k = 0; k < t->covers && k < s->covers.n; k++) if (s->covers.v[k].layer == t->layer && inside(s->covers.v[k].r, t->r.x + t->r.w / 2, t->r.y + t->r.h / 2)) on = k + 1;
+    }
     WheelZone *best = NULL;
     float score = 0;
     for (int i = 0; i < s->wheels.n; i++) {
         WheelZone *z = &s->wheels.v[i];
         ScrollState *c = z->kind == WZ_SCROLL && z->layer == scope ? ui_state_find(ui, ui_sub(z->id, 'S')) : NULL;
-        if (!c || scroll_max(c) <= 0) continue;
-        float v = z->r.w * z->r.h + (z->id == near ? 4e8f : 0) + (z->id == s->key_scroll ? 2e8f : 0) + (inside(z->r, ui->mx, ui->my) ? 1e8f : 0);
+        if (!c || scroll_max(c) <= 0 || z->covers < on || ui_hidden(s, z->layer, z->covers, z->r)) continue;
+        float v = z->r.w * z->r.h + (z->id == near ? 4e8f : 0) + (z->id == s->key_scroll ? 2e8f : 0) + (ui_zone_open(s, z, ui->mx, ui->my) ? 1e8f : 0);
         if (v > score) { score = v; best = z; }
     }
     return best;
@@ -317,7 +336,7 @@ void ui_scroll_keys(UI *ui) {
         Event *e = &s->ev.v[i];
         if (e->type == EV_BUTTON && e->down)
             for (int k = 0; k < s->wheels.n; k++)
-                if (s->wheels.v[k].kind == WZ_SCROLL && s->wheels.v[k].layer == s->hot_layer && inside(s->wheels.v[k].r, ui->mx, ui->my)) s->key_scroll = s->wheels.v[k].id;
+                if (s->wheels.v[k].kind == WZ_SCROLL && s->wheels.v[k].layer == s->hot_layer && ui_zone_open(s, &s->wheels.v[k], ui->mx, ui->my)) s->key_scroll = s->wheels.v[k].id;
         if (e->type != EV_KEY || !e->down || (e->mods & ~MOD_SHIFT)) continue;
         bool back = e->mods & MOD_SHIFT;
         if (back && e->key != KEY_SPACE) continue;
@@ -344,22 +363,23 @@ void ui_scroll_keys(UI *ui) {
 }
 
 // ── Splitter ────────────────────────────────────────────────────
+bool ui_let_go(UI *ui, Id id) { return id && ui->s->released == id; }
 float ui_splitter(UI *ui, Id id, Rect r, float value, float lo, float hi) { return ui_splitter_to(ui, id, r, value, lo, hi, value); }
-float ui_splitter_to(UI *ui, Id id, Rect r, float value, float lo, float hi, float standard) {
+static float splitter(UI *ui, Id id, Rect r, float value, float lo, float hi, float standard, float way) { // way -1: what it makes larger lies at the right
     struct { float from; } *st = ui_state_ex(ui, ui_sub(id, 'x'), sizeof *st, 60, NULL);
     bool upright = r.h >= r.w; // moves sideways
     float mid = upright ? r.x + r.w / 2 : r.y + r.h / 2, grip = MAX(upright ? r.w : r.h, 9);
     Rect zone = upright ? rect(mid - grip / 2, r.y, grip, r.h) : rect(r.x, mid - grip / 2, r.w, grip);
     hi = MAX(lo, hi);
     Hit h = ui_hit_ex(ui, id, zone, true);
-    vec_push(&ui->s->grabs_new, ((Grab){ui->s->layer, zone, false}));
+    vec_push(&ui->s->grabs_new, ((Grab){ui->s->layer, zone, false, ui->s->covers_new.n}));
     ui_focusable(ui, id, zone);
     ui_node(ui, id, zone, "splitter", "", "");
     AccessNode *a = ui_node_last(ui, id);
     if (a) { a->number = value; a->lo = lo; a->hi = hi; }
     if (h.pressed) st->from = value;
     if (h.held) {
-        value = st->from + (upright ? ui->mx - ui->s->press_x : ui->my - ui->s->press_y);
+        value = st->from + way * (upright ? ui->mx - ui->s->press_x : ui->my - ui->s->press_y);
         ui_track(ui);
     }
     if (h.double_clicked && !ui->s->released_moved) value = standard;
@@ -370,8 +390,8 @@ float ui_splitter_to(UI *ui, Id id, Rect r, float value, float lo, float hi, flo
         for (int big = 0; big < 2; big++) {
             float step = big ? 64 : 16;
             int mods = big ? MOD_SHIFT : 0;
-            if (ui_key_raw(ui, upright ? KEY_LEFT : KEY_UP, mods)) value -= step;
-            if (ui_key_raw(ui, upright ? KEY_RIGHT : KEY_DOWN, mods)) value += step;
+            if (ui_key_raw(ui, upright ? KEY_LEFT : KEY_UP, mods)) value -= way * step;
+            if (ui_key_raw(ui, upright ? KEY_RIGHT : KEY_DOWN, mods)) value += way * step;
         }
         if (ui_key_raw(ui, KEY_HOME, 0)) value = lo;
         if (ui_key_raw(ui, KEY_END, 0)) value = hi;
@@ -384,3 +404,5 @@ float ui_splitter_to(UI *ui, Id id, Rect r, float value, float lo, float hi, flo
     else if (on > 0) dl_rect(ui->d, line, with_alpha(ui->t->text, .3f * on), 1);
     return CLAMP(value, lo, hi);
 }
+float ui_splitter_to(UI *ui, Id id, Rect r, float value, float lo, float hi, float standard) { return splitter(ui, id, r, value, lo, hi, standard, 1); }
+float ui_splitter_right(UI *ui, Id id, Rect r, float value, float lo, float hi, float standard) { return splitter(ui, id, r, value, lo, hi, standard, -1); }

@@ -22,6 +22,7 @@ typedef struct { int id; float y; } Row;
 typedef struct { float y; char text[40]; } Head;
 static struct {
     bool ready, searching, more, grouped;
+    SearchPart part;
     int today;
     u64 version, key;
     Vec(Row) rows;
@@ -30,6 +31,7 @@ static struct {
 } lay;
 static Id list_id, menu_id;
 static Rect list_rect;      // where the rows are, for events
+#define GROUND ui_sub(list_id, 'G') // the same, as long as nothing lies over it: ui_ground
 static int reveal, anchor;  // a row to bring into view; where a shift-click range begins
 static bool by_keyboard;    // show the cursor
 static bool by_tab;         // Tab came to the list: its place is shown on the open letter's row too
@@ -111,11 +113,13 @@ static Group group_of(i64 t, const struct tm *n) {
     return g;
 }
 
-static int by_id(const void *a, const void *b) { return (*(const int *)a > *(const int *)b) - (*(const int *)a < *(const int *)b); }
-static int *selection_sorted(void) { // to look many rows up in it
-    int *v = xmalloc(((size_t)app.selected.n + 1) * sizeof *v);
-    if (app.selected.n) memcpy(v, app.selected.v, (size_t)app.selected.n * sizeof *v), qsort(v, (size_t)app.selected.n, sizeof *v, by_id);
-    return v;
+static bool *selection_map(int *n) { // to look many rows up in it: by id, of n
+    int most = 0;
+    for (int i = 0; i < app.selected.n; i++) most = MAX(most, app.selected.v[i]);
+    bool *is = xcalloc((size_t)most + 1, sizeof *is);
+    for (int i = 0; i < app.selected.n; i++) is[MAX(app.selected.v[i], 0)] = true;
+    *n = most + 1;
+    return is;
 }
 
 static bool rows_new; // since the selection was compared with them
@@ -123,10 +127,11 @@ static void selection_true(void) { // rows that are gone cannot stay selected
     if (!rows_new || app_lent()) return; // the selection is the main window's
     rows_new = false;
     if (!app.selected.n) return;
-    int *sel = selection_sorted(), n_sel = app.selected.n;
+    int n = 0;
+    bool *is = selection_map(&n);
     app.selected.n = 0;
-    for (int i = 0; i < lay.rows.n; i++) if (bsearch(&lay.rows.v[i].id, sel, (size_t)n_sel, sizeof *sel, by_id)) vec_push(&app.selected, lay.rows.v[i].id);
-    free(sel);
+    for (int i = 0; i < lay.rows.n; i++) if (lay.rows.v[i].id < n && is[lay.rows.v[i].id]) vec_push(&app.selected, lay.rows.v[i].id);
+    free(is);
 }
 static void layout(void) {
     if (!app.ui) return;
@@ -143,7 +148,7 @@ static void layout(void) {
     if (lay.ready && lay.key == key && lay.version == mail_version()) { selection_true(); return; }
     List l = mail_list(&app.query);
     lay.ready = true, lay.key = key, lay.version = mail_version();
-    lay.searching = l.searching, lay.more = l.more, lay.row_h = rh, lay.today = today;
+    lay.searching = l.searching, lay.part = l.part, lay.more = l.more, lay.row_h = rh, lay.today = today;
     lay.rows.n = lay.heads.n = 0;
     time_t tt = (time_t)now;
     struct tm n;
@@ -231,11 +236,12 @@ int list_neighbour(int id, int dir) {
 }
 int list_after_selection(int id, int dir) {
     layout();
-    int i = row_index(id), *sel = selection_sorted(), found = 0;
+    int i = row_index(id), n = 0, found = 0;
+    bool *is = selection_map(&n);
     if (i < 0 && app.selected.n) i = row_index(app.selected.v[0]);
     for (i += dir; !found && i >= 0 && i < lay.rows.n; i += dir)
-        if (!bsearch(&lay.rows.v[i].id, sel, (size_t)app.selected.n, sizeof *sel, by_id)) found = lay.rows.v[i].id;
-    free(sel);
+        if (lay.rows.v[i].id >= n || !is[lay.rows.v[i].id]) found = lay.rows.v[i].id;
+    free(is);
     return found;
 }
 static struct { int id; double at; } brought; // a row that is being scrolled into view
@@ -379,6 +385,7 @@ static void swipe_out(void *user) { // the row has left the screen: now it leave
     if (i >= 0 && row_index(row) < 0) gap.y = y, gap.color = swipe_color(cmd), gap.t0 = now_s(); // else it stays, and comes back
     ui_repaint(app.ui);
 }
+bool list_busy(void) { return sw.fly || sw.sideways || sw.pull > 0; }
 static void swipe_end(void) { // the fingers were lifted
     int cmd = sw.sideways && sw.row && fabsf(sw.dx) >= SWIPE_FAR ? swipe_cmd() : 0, row = sw.row;
     bool pulled = sw.pull >= PULL_FAR;
@@ -402,6 +409,11 @@ bool list_event(const Event *e) {
     if (app.view != VIEW_MAIL || !list_id || (shell_single() && app.thread)) return false; // not on the screen
     // Fingers that rest keep the row where it is, however long. Anything else that comes meanwhile says that the end of
     // the swipe was lost: then it springs back and does nothing
+    if (e->type == EV_CANCEL) { // nobody has lifted the fingers
+        if (sw.sideways || sw.pull > 0) swipe_calm();
+        sw.decided = false, sw.sum_x = sw.sum_y = 0;
+        return false;
+    }
     if ((sw.sideways || sw.pull > 0) && (e->type == EV_MOTION || e->type == EV_BUTTON || e->type == EV_LEAVE || e->type == EV_KEY)) swipe_calm();
     if (ui_dragging(ui, "emails")) {
         bool beside = e->type == EV_LEAVE || (e->type == EV_MOTION && (e->x < 0 || e->y < 0 || e->x >= ui->w || e->y >= ui->h));
@@ -417,7 +429,7 @@ bool list_event(const Event *e) {
         swipe_end();
         return ours;
     }
-    bool here = inside(list_rect, e->x, e->y) && !shell_drawer();
+    const bool here = ui_reaches(ui, GROUND, e->x, e->y);
     if (!here && !sw.sideways) return false;
     float *offset = ui_scroll_offset(ui, list_id);
     if (!sw.sideways && offset && *offset <= 0 && (e->dy < 0 || sw.pull > 0) && fabsf(e->dy) >= fabsf(e->dx)) {
@@ -500,18 +512,43 @@ static void hand_over(void) {
     Image *im = drag_image(text);
     ui_toast_drop(ui, loading_said);
     ui_event(ui, &(Event){.type = EV_BUTTON, .x = -1, .y = -1, .button = BTN_LEFT, .down = false, .clicks = 1}); // our own drag ends here
-    drag_start(app.win, &(ClipItem){"text/uri-list", away.uris.p, away.uris.n}, 1, im, NULL, NULL);
+    u64 token[2];
+    random_bytes(token, sizeof token);
+    char ours[64]; // for when it comes back: then it is dropped on a mailbox or a time like one that never left. A name for this one drag, and nothing else: which letters it is about only we know
+    snprintf(ours, sizeof ours, "application/x-fosta-%016lx%016lx", token[0], token[1]);
+    ui_drag_back(ui, "emails", ours, dragged.v, (size_t)dragged.n * sizeof *dragged.v);
+    drag_start(app.win, (ClipItem[]){{"text/uri-list", away.uris.p, away.uris.n}, {ours, "", 0}}, 2, im, NULL, NULL);
     went_out = true;
     image_free(im);
+}
+// The name of the file: the subject and the day. No number of ours, which would say how many letters somebody has; of two that
+// are alike the second gets (2). The same letter has the same name again as long as Fosta runs
+static Vec(struct { int email; char *path; }) named;
+static const char *out_path(const Email *e, const char *dir) {
+    for (int i = 0; i < named.n; i++) if (named.v[i].email == e->id) return named.v[i].path;
+    char name[160], path[1400];
+    int y, m, d;
+    file_safe_name(name, sizeof name, e->subject && *e->subject ? e->subject : tr("(no subject)"));
+    day_split(day_of(e->date, NULL, NULL), &y, &m, &d);
+    for (int k = 1; k < 10000; k++) {
+        const char *more = k > 1 ? arena_printf(&app.ui->frame, " (%d)", k) : "";
+        if (snprintf(path, sizeof path, "%s/%s %04d-%02d-%02d%s.eml", dir, name, y, m, d, more) >= (int)sizeof path) return NULL;
+        bool free_ = true;
+        for (int i = 0; i < named.n; i++) free_ &= !str_ieq(named.v[i].path, path);
+        if (!free_) continue;
+        vec_push(&named, ((typeof(*named.v)){e->id, xstrdup(path)}));
+        return named.v[named.n - 1].path;
+    }
+    return NULL;
 }
 static void out_next(void *turn);
 static void out_got(const void *data, size_t n, const char *err, void *turn) {
     if ((int)(intptr_t)turn != away.turn || !away.busy) return; // of a drag that is over
     const Email *e = email_get(dragged.v[away.next]);
-    char dir[1200], path[1400], name[160];
+    char dir[1200];
     if (!err && e && out_dir(dir, sizeof dir)) {
-        file_safe_name(name, sizeof name, e->subject && *e->subject ? e->subject : tr("(no subject)"));
-        if (snprintf(path, sizeof path, "%s/%s %d.eml", dir, name, e->id) < (int)sizeof path && write_file(path, data, n, 0600)) {
+        const char *path = out_path(e, dir);
+        if (path && write_file(path, data, n, 0600)) {
             char *uri = path_to_uri(path);
             buf_fmt(&away.uris, "%s\r\n", uri);
             free(uri);
@@ -543,8 +580,12 @@ static void drag_leaves(void) {
 bool list_take_files(Rect r, int box) {
     UI *ui = app.ui;
     size_t n;
-    if (went_out || ui_dragging(ui, "emails") || !ui_drag_over(ui, r, "text/uri-list")) return false;
-    const char *uris = ui_drop(ui, r, "text/uri-list", &n);
+    if (went_out || ui_dragging(ui, "emails")) return false;
+    const u64 was = ui_drop_for(ui, 1 + (u64)(i64)box);
+    const bool over = ui_drag_over(ui, r, "text/uri-list");
+    const char *uris = over ? ui_drop(ui, r, "text/uri-list", &n) : NULL;
+    ui_drop_for(ui, was);
+    if (!over) return false;
     if (!uris) return true;
     char root[1024];
     handed_dir(root, sizeof root);
@@ -797,8 +838,7 @@ static OutItem row_item(const Thread *th, int id) {
 }
 static Held row_held(const Thread *th, const Email *e) {
     OutItem o = row_item(th, e->id);
-    if (o.state == 2 && !o.doubt) return (Held){tr("Could not be sent"), IC_WARNING, true};
-    if (o.state == 2) return (Held){outbox_copies(o.email).id == o.id ? tr("A Bcc copy may not have arrived") : tr("It may have arrived"), IC_WARNING}; // the connection broke in the middle: nobody can tell
+    if (o.state == 2) return (Held){letter_stuck(&o), IC_WARNING, !o.doubt};
     if (o.id && o.state <= 1 && o.offline) return (Held){tr("Waits for the connection"), IC_CLOUD_OFF};
     return (Held){0};
 }
@@ -841,7 +881,7 @@ static void row_say(int id, Rect at) {
     if (!e) return;
     u32 flags = row_flags(th, e);
     Stamp who;
-    ui_access(ui, ID("row %d", id), at, "listitem", arena_printf(&ui->frame, "%s, %s", row_people(th, e, &who), row_subject(th, e)), selected(id) ? "selected" : NULL);
+    ui_access(ui, ID("row %d", id), at, "listitem", arena_printf(&ui->frame, "%s, %s", row_people(th, e, &who), row_subject(th, e)), selected(id) ? "selected" : app.selected.n ? "unselected" : NULL);
     ui_access_hint(ui, ID("row %d", id), row_words(th, e, flags, !(flags & F_SEEN)));
 }
 
@@ -919,7 +959,9 @@ static void row_draw(int id, Rect r) {
 
     // The stamp; under the pointer it offers to select the row
     const Held held = row_held(th, e);
-    float cancel = ui_anim(ui, ID("cancel %d", id), unread || (held.say && (who.to || outbox_for(who.from->id).id)) ? 0 : 1, .18f); // no postmark on ours before it has left
+    const Mailbox *in = app.query.box > 0 ? box_get(app.query.box) : NULL;
+    const bool stays = who.to && (e->flags & F_DRAFT || outbox_for(e->id).state == 3 || (in && in->role == ROLE_SCHEDULED)); // a draft, or one for later, also of another computer
+    float cancel = ui_anim(ui, ID("cancel %d", id), unread || stays || (held.say && (who.to || outbox_for(who.from->id).id)) ? 0 : 1, .18f); // no postmark on ours before it has left
     if (cfg.show_stamps) {
         Rect stamp = rect(r.x + GUTTER, wide || !k.previews ? r.y + roundf((r.h - k.stamp_h) / 2) : top - 1, k.stamp_w, k.stamp_h);
         if (who.to) stamp_view(stamp, who.to, cancel, e->date);
@@ -1023,7 +1065,7 @@ static void row_draw(int id, Rect r) {
         }
     }
     if (dx != 0) dl_pop_clip(ui->d);
-    ui_access(ui, rid, slot, "listitem", arena_printf(&ui->frame, "%s, %s", people, subject), chosen ? "selected" : NULL);
+    ui_access(ui, rid, slot, "listitem", arena_printf(&ui->frame, "%s, %s", people, subject), chosen ? "selected" : app.selected.n ? "unselected" : NULL);
     if (ui_access_wanted(ui)) ui_access_hint(ui, rid, row_words(th, e, flags, unread));
 
     if (h.clicked) {
@@ -1043,7 +1085,7 @@ static void row_draw(int id, Rect r) {
         menu_row = id;
         ui_menu_open(ui, menu_id, ui->mx, ui->my);
     }
-    if (h.dragging && !ui_dragging(ui, "emails") && !shell_drawer()) {
+    if (h.dragging && !ui_dragging(ui, "emails")) {
         int *v, n = row_targets(id, &v), rows = chosen ? app.selected.n : 1;
         if (n) drag_begun(v, n), ui_drag_begin(ui, "emails", v, (size_t)n * sizeof *v, rows > 1 ? arena_printf(&ui->frame, tr("%d conversations"), rows) : subject, rows);
     }
@@ -1082,10 +1124,10 @@ static void row_menu(void) {
     bool only = outbox_count() && app.selected.n < 2; // nothing of this row has left
     for (int i = th ? th->emails.n - 1 : 0; i >= 0 && only; i--) only = outbox_for(th ? th->emails.v[i] : menu_row).id;
     if (app.selected.n < 2) out = row_item(th, menu_row); // the one whose words the row shows
-    if (out.id && (out.state != 1 || out.offline)) {
+    if (out.id && !out.rests && (out.state != 1 || out.offline)) {
         if (out.doubt) items[n++] = (MenuItem){.label = tr("Let it be"), .icon = IC_CHECK, .id = LET_BE}; // the recipient has it
         if (!out.begun) items[n++] = (MenuItem){.label = tr("Take back"), .icon = IC_UNDO, .id = TAKE_BACK};
-        if (out.state == 2) items[n++] = (MenuItem){.label = out.doubt ? tr("Send again") : tr("Try again"), .icon = IC_REFRESH, .id = SEND_AGAIN};
+        if (out.again) items[n++] = (MenuItem){.label = out.doubt ? tr("Send again") : tr("Try again"), .icon = IC_REFRESH, .id = SEND_AGAIN};
         if (!only) items[n++] = (MenuItem){0};
     } else only = false;
     for (int i = 0; i < COUNT(cmds) && !only; i++) {
@@ -1132,6 +1174,7 @@ static void sort_menu(void) {
     items[n++] = (MenuItem){.label = tr("Split the inbox"), .id = 14, .checked = cfg.split_inbox};
     items[n++] = (MenuItem){0};
     items[n++] = (MenuItem){.label = cmd_label(CMD_MARK_ALL_READ), .icon = IC_READ, .id = 13, .disabled = !cmd_enabled(CMD_MARK_ALL_READ), .shortcut = key_text(cmd_key(CMD_MARK_ALL_READ))};
+    if (ui->w < 480) items[n++] = (MenuItem){.label = cmd_label(CMD_BESIDE), .icon = IC_CALENDAR, .id = 15, .shortcut = key_text(cmd_key(CMD_BESIDE))}; // no room for its button
     int c = ui_menu(ui, ID("sort menu"), items, n, false);
     if (!c) return;
     if (c <= COUNT(sorts)) app.query.sort = (Sort)(c - 1), app.query.ascending = c == 2 || c == 3; // names from A to Z, the rest newest and largest first
@@ -1139,6 +1182,7 @@ static void sort_menu(void) {
     else if (c == 11) cfg.threads = !cfg.threads, app.cursor = 0, app.selected.n = 0, settings_save();
     else if (c == 12) cfg.group_by_date = !cfg.group_by_date, settings_save();
     else if (c == 14) cfg.split_inbox = !cfg.split_inbox, app.query.filter = 0, settings_save();
+    else if (c == 15) cmd_run(CMD_BESIDE);
     else cmd_run(CMD_MARK_ALL_READ);
 }
 
@@ -1162,6 +1206,7 @@ static void top_bar(Rect bar) {
     UI *ui = app.ui;
     const Theme *t = ui->t;
     float lead = shell_lead();
+    bar.w -= MAX(0, shell_tail() - 12);
     if (app.selected.n) { cut_left(&bar, lead); bulk_bar(bar); return; }
     float right = bar.x + bar.w - 12, x = bar.x + (lead > 0 ? lead + 4 : GUTTER);
     Id fm = ID("filter menu"), sm = ID("sort menu");
@@ -1294,7 +1339,7 @@ static void keys_of_list(void) {
     bool has = ui_focus_visible(ui, list_id), came = has && !had_focus;
     had_focus = has;
     if (ui_typing(ui) || app.palette_open || app.settings_open || app.shortcuts_open || app.setup_open || app.locked) return;
-    if (reader_has_keys()) return; // Tab led into the letter: there the arrows read on
+    if (reader_has_keys() || beside_has_keys()) return; // Tab led into the letter: there the arrows read on, and in the calendar they go from event to event
     if (letter_in_front() && !has) return; // but Tab may lead here from a letter: then the arrows and Enter are the list's
     bool open = app.thread && !shell_single();
     int before = app.cursor;
@@ -1349,7 +1394,8 @@ void view_list(Rect r) {
     if (app.search[0]) { // nothing that was found lies under what is offered
         cut_top(&r, ui_anim(ui, ID("offers"), MAX(0, search_panel() - r.y), .12f));
         cut_top(&r, search_strip(r, lay.rows.n, lay.searching));
-    }
+        cut_top(&r, search_part(r, lay.part));
+    } else if (app.query.box <= SMART_SAVED) cut_top(&r, search_part(r, lay.part));
     if (cfg.split_inbox && inbox) split_tabs(cut_top(&r, 36));
     if (app.query.filter & 15) filter_chips(cut_top(&r, 36));
     if (b && (b->role == ROLE_TRASH || b->role == ROLE_JUNK) && b->total && !app.search[0] && !(app.query.filter & 15)) { // it takes those too that a filter hides
@@ -1361,6 +1407,7 @@ void view_list(Rect r) {
         if (ui_button(ui, ID("empty box"), rect(strip.x + strip.w - GUTTER - w, strip.y + 2, w, 28), IC_NONE, label, BTN_SMALL)) ask_empty(b->id);
     }
     list_rect = r;
+    ui_ground(ui, GROUND, r);
     layout(); // a click in the bar may have changed what is asked for
 
     // Another mailbox begins at the top, or where one was in it
@@ -1448,8 +1495,8 @@ void view_list(Rect r) {
     ui_pop_id(ui);
     if (lay.more) {
         float y = r.y + lay.height - off;
-        if (y < r.y + r.h * 2) mail_list_more(&app.query);
-        if (y < r.y + r.h) {
+        const bool coming = y < r.y + r.h * 2 && mail_list_more(&app.query);
+        if (coming && y < r.y + r.h) { // without a connection nothing turns, and nothing is drawn again for it
             ui_spinner(ui, r.x + r.w / 2 - 66, y + 28, 7, t->text2);
             ui_text(ui, rect(r.x + r.w / 2 - 50, y + 16, 160, 24), T_SMALL, t->text2, -1, tr("Fetching older letters"));
         }

@@ -28,6 +28,26 @@ static Composer *example(bool with_files) {
 }
 static void my_key(void) { char e[CRYPT_ERR]; const Identity *me = &account_at(0)->identities.v[0]; KeyInfo k; if (!pgp_find(me->email, &k)) pgp_generate(me->name, me->email, "", e); }
 static bool shown_whole(Editor *e, const char *html, int n) { editor_set_html(e, html, n); return true; }
+static void unread_letter(bool asks) { // of another program, and its box hangs (857)
+    Draft d = {.account = account_at(0)->id, .subject = xstrdup("Saturday at the harbour"), .draft_email = 1, .html = xstrdup("<div>Dear Nino, the boat leaves at <b>ten</b>.</div>")};
+    addr_add(&d.to, first_name, first_email);
+    doc_box_test(&(BoxCalls){.job = no_box}); letter_lost = 0, no_threads = true;
+    Composer *c = compose_open(&d);
+    no_threads = false, settle(.2);
+    if (asks) { send_try(c, 0); SOON(c->seal_ask); } else c->sealing = true, settle(.2);
+}
+static void spans(void) {
+    Draft d = {.account = account_at(0)->id, .subject = xstrdup("Re: The boat"), .html = xstrdup("<div>Here is the list.</div><div class=\"fosta-quote\"><div>Nino wrote:</div><blockquote type=\"cite\"><table border=\"1\">"
+        "<tr><td colspan=\"1000\"><b>What we take along on Saturday</b></td></tr><tr><td>Bread and cheese</td><td colspan=\"1000\">from the market, Ana brings them</td></tr>"
+        "<tr><td>Blanket</td><td>the big one</td><td colspan=\"1000\">it lies in the hall</td></tr><tr><td rowspan=\"2\" bgcolor=\"#ffeecc\">Tickets, for all of us and both ways</td><td>out</td><td>9:00</td></tr><tr><td>back</td><td>18:30</td></tr></table>"
+        "<table border=\"1\"><tr><td colspan=\"1000\">left cell</td><td colspan=\"1000\">right cell</td></tr></table></blockquote></div>")};
+    addr_add(&d.to, first_name, first_email);
+    win = app.win;
+    Composer *c = compose_open(&d);
+    settle(.2), letter_unfold(c);
+    SOON(!editor_late(c->quote));
+    settle(.2);
+}
 static bool want(const char *name, const char *part) { return !*part || strstr(name, part); }
 
 static void shots(const char *to, const char *part) {
@@ -55,8 +75,16 @@ static void shots(const char *to, const char *part) {
         SHOT("pick", 1000, 760, ({ example(false); click("Send later"); settle(.1); click("Another day or time"); }));
         SHOT("more", 1000, 760, ({ example(false); click("More"); }));
         SHOT("templates", 1000, 760, ({ example(false); click("More"); settle(.1); click("Templates"); }));
+        SHOT("unread", 1000, 760, unread_letter(true)); doc_box_test(NULL);
+        SHOT("unreadnarrow", 420, 760, unread_letter(true)); doc_box_test(NULL);
+        SHOT("unreadgoes", 1000, 760, unread_letter(false)); doc_box_test(NULL);
+        SHOT("spans", 1000, 760, spans()); // 856
+        SHOT("spansnarrow", 420, 760, spans());
+        SHOT("notemplate", 1000, 760, ({ example(false); ui_toast(app.ui, tr("The template was not saved: a picture in the letter could not be loaded. Try it again later."), NULL, NULL, NULL); }));
         SHOT("keys", 1000, 760, ({ example(false); click("More"); settle(.1); click("Sign and encrypt"); }));
         SHOT("encrypted", 1000, 760, ({ Composer *c = example(false); char e[CRYPT_ERR]; pgp_generate("Nino", first_email, "", e); pgp_generate("Ana", "ana@kapanadze.example", "", e); encrypt_set(c, true); settle(.4); click("More"); settle(.1); click("Sign and encrypt"); settle(.2); }));
+        SHOT("missing", 1000, 760, ({ my_key(); answers(comes("sh-m", "sh-tm", "vera@example.org", "shm@x", "<gone@x>", 0), false); }));
+        SHOT("missingnarrow", 420, 760, ({ my_key(); answers(comes("sh-m", "sh-tm", "vera@example.org", "shm@x", "<gone@x>", 0), false); }));
         SHOT("about-off", 1000, 760, ({ int e = comes("sh-1", "sh-t1", "vera@example.org", "sh1@x", NULL, 0); with_file(e, "plan.pdf.gpg", "application/octet-stream", NULL); answers(e, false); }));
         SHOT("off", 420, 760, ({ my_key(); int e = comes("sh-1", "sh-t1", "nino.beridze@example.org", "sh1@x", NULL, 0); with_file(e, "plan.pdf.gpg", "application/octet-stream", NULL); Composer *c = answers(e, false); encrypt_set(c, true); settle(.2); shot(to, arena_printf(&app.ui->frame, "%s-to", name)); encrypt_off(c); settle(.4); }));
         SHOT("about-on", 1000, 760, ({ my_key();

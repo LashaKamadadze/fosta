@@ -156,6 +156,8 @@ key enter
 expect "Optional"
 expect "When everyone is free"
 click "Send invitations"
+# It says who hears of it (881)
+expect "Added Tea to the calendar. Nino Beridze gets a letter about it."
 wait 400
 click "Tea" event
 expect "Nino Beridze" button

@@ -8,5 +8,3 @@ type ქართული წერილი
 key tab
 type გამარჯობა, ნინო.
 wait 300
-click 798 772
-wait 300

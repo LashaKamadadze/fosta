@@ -13,6 +13,7 @@ mkdir -p "$B"
 objects=$(ls src/*/*.c | sed "s#^src/\(.*\)\.c#$B/\1.o#")
 make -j4 -s B="$B" $objects || exit 1
 gcc -std=gnu23 -O1 -Isrc -c -o "$B/probe.o" "$here/probe.c" || exit 1
+gcc -shared -fPIC -o "$B/clock.so" tests/gate/clock.c || exit 1
 wrap=
 for f in ui_begin ui_focus_ring dl_border headless_shot headless_event; do wrap="$wrap -Wl,--wrap=$f"; done
 gcc $wrap -o "$B/walker" $objects "$B/probe.o" -lm -lpthread || exit 1

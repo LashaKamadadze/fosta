@@ -1,5 +1,6 @@
 // Privacy: pictures, receipts, links, people, the lock, and encryption keys.
 #include "app/prefs.h"
+#include "base/loop.h"
 #include "crypto/crypto.h"
 #include "sys/box.h"
 
@@ -8,19 +9,20 @@ static struct {
     bool lock_form, lock_change;
     Buf old, pass, again;
     const char *lock_error;
+    double lock_waits; // since when the disk is waited for; 0: not
     // Lists
     Buf allow;
     const char *allow_error;
     bool more, no_box; // about the box: the details are open; none could be asked
-} pr;
+} pr = {.old.secret = true, .pass.secret = true, .again.secret = true};
 
-void pref_wipe(Buf *b) { if (b->p) wipe(b->p, b->n); b->n = 0; if (b->p) b->p[0] = 0; }
+void pref_wipe(Buf *b) { if (b->p) wipe(b->p, b->cap); b->n = 0; } // all of the room: it may have been longer a moment ago
 static void box_asked(void);
 void privacy_leave(void) {
     pr.more = pr.no_box = false;
     box_asked();
     pref_wipe(&pr.old); pref_wipe(&pr.pass); pref_wipe(&pr.again);
-    pr.lock_form = false;
+    pr.lock_form = false, pr.lock_waits = 0;
     pr.lock_error = pr.allow_error = NULL;
     pgp_leave();
 }
@@ -28,6 +30,19 @@ void pref_error(const char *s) {
     if (!s) return;
     pref_para(pf.x, pf.w, T_SMALL, app.ui->t->danger, tr(s));
     pf.y += 8;
+}
+static void note_shows(void *user) { (void)user; if (pr.lock_waits && app.ui) ui_repaint(app.ui); }
+static void lock_saved(void *set, int why) { // only now it is said: a power cut would have the one before again
+    const bool here = pr.lock_waits;
+    pr.lock_waits = 0;
+    if (why && here) pr.lock_error = "The passphrase could not be saved. Check that there is room on the disk.";
+    else if (why) shell_error(tr("The passphrase could not be saved. Check that there is room on the disk."));
+    else {
+        if (!set && cfg.lock_on_idle) { cfg.lock_on_idle = false; settings_changed(); }
+        if (app.ui) ui_toast(app.ui, set ? tr("The passphrase is set") : tr("The lock is off"), NULL, NULL, NULL);
+        if (here) privacy_leave();
+    }
+    if (app.ui) ui_repaint(app.ui);
 }
 // Two fields and what they do, right under each other
 void pref_password(const char *label, const char *hint, Id id, Buf *b, int *f) {
@@ -77,21 +92,17 @@ static void lock_section(void) {
     pref_password("New passphrase", "If you forget it, the way back in is to delete the file “lock” in the data folder.", ID("lock-new"), &pr.pass, &f);
     pref_password("The same again", NULL, ID("lock-again"), &pr.again, &f);
     if (f & FIELD_CHANGED) pr.lock_error = NULL;
+    if (pr.lock_waits && now_s() - pr.lock_waits > .3) pref_note("The disk is slow. This is not saved yet.");
     pref_error(pr.lock_error);
-    bool cancel, go = pref_form(pr.lock_change && !pr.pass.n ? "Remove the lock" : "Set the passphrase", pr.lock_change || pr.pass.n, &cancel) || f & FIELD_ENTER;
+    bool cancel, go = pref_form(pr.lock_change && !pr.pass.n ? "Remove the lock" : "Set the passphrase", !pr.lock_waits && (pr.lock_change || pr.pass.n), &cancel) || f & FIELD_ENTER;
     if (cancel) { privacy_leave(); return; }
-    if (!go) return;
+    if (!go || pr.lock_waits) return;
     const char *pass = pr.pass.p ? pr.pass.p : "", *again = pr.again.p ? pr.again.p : "";
     if (strcmp(pass, again)) pr.lock_error = "The two passphrases differ.";
     else if (!pr.lock_change && !*pass) pr.lock_error = "Enter a passphrase first.";
     else if (*pass && strlen(pass) < 6) pr.lock_error = "Use at least six characters.";
     else if (pr.lock_change && !lock_check(pr.old.p ? pr.old.p : "")) pr.lock_error = "The current passphrase is not right.";
-    else if (!lock_set(pass)) pr.lock_error = "The passphrase could not be saved. Check that there is room on the disk.";
-    else {
-        if (!*pass && cfg.lock_on_idle) { cfg.lock_on_idle = false; settings_changed(); }
-        ui_toast(ui, *pass ? tr("The passphrase is set") : tr("The lock is off"), NULL, NULL, NULL);
-        privacy_leave();
-    }
+    else pr.lock_waits = now_s(), loop_timer(.35, note_shows, NULL), lock_set(pass, lock_saved, (void *)(intptr_t)!!*pass);
 }
 
 // ── What holds where foreign bytes are read ─────────────────────
@@ -191,6 +202,7 @@ void page_privacy(void) {
     static const char *const ask[] = {"Ask", "Always", "Never"};
     const char *items[] = {tr(ask[0]), tr(ask[1]), tr(ask[2])};
     pref_choice("Load pictures from the internet", "Loading them tells the sender that you opened the letter, when, and roughly where.", "remote images tracking pixels", items, 3, &cfg.images);
+    pref_toggle("Check for withdrawn certificates", "Loads the whole list from whoever issued an S/MIME certificate. They see that someone looks, but not at whose.", "smime signature revoked revocation crl issuer authority", &cfg.withdrawn);
     pref_toggle("Clean links", "Takes out the parts of a link that only follow you around.", "tracking parameters utm", &cfg.clean_links);
     pref_choice("Confirm that a letter was read", "When a sender asks for it.", "read receipts mdn", items, 3, &cfg.receipts);
     if (cfg.images != 1) allowed_section();

@@ -315,7 +315,7 @@ static int dict_get(Tab d, int want, double *out, int max) { // operands of an o
     }
     return 0;
 }
-static u32 dict_u32(Tab d, int want) { double v; return dict_get(d, want, &v, 1) && v > 0 && v < 4e9 ? (u32)v : 0; }
+static u32 dict_u32(Tab d, int want) { double v = 0; return dict_get(d, want, &v, 1) && v > 0 && v < 4e9 ? (u32)v : 0; }
 static Private read_private(Tab cff, Tab dict, Mat m) {
     Private p = {.m = m};
     double v[2];

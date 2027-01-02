@@ -1,0 +1,94 @@
+# A letter that is dragged out of the window and comes back is a letter again: it goes into a mailbox, and onto a time of
+# the day beside the mail, like one that never left (until now nothing took it). A calendar file from outside goes in there, too.
+size 1440 900 1
+wait 500
+key ctrl+shift+\
+wait 400
+# out at the right, where the column ends, and in again
+dragover "Giorgi, me, Bookshelf" 1500 500
+wait 1500
+move 1320 500
+move 1320 700
+wait 200
+release
+expect "These guests have not been invited yet." status
+expect "Giorgi Abashidze"
+key esc
+wait 300
+# to a mailbox
+expect "Giorgi, me, Bookshelf"
+dragover "Giorgi, me, Bookshelf" -40 400
+wait 1500
+move 60 440
+move "Archive" treeitem
+release
+wait 300
+check undo Archived
+absent "Giorgi, me, Bookshelf"
+key ctrl+z
+expect "Giorgi, me, Bookshelf"
+# Ctrl comes while the pointer rests: then it is a copy
+dragover "Giorgi, me, Bookshelf" -40 400
+wait 1500
+move 60 440
+move "House" treeitem
+wait 200
+hold ctrl
+release
+hold
+wait 300
+check undo Copied
+expect "Giorgi, me, Bookshelf"
+cmd undo
+wait 300
+# Nobody can tell whether Ctrl was down when the button went up: then it is asked, and until then nothing happens
+dragover "Giorgi, me, Bookshelf" -40 400
+wait 1500
+move 60 440
+move "House" treeitem
+release unsure
+wait 300
+check undo nothing
+expect "Move to a mailbox"
+key esc
+wait 200
+check undo nothing
+expect "Giorgi, me, Bookshelf"
+dragover "Giorgi, me, Bookshelf" -40 400
+wait 1500
+move 60 440
+move "House" treeitem
+release unsure
+click "Copy to a mailbox"
+check undo Copied
+cmd undo
+wait 300
+# the same when Ctrl was down at the beginning, and the compositor says something else afterwards
+dragover "Giorgi, me, Bookshelf" -40 400
+wait 1500
+move 60 440
+move "House" treeitem
+hold ctrl
+release unsure
+hold
+wait 200
+check undo nothing
+click "Copy to a mailbox"
+check undo Copied
+expect "Giorgi, me, Bookshelf"
+cmd undo
+wait 300
+# Esc is the desktop's then; dropped outside nothing has happened
+dragover "Giorgi, me, Bookshelf" -40 400
+wait 1500
+release
+wait 200
+expect "Giorgi, me, Bookshelf"
+check undo nothing
+# The column takes a calendar file, goes to its first day, and the mail stays
+drop 1320 700 tests/app/files/five.ics
+expect "Imported 5 events"
+expect "Monday 1 March" group
+expect "Drop 1" event
+check view mail
+check undo Imported

@@ -137,3 +137,33 @@ click "These are different people" button
 wait 200
 expect "No duplicates. Everyone is here only once." label
 key esc
+
+# Ctrl+Enter saves from the notes as well: the field takes that key first (791)
+size 1280 860 1
+wait 200
+click "Nino Beridze" listitem
+wait 200
+click "Edit"
+wait 300
+click "Notes" text
+type Tea.
+key ctrl+enter
+wait 400
+absent "Cancel" button
+check undo Changed Nino Beridze
+cmd go-calendar
+wait 300
+click "New event"
+wait 300
+type Notes and all tomorrow 1pm
+wait 200
+click "More details"
+wait 400
+scroll 640 500 0 600
+wait 300
+click "Notes" text
+type Bring the plan
+key ctrl+enter
+wait 500
+absent "Cancel" button
+expect "Notes and all"

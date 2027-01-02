@@ -14,7 +14,7 @@ DBusActivatable=true
 Categories=Network;Email;
 Keywords=email;e-mail;mail;inbox;letter;jmap;calendar;contacts;
 Keywords[ka]=ფოსტა;წერილი;იმეილი;კალენდარი;კონტაქტები;
-MimeType=x-scheme-handler/mailto;message/rfc822;text/calendar;text/vcard;text/x-vcard;text/x-ldif;application/mbox;
+MimeType=x-scheme-handler/mailto;message/rfc822;application/vnd.ms-outlook;text/calendar;text/vcard;text/x-vcard;text/x-ldif;application/mbox;
 Actions=compose;calendar;
 
 [Desktop Action compose]

@@ -1,0 +1,50 @@
+# Two accounts in one list. The mailboxes that are offered first are those of the letters they are offered for, wherever the ring stands;
+# those of the other account follow under its name, and letters of both can go into one mailbox
+size 1440 900 1
+wait 300
+key j
+rclick "Amélie, me, The labels, round three"
+click "Move to a mailbox"
+expect "Rustavi Works" menuitem
+expect "Personal" heading
+expect "Inbox" menuitem
+type studio
+key enter
+expect "Moved to Studio"
+key ctrl+z
+expect "Amélie, me, The labels, round three"
+click "All inboxes" treeitem
+hold ctrl
+click "Nino, me, The ხ problem"
+click "Amélie, me, The labels, round three"
+hold
+check selected 2
+key v
+type house
+key enter
+check undo Moved 2 conversations to House (Personal)
+check selected 0
+absent "Amélie, me, The labels, round three"
+absent "Nino, me, The ხ problem"
+key ctrl+z
+expect "Amélie, me, The labels, round three"
+expect "Nino, me, The ხ problem"
+# Back into the inbox each goes into its own
+click "All inboxes" treeitem
+hold ctrl
+click "Nino, me, The ხ problem"
+click "Amélie, me, The labels, round three"
+hold
+key e
+check undo Archived 2 conversations
+key /
+type in:archive is:unread
+key enter
+wait 300
+key ctrl+a
+key shift+e
+check undo Moved
+click "All inboxes" treeitem
+expect "Nino, me, The ხ problem"
+expect "Amélie, me, The labels, round three"
+quit

@@ -47,7 +47,7 @@ struct Transfer {
     void *user;
     Window *win; // receiving a drop
     Offer *offer;
-    float x, y;
+    float x, y; int mods, landed; // where the button went up, which keys were down then, and Event.landed
     Blob *out; // sending
     size_t sent;
     Transfer *next;
@@ -85,7 +85,7 @@ static void received(Transfer *t, bool ok) {
     loop_unwatch(t->fd); // the callback may run the loop
     if (!ok && t->offer) t->offer->action = 0; // then it did not finish either
     if (t->fn) t->fn(mime, ok ? t->in.p : NULL, ok ? t->in.n : 0, t->user);
-    else if (t->win) win_emit(t->win, &(Event){.type = ok ? EV_DROP : EV_DRAG_LEAVE, .x = t->x, .y = t->y, .mime = mime, .data = t->in.p, .size = t->in.n});
+    else if (t->win) win_emit(t->win, &(Event){.type = ok ? EV_DROP : EV_DRAG_LEAVE, .x = t->x, .y = t->y, .mime = mime, .data = t->in.p, .size = t->in.n, .mods = t->mods, .landed = t->landed});
     transfer_free(t);
 }
 static void too_slow(void *user) {
@@ -258,11 +258,13 @@ bool data_dragging(void) {
     for (const Data *d = all; d; d = d->next) if (d->drag_source && d->drag_serial == input_press_serial()) return true;
     return false;
 }
+static bool keys_told; // the compositor has said during this drag which keys are down
 void data_drag(Window *w, const Image *icon) {
     Data *d = input_data();
     if (!d || !d->device || !input_press_serial()) { clip_store_clear(&own_drag); return; }
     for (Data *o = all; o; o = o->next) drag_over_with(o);
     d->drag_serial = input_press_serial();
+    keys_told = false;
     d->drag_source = wire_new(on_source, &own_drag, 1);
     wire_send(wlg.data.id, 0, "n", d->drag_source);
     offer_types(d->drag_source, &own_drag);
@@ -298,7 +300,14 @@ static void drag_over(Data *d) {
         types[n++] = mime_public(t);
     }
     types[n] = NULL;
-    win_emit(d->over, &(Event){.type = EV_DRAG_OVER, .x = d->x, .y = d->y, .mods = input_mods(), .mimes = types});
+    win_emit(d->over, &(Event){.type = EV_DRAG_OVER, .x = d->x, .y = d->y, .mods = input_mods(), .mimes = types, .own = own_drag.active && d->drag_source});
+}
+static int drag_lands(Data *d) { // where, and with which keys, is settled now; the number that its data comes under
+    static int drops;
+    if (++drops <= 0) drops = 1;
+    const char *types[] = {mime_public(d->accepted), NULL};
+    win_emit(d->over, &(Event){.type = EV_DRAG_OVER, .x = d->x, .y = d->y, .mods = input_mods(), .mimes = types, .own = own_drag.active && d->drag_source, .landed = drops});
+    return drops;
 }
 static void drag_end(Data *d) {
     offer_free(d->drag);
@@ -308,20 +317,45 @@ static void drag_end(Data *d) {
     d->over = NULL;
     d->moving = false;
 }
+// The keys count as they were when the button went up. But while something is dragged wlroots keeps the keyboard to itself and
+// says only after the drop what is down; another compositor says it at once, and what comes after the drop came later. Our own
+// drop waits until all has come that was said with it. If that differs, and nothing told of the keys during the drag, it may be
+// one or the other: then it is unsure, and somebody is asked
+typedef struct { Window *w; Blob *blob; char *mime; float x, y; int mods; bool differs; int landed; } Landed;
+static Vec(Landed *) landed;
+void data_drag_mods(bool changed) {
+    for (int i = 0; i < landed.n; i++) landed.v[i]->differs |= ((landed.v[i]->mods ^ input_mods()) & MOD_CTRL) != 0;
+    if (!changed) return;
+    for (Data *d = all; d; d = d->next) keys_told |= d->drag_source && !landed.n, drag_over(d); // Ctrl alone, over the same place
+}
+static void on_landed(u32 id, int op UNUSED, Msg *m UNUSED, void *user) {
+    Landed *l = user;
+    wire_dead(id);
+    for (int i = 0; i < landed.n; i++) if (landed.v[i] == l) { vec_del(&landed, i); break; }
+    if (l->w) win_emit(l->w, &(Event){.type = EV_DROP, .x = l->x, .y = l->y, .mime = mime_public(l->mime), .data = l->blob->data, .size = l->blob->n, .own = true, .mods = l->mods, .landed = l->landed, .unsure = l->differs && !keys_told});
+    blob_unref(l->blob);
+    free(l->mime);
+    free(l);
+}
 static void dropped(Data *d) {
     Window *w = d->over;
     Offer *o = d->drag;
     char *type = d->accepted;
     if (!w || !o) return;
+    const int landing = type ? drag_lands(d) : 0;
     d->drag = NULL;
     d->accepted = NULL;
     if (!type) {
         offer_free(o);
         win_emit(w, &(Event){.type = EV_DRAG_LEAVE});
-    } else if (own_drag.active) { // from ourselves: no pipe between us and us
+    } else if (own_drag.active && d->drag_source) { // from ourselves: no pipe between us and us
         Blob *b = clip_store_get(&own_drag, type);
-        if (b) win_emit(w, &(Event){.type = EV_DROP, .x = d->x, .y = d->y, .mime = mime_public(type), .data = b->data, .size = b->n});
-        blob_unref(b);
+        if (b) {
+            Landed *l = xcalloc(1, sizeof *l);
+            *l = (Landed){w, b, xstrdup(type), d->x, d->y, input_mods(), false, landing};
+            vec_push(&landed, l);
+            wire_send(1, 0, "n", wire_new(on_landed, l, -1));
+        }
         drop_offer(o);
         if (wlg.data.version < 3 && d->drag_source) { // no dnd_finished will come
             drag_over_with(d);
@@ -329,8 +363,8 @@ static void dropped(Data *d) {
         }
     } else {
         Transfer *t = receive(o, type);
-        if (t) { t->win = w; t->offer = o; t->x = d->x; t->y = d->y; }
-        else { offer_free(o); win_emit(w, &(Event){.type = EV_DRAG_LEAVE}); }
+        if (t) { t->win = w; t->offer = o; t->x = d->x; t->y = d->y; t->mods = input_mods(); t->landed = landing; }
+        else { offer_free(o); win_emit(w, &(Event){.type = EV_DRAG_LEAVE, .landed = landing}); }
     }
     free(type);
     drag_end(d);
@@ -422,4 +456,5 @@ void data_shutdown(void) { while (transfers) transfer_free(transfers); }
 void data_window_closed(Data *d, Window *w) {
     if (d->over == w) drag_end(d);
     for (Transfer *t = transfers; t; t = t->next) if (t->win == w) t->win = NULL;
+    for (int i = 0; i < landed.n; i++) if (landed.v[i]->w == w) landed.v[i]->w = NULL;
 }

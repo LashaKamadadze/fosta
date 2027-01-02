@@ -511,3 +511,12 @@ i64 mime_date(const char *s) {
     if (y < 1900 || y > 9999 || mo < 1 || mo > 12 || d < 1 || d > 31) return 0;
     return civil_days(y, mo, d) * 86400 + h * 3600 + mi * 60 + sec - off * 60;
 }
+void mime_method(const char *content_type, char out[16]) {
+    Buf h = {0};
+    buf_fmt(&h, "Content-Type: %s\r\n", content_type ? content_type : "");
+    char *v = mime_header(h.p, "Content-Type;method", true);
+    snprintf(out, 16, "%s", v ? v : "");
+    for (char *c = out; *c; c++) if ((*c | 32) >= 'a' && (*c | 32) <= 'z') *c &= ~32; else *c = 0;
+    free(v);
+    buf_free(&h);
+}

@@ -31,6 +31,7 @@ static const char *quote_sealed(Composer *c) {
     u64 key = seal_key(c->quote_raw);
     const bool later = long_one(c->quote_raw) && raw_packed(c->quote_raw); // a thread cleans it, never the window: letter_quote
     if (!c->quote_seal || c->quote_seal_of != key || (c->quote_rough && !later && now_s() >= letter_lost)) {
+        const bool was_rough = c->quote_rough && c->quote_seal;
         free(c->quote_seal);
         c->quote_rough = false;
         const double lost = letter_lost;
@@ -38,6 +39,13 @@ static const char *quote_sealed(Composer *c) {
         c->quote_seal = letter_seal_quote(c->quote_raw, &c->quote_rough);
         letter_lost = lost;
         c->quote_seal_of = key;
+        if (was_rough && !c->quote_rough && c->quote && !c->redirect && editor_version(c->quote) == c->quote_ver) { // it lies open since before it was clean: what one sees is what goes
+            char *whole = raw_open(c->quote_seal);
+            letter_looks(c->quote, whole, (int)strlen(whole));
+            free(whole);
+            c->quote_ver = editor_version(c->quote);
+            files_images(c);
+        }
     }
     return c->quote_seal;
 }
@@ -112,8 +120,52 @@ Identity *letter_identity(Composer *c) {
     Account *a = account_get(c->d.account);
     if (!a) a = account_count() ? account_at(0) : NULL;
     if (!a || !a->identities.n) return NULL;
-    for (int i = 0; i < a->identities.n; i++) if (c->d.identity && str_eq(a->identities.v[i].id, c->d.identity)) return &a->identities.v[i];
-    return &a->identities.v[0];
+    Identity *me = draft_sender(&c->d);
+    if (me && !str_eq(me->id, c->d.identity)) free(c->d.identity), c->d.identity = xstrdup(me->id); // the server has named one that was made here
+    return me ? me : &a->identities.v[0];
+}
+// Somebody was chosen who is not among ours any more. The first one stands in for looks only: until the person has chosen, nothing goes out (653)
+bool letter_nobody(const Composer *c) {
+    const Account *a = account_get(c->d.account);
+    return a && a->identities.n && ((c->d.identity && *c->d.identity) || (c->d.from && *c->d.from)) && !draft_sender(&c->d);
+}
+static void answers_of(const Identity *me, Addrs *out) {
+    for (int i = 0; me && i < me->reply_to.n; i++) if (!str_ieq(me->reply_to.v[i].email, me->email)) addr_add(out, me->reply_to.v[i].name, me->reply_to.v[i].email);
+}
+void letter_answers_known(Composer *c) { // it was kept: when that line says just what the sender has set, he has brought it, and it goes with him (924)
+    const Identity *me = letter_nobody(c) ? NULL : letter_identity(c);
+    Addrs his = {0};
+    bool same = me && c->d.reply_to.n;
+    answers_of(me, &his);
+    same &= his.n == c->d.reply_to.n;
+    for (int i = 0; same && i < his.n; i++) same = str_ieq(his.v[i].email, c->d.reply_to.v[i].email);
+    addrs_free(&his);
+    if (!same) return;
+    Buf b = {0};
+    addrs_format(&c->d.reply_to, false, &b);
+    free(c->answers_to);
+    c->answers_to = b.p;
+}
+// Where the answers go is a line of the letter that one can see. What the sender has set for it on the server comes and goes with him; what the person wrote stays (661)
+void letter_answers_to(Composer *c) {
+    Buf b = {0};
+    addrs_format(&c->d.reply_to, false, &b);
+    const bool theirs = c->answers_to ? str_eq(b.p, c->answers_to) : !c->d.reply_to.n;
+    buf_free(&b);
+    if (!theirs) return;
+    const Identity *me = letter_nobody(c) ? NULL : letter_identity(c);
+    addrs_free(&c->d.reply_to);
+    answers_of(me, &c->d.reply_to);
+    addrs_format(&c->d.reply_to, false, &b);
+    free(c->answers_to);
+    c->answers_to = b.p;
+    c->f[FL_REPLY].shown = c->d.reply_to.n > 0;
+}
+void letter_writes(Composer *c) { // the sender as he is now: by his address he is found again
+    const Identity *me = letter_nobody(c) ? NULL : letter_identity(c);
+    if (!me) return;
+    free(c->d.identity), free(c->d.from);
+    c->d.identity = xstrdup(me->id ? me->id : ""), c->d.from = xstrdup(me->email);
 }
 static bool spell_ready;
 static bool word_ok(const char *w, int n, void *user) {
@@ -134,11 +186,16 @@ static bool set_html(Editor *e, const char *html, int n) {
     return editor_set_html(e, html, n);
 }
 bool (*letter_looks)(Editor *e, const char *html, int n) = set_html;
-// Returns what was not read whole; it is saved and sent as it is until somebody changes the words. NULL: nothing
-static char *fill(Editor *e, bool plain, const char *s) {
-    if (plain) editor_set_text(e, s, (int)strlen(s));
-    else if (!letter_looks(e, s, (int)strlen(s))) return xstrdup(s);
-    return NULL;
+// Returns it as it came, but cleaned (compose_split.c): so it is saved and sent until somebody changes the words. The editor does not know everything that other
+// programs write, and who corrects a subject has not asked for another look of the letter (756). NULL: what the editor makes of it is all there is
+// unread: neither the one nor the other for now. It is kept to the byte, and cleaned as soon as it is asked for again: a slow moment is no reason to rewrite a letter
+static char *fill(Editor *e, bool plain, const char *s, bool *rough, bool *unread_) {
+    *rough = *unread_ = false;
+    if (plain) { editor_set_text(e, s, (int)strlen(s)); return NULL; }
+    char *kept = letter_kept(s, unread_);
+    if (kept) s = kept; // what one sees is what goes: the editor would show words that were hidden, or leave them in the text part
+    *rough = !letter_looks(e, s, (int)strlen(s));
+    return kept || (!*rough && !*unread_) ? kept : xstrdup(s);
 }
 bool parts_coming(const Composer *c) { return editor_part_coming(c->ed) || editor_part_coming(c->sig) || (c->quote && editor_part_coming(c->quote)) || quote_coming(c); }
 bool parts_lost(Composer *c) {
@@ -147,14 +204,62 @@ bool parts_lost(Composer *c) {
     if (lost && ui) ui_toast(ui, tr("Only the words were put in. The formatting and the pictures are missing."), NULL, NULL, NULL);
     return lost;
 }
-bool letter_rough(const Composer *c) { return c->body_raw && editor_version(c->ed) == c->body_ver; }
-static void body_html(Composer *c, Buf *out) { if (letter_rough(c)) buf_str(out, c->body_raw); else editor_html(c->ed, out); }
-static void sig_html(Composer *c, Buf *out) { if (c->sig_raw && editor_version(c->sig) == c->sig_ver) buf_str(out, c->sig_raw); else editor_html(c->sig, out); }
+static bool body_as_it_came(const Composer *c) { return c->body_raw && editor_version(c->ed) == c->body_ver; }
+bool letter_as_it_came(const Composer *c, Editor *e) { // nobody has changed it, and it goes out so
+    return e == c->ed ? body_as_it_came(c) : e == c->sig ? c->sig_raw && editor_version(e) == c->sig_ver : editor_version(e) == c->quote_ver;
+}
+bool letter_rough(const Composer *c) { return c->body_rough && body_as_it_came(c); }
 static void set_str(char **to, char *s) { free(*to); *to = s; }
+static char *unread(const Composer *c, bool sig) { // it could not be cleaned when it came
+    Editor *e = sig ? c->sig : c->ed;
+    return !c->d.plain && (sig ? c->sig_unread : c->body_unread) && letter_as_it_came(c, e) ? xstrdup(sig ? c->sig_raw : c->body_raw) : NULL;
+}
+char *letter_unread_part(const Composer *c, bool sig) { return sig && c->sig_own ? NULL : unread(c, sig); }
+bool letter_unread(const Composer *c) {
+    char *body = letter_unread_part(c, false), *sig = letter_unread_part(c, true);
+    const bool any = body || sig;
+    free(body), free(sig);
+    return any;
+}
+void letter_cleaned(Composer *c, bool sig, const char *was, char *html) {
+    char *now = unread(c, sig);
+    if (now && str_eq(now, was)) { // else it has been written in by now
+        Editor *e = sig ? c->sig : c->ed;
+        if (!sig) c->body_rough = false;
+        *(sig ? &c->sig_unread : &c->body_unread) = false;
+        if (strcmp(html, was)) { // what one sees is what goes: words that a style had hidden stand there until now
+            int from, to;
+            editor_selection(e, &from, &to);
+            letter_looks(e, html, (int)strlen(html));
+            editor_select(e, from, to);
+            *(sig ? &c->sig_ver : &c->body_ver) = editor_version(e);
+            files_images(c);
+        }
+        set_str(sig ? &c->sig_raw : &c->body_raw, html), html = NULL;
+    }
+    free(now), free(html);
+}
+void letter_only_words(Composer *c) { // "Remove them and edit" was pressed, and now it is to go: so be it
+    if (editor_only_words(c->ed)) set_str(&c->body_raw, NULL), c->body_rough = c->body_unread = false;
+    if (editor_only_words(c->sig)) set_str(&c->sig_raw, NULL), c->sig_unread = false;
+}
+static void part_clean(Composer *c, bool sig) {
+    char *was = unread(c, sig), *kept = was ? letter_kept(was, &(bool){0}) : NULL; // perhaps now
+    if (kept) letter_cleaned(c, sig, was, kept);
+    free(was);
+}
+static void part_html(Composer *c, bool sig, Buf *out) {
+    part_clean(c, sig);
+    Editor *e = sig ? c->sig : c->ed;
+    if (sig ? c->sig_raw && editor_version(e) == c->sig_ver : body_as_it_came(c)) buf_str(out, sig ? c->sig_raw : c->body_raw);
+    else editor_html(e, out);
+}
+static void body_html(Composer *c, Buf *out) { part_html(c, false, out); }
+static void sig_html(Composer *c, Buf *out) { part_html(c, true, out); }
 bool quote_edited(Composer *c) { return c->quote && editor_version(c->quote) != c->quote_ver; }
 
 static void put_parts(Composer *c, char *body, char *sig, char *quote) {
-    bool plain = c->d.plain;
+    bool plain = c->d.plain, rough;
     if (c->ed) editor_free(c->ed);
     if (c->sig) editor_free(c->sig);
     if (c->quote) editor_free(c->quote);
@@ -163,9 +268,10 @@ static void put_parts(Composer *c, char *body, char *sig, char *quote) {
     c->sig = new_editor(!plain);
     c->quote = NULL;
     c->quote_open = false;
-    set_str(&c->body_raw, fill(c->ed, plain, body));
+    set_str(&c->body_raw, fill(c->ed, plain, body, &c->body_rough, &c->body_unread));
     c->body_ver = editor_version(c->ed);
-    set_str(&c->sig_raw, fill(c->sig, plain, sig ? sig : ""));
+    set_str(&c->sig_raw, fill(c->sig, plain, sig ? sig : "", &rough, &c->sig_unread));
+    c->sig_own = false;
     c->sig_ver = editor_version(c->sig);
     free(c->quote_raw);
     c->quote_raw = quote;
@@ -194,7 +300,7 @@ void letter_load(Composer *c) {
         body = h.p;
     }
     // A letter nobody has touched gets the signature of its identity
-    bool fresh = !sig && !d->draft_email;
+    bool fresh = !sig && !d->draft_email && !(d->mark && *d->mark); // one from the disk or the outbox in plain text says nothing about it when it has none (921)
     if (letter_is_blank_html(body) && !d->plain) { free(body); body = xstrdup(""); }
     put_parts(c, body, sig, quote);
     free(c->sig_of);
@@ -219,23 +325,30 @@ void letter_signature(Composer *c) {
     bool edited = editor_version(c->sig) != c->sig_ver;
     free(c->sig_of);
     c->sig_of = xstrdup(id);
+    if (c->redirect) return; // it goes on as it came, whoever sends it (1004)
     if (edited && !editor_empty(c->sig)) return; // the writer's own words stay
     const char *html = me && me->signature_html ? me->signature_html : "";
+    bool rough;
     if (letter_is_blank_html(html)) html = "";
     if (c->d.plain) {
         char *t = to_text(html);
-        set_str(&c->sig_raw, fill(c->sig, true, t));
+        set_str(&c->sig_raw, fill(c->sig, true, t, &rough, &c->sig_unread));
         free(t);
-    } else set_str(&c->sig_raw, fill(c->sig, false, html));
+    } else set_str(&c->sig_raw, fill(c->sig, false, html, &rough, &c->sig_unread));
     c->sig_ver = editor_version(c->sig);
+    c->sig_own = true;
+}
+bool letter_answered(Composer *c) { // own words stand between the lines of the quotation, or below it, as many programs write an answer
+    return !c->quote_gone && !c->redirect && quote_answered(c->d.plain ? c->quote_raw : quote_words(c, quote_sealed(c), true));
 }
 void letter_unfold(Composer *c) {
     if (c->quote_open || c->quote_gone) return;
     if (!c->quote) {
         c->quote = new_editor(!c->d.plain);
-        char *whole = c->d.plain ? xstrdup(c->quote_raw) : raw_open(c->quote_raw); // packed since the box hung: the editor shows its words until it can be read
+        char *whole = c->d.plain ? xstrdup(c->quote_raw) : raw_open(c->redirect ? c->quote_raw : quote_sealed(c)); // as it goes. Packed since the box hung: the editor shows its words until it can be read
         if (!c->d.plain && long_one(whole)) editor_set_html_late(c->quote, whole, -1); // the letter is to be there at once
-        else free(fill(c->quote, c->d.plain, whole)); // quote_raw goes out as it is anyway
+        else if (c->d.plain) editor_set_text(c->quote, whole, (int)strlen(whole));
+        else letter_looks(c->quote, whole, (int)strlen(whole));
         free(whole);
         c->quote_ver = editor_version(c->quote);
         files_images(c);
@@ -243,19 +356,43 @@ void letter_unfold(Composer *c) {
     c->quote_open = true;
 }
 
+// Gmail writes the line "-- " itself, at the end of the letter, and Thunderbird at the beginning of the signature: in the text it stands there once (929)
+static size_t dashes(const char *s, size_t n) { // how long the line is, or 0 when it says something else
+    size_t i = 2;
+    if (n < 2 || memcmp(s, "--", 2)) return 0;
+    while (i < n && (s[i] == ' ' || !memcmp(s + i, "\xC2\xA0", MIN(n - i, 2)))) i += s[i] == ' ' ? 1 : 2;
+    return i >= n || s[i] == '\n' ? MIN(i, n) : 0;
+}
+static void dashes_off(Buf *body, Buf *sig) { // both end with 0
+    const char *last = body->n ? memrchr(body->p, '\n', body->n) : NULL;
+    const size_t at = last ? (size_t)(last + 1 - body->p) : 0, n = dashes(sig->p, sig->n);
+    if (dashes(body->p + at, body->n - at)) {
+        body->n = at;
+        while (body->n && body->p[body->n - 1] == '\n') body->n--;
+        body->p[body->n] = 0;
+    }
+    const size_t off = n + (n && n < sig->n);
+    memmove(sig->p, sig->p + off, sig->n - off + 1), sig->n -= off;
+}
 void letter_collect(Composer *c) {
     Draft *d = &c->d;
     set_str(&d->subject, xstrdup(c->subject.p ? c->subject.p : ""));
     Buf text = {0}, html = {0}, part = {0};
     buf_str(&text, "");
+    part_clean(c, false), part_clean(c, true); // before the words are taken: what a style had hidden is none of them
+    if (!d->plain && !c->quote_gone && !c->redirect) quote_sealed(c);
     void (*text_of)(Editor *, Buf *) = d->plain ? editor_text : editor_plain;
     text_of(c->ed, &text);
     while (text.n && text.p[text.n - 1] == '\n') text.p[--text.n] = 0;
     bool has_sig = !editor_empty(c->sig), has_quote = !c->quote_gone;
-    if (has_sig) {
-        buf_str(&text, "\n\n-- \n");
-        text_of(c->sig, &text);
-    }
+    Buf says = {0};
+    buf_str(&says, "");
+    if (has_sig) text_of(c->sig, &says);
+    if (has_sig && !d->plain) dashes_off(&text, &says);
+    const size_t own_end = text.n;
+    if (has_sig) buf_str(&text, "\n\n-- \n"), buf_str(&text, says.p);
+    buf_free(&says);
+    const size_t sig_end = text.n;
     if (c->redirect && !text.n && !has_sig && !quote_edited(c)) { // untouched, to the letter
         if (d->plain) buf_str(&text, c->quote_raw);
         else {
@@ -270,7 +407,7 @@ void letter_collect(Composer *c) {
                 Buf q = {0};
                 buf_str(&q, "");
                 editor_text(c->quote, &q);
-                q.p = c->redirect ? q.p : quote_sure(q.p); // somebody may have taken its signs away
+                q.p = c->redirect ? q.p : quote_sure_own(q.p, c->quote_raw); // somebody may have taken its signs away
                 buf_str(&text, q.p);
                 free(q.p);
             }
@@ -299,12 +436,30 @@ void letter_collect(Composer *c) {
         set_str(&d->html, html.p ? html.p : xstrdup(""));
     }
     buf_free(&part);
+    if (has_sig && has_quote && !c->redirect && text.n > sig_end + 2 && quote_answered(text.p + sig_end + 2)) { // the signature goes behind it
+        char *sig = xstrndup(text.p + own_end, sig_end - own_end);
+        memmove(text.p + own_end, text.p + sig_end, text.n - sig_end + 1);
+        text.n -= sig_end - own_end;
+        while (text.n && text.p[text.n - 1] == '\n') text.p[--text.n] = 0;
+        buf_str(&text, sig);
+        free(sig);
+    }
     set_str(&d->text, text.p);
+}
+void letter_unquoted(Composer *c) {
+    c->quote_gone = true;
+    letter_collect(c);
+    for (int i = c->d.files.n; i-- > 0;) {
+        const char *cid = c->d.files.v[i].cid;
+        if (cid && *cid && c->quote_raw && strstr(c->quote_raw, cid) && !(c->d.html && strstr(c->d.html, cid))) file_remove(c, i);
+    }
 }
 
 // ── Plain text and back ─────────────────────────────────────────
 bool letter_has_format(Composer *c) {
     if (c->d.plain) return false;
+    if (!c->quote_gone && (c->redirect || c->d.forward_email)) return true; // what is passed on is the letter, and has its looks as well (922)
+    for (int i = 0; i < c->d.files.n && !c->d.reply_to_email; i++) if (c->d.files.v[i].cid && *c->d.files.v[i].cid) return true; // the same after it has been closed: its pictures would be left out
     Buf b = {0};
     buf_str(&b, "");
     body_html(c, &b);
@@ -341,8 +496,17 @@ void letter_plain(Composer *c, bool plain) {
         set_str(&c->rich_html, xstrdup(d->html));
         if (c->redirect) body = xstrdup(""), sig = NULL, quote = xstrdup(d->html); // all of it is the other person's, whatever stands in it
         else letter_split(d->html, &body, &sig, &quote);
-        b = to_text(body), q = c->redirect ? to_text(quote) : *quote ? quote_sure(quote_to_text(quote)) : xstrdup("");
+        b = to_text(body), q = c->redirect ? to_text(quote) : *quote ? quote_to_text(quote) : xstrdup("");
+        if (!c->redirect && quote_edited(c)) {
+            char *was = quote_to_text(c->quote_raw);
+            q = quote_sure_own(q, was);
+            free(was);
+        } else if (!c->redirect) q = quote_sure(q);
         char *s = to_text(sig ? sig : "");
+        if (*s) {
+            Buf own = {.p = b, .n = strlen(b)}, his = {.p = s, .n = strlen(s)};
+            dashes_off(&own, &his);
+        }
         free(body), free(sig), free(quote);
         d->plain = true;
         put_parts(c, b, s, q);
@@ -586,6 +750,13 @@ void complete_view(Composer *c, UI *ui) {
 }
 
 // ── The list of templates ───────────────────────────────────────
+typedef struct { char *name, *subject, *key; } NewTemplate;
+static void template_new(Buf *html, bool whole, void *user) {
+    NewTemplate *is = user;
+    if (whole) template_save(0, is->name, is->subject, html->p ? html->p : "", is->key);
+    if (app.ui && !app.locked) ui_toast(app.ui, whole ? tr("Saved the template") : tr("The template was not saved: a picture in the letter could not be loaded. Try it again later."), NULL, NULL, NULL);
+    free(is->name), free(is->subject), free(is->key), free(is);
+}
 void templates_view(Composer *c, UI *ui) {
     Id pop = comp_id(c, "templates");
     if (!ui_popup_is_open(ui, pop)) return;
@@ -648,9 +819,10 @@ void templates_view(Composer *c, UI *ui) {
                 u32 cp = utf8_next(&p, end);
                 if (cp_is_word(cp)) buf_utf8(&key, cp_lower(cp));
             }
-            template_save(0, c->tpl_name.p, c->subject.p ? c->subject.p : "", h.p, key.p);
-            ui_toast(ui, tr("Saved the template"), NULL, NULL, NULL);
-            buf_free(&h), buf_free(&key), buf_free(&c->tpl_name);
+            NewTemplate *is = xcalloc(1, sizeof *is);
+            *is = (NewTemplate){xstrdup(c->tpl_name.p), xstrdup(c->subject.p ? c->subject.p : ""), key.p};
+            files_into(c, &h, template_new, is);
+            buf_free(&c->tpl_name);
             c->tpl_naming = false;
         }
     } else {

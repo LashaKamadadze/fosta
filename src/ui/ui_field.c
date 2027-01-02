@@ -11,23 +11,29 @@ typedef struct {
     bool given;      // the text came from outside: the cursor goes to its end when the field has the keyboard
     float scroll;    // multiline
     u64 frame;       // when it was drawn last
+    u64 use;         // the same field of a form that was opened for something else is another one, and so is one with other words in it
 } Field;
 
 static void field_drop(void *p) {
     Field *f = p;
     if (f->e) editor_free(f->e);
+    if (f->shown) text_wipe();
+    explicit_bzero(f, sizeof *f); // the hash of the text: whoever has it can try passwords
 }
 static u64 hash_of(const Buf *b) { return hash_bytes(b->p ? b->p : "", b->n, 7); }
 
 int ui_field(UI *ui, Id id, Rect r, Buf *text, FieldOpt opt) {
     const Theme *t = ui->t;
-    Field *f = ui_state_ex(ui, ui_sub(id, 'F'), sizeof *f, 300, field_drop);
+    // That of a password goes with the first frame in which it is not there, and with it all that was typed
+    Field *f = ui_state_ex(ui, ui_sub(id, 'F'), sizeof *f, opt.password ? 0 : 300, field_drop);
+    if (opt.password) ui->s->secrets = ui->s->frame;
     if (!f->e) f->e = editor_new(false);
     if (!f->known || hash_of(text) != f->text) {
         editor_set_text(f->e, text->p ? text->p : "", (int)text->n);
         f->text = hash_of(text);
         f->known = f->given = true;
-    }
+        f->use = ui->s->frame;
+    } else if (f->frame + 1 < ui->s->frame) f->use = ui->s->frame;
     if (f->frame + 1 < ui->s->frame) f->focused = false; // it was away: this is another one with the same name
     f->frame = ui->s->frame;
     int res = 0;
@@ -72,7 +78,7 @@ int ui_field(UI *ui, Id id, Rect r, Buf *text, FieldOpt opt) {
     if (opt.password) {
         Rect b = cut_right(&in, 22);
         b = rect(b.x + (opt.borderless ? 0 : 5), r.y + (r.h - 24) / 2, 24, 24);
-        if (ui_icon_button_ex(ui, ui_sub(id, 'e'), b, f->shown ? IC_EYE_OFF : IC_EYE, f->shown ? ui_tr("Hide password") : ui_tr("Show password"), BTN_SMALL, false)) f->shown = !f->shown;
+        if (ui_icon_button_ex(ui, ui_sub(id, 'e'), b, f->shown ? IC_EYE_OFF : IC_EYE, f->shown ? ui_tr("Hide password") : ui_tr("Show password"), BTN_SMALL, false) && !(f->shown = !f->shown)) text_wipe(); // hidden again: nobody keeps how it looked
         cut_right(&in, 4);
     }
 
@@ -99,8 +105,10 @@ int ui_field(UI *ui, Id id, Rect r, Buf *text, FieldOpt opt) {
     // The editor
     TextStyle st = ui_type(ui, type);
     float line = roundf(st.size * 1.45f);
-    EditOpt eo = {.menu = true, .placeholder = opt.placeholder, .type = type, .single_line = !opt.multiline, .password = opt.password && !f->shown, .line_height = line, .color = t->text};
+    EditOpt eo = {.menu = true, .placeholder = opt.placeholder, .type = type, .single_line = !opt.multiline, .password = opt.password && !f->shown, .secret = opt.password, .line_height = line, .color = t->text};
     bool changed = false;
+    const u64 around = ui_drop_for(ui, 0), what[] = {around, f->use};
+    ui_drop_for(ui, hash_bytes(what, sizeof what, 6) | 1); // and the editor adds itself
     if (opt.multiline) {
         Rect view = inset(in, 0, opt.borderless ? 0 : 6);
         float need = MAX(editor_height(ui, f->e, in.w, eo), view.h);
@@ -113,6 +121,7 @@ int ui_field(UI *ui, Id id, Rect r, Buf *text, FieldOpt opt) {
         editor_view(ui, id, f->e, line_r, eo, &changed);
         ui_pop_clip(ui);
     }
+    ui_drop_for(ui, around);
     ui_access(ui, id, r, "text", opt.placeholder ? opt.placeholder : "", opt.password ? "" : text->p);
     AccessNode *a = ui_node_last(ui, id);
     if (a && opt.password) { // its length may be known, nothing else

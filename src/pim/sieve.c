@@ -1,4 +1,4 @@
-// Rules as a Sieve script (RFC 5228, with 3894, 5173, 5232, 5429, 5490), and
+// Rules as a Sieve script (RFC 5228, with 3894, 5173, 5232, 5429, 5490, 9042), and
 // the same rules applied here. What one says, the other must say.
 #include "pim/letters.h"
 #include "pim/mime_code.h"
@@ -60,7 +60,7 @@ static bool usable(const RuleIf *f) { // a condition without a value is never tr
 }
 
 // ── Writing ─────────────────────────────────────────────────────
-enum { NEED_FILEINTO = 1, NEED_COPY = 2, NEED_FLAGS = 4, NEED_BODY = 8, NEED_REJECT = 16, NEED_MAILBOX = 32, NEED_SPECIAL = 64 };
+enum { NEED_FILEINTO = 1, NEED_COPY = 2, NEED_FLAGS = 4, NEED_BODY = 8, NEED_REJECT = 16, NEED_MAILBOX = 32, NEED_SPECIAL = 64, NEED_ID = 128 };
 static void quote(Buf *b, const char *s) {
     buf_ch(b, '"');
     for (; s && *s; s++) {
@@ -137,14 +137,15 @@ static void test(Buf *b, const RuleIf *f, int *need) {
     }
     free(v);
 }
-static void file_into(Buf *b, const char *path, const char *role, bool copy, int *need) {
+static void file_into(Buf *b, const char *path, const char *id, const char *role, bool copy, int *need) {
     *need |= NEED_FILEINTO | (copy ? NEED_COPY : 0);
     buf_fmt(b, "    fileinto%s ", copy ? " :copy" : "");
+    if (path && *path && id && *id) { *need |= NEED_ID; buf_str(b, ":mailboxid "); quote(b, id); buf_ch(b, ' '); } // that one, whatever it is called; the path is for when it is gone
     if (path && *path) { *need |= NEED_MAILBOX; buf_str(b, ":create "); quote(b, path); }
     else { *need |= NEED_SPECIAL; buf_fmt(b, ":specialuse \"\\\\%s\" \"%s\"", role, role); } // the server knows which one it is
     buf_str(b, ";\n");
 }
-static void actions(Buf *b, const Rule *r, const char *(*box_path)(int), const char *(*keyword)(int), int *need) {
+static void actions(Buf *b, const Rule *r, const char *(*box_path)(int), const char *(*box_id)(int), const char *(*keyword)(int), int *need) {
     // Flags first: they go onto the letter when it is put away
     size_t before = b->n;
     int last = r->thens.n;
@@ -161,15 +162,15 @@ static void actions(Buf *b, const Rule *r, const char *(*box_path)(int), const c
     }
     for (int i = 0; i < last; i++) {
         const RuleThen *t = &r->thens.v[i];
-        const char *path = t->box && box_path ? box_path(t->box) : NULL;
+        const char *path = t->box && box_path ? box_path(t->box) : t->there, *id = t->box && box_id ? box_id(t->box) : NULL;
         char *v = trimmed(t->value);
         switch (t->action) {
         case RA_MOVE: case RA_COPY:
-            if (path && *path) file_into(b, path, NULL, t->action == RA_COPY, need);
+            if (path && *path) file_into(b, path, id, NULL, t->action == RA_COPY, need);
             else buf_str(b, "    # The mailbox of this rule no longer exists\n");
             break;
-        case RA_TRASH: file_into(b, path, "Trash", false, need); break;
-        case RA_JUNK: file_into(b, path, "Junk", false, need); break;
+        case RA_TRASH: file_into(b, path, id, "Trash", false, need); break;
+        case RA_JUNK: file_into(b, path, id, "Junk", false, need); break;
         case RA_FORWARD:
             if (!strchr(v, '@')) break;
             *need |= NEED_COPY;
@@ -191,8 +192,8 @@ static void actions(Buf *b, const Rule *r, const char *(*box_path)(int), const c
     if (last < r->thens.n) buf_str(b, "    stop;\n");
     if (b->n == before) buf_str(b, "    keep;\n");
 }
-void sieve_write(const Rule *const *r, int n, const char *(*box_path)(int box), const char *(*keyword)(int label), Buf *out) {
-    static const struct { int need; const char *name; } names[] = {{NEED_FILEINTO, "fileinto"}, {NEED_MAILBOX, "mailbox"}, {NEED_SPECIAL, "special-use"}, {NEED_COPY, "copy"},
+void sieve_write(const Rule *const *r, int n, const char *(*box_path)(int box), const char *(*box_id)(int box), const char *(*keyword)(int label), Buf *out) {
+    static const struct { int need; const char *name; } names[] = {{NEED_FILEINTO, "fileinto"}, {NEED_MAILBOX, "mailbox"}, {NEED_ID, "mailboxid"}, {NEED_SPECIAL, "special-use"}, {NEED_COPY, "copy"},
         {NEED_FLAGS, "imap4flags"}, {NEED_BODY, "body"}, {NEED_REJECT, "reject"}};
     Buf b = {0};
     int need = 0, count = 0;
@@ -211,7 +212,7 @@ void sieve_write(const Rule *const *r, int n, const char *(*box_path)(int box), 
             test(&b, &r[i]->ifs.v[k], &need);
         }
         buf_str(&b, tests > 1 ? ") {\n" : " {\n");
-        actions(&b, r[i], box_path, keyword, &need);
+        actions(&b, r[i], box_path, box_id, keyword, &need);
         buf_str(&b, "}\n");
     }
     buf_str(out, "# Written by " APP_NAME " from your rules. Changes made here are lost\n# the next time you change a rule there.\n");

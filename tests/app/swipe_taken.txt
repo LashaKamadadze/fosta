@@ -1,0 +1,30 @@
+# Fingers that nobody has lifted: the compositor makes a gesture of its own of them, or a second one comes down.
+# What they moved goes back, and nothing is carried out
+size 420 800 1
+wait 400
+finger "Giorgi, me, Bookshelf" listitem 200 0 cancel
+wait 500
+check undo nothing
+finger "Giorgi, me, Bookshelf" listitem -200 0 cancel
+wait 500
+check undo nothing
+expect "Giorgi, me, Bookshelf" listitem
+check selected 0
+# lifted it is meant
+finger "Giorgi, me, Bookshelf" listitem 200 0
+check undo Archived
+cmd undo
+expect "Giorgi, me, Bookshelf" listitem
+# the day, the week
+cmd calendar-beside
+wait 500
+finger 300 500 300 0 cancel
+wait 400
+never "Today" button
+# further than the page goes along, and back: it is where it began, not on the other side
+finger 400 500 640 0 cancel
+wait 400
+never "Today" button
+finger 300 500 300 0
+wait 400
+expect "Today" button

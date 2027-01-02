@@ -11,16 +11,17 @@
 static int contact_in(int account, const char *name) { for (int i = 0; i < contact_count(); i++) if (contact_at(i)->account == account && str_eq(contact_at(i)->name, name)) return contact_at(i)->id; return 0; }
 static void begin(void) {
     loop_init();
+    mail_files_begin(); // as main.c: what a slow disk had not taken when the last run was killed lies in memory, and comes from there
     mail_init(false);
     for (int i = 0; i < account_count(); i++) { if (str_starts(account_at(i)->email, "ana@")) ana = account_at(i)->id; else beka = account_at(i)->id; }
 }
-static int child(void (*fn)(int), int arg) { // in a process of its own; its exit code, or -1 when it was killed
+static int child(void (*fn)(int), int arg) { // in a process of its own; its exit code, or -1 when it was killed. What fell over was not
     fflush(stdout);
     pid_t p = fork();
-    if (!p) { bad = 0; begin(); fn(arg); fflush(stdout); _exit(bad ? 1 : 0); }
+    if (!p) { bad = 0; begin(); fn(arg); mail_files_end(5); fflush(stdout); _exit(bad ? 1 : 0); }
     int st;
     waitpid(p, &st, 0);
-    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st) == SIGKILL ? -1 : 128 + WTERMSIG(st);
 }
 static void set_up(int x) {
     (void)x;
@@ -50,7 +51,7 @@ static void settles(int x) {
     int of_it = 0;
     for (int i = 1; i < 500; i++) of_it += event_get(i) && str_eq(event_get(i)->uid, "mover-1");
     CHECK(of_it == 2);
-    CHECK(!!event_in(ana, "Mover") + !!event_in(beka, "Mover") == 1 && !!contact_in(ana, "Carried") + !!contact_in(beka, "Carried") == 1);
+    CHECK((!!event_in(ana, "Mover") + !!event_in(beka, "Mover") == 1 && !!contact_in(ana, "Carried") + !!contact_in(beka, "Carried") == 1) || (printf("    the event: %d with ana, %d with beka; the contact: %d, %d\n", !!event_in(ana, "Mover"), !!event_in(beka, "Mover"), !!contact_in(ana, "Carried"), !!contact_in(beka, "Carried")), false));
     mail_shutdown();
 }
 static bool same_object(const Json *a, const Json *b) { // the server gives the members in any order
@@ -87,12 +88,14 @@ static int turn;
 void outbox_flush(void); // model.h: a draft goes out at once, not only after a pause in the writing
 static void name_of(const char *what, char out[40]) { snprintf(out, 40, "%s %d", what, turn); }
 static void mark_of_turn(char out[25]) { snprintf(out, 25, "%024x", 0xabc000 + turn); }
+static void letter_of_turn(Draft *d, int rev) { snprintf(d->letter, sizeof d->letter, "%016x", 0xabc000 + turn), d->rev = rev; } // the window keeps both with its copy, and has them again after a start
 static void makes_and_dies(int ms) {
     char box[40], ev[40], ct[40], open[40], mark[25], more[60];
     name_of("Box", box); name_of("Fresh", ev); name_of("Friend", ct); name_of("Open", open); mark_of_turn(mark);
     WAIT(letter_in(ana, "weekly") && calendar_of(ana), 10);
     if (turn % 2) WAIT(calm(), 15);
     Draft d = {.account = ana, .subject = xstrdup(open), .html = xstrdup("<p>in the clear</p>"), .mark = xstrdup(mark)};
+    letter_of_turn(&d, 1);
     draft_save(&d);
     outbox_flush();
     int letter = letter_in(ana, "weekly")->id;
@@ -113,16 +116,19 @@ static void makes_and_dies(int ms) {
     contact_save(&y);
     free(d.html);
     d.html = xstrdup("<p>in the clear, and more</p>");
+    d.rev = 2;
     draft_save(&d);
     outbox_flush();
     let(ms / 1000.);
     kill(getpid(), SIGKILL);
 }
 static int open_ones(void) { char open[40]; name_of("Open", open); return titled("ana", "Email", "subject", open, NULL); }
-static void goes_on(int way) { // 0: as it is; 1: Encrypt at once; 2: a little later; 3: written on, and then Encrypt; 4: Encrypt, killed again, and Encrypt once more
+static void goes_on(int way) { // 0: as it is; 1: Encrypt at once; 2: a little later; 3: written on, and then Encrypt; 4: Encrypt, killed again, and Encrypt once more (5)
+    const bool again = way == 5;
     char mark[25], open[40];
     mark_of_turn(mark); name_of("Open", open);
     Draft d = {.account = ana, .subject = xstrdup(open), .html = xstrdup("<p>in the clear, once more</p>"), .mark = xstrdup(mark)};
+    letter_of_turn(&d, 2);
     if (way == 2) let(.7);
     if (way == 3) {
         WAIT(calm(), 20);
@@ -134,8 +140,14 @@ static void goes_on(int way) { // 0: as it is; 1: Encrypt at once; 2: a little l
         CHECK(n == 1 || (printf("    %d of them\n", n), false));
     }
     if (way == 0) { WAIT(calm(), 40); CHECK(open_ones() == 1); }
+    mail_letter_kept(d.letter, 2); // the window has its copy from before the kill
+    if (again) CHECK(WAIT(mail_read(), 10) && draft_was_sealed(mark)); // the window opens no copy before mail_read. Else it would come back without Encrypt, and be saved in the open once more
+    d.encrypt = true;
+    d.rev = 3;
     int number = draft_take_back(&d);
-    if (way == 4) { let(turn % 10 / 100.); kill(getpid(), SIGKILL); }
+    if (way == 4) { let(turn % 10 / 100.); if (turn % 2) mail_letter_kept(d.letter, 3), let(.03); kill(getpid(), SIGKILL); } // before the encrypted one is on the disk, and after it
+    if (way == 3) { let(2); CHECK(draft_taken(number) == 0 && open_ones() == 1); } // what the server has may be all that there is of the last words, until the window has them on the disk
+    mail_letter_kept(d.letter, 3); // as the window says it then (show_state, app/compose_keep.c)
     WAIT(draft_taken(number) == 1, 60);
     CHECK(open_ones() == 0);
     let(1);
@@ -180,7 +192,7 @@ static void what_was_made(int rounds) {
         int ms = turn < 14 ? turn : turn * 17 % 400, way = turn % 5;
         CHECK(child(makes_and_dies, ms) == -1);
         if (way == 4) CHECK(child(goes_on, 4) == -1);
-        if (child(goes_on, way == 4 ? 1 : way)) { bad++; printf("  turn %d, killed after %d ms, way %d: the open draft\n", turn, ms, way); fflush(stdout); }
+        if (child(goes_on, way == 4 ? 5 : way)) { bad++; printf("  turn %d, killed after %d ms, way %d: the open draft\n", turn, ms, way); fflush(stdout); }
         made(ms, way);
     }
 }
@@ -203,9 +215,10 @@ int main(void) {
     const Json *was[4] = {all_of("ana", "CalendarEvent"), all_of("ana", "ContactCard"), all_of("beka", "CalendarEvent"), all_of("beka", "ContactCard")};
     int rounds = getenv("ROUNDS") ? atoi(getenv("ROUNDS")) : 40;
     for (int i = 0; i < rounds && bad < 6; i++) {
-        int ms = i < 12 ? i : i * 7 % 200;
+        const bool again = i % 2; // and once more before anything is settled, both in the first moments of a start: there, back, and the first order may be just on its way
+        int ms = again ? i % 5 * 2 : i < 12 ? i : i * 7 % 200;
         CHECK(child(moves_and_dies, ms) == -1);
-        if (i % 5 == 4) { ms = i * 13 % 60; CHECK(child(moves_and_dies, ms) == -1); } // and once more before anything is settled
+        if (again) { ms = 6 + i % 11 * 2; CHECK(child(moves_and_dies, ms) == -1); }
         if (child(settles, 0)) { bad++; printf("  round %d, killed after %d ms: here it does not settle\n", i, ms); }
         one_of_each("settled", ms);
     }

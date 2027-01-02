@@ -143,3 +143,77 @@ void mime_qp_lines(const char *p, size_t n, Buf *out) {
     }
     if (col) buf_str(out, "\r\n");
 }
+
+// ── Fields that do not go along ─────────────────────────────────
+void mime_field_drop(Buf *headers, const char *field) { // with the lines that go on with it
+    Buf kept = {0};
+    bool gone = false;
+    size_t n = strlen(field);
+    buf_add(&kept, "", 0);
+    for (const char *p = headers->p, *end = p + headers->n, *e; p < end; p = e) {
+        e = memchr(p, '\n', (size_t)(end - p));
+        e = e ? e + 1 : end;
+        if (*p != ' ' && *p != '\t') gone = (size_t)(e - p) > n && !strncasecmp(p, field, n) && p[n + strspn(p + n, " \t")] == ':';
+        if (!gone) buf_add(&kept, p, (size_t)(e - p));
+    }
+    buf_free(headers);
+    *headers = kept;
+}
+void mime_drop_bcc(Buf *msg) {
+    const char *p = msg->p, *end = p + msg->n;
+    while (p < end && *p != '\r' && *p != '\n') { p = memchr(p, '\n', (size_t)(end - p)); p = p ? p + 1 : end; }
+    if (!msg->n) return;
+    Buf head = {0};
+    const size_t at = (size_t)(p - msg->p);
+    buf_add(&head, msg->p, at);
+    mime_field_drop(&head, "Bcc"), mime_field_drop(&head, "Resent-Bcc");
+    if (head.n < at) {
+        buf_add(&head, p, msg->n - at);
+        buf_free(msg);
+        *msg = head;
+    } else buf_free(&head);
+}
+
+// ── format=flowed (RFC 3676) ────────────────────────────────────
+static size_t quote_depth(const char *s, size_t n) { size_t d = 0; while (d < n && s[d] == '>') d++; return d; }
+void mime_join_delsp(Buf *t) { // the space at the end of a soft line is not part of the text
+    Buf out = {0};
+    buf_add(&out, "", 0);
+    size_t open = SIZE_MAX; // quote depth of the soft line before
+    for (size_t i = 0; i < t->n;) {
+        const char *s = t->p + i, *nl = memchr(s, '\n', t->n - i);
+        size_t n = nl ? (size_t)(nl - s) : t->n - i, d = quote_depth(s, n);
+        bool sig = n - d >= 3 && !memcmp(s + n - 3, "-- ", 3) && n - d <= 4;
+        bool soft = n > d && s[n - 1] == ' ' && !sig;
+        size_t skip = 0;
+        if (open == d && !sig) { skip = d; if (skip < n && s[skip] == ' ') skip++; }
+        else if (open != SIZE_MAX) buf_ch(&out, '\n');
+        buf_add(&out, s + skip, n > skip ? n - skip - soft : 0);
+        open = soft ? d : SIZE_MAX;
+        if (!soft && nl) buf_ch(&out, '\n');
+        i += n + 1;
+    }
+    buf_free(t);
+    *t = out;
+}
+char *mime_unflow(const char *text) { // every paragraph on one line, and nothing that is there for the transport only
+    Buf out = {0};
+    buf_str(&out, "");
+    size_t open = SIZE_MAX;
+    for (const char *s = text, *nl; *s; s = *nl ? nl + 1 : nl) {
+        nl = strchrnul(s, '\n');
+        size_t n = (size_t)(nl - s), d = quote_depth(s, n);
+        s += d, n -= d;
+        if (n && *s == ' ') s++, n--; // stuffed
+        const bool sig = n == 3 && !memcmp(s, "-- ", 3), soft = n && s[n - 1] == ' ' && !sig;
+        if (open != SIZE_MAX && (open != d || sig)) buf_ch(&out, '\n'), open = SIZE_MAX; // it went on in nothing
+        if (open == SIZE_MAX) {
+            for (size_t i = 0; i < d; i++) buf_ch(&out, '>');
+            if (d && n) buf_ch(&out, ' ');
+        }
+        buf_add(&out, s, n);
+        open = soft && *nl ? d : SIZE_MAX;
+        if (!soft && *nl) buf_ch(&out, '\n');
+    }
+    return out.p;
+}

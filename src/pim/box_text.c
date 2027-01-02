@@ -125,7 +125,7 @@ static void put_email(Buf *b, const Email *e) {
     put_str(b, e->subject); put_str(b, e->preview); put_str(b, e->message_id); put_str(b, e->in_reply_to); put_str(b, e->references);
     put_str(b, e->html); put_str(b, e->text); put_str(b, e->headers); put_str(b, e->list_unsub); put_str(b, e->list_unsub_post); put_str(b, e->list_id);
     put_i64(b, e->date); put_i64(b, e->sent); put_i64(b, (i64)e->size); put_i64(b, e->flags); put_i64(b, e->flowed);
-    put_i64(b, e->spf); put_i64(b, e->dkim); put_i64(b, e->dmarc);
+    put_i64(b, e->spf); put_i64(b, e->dkim); put_i64(b, e->dmarc); put_i64(b, e->judged);
     put_i64(b, e->files.n);
     for (int i = 0; i < e->files.n; i++) {
         const Attachment *f = &e->files.v[i];
@@ -141,7 +141,7 @@ static Email *get_email(In *r, int parts) {
     e->html = get_str(r, false); e->text = get_str(r, false); e->headers = get_str(r, true); e->list_unsub = get_line(r); e->list_unsub_post = get_line(r); e->list_id = get_line(r);
     e->date = get_in(r, EARLIEST, LATEST); e->sent = get_in(r, EARLIEST, LATEST); e->size = (u64)get_in(r, 0, 1ll << 40);
     e->flags = (u32)get_in(r, 0, UINT32_MAX) & MIME_FLAGS; e->flowed = get_bool(r);
-    e->spf = (int)get_in(r, 0, 2); e->dkim = (int)get_in(r, 0, 2); e->dmarc = (int)get_in(r, 0, 2);
+    e->spf = (int)get_in(r, 0, 2); e->dkim = (int)get_in(r, 0, 2); e->dmarc = (int)get_in(r, 0, 2); e->judged = get_bool(r);
     e->body = BODY_READY;
     for (int n = get_count(r, 56); n-- > 0 && !r->bad;) {
         Attachment f = {0};
@@ -217,11 +217,11 @@ void box_do_ics(const u8 *p, size_t n, Buf *out) {
     CalEvent **v = NULL;
     char method[16] = "";
     int k = ics_parse((const char *)p, n, &v, method);
-    put_str(out, method);
+    put_str(out, method), put_i64(out, *ics_cut());
     put_i64(out, k);
     for (int i = 0; i < k; i++) {
         const CalEvent *e = v[i];
-        put_str(out, e->uid); put_str(out, e->title); put_str(out, e->place); put_str(out, e->notes); put_str(out, e->url); put_str(out, e->zone); put_str(out, e->rrule);
+        put_str(out, e->uid); put_str(out, e->title); put_str(out, e->place); put_str(out, e->notes); put_str(out, e->url); put_str(out, e->zone); put_str(out, e->zone_odd); put_str(out, e->rrule);
         put_i64(out, e->start); put_i64(out, e->end); put_i64(out, e->recurrence);
         put_i64(out, e->all_day); put_i64(out, e->busy); put_i64(out, e->cancelled); put_i64(out, e->my_status); put_i64(out, e->sequence); put_i64(out, CLAMP(e->stamp, 0, LATEST));
         put_i64(out, e->exdates.n); for (int j = 0; j < e->exdates.n; j++) put_i64(out, e->exdates.v[j]);
@@ -234,7 +234,7 @@ void box_do_ics(const u8 *p, size_t n, Buf *out) {
 }
 static CalEvent *get_event(In *r) {
     CalEvent *e = xcalloc(1, sizeof *e);
-    e->uid = get_line(r); e->title = get_line(r); e->place = get_line(r); e->notes = get_str(r, false); e->url = get_line(r); e->zone = get_line(r); e->rrule = get_str(r, false);
+    e->uid = get_line(r); e->title = get_line(r); e->place = get_line(r); e->notes = get_str(r, false); e->url = get_line(r); e->zone = get_line(r); e->zone_odd = get_line(r); e->rrule = get_str(r, false);
     e->start = get_in(r, EARLIEST, LATEST); e->end = get_in(r, EARLIEST, LATEST); e->recurrence = get_in(r, EARLIEST, LATEST);
     e->all_day = get_bool(r); e->busy = get_bool(r); e->cancelled = get_bool(r); e->my_status = (int)get_in(r, 0, 3); e->sequence = (int)get_in(r, INT32_MIN, INT32_MAX); e->stamp = get_in(r, 0, LATEST);
     for (int n = get_count(r, 8); n-- > 0 && !r->bad;) vec_push(&e->exdates, get_in(r, EARLIEST, LATEST));
@@ -250,6 +250,7 @@ int ics_from_box(const Buf *b, CalEvent ***out, char method[16]) {
     In r = {b->p, b->p + b->n, false};
     Vec(CalEvent *) v = {0};
     char *m = get_str(&r, false);
+    *ics_cut() = get_bool(&r);
     for (int n = get_count(&r, 100); n-- > 0 && !r.bad;) vec_push(&v, get_event(&r));
     bool ok = !r.bad && r.p == r.end && m;
     if (method) snprintf(method, 16, "%s", ok ? m : "");
@@ -262,6 +263,7 @@ int ics_foreign(const char *p, size_t n, CalEvent ***out, char method[16], doubl
     Buf b = {0};
     *out = NULL;
     if (method) *method = 0;
+    *ics_cut() = false;
     int k = n <= 250u << 20 && box_work(JOB_ICS, p, n, seconds, &b) ? ics_from_box(&b, out, method) : -1;
     buf_free(&b);
     return k;
@@ -273,7 +275,7 @@ static void put_fields(Buf *b, const Field *v, int n) { put_i64(b, n); for (int 
 static void put_contact(Buf *b, const Contact *c) {
     put_str(b, c->name); put_str(b, c->company); put_str(b, c->title); put_str(b, c->nickname); put_str(b, c->notes);
     put_fields(b, c->emails.v, c->emails.n); put_fields(b, c->phones.v, c->phones.n); put_fields(b, c->addresses.v, c->addresses.n); put_fields(b, c->links.v, c->links.n);
-    put_i64(b, c->birthday); put_i64(b, c->favorite); put_i64(b, c->is_group);
+    put_i64(b, c->birthday); put_i64(b, c->favorite); put_i64(b, c->is_group); put_str(b, c->card);
     put_i64(b, c->members.n); for (int j = 0; j < c->members.n; j++) put_i64(b, c->members.v[j]);
     Buf im = {0};
     const Image *photo = c->photo;
@@ -285,7 +287,7 @@ void vcard_box(BoxEnd *end, const u8 *p, size_t n) {
     Contact **v = NULL;
     int k = vcard_parse((const char *)p, n, &v);
     Buf b = {0};
-    put_i64(&b, k);
+    put_i64(&b, k), put_str(&b, vcard_set()->set), put_i64(&b, vcard_set()->sure), put_i64(&b, vcard_set()->cut);
     for (int i = 0; i < k; i++) {
         put_contact(&b, v[i]);
         vcard_contact_free(v[i]);
@@ -303,7 +305,7 @@ static Contact *get_contact(In *r, int all) {
     Contact *c = xcalloc(1, sizeof *c);
     c->name = get_line(r); c->company = get_line(r); c->title = get_line(r); c->nickname = get_line(r); c->notes = get_str(r, false);
     get_fields(r, &c->emails, true); get_fields(r, &c->phones, true); get_fields(r, &c->addresses, false); get_fields(r, &c->links, true); // a postal address has lines
-    c->birthday = (int)get_in(r, 0, 99991231); c->favorite = get_bool(r); c->is_group = get_bool(r);
+    c->birthday = (int)get_in(r, 0, 99991231); c->favorite = get_bool(r); c->is_group = get_bool(r); c->card = get_str(r, false);
     for (int n = get_count(r, 8); n-- > 0 && !r->bad;) vec_push(&c->members, (int)get_in(r, -(i64)all, -1)); // places in the file
     size_t n;
     const char *im = get_bytes(r, &n);
@@ -311,15 +313,22 @@ static Contact *get_contact(In *r, int all) {
     if (!c->name) r->bad = true;
     return c;
 }
-static int vcards_from_box(In *r, int *all, int have, void *to) { // one answer; *all is in the first
+static int vcards_from_box(In *r, int *all, int have, void *to) { // one answer; *all is in the first, and the character set
     struct { Contact **v; int n, cap; } *t = to;
-    if (*all < 0) *all = (int)get_in(r, 0, 1 << 24);
+    if (*all < 0) {
+        *all = (int)get_in(r, 0, 1 << 24);
+        char *set = get_line(r);
+        snprintf(vcard_set()->set, sizeof vcard_set()->set, "%.15s", set ? set : "");
+        free(set);
+        vcard_set()->sure = get_bool(r), vcard_set()->cut = get_bool(r);
+    }
     while (!r->bad && r->p < r->end && t->n < *all) vec_push(t, get_contact(r, *all));
     return !r->bad && r->p == r->end && (t->n > have || !*all);
 }
 int vcard_foreign(const char *p, size_t n, Contact ***out, double seconds) {
     Vec(Contact *) v = {0};
     *out = NULL;
+    *vcard_set() = (VcardSet){.sure = true};
     Box *b = n <= 250u << 20 ? box_take(BOX_TEXT) : NULL;
     if (!b) return -1;
     u32 job = JOB_VCARD;

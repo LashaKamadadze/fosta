@@ -25,10 +25,13 @@ static struct {
     Buf title, place, start, end, notes, url, guest, every, times, until;
     bool start_bad, end_bad;
     Repeat rep;
+    Repeat rep_own;             // as it is when nobody touches it: the rule of the series, whose weekday goes with the day
     bool own_rule;              // the repeat editor is open
+    char from[256];             // the address that the guests are invited from, when somebody has chosen one
     int guest_row;
     Day pick_shows;
     int picking;                // 1 start, 2 end
+    bool pick_fresh;            // it has just been opened: the keyboard goes there
     int scroll_to_guests;
     double turned;              // when saving came to mean something else for the guests, without the person: follow
     bool invite;                // Send invitations was pressed in the list of guests
@@ -50,8 +53,10 @@ static void show_times(void) { // the fields say what is set
     cal_set_text(&ed.end, t);
     ed.start_bad = ed.end_bad = false;
 }
+static bool same_repeat(const Repeat *a, const Repeat *b) { return a->custom == b->custom && a->freq == b->freq && a->every == b->every && a->days == b->days && a->by == b->by && a->end == b->end && (a->end != 1 || a->until == b->until) && (a->end != 2 || a->count == b->count); }
 static int minutes_long(void) { return (ed.s.last - ed.s.first) * DAY_MIN + ed.s.to - ed.s.from; }
 static void set_start(Day d, int minute) { // the end moves along
+    const int by = ((d - ed.s.first) % 7 + 7) % 7;
     int len = minutes_long();
     ed.s.last += d - ed.s.first;
     ed.s.first = d;
@@ -61,7 +66,11 @@ static void set_start(Day d, int minute) { // the end moves along
         ed.s.last = d + (end > 0 ? (end - 1) / DAY_MIN : 0);
         ed.s.to = end - (ed.s.last - d) * DAY_MIN;
     }
-    if (ed.rep.freq == 2 && !ed.own_rule) ed.rep.days = 1u << day_weekday(d);
+    if (ed.rep.freq != 2) return;
+    const bool own = same_repeat(&ed.rep, &ed.rep_own);
+    if (own && ed.occurrence) ed.rep.days = ((ed.rep.days << by) | (ed.rep.days >> (7 - by))) & 0x7f; // all its days move along
+    else if (!ed.own_rule) ed.rep.days = 1u << day_weekday(d);
+    if (own) ed.rep_own = ed.rep;
 }
 static void set_end(Day d, int minute) {
     if (ed.s.all_day) { ed.s.last = MAX(d, ed.s.first); return; }
@@ -114,7 +123,7 @@ static void collect(CalEvent *e) {
     free(e->zone);
     e->zone = *ed.zone ? xstrdup(ed.zone) : NULL;
     char rule[200];
-    if (!ed.rep.custom) {
+    if (!ed.rep.custom && !(ed.occurrence && same_repeat(&ed.rep, &ed.rep_own))) { // else the rule of the series stands as it is written, and moves with its days (event_save)
         repeat_write(&ed.rep, ed.s.first, ed.s.all_day, zone_arg(), rule, sizeof rule);
         free(e->rrule);
         e->rrule = *rule ? xstrdup(rule) : NULL;
@@ -124,7 +133,7 @@ static char *state_text(bool told) { // two of these are equal when nothing chan
     CalEvent *e = event_copy(ed.e);
     collect(e);
     Buf b = {0};
-    buf_fmt(&b, "%s|%s|%s|%s|%s|%s|%lld|%lld|%d|%d|%d", e->title, e->place, e->notes, told ? "" : e->url, e->zone ? e->zone : "", e->rrule ? e->rrule : "",
+    buf_fmt(&b, "%s|%s|%s|%s|%s|%s|%s|%lld|%lld|%d|%d|%d", told ? "" : ed.from, e->title, e->place, e->notes, e->url, e->zone ? e->zone : "", e->rrule ? e->rrule : "",
             (long long)e->start, (long long)e->end, e->all_day, !told && e->busy, told ? 0 : e->calendar);
     for (int i = 0; i < e->guests.n; i++) buf_fmt(&b, "|%s%s", e->guests.v[i].email, told && e->guests.v[i].optional ? "?" : "");
     for (int i = 0; i < e->alarms.n && !told; i++) buf_fmt(&b, "|%d", e->alarms.v[i]);
@@ -135,7 +144,9 @@ static bool organised(const CalEvent *e) { for (int i = 0; i < e->guests.n; i++)
 static bool ok_times(void) { return !ed.start_bad && !ed.end_bad; }
 static bool ed_over(void) { const Calendar *c = cal_get(ed.e->calendar); const Account *a = c ? account_get(c->account) : NULL; return !(a && a->parent); }
 // What becomes of the guests when it is saved
-typedef enum { ASK_NOBODY, ASK_INVITE, ASK_TELL, ASK_UNINVITED, ASK_CANNOT } Asks; // uninvited: they are in the list, and nobody has ever asked them; that is not done unasked. cannot: see event_tells
+typedef enum { ASK_NOBODY, ASK_INVITE, ASK_TELL, ASK_UNINVITED, ASK_CANNOT, ASK_LATER } Asks; // uninvited: they are in the list, and nobody has ever asked them; that is not done unasked. cannot: see event_tells. later: it goes to another account with the same save, and nobody is written to by a move
+static int account_of(int calendar) { const Calendar *c = cal_get(calendar); return c ? c->account : 0; }
+static bool goes_over(void) { return ed.e->id && ed.raw && account_of(ed.raw->calendar) != account_of(ed.e->calendar); }
 static const char *from_other(void) { // it lies in the calendar of one of our accounts, and the guests were asked from another: only that one could tell them
     for (int i = 0; i < ed.e->guests.n; i++) if (ed.e->guests.v[i].organizer) return event_foreign(ed.e) && email_is_mine(ed.e->guests.v[i].email) ? ed.e->guests.v[i].email : NULL;
     return NULL;
@@ -148,12 +159,45 @@ static Asks asks(void) {
     event_free(e);
     if (can == TELLS_THEIRS) return from_other() ? ASK_CANNOT : ASK_NOBODY;
     if (can != TELLS) return ASK_CANNOT;
+    if (goes_over() && !organised(ed.e)) return ASK_LATER;
     if (ed.uninvited) return ASK_UNINVITED;
     if (!ed.others) return ASK_INVITE;
     char *now = state_text(true);
-    const bool news = !str_eq(now, ed.told);
+    bool news = !str_eq(now, ed.told);
     free(now);
+    if (news) { // the last word has whoever makes the orders
+        e = event_copy(ed.e);
+        collect(e);
+        event_organise(e);
+        news = cal_change_hears(e, ed.occurrence);
+        event_free(e);
+    }
     return news ? ASK_TELL : ASK_NOBODY;
+}
+// From which address: each account has some, and a calendar that the event lies in then, as its server is the one that writes. Of an event that is there already only those of its own account
+enum { MAX_FROM = 32 };
+typedef struct { const char *email; int calendar; } From;
+static int froms(From *out, int max) {
+    int n = 0;
+    for (int i = 0; i < account_count(); i++) {
+        const Account *a = account_at(i);
+        int calendar = account_of(ed.e->calendar) == a->id ? ed.e->calendar : 0;
+        if (a->parent || (ed.e->id && !calendar)) continue;
+        for (int pass = 0; pass < 2; pass++) for (int k = 0; !calendar && k < cal_count(); k++) if (cal_at(k)->account == a->id && !cal_at(k)->readonly && (pass || cal_at(k)->is_default)) calendar = cal_at(k)->id;
+        if (!calendar) continue;
+        for (int k = -1; k < a->identities.n && n < max; k++) {
+            const char *email = k < 0 ? a->email : a->identities.v[k].email;
+            bool new = addr_valid(email) && !strchr(email, '*');
+            for (int x = 0; x < n && new; x++) new = out[x].calendar != calendar || !str_ieq(out[x].email, email);
+            if (new) out[n++] = (From){email, calendar};
+        }
+    }
+    return n;
+}
+static int from_chosen(const From *v, int n) { // -1: none of them
+    int at = -1;
+    for (int i = n; i-- > 0;) if (v[i].calendar == ed.e->calendar && (at < 0 || !str_ieq(v[at].email, ed.from) || str_ieq(v[i].email, ed.from))) at = i;
+    return at;
 }
 static void set_before(const char *s) { free(ed.before); ed.before = xstrdup(s); }
 bool event_editor_unsaved(void) { // also while it is asked which ones of a series are meant
@@ -221,7 +265,7 @@ static char *form_text(void) {
     jw_obj(&w);
     const Repeat *p = &ed.rep;
     jw_kint(&w, "freq", p->freq); jw_kint(&w, "every", p->every); jw_kint(&w, "days", p->days); jw_kint(&w, "by", p->by); jw_kint(&w, "end", p->end); jw_kint(&w, "until", p->until); jw_kint(&w, "count", p->count);
-    jw_kbool(&w, "custom", p->custom); jw_kbool(&w, "own", ed.own_rule);
+    jw_kbool(&w, "custom", p->custom); jw_kbool(&w, "own", ed.own_rule); jw_kbool(&w, "untouched", same_repeat(p, &ed.rep_own));
     if (p->custom) jw_kstr(&w, "rule", ed.e->rrule ? ed.e->rrule : "");
     put_buf(&w, "everyText", &ed.every); put_buf(&w, "timesText", &ed.times); put_buf(&w, "untilText", &ed.until);
     jw_end_obj(&w);
@@ -231,6 +275,7 @@ static char *form_text(void) {
     for (int i = 0; i < ed.e->alarms.n; i++) jw_int(&w, ed.e->alarms.v[i]);
     jw_end_arr(&w);
     jw_kbool(&w, "busy", ed.e->busy);
+    jw_kstr(&w, "from", ed.from);
     place_put(&w, ed.e->calendar);
     jw_end_obj(&w);
     return w.b.p;
@@ -260,6 +305,7 @@ static void form_lay(const Json *now, const Json *was) { // was NULL: all of it
         ed.rep = (Repeat){(int)CLAMP(json_int(j, "freq", 0), 0, 4), (int)CLAMP(json_int(j, "every", 1), 1, 999), (u32)json_int(j, "days", 0) & 0x7f, (int)CLAMP(json_int(j, "by", 0), 0, 2), (int)CLAMP(json_int(j, "end", 0), 0, 2),
                           (Day)CLAMP(json_int(j, "until", 0), -700000, 3000000), (int)CLAMP(json_int(j, "count", 1), 1, 100000), json_bool(j, "custom", false)};
         ed.own_rule = json_bool(j, "own", false);
+        if (json_bool(j, "untouched", false)) ed.rep_own = ed.rep;
         if (ed.rep.custom) { free(ed.e->rrule); ed.e->rrule = xstrdup(json_str(j, "rule") ? json_str(j, "rule") : ""); }
         cal_set_text(&ed.every, json_str(j, "everyText")); cal_set_text(&ed.times, json_str(j, "timesText")); cal_set_text(&ed.until, json_str(j, "untilText"));
     }
@@ -268,13 +314,14 @@ static void form_lay(const Json *now, const Json *was) { // was NULL: all of it
         ed.e->alarms.n = 0;
         for (j = json_get(now, "alarms")->child; j; j = j->next) if (j->type == J_NUM) vec_push(&ed.e->alarms, (int)CLAMP(j->num, -525600, 5256000));
     }
+    if (MINE("from")) snprintf(ed.from, sizeof ed.from, "%s", json_str(now, "from") ? json_str(now, "from") : "");
     if (MINE("busy")) ed.e->busy = json_bool(now, "busy", true);
     if (MINE("calendar") && place_calendar(json_get(now, "calendar"))) ed.e->calendar = place_calendar(json_get(now, "calendar"));
     #undef MINE
 }
 static bool same_raw(const CalEvent *a, const CalEvent *b) { // as far as the form shows it
     #define SAME(f) str_eq(a->f ? a->f : "", b->f ? b->f : "")
-    bool same = SAME(title) && SAME(place) && SAME(notes) && SAME(url) && SAME(zone) && SAME(rrule) && a->start == b->start && a->end == b->end && a->all_day == b->all_day && a->busy == b->busy && a->calendar == b->calendar
+    bool same = SAME(title) && SAME(place) && SAME(notes) && SAME(url) && SAME(zone) && rrule_same(a, b) && a->start == b->start && a->end == b->end && a->all_day == b->all_day && a->busy == b->busy && a->calendar == b->calendar
              && a->guests.n == b->guests.n && a->alarms.n == b->alarms.n && a->exdates.n == b->exdates.n;
     #undef SAME
     for (int i = 0; same && i < a->guests.n; i++) same = str_ieq(a->guests.v[i].email, b->guests.v[i].email) && a->guests.v[i].status == b->guests.v[i].status;
@@ -304,6 +351,7 @@ static char *form_whole(void) {
     jw_obj(&w);
     jw_kstr(&w, "uid", ed.e->uid ? ed.e->uid : "");
     jw_kbool(&w, "new", !ed.e->id);
+    if (!ed.e->id) jw_kbool(&w, "uninvited", ed.uninvited);
     if (ed.e->id) {
         jw_kint(&w, "day", ed.occurrence ? ed.occurrence : ed.e->recurrence);
         jw_kbool(&w, "foreign", event_foreign(ed.raw ? ed.raw : ed.e));
@@ -317,6 +365,7 @@ static char *form_whole(void) {
 }
 char *event_form_text(void) { return event_editor_unsaved() ? form_whole() : ed.open || ed.waiting ? NULL : cal_quick_form(); }
 void event_form_shut(void) { ed.open = false; if (ed.e) event_free(ed.e), ed.e = NULL; }
+void event_editor_uninvited(void) { ed.uninvited = true; }
 void event_editor_typed(void) { set_before(""); } // what it was opened with has been typed a moment ago, and is nowhere else
 static void fill(const CalEvent *e, i64 start, i64 end) {
     CalEvent blank = {.busy = true, .start = start, .end = end > start ? end : start + 3600};
@@ -333,14 +382,15 @@ static void fill(const CalEvent *e, i64 start, i64 end) {
         Span s = said_span(&none, NULL);
         span_times(s, false, NULL, &ed.e->start, &ed.e->end);
     }
-    ed.occurrence = ed.e->id && ed.e->rrule && *ed.e->rrule ? ed.e->start : 0;
+    ed.occurrence = ed.e->id && !ed.e->recurrence && event_series(ed.e) ? ed.e->start : 0;
     // A zone that shows the same time as here needs no mention
     i64 off_there, off_here;
     int m1, m2;
     snprintf(ed.zone, sizeof ed.zone, "%s", ed.e->zone && !ed.e->all_day ? ed.e->zone : "");
     off_there = (i64)day_of(ed.e->start, zone_arg(), &m1) * DAY_MIN + m1;
     off_here = (i64)day_of(ed.e->start, NULL, &m2) * DAY_MIN + m2;
-    if (off_there == off_here && !(ed.e->rrule && *ed.e->rrule)) ed.zone[0] = 0;
+    CalEvent here = {.all_day = ed.e->all_day}; // but in the hour that comes twice here the clock alone does not say which of the two it is
+    if (off_there == off_here && !(ed.e->rrule && *ed.e->rrule) && event_unwall(&here, event_wall(&here, ed.e->start)) == ed.e->start) ed.zone[0] = 0;
     ed.s = span_of(ed.e->start, ed.e->end, ed.e->all_day, zone_arg());
     ed.was.s = ed.s;
     ed.was.start = ed.e->start;
@@ -351,12 +401,14 @@ static void fill(const CalEvent *e, i64 start, i64 end) {
     cal_set_text(&ed.notes, ed.e->notes);
     cal_set_text(&ed.url, ed.e->url);
     cal_set_text(&ed.guest, "");
+    *ed.from = 0;
     // Rules are told from the first day of the series: "the second Tuesday"
     CalEvent *series = event_get(ed.e->id);
     Day from = series && ed.occurrence ? span_of(series->start, series->end, series->all_day, series->zone).first : ed.s.first;
     repeat_parse(ed.e->rrule, from, &ed.rep);
     if (ed.e->rrule && *ed.e->rrule && ed.rep.freq == 0) ed.rep.custom = true;
     if (!ed.e->rrule || !*ed.e->rrule) ed.rep.custom = false;
+    ed.rep_own = ed.rep;
     ed.own_rule = ed.rep.freq && (ed.rep.every > 1 || ed.rep.end || (ed.rep.freq == 2 && ed.rep.days != 1u << day_weekday(ed.s.first)));
     cal_set_text(&ed.every, ed.rep.every > 1 ? (char[8]){(char)('0' + ed.rep.every % 10)} : "1");
     if (ed.rep.every >= 10) { char t[12]; snprintf(t, sizeof t, "%d", ed.rep.every); cal_set_text(&ed.every, t); }
@@ -383,7 +435,7 @@ char *event_form_of(const CalEvent *e) {
     return text;
 }
 void event_editor_open(const CalEvent *e, i64 start, i64 end) {
-    if (!e && !cal_default()) { if (app.ui) ui_toast(app.ui, tr("Add a calendar first. The ones you have are read-only."), NULL, NULL, NULL); return; }
+    if (!e && !cal_default()) { if (app.ui) ui_toast(app.ui, cal_nowhere(), NULL, NULL, NULL); return; }
     fill(e, start, end);
     ed.open = true;
     ed.started = ed.shut = ed.waiting = ed.back = false;
@@ -468,6 +520,7 @@ FormBack event_form_back(const Json *o, bool late, const char **back) {
         else if (is_there()) { event_form_shut(); return FORM_NOTHING; }
         if (!fresh) as_new(json_bool(o, "foreign", false)), say = tr("The event you were changing is no longer there. What you wrote is back as a new one, not saved yet.");
         event_editor_typed();
+        ed.uninvited = json_bool(o, "uninvited", false);
     }
     ed.back = true;
     *back = say;
@@ -494,7 +547,11 @@ static void finish(bool save, bool invite) {
         CalEvent *e = ed.e;
         collect(e);
         ed.e = event_copy(e);
-        if (!e->id) cal_go(span_of(e->start, e->end, e->all_day, NULL).first, cal.mode);
+        From from[MAX_FROM];
+        const int at = from_chosen(from, froms(from, MAX_FROM));
+        if (invite) event_organise_as(e, at < 0 ? NULL : from[at].email);
+        const Span s = span_of(e->start, e->end, e->all_day, NULL);
+        if (!e->id) cal_go(s.first, cal.mode), beside_show(s);
         cal_save_event(e, ed.occurrence, invite);
         ed.waiting = cal_asking();
     }
@@ -513,6 +570,7 @@ static void back_again(void) {
 
 // ── Pieces ──────────────────────────────────────────────────────
 typedef struct { UI *ui; float x, w, y; } Form;
+static bool notes_done; // Ctrl+Enter in the notes: the field has taken the key (791)
 static Rect line(Form *f, Icon ic, float h) {
     if (ic) dl_icon(f->ui->d, ic, f->x, f->y + (ROW - 16) / 2, 16, f->ui->t->text3);
     Rect r = rect(f->x + ICON_COL, f->y, f->w - ICON_COL, h);
@@ -524,6 +582,7 @@ static int text_row(Form *f, Icon ic, const char *name, Buf *b, float h) {
     Id id = ui_id(f->ui, "ed-%s", name);
     int got = ui_field(f->ui, id, r, b, (FieldOpt){.placeholder = tr(name), .multiline = h > ROW});
     ui_access(f->ui, id, r, "text", tr(name), b->p);
+    if (h > ROW && got & FIELD_ENTER) notes_done = true;
     return got;
 }
 
@@ -536,6 +595,7 @@ static void picker(UI *ui) {
     bool timed = !ed.s.all_day;
     if (!ui_popup_begin(ui, id, MINI_W + 24 + (timed ? 108 : 0), MINI_H + 24, &body)) return;
     bool start = ed.picking == 1;
+    if (ed.pick_fresh) mini_month_focus(ui, ID("ed-month"), start ? ed.s.first : ed.s.last), ed.pick_fresh = false;
     Day d = start ? ed.s.first : ed.s.last, got = mini_month(ui, ID("ed-month"), body.x + 12, body.y + 12, &ed.pick_shows, d, ed.s.first, ed.s.last, false);
     int minute = start ? ed.s.from : ed.s.to;
     bool done = false;
@@ -589,7 +649,7 @@ static void time_field(UI *ui, Rect r, bool start) {
     if (got & (FIELD_BLUR | FIELD_ENTER) && !(start ? ed.start_bad : ed.end_bad)) show_times();
     Rect pick = rect(r.x + r.w - 32, r.y + (r.h - 28) / 2, 28, 28);
     if (ui_icon_button(ui, ID("ed-pick%d", start), pick, IC_CALENDAR, tr(start ? "Choose when it starts" : "Choose when it ends"), BTN_SMALL)) {
-        ed.picking = start ? 1 : 2;
+        ed.picking = start ? 1 : 2, ed.pick_fresh = true;
         ed.pick_shows = start ? ed.s.first : ed.s.last;
         ui_popup_open(ui, ID("ed-pick"), r);
         float *off = ui_scroll_offset(ui, ID("ed-times%d", ed.picking));
@@ -635,6 +695,12 @@ static bool day_toggle(UI *ui, Id id, Rect r, const char *label, bool on) {
     ui_access(ui, id, r, "checkbox", label, on ? "on" : "off");
     return h.clicked;
 }
+// A row of choices, or a menu where their words would be cut: a narrow window, large text
+static bool one_of(UI *ui, Id id, Rect r, const char *const *items, int n, int *sel) {
+    float w = 0;
+    for (int i = 0; i < n; i++) w = MAX(w, words_width(ui, items[i]));
+    return (w + 12) * (float)n + 4 <= r.w ? ui_segmented(ui, id, r, items, n, sel) : ui_select(ui, id, r, items, n, sel);
+}
 static void repeat_rows(Form *f) {
     UI *ui = f->ui;
     const Theme *t = ui->t;
@@ -668,7 +734,7 @@ static void repeat_rows(Form *f) {
     // Every [2] [weeks]
     r = line(f, IC_NONE, ROW);
     TextStyle st = ui_type(ui, T_BODY);
-    const char *every = tr("Every");
+    const char *every = tr("Every|number");
     float w = text_width_l(ui->d, st, every, (int)strlen(every)) + 10;
     ui_text(ui, rect(r.x, r.y, w, r.h), T_BODY, t->text2, -1, every);
     small_number(ui, ID("ed-every"), rect(r.x + w, r.y, 52, ROW), &ed.every, &ed.rep.every, 999);
@@ -676,17 +742,20 @@ static void repeat_rows(Form *f) {
     const char *u[4];
     for (int i = 0; i < 4; i++) u[i] = tr(ed.rep.every == 1 ? one[i] : many[i]);
     int unit = CLAMP(ed.rep.freq, 1, 4) - 1;
-    if (ui_segmented(ui, ID("ed-unit"), rect(r.x + w + 62, r.y + 2, MIN(r.w - w - 62, 288), 32), u, 4, &unit)) {
+    if (one_of(ui, ID("ed-unit"), rect(r.x + w + 62, r.y + 2, MIN(r.w - w - 62, 288), 32), u, 4, &unit)) {
         ed.rep.freq = unit + 1;
         if (unit == 1 && !ed.rep.days) ed.rep.days = 1u << day_weekday(d);
     }
     if (ed.rep.freq == 2) {
-        r = line(f, IC_NONE, 32);
-        float bw = MIN(44, (r.w - 24) / 7);
+        float need = 0;
+        for (int i = 0; i < 7; i++) need = MAX(need, ceilf(text_width_l(ui->d, ui_type(ui, T_SMALL), weekday_short(i), -1)) + 10);
+        const int in_row = need * 7 + 24 <= f->w - ICON_COL ? 7 : 4; // two rows where the names would be cut: a narrow window, large text
+        r = line(f, IC_NONE, in_row < 7 ? 68 : 32);
+        float bw = MIN(MAX(44, need), (r.w - 4 * (float)(in_row - 1)) / (float)in_row);
         for (int i = 0; i < 7; i++) {
             int wd = cfg.week_monday ? i : (i + 6) % 7;
             bool on = ed.rep.days & 1u << wd;
-            Rect b = rect(r.x + (float)i * (bw + 4), r.y, bw, 32);
+            Rect b = rect(r.x + (float)(i % in_row) * (bw + 4), r.y + (float)(i / in_row) * 36, bw, 32);
             if (day_toggle(ui, ID("ed-wd%d", wd), b, weekday_short(wd), on)) {
                 u32 days = ed.rep.days ^ 1u << wd;
                 if (days) ed.rep.days = days; // at least one stays
@@ -710,7 +779,7 @@ static void repeat_rows(Form *f) {
     r = line(f, IC_NONE, ROW);
     const char *ends[3] = {tr("No end"), tr("Until"), tr("Times")};
     float ew = MIN(216, r.w * .55f);
-    ui_segmented(ui, ID("ed-ends"), rect(r.x, r.y + 2, ew, 32), ends, 3, &ed.rep.end);
+    one_of(ui, ID("ed-ends"), rect(r.x, r.y + 2, ew, 32), ends, 3, &ed.rep.end);
     Rect er = rect(r.x + ew + 10, r.y, MIN(140, r.w - ew - 10), ROW);
     if (ed.rep.end == 1) {
         Id id = ID("ed-until");
@@ -728,7 +797,6 @@ static void repeat_rows(Form *f) {
 }
 
 // ── Guests, and when they have time ─────────────────────────────
-enum { MAX_BUSY = 64 };
 typedef enum { KNOWN, ASKED, UNKNOWN } Knowing;
 // The hours are taken by the very event that is being edited: the guest was asked to it before
 static bool this_event(const char *email, i64 from, i64 to) {
@@ -740,12 +808,13 @@ static bool this_event(const char *email, i64 from, i64 to) {
     return false;
 }
 // What is known about somebody, email NULL: about me. The server's word, or else the events we share
-static int busy_spans(const char *email, Day d, Span *out, Knowing *how) {
+static int busy_spans(const char *email, Day d, Span **spans, Knowing *how) { // all of them: the one that is left out would be the clash
     const Busy *v = NULL;
     const Calendar *c = cal_get(ed.e->calendar);
     int n = email ? guest_busy(c ? c->account : 0, email, day_at(d, 0, zone_arg()), day_at(d + 1, 0, zone_arg()), &v) : GUEST_UNKNOWN, k = 0;
     *how = n >= 0 || !email ? KNOWN : n == GUEST_ASKED ? ASKED : UNKNOWN;
-    for (int i = 0; i < n && k < MAX_BUSY; i++) {
+    Span *out = *spans = arena_alloc(&app.ui->frame, (size_t)(MAX(n, 0) + 1) * sizeof *out);
+    for (int i = 0; i < n; i++) {
         if (this_event(email, v[i].from, v[i].to)) continue;
         Span s = span_of(v[i].from, v[i].to, false, zone_arg());
         if (s.first <= d && s.last >= d) out[k++] = (Span){d, d, s.first < d ? 0 : s.from, s.last > d ? DAY_MIN : s.to, false};
@@ -753,9 +822,10 @@ static int busy_spans(const char *email, Day d, Span *out, Knowing *how) {
     if (n >= 0) return k;
     Item *it;
     int m = items_between(d - 1, d + 1, &it);
-    for (int i = 0; i < m && k < MAX_BUSY; i++) {
+    out = *spans = arena_alloc(&app.ui->frame, (size_t)(m + 1) * sizeof *out);
+    for (int i = 0; i < m; i++) {
         const CalEvent *e = it[i].e;
-        if (e->all_day || !e->busy || e->id == ed.e->id || (!email && event_look(e) == LOOK_DECLINED)) continue;
+        if (e->all_day || !e->busy || e->id == ed.e->id || (!email && event_look(&it[i]) == LOOK_DECLINED)) continue;
         bool with = !email;
         for (int g = 0; g < e->guests.n; g++) with |= email && str_ieq(e->guests.v[g].email, email) && e->guests.v[g].status != 2;
         Span s = span_of(it[i].start, it[i].end, false, zone_arg());
@@ -778,7 +848,7 @@ static void free_busy(Form *f) {
     float nw = 116, h = 20 + (float)rows * 26;
     Rect r = line(f, IC_NONE, h + 34), bars = rect(r.x + nw, r.y + 20, r.w - nw, (float)rows * 26);
     float per = bars.w / (float)(hi - lo);
-    Span busy[8][MAX_BUSY];
+    Span *busy[8];
     int n[8], heard = 0, asked_for = 0; // guests of whom something is known, or soon will be
     for (int m = lo; m <= hi; m += 120) {
         char c[16];
@@ -789,11 +859,18 @@ static void free_busy(Form *f) {
     }
     Id id = ID("ed-free");
     Hit hit = ui_hit(ui, id, bars);
+    ui_focusable(ui, id, bars);
+    if (ui_has_focus(ui, id)) {
+        ui_access_quiet(ui, ID("ed-understood")); // the new time is read out from the bars already
+        // To the next quarter of an hour, or the one before: 10:07 becomes 10:15 or 10:00, as a click would have it
+        const int to = ui_key(ui, KEY_LEFT, 0) ? (ed.s.from + 14) / 15 * 15 - 15 : ui_key(ui, KEY_RIGHT, 0) ? ed.s.from / 15 * 15 + 15 : -1;
+        if (to >= 0) set_start(ed.s.first, MIN(to, MAX(0, DAY_MIN - len))), show_times();
+    }
     for (int i = 0; i < rows; i++) {
         const Guest *g = asked[i];
         Knowing how;
         float y = bars.y + (float)i * 26;
-        n[i] = busy_spans(g ? g->email : NULL, ed.s.first, busy[i], &how);
+        n[i] = busy_spans(g ? g->email : NULL, ed.s.first, &busy[i], &how);
         heard += g && (how == KNOWN || n[i]);
         asked_for += how == ASKED;
         if (g) {
@@ -805,7 +882,10 @@ static void free_busy(Form *f) {
             int a = CLAMP(busy[i][k].from, lo, hi), b = CLAMP(busy[i][k].to, lo, hi);
             if (b > a) dl_rect(ui->d, rect(bars.x + (float)(a - lo) * per, y + 5, (float)(b - a) * per - 1, 16), with_alpha(t->text, .16f), 4);
         }
-        if (g && how == UNKNOWN && !n[i]) ui_text(ui, rect(bars.x + 8, y, bars.w - 8, 26), T_TINY, t->text3, -1, tr("Not known"));
+        if (g && how == UNKNOWN && !n[i]) { // beside the time that is meant, not under it
+            const float from = bars.x + (float)(ed.s.from - lo) * per, w = text_width_l(ui->d, ui_type(ui, T_TINY), tr("Not known"), -1) + 16;
+            ui_text(ui, rect(from < bars.x + w ? MAX(bars.x, from + MAX(4, (float)len * per)) + 8 : bars.x + 8, y, w, 26), T_TINY, t->text3, -1, tr("Not known"));
+        }
         if (g) ui_access(ui, ID("ed-busy%d", i), rect(r.x, y, r.w, 26), "status", person_name(g->email, g->name), how == ASKED ? "" : how == UNKNOWN && !n[i] ? tr("Not known") : tr(overlaps(busy[i], n[i], ed.s.from, ed.s.to) ? "Busy" : "Free"));
     }
     Rect mine = rect(bars.x + (float)(ed.s.from - lo) * per, bars.y + 1, MAX(4, (float)len * per), bars.h - 2);
@@ -814,9 +894,12 @@ static void free_busy(Form *f) {
     dl_rect(ui->d, mine, with_alpha(clash ? t->warn : t->accent, .14f), 5);
     if (clash) dl_border(ui->d, mine, t->warn, 5, 1.5f);
     else ui_frame(ui, mine, 5, 1.5f);
-    ui_access(ui, id, bars, "slider", tr("When everyone is free"), NULL);
+    if (ui_focus_visible(ui, id)) ui_focus_ring(ui, bars, 6);
+    char from[16];
+    clock_text(from, sizeof from, ed.s.from);
+    ui_access(ui, id, bars, "slider", tr("When everyone is free"), from);
     if (hit.hover) ui_cursor(ui, CUR_POINTER);
-    if (hit.held || hit.clicked) {
+    if (hit.held || (hit.clicked && !hit.keyed)) {
         // Point at a gap: it goes there
         int m = lo + snap((int)((ui->mx - bars.x) / per) - len / 2, 15);
         set_start(ed.s.first, CLAMP(m, 0, MAX(0, DAY_MIN - len)));
@@ -911,6 +994,7 @@ static void guests_rows(Form *f) {
         float w = MIN(text_width_l(ui->d, st, name, (int)strlen(name)), row.w * .5f);
         ui_text(ui, rect(row.x + 32, row.y, w + 2, row.h), T_BODY, t->text, -1, name);
         if (!str_ieq(name, g->email)) ui_text(ui, rect(row.x + 32 + w + 10, row.y, row.w - w - 32 - 10 - 170, row.h), T_SMALL, t->text2, -1, g->email);
+        ui_access(ui, ID("ed-asked%d", i), rect(row.x + 32, row.y, row.w - 32 - 170, row.h), "label", str_ieq(name, g->email) ? name : arena_printf(&ui->frame, "%s, %s", name, g->email), g->organizer ? tr("Organiser") : NULL);
         if (g->organizer) ui_text(ui, rect(row.x + row.w - 104, row.y, 104, row.h), T_SMALL, t->text2, -1, tr("Organiser"));
         else {
             int optional = g->optional;
@@ -926,7 +1010,23 @@ static void guests_rows(Form *f) {
     }
     if (ed.e->guests.n) f->y += GAP - 2;
     const Asks how = event_others(ed.e) || ed.guest.n ? asks() : ASK_NOBODY;
-    const char *why = how == ASK_UNINVITED ? tr("These guests have not been invited yet.") : how != ASK_CANNOT ? NULL
+    From from[MAX_FROM];
+    const int many = how == ASK_INVITE || how == ASK_UNINVITED ? froms(from, MAX_FROM) : 0;
+    if (many > 1) {
+        const char *name = tr("Invitations from"), *names[MAX_FROM];
+        int at = MAX(from_chosen(from, many), 0);
+        for (int i = 0; i < many; i++) names[i] = from[i].email;
+        Rect fr = line(f, IC_NONE, ROW);
+        const float nw = text_width_l(ui->d, ui_type(ui, T_BODY), name, -1) + 12;
+        const bool under = nw + 200 > fr.w; // large text
+        ui_text(ui, rect(fr.x, fr.y, fr.w, fr.h), T_BODY, t->text2, -1, name);
+        if (under) fr = line(f, IC_NONE, ROW); else cut_left(&fr, nw);
+        const int was = at;
+        ui_select(ui, ID("ed-from"), rect(fr.x, fr.y, MIN(fr.w, 320), ROW), names, many, &at);
+        ui_access(ui, ID("ed-from"), rect(fr.x, fr.y, MIN(fr.w, 320), ROW), "combobox", name, names[at]);
+        if (at != was) snprintf(ed.from, sizeof ed.from, "%s", from[at].email), ed.e->calendar = from[at].calendar;
+    }
+    const char *why = how == ASK_UNINVITED ? tr("These guests have not been invited yet.") : how == ASK_LATER ? tr("The event goes to another account first. When it is there, you can invite the guests.") : how != ASK_CANNOT ? NULL
                     : from_other() ? arena_printf(&ui->frame, tr("The guests were invited from %s. They are not told what changes here."), from_other())
                     : ed_over() ? tr("It is over, so the guests are not told.") : tr("Guests are not told of events in a calendar that somebody shares with you.");
     if (why) {
@@ -989,6 +1089,25 @@ static void reminder_rows(Form *f) {
 }
 
 // ── The dialog ──────────────────────────────────────────────────
+static void remark(Form *f, Id id, const char *text) { // in full, below the line that it is about
+    UI *ui = app.ui;
+    const TextStyle st = ui_type(ui, T_SMALL);
+    Rect r = line(f, IC_NONE, 20);
+    r.h = MAX(20, dl_paragraph(NULL, st, r, ui_line(ui, 18), 3, 0, text, -1));
+    dl_paragraph(ui->d, st, r, ui_line(ui, 18), 3, ui->t->text2, text, -1);
+    ui_access(ui, id, r, "status", text, NULL);
+    f->y += r.h - 20;
+}
+static bool comes_twice(Day d, int minute) {
+    if (ed.s.all_day) return false;
+    const Span one = {.first = d, .last = d, .from = minute, .to = minute};
+    i64 t, end;
+    span_times(one, false, zone_arg(), &t, &end);
+    int a[6], b[6];
+    zone_from_utc(zone_arg(), t, a);
+    for (int by = 1800; by <= 7200; by += 1800) { zone_from_utc(zone_arg(), t + by, b); if (!memcmp(a, b, sizeof a)) return true; }
+    return false;
+}
 static float fields(UI *ui, float x, float y, float w) {
     const Theme *t = ui->t;
     Form f = {ui, x, w, y};
@@ -1017,6 +1136,9 @@ static float fields(UI *ui, float x, float y, float w) {
         if (r.h > 20) f.y += r.h - 20, dl_paragraph(ui->d, st, r, ui_line(ui, 18), 3, t->text2, text, -1); // it is there to be checked: in full
         else r.h = 20, ui_text(ui, r, T_SMALL, t->text2, -1, text);
         ui_access(ui, ID("ed-understood"), r, "status", text, NULL);
+        if (comes_twice(ed.s.first, ed.s.from) || comes_twice(ed.s.last, ed.s.to)) { // the server is told what the clock shows, and that cannot say which of the two it is (804)
+            remark(&f, ID("ed-twice"), tr("The clocks go back that night, so this time comes twice. The first one is meant."));
+        }
     }
     f.y -= 4;
     r = line(&f, IC_NONE, 28);
@@ -1083,6 +1205,7 @@ void view_event_editor(void) {
     int end = 0; // 1 save, 2 throw away
     const Asks how = asks();
     if (ui_modal_begin(ui, ID("event-editor"), &keep, w, h, &body)) {
+        ui_access(ui, ID("event-editor"), body, "dialog", ed.e->id ? event_title(ed.e) : tr("New event"), NULL);
         const bool asleep = form_asleep(ui, FORM_EVENT, body);
         if (ui_key(ui, KEY_ESC, 0)) keep = false; // before the fields take it
         Rect head = cut_top(&body, head_h), foot = cut_bottom(&body, foot_h);
@@ -1093,6 +1216,7 @@ void view_event_editor(void) {
         int got = ui_field(ui, title, tr_, &ed.title, (FieldOpt){.placeholder = tr("What is planned?"), .borderless = true, .type = T_TITLE});
         ui_access(ui, title, tr_, "text", tr("Title"), ed.title.p);
         Scroll s = ui_scroll_begin(ui, ID("ed-scroll"), body, content);
+        notes_done = false;
         float used = fields(ui, body.x + 24, body.y + 4 - *s.offset, body.w - 48) + 8;
         if (fabsf(used - content) > .5f) content = used, ui_repaint(ui);
         ui_scroll_end(ui, &s);
@@ -1104,7 +1228,7 @@ void view_event_editor(void) {
         cut_left(&foot, 8);
         if (ui_button(ui, ID("ed-cancel"), cut_left(&foot, ui_button_width(ui, IC_NONE, tr("Cancel"), BTN_PLAIN)), IC_NONE, tr("Cancel"), BTN_PLAIN)) end = 2;
         if (ed.e->id && ui_icon_button(ui, ID("ed-delete"), rect(foot.x + foot.w - 36, foot.y, 36, 36), IC_TRASH, tr("Delete"), 0)) end = 3;
-        if (((got & FIELD_ENTER && !ed.back) || ui_key(ui, KEY_ENTER, MOD_CTRL)) && ok) end = 1; // one that has come back by itself may have caught an Enter that was meant for something else
+        if (((got & FIELD_ENTER && !ed.back) || ui_key(ui, KEY_ENTER, MOD_CTRL) || notes_done) && ok) end = 1; // one that has come back by itself may have caught an Enter that was meant for something else
         picker(ui);
         if (asleep) end = 0, keep = true, ed.invite = false;
         if (now_s() - ed.turned < 1.5 && end == 1) end = 0; // it was pressed for what was there before

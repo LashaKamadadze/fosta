@@ -4,6 +4,7 @@
 // With clang: add -DLIBFUZZER -fsanitize=fuzzer,address,undefined and run with a directory of inputs
 #include "pim/pgp_int.h"
 #include "pim/smime_int.h"
+#include "sys/sys.h"
 #include <unistd.h>
 
 static const u8 gia[] = {
@@ -42,6 +43,7 @@ char *secret_get(const char *a, const char *k) {
     for (int i = 0; i < 8; i++) if (secrets[i][0][0] && str_eq(secrets[i][0], a) && str_eq(secrets[i][1], k)) return xstrdup(secrets[i][2]);
     return NULL;
 }
+char *secret_read(const char *a, const char *k, SecretStatus *is) { char *s = secret_get(a, k); if (is) *is = s ? SECRET_READ : SECRET_ABSENT; return s; }
 bool secret_set(const char *a, const char *k, const char *v) {
     static int n;
     char *s[3] = {secrets[n % 8][0], secrets[n % 8][1], secrets[n % 8][2]};
@@ -94,11 +96,9 @@ int LLVMFuzzerTestOneInput(const u8 *p, size_t n) {
         Rd r = pgp_rd_of(p, n);
         bool more = true;
         while (more) {
-            PgpCert *c = pgp_cert_read(&r, &more);
+            PgpCert *c = pgp_cert_read(&r, &more, NULL);
             if (!c) continue;
-            pgp_cert_judge(c, 1800000000);
             PgpCert *d = pgp_cert_merge(c, c);
-            if (d) pgp_cert_judge(d, 1800000000);
             pgp_cert_write(c, false, &b);
             Secret s;
             for (int i = 0; i < c->c.n; i++) if (c->c.v[i].key.ver) pgp_key_unlock(&c->c.v[i].key, i, NULL, &s);

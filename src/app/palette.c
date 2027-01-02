@@ -38,6 +38,7 @@ static const struct { int page; const char *name, *words; } settings[] = {
     {PAGE_NOTIFY, "Notify about new mail", "alerts popup"}, {PAGE_NOTIFY, "What a notification shows", "preview content private sender subject text"}, {PAGE_NOTIFY, "Play a sound", "ring audio"},
     {PAGE_NOTIFY, "Be quiet at night", "do not disturb quiet hours"}, {PAGE_VACATION, "Reply while I am away", "vacation holiday out of office"},
     {PAGE_PRIVACY, "Load pictures from the internet", "remote images tracking pixels"}, {PAGE_PRIVACY, "Clean links", "tracking parameters utm"},
+    {PAGE_PRIVACY, "Check for withdrawn certificates", "smime signature revoked revocation crl issuer authority"},
     {PAGE_PRIVACY, "Confirm that a letter was read", "read receipts mdn"}, {PAGE_PRIVACY, "Lock with a passphrase", "password pin security"},
     {PAGE_ABOUT, "Space for letters and attachments", "cache size limit disk storage"}, {PAGE_ACCOUNTS, "Import from another program", "thunderbird outlook apple mail mbox eml vcard ics bring over move migrate"},
     {PAGE_ABOUT, "Export everything", "backup mbox takeout"}, {PAGE_ABOUT, "Delete everything", "reset wipe erase"},
@@ -295,7 +296,7 @@ static const Group groups[] = {
     {"With a conversation", {CMD_ARCHIVE, CMD_TRASH, CMD_TOGGLE_READ, CMD_STAR, CMD_PIN, CMD_SNOOZE, CMD_MOVE, CMD_COPY, CMD_LABEL, CMD_MUTE, CMD_SPAM, CMD_NEW_WINDOW}},
     {"Writing", {CMD_COMPOSE, CMD_REPLY, CMD_REPLY_ALL, CMD_FORWARD}},
     {"Go to", {CMD_GO_INBOX, CMD_GO_STARRED, CMD_GO_SNOOZED, CMD_GO_SENT, CMD_GO_DRAFTS, CMD_GO_ARCHIVE, CMD_GO_ALL, CMD_GO_MAIL, CMD_GO_CALENDAR, CMD_GO_CONTACTS}},
-    {"Anywhere", {CMD_PALETTE, CMD_UNDO, CMD_REDO, CMD_NEW_EVENT, CMD_NEW_CONTACT, CMD_SIDEBAR, CMD_THEME, CMD_SETTINGS, CMD_SHORTCUTS, CMD_QUIT}},
+    {"Anywhere", {CMD_PALETTE, CMD_UNDO, CMD_REDO, CMD_NEW_EVENT, CMD_NEW_CONTACT, CMD_SIDEBAR, CMD_BESIDE, CMD_THEME, CMD_SETTINGS, CMD_SHORTCUTS, CMD_QUIT}},
 };
 #define KEY_LINE 28.0f
 static float group_height(const Group *g) {

@@ -16,6 +16,7 @@ Editor *editor_new(bool rich) {
     e->typing = -1;
     e->goal = -1;
     e->serial = ++serials;
+    e->pre.secret = e->plain.secret = true; // it may be the editor of a password: see para_unref
     sty_of(e, sty_plain()); // number 0
     doc_reset(e, &(Paras){0});
     e->seen = e->version;
@@ -46,7 +47,7 @@ void editor_free(Editor *e) {
     vec_free(&e->links);
     forget_pictures(e);
     late_end(e);
-    for (int i = 0; i < e->grid.n; i++) { free(e->grid.v[i].x); free(e->grid.v[i].y); }
+    for (int i = 0; i < e->grid.n; i++) { free(e->grid.v[i].x); free(e->grid.v[i].y); free(e->grid.v[i].of); }
     vec_free(&e->grid);
     vec_free(&e->box);
     vec_free(&e->number);
@@ -64,7 +65,7 @@ void fresh(Editor *e, Paras *v) {
     doc_reset(e, v);
     e->seen = e->version; // nobody has to be told what they have just said
     e->mode = M_NONE;
-    e->pre.n = 0;
+    if (e->pre.n) buf_free(&e->pre);
     e->busy = (Pos){-1, 0};
 }
 void editor_set_text(Editor *e, const char *text, int n) {
@@ -118,8 +119,8 @@ static void *pic_thread(void *unused) {
         vec_del(&pw.jobs, 0);
         pthread_mutex_unlock(&pw.lock);
         if (j->pic) {
-            const char *s = strstr(j->src, ";base64,") + 8;
-            base64_decode(s, strlen(s), &j->data);
+            char type[48];
+            data_url(j->src, strlen(j->src), type, &j->data);
         }
         // To what a letter can show: one frame, no wider than its text ever is
         ImageGot got = {0};
@@ -169,7 +170,7 @@ void pictures_load(Editor *e) {
         Picture *p = &e->pics.v[i];
         if (p->state != PIC_NEW || p->im || !str_istarts(p->src, "data:image/")) continue;
         size_t n = strlen(p->src);
-        if (e->pic_worked > PIC_WORK || held > PIC_ROOM || n > PIC_FILE || !strstr(p->src, ";base64,")) { p->state = PIC_BAD; continue; }
+        if (e->pic_worked > PIC_WORK || held > PIC_ROOM || n > PIC_FILE) { p->state = PIC_BAD; continue; }
         p->state = PIC_WAIT;
         PicJob *j = xcalloc(1, sizeof *j);
         *j = (PicJob){.editor = e->serial, .pic = i, .src = xstrndup(p->src, n)};
@@ -194,6 +195,23 @@ void editor_set_image(Editor *e, const char *cid, const Image *im) {
     int k = pic_of(e, src.p, "", 0, 0);
     e->pics.v[k].im = im;
     buf_free(&src);
+}
+void editor_pictures_out(Editor *e, void (*take)(const char *mime, const void *p, size_t n, char cid[64], void *user), void *user) {
+    for (int i = 1; i < e->pics.n; i++) {
+        const char *src = e->pics.v[i].src;
+        const bool bytes = str_istarts(src, "data:"); // of whatever type it calls itself: only its bytes say what it is
+        bool stands = false;
+        for (int p = 0; bytes && p < e->doc.n && !stands; p++) for (int k = 0; k < at(e, p)->nspan; k++) stands |= STY(e, at(e, p)->span[k].sty).pic == i;
+        if (!stands) continue;
+        char mime[48], cid[64] = "";
+        Buf data = {0}, now = {0};
+        if (data_url(src, strlen(src), mime, &data)) take(mime, data.p, data.n, cid, user);
+        buf_free(&data);
+        if (!*cid) continue;
+        buf_fmt(&now, "cid:%s", cid);
+        free(e->pics.v[i].src);
+        e->pics.v[i].src = now.p;
+    }
 }
 static void insert_picture(Editor *e, const char *src, const Image *im, Image *own, int width) {
     if (locked(e)) { image_free(own); return; }
@@ -253,6 +271,8 @@ Editor *editor_by_serial(void *user) {
     for (int i = 0; i < live.n; i++) if (live.v[i]->serial == (u64)(uintptr_t)user) return live.v[i];
     return NULL;
 }
+u64 editor_number(const Editor *e) { return e ? e->serial : 0; }
+Editor *editor_numbered(u64 number) { return number ? editor_by_serial((void *)(uintptr_t)number) : NULL; }
 static void said(Editor *e) { if (e->ui) ui_repaint(e->ui); }
 enum { PIC_TRIES = 4 }; // one that kills every box is given up: 1, 4 and 16 seconds after the time before
 static double pic_pause(int tries) { return pow(4, tries - 1); }
@@ -328,7 +348,7 @@ static void on_paste_plain(const char *mime, const void *data, size_t size, void
     if (!e || !data || e->opt.readonly) return;
     if (mime && str_istarts(mime, "text/html")) { // nothing else was offered
         Paras v = html_paras(e, data, (int)MIN(size, (size_t)64 << 20), true);
-        Buf b = {0};
+        Buf b = {.secret = true};
         paras_text(&v, 0, v.n, &b);
         paras_free(&v);
         paste_text(e, b.p ? b.p : "", (int)b.n, false);
@@ -347,10 +367,11 @@ static void paste(Editor *e, bool plain) {
 }
 static void copy(Editor *e) {
     if (!has_sel(e) || e->opt.password) return;
-    Buf html = {0}, text = {0};
+    Buf html = {0}, text = {.secret = e->opt.secret};
     editor_selected_text(e, &text);
-    ClipItem items[2];
+    ClipItem items[3];
     int n = 0;
+    if (e->opt.secret) items[n++] = CLIP_SECRET;
     if (e->rich) {
         buf_str(&html, OURS);
         editor_selected_html(e, &html);
@@ -362,7 +383,7 @@ static void copy(Editor *e) {
     buf_free(&text);
 }
 static void set_primary(Editor *e) {
-    if (!has_sel(e) || e->opt.password) return;
+    if (!has_sel(e) || e->opt.password || e->opt.secret) return;
     Buf t = {0};
     editor_selected_text(e, &t);
     clip_set_primary(t.p ? t.p : "");
@@ -375,7 +396,14 @@ static void cut_out(Editor *e) {
 }
 
 // ── Moving the cursor ───────────────────────────────────────────
+static Pos over_covered(Editor *e, Pos p) { // on to the next cell that is seen, in the direction in which one goes
+    const bool back = p.p < e->c.p;
+    int i = p.p;
+    while (i >= 0 && i < e->doc.n && lay_covered(e, i)) i += back ? -1 : 1;
+    return i == p.p ? p : i < 0 || i >= e->doc.n ? e->c : (Pos){i, back ? at(e, i)->n : 0};
+}
 static void go(Editor *e, Pos p, bool extend, bool eol) {
+    p = over_covered(e, p);
     set_sel(e, extend ? e->a : p, p);
     e->eol = eol;
     e->busy = (Pos){-1, 0};
@@ -428,7 +456,7 @@ static bool arrows(Editor *e, int key, int mods) {
     }
 }
 static void open_link_box(Editor *e, Id id);
-static bool press_key(Editor *e, Id id, int key, int mods) { // true: taken
+static bool key_taken(Editor *e, Id id, int key, int mods) {
     bool ctrl = mods & MOD_CTRL, shift = mods & MOD_SHIFT, edit = !e->opt.readonly, rich = edit && e->rich;
     if (arrows(e, key, mods)) return true;
     if (mods == MOD_CTRL && key == 'a') { go(e, (Pos){0, 0}, false, false); go(e, (Pos){e->doc.n - 1, at(e, e->doc.n - 1)->n}, true, false); e->reveal = false; return true; }
@@ -468,6 +496,15 @@ static bool press_key(Editor *e, Id id, int key, int mods) { // true: taken
     return false;
 }
 
+static void uncover(Editor *e) { // whatever was done, the cursor stands where one sees it
+    if (e->ui && (lay_covered(e, e->a.p) || lay_covered(e, e->c.p))) set_sel(e, lay_shown(e, e->a), lay_shown(e, e->c));
+}
+static bool press_key(Editor *e, Id id, int key, int mods) { // true: taken
+    const bool taken = key_taken(e, id, key, mods);
+    uncover(e);
+    return taken;
+}
+
 // ── The menu ────────────────────────────────────────────────────
 int editor_table_menu(Editor *e, MenuItem *out, int max) {
     if (!editor_in_table(e) || e->opt.readonly) return 0;
@@ -483,7 +520,7 @@ int editor_table_menu(Editor *e, MenuItem *out, int max) {
 }
 bool editor_menu_run(UI *ui, Editor *e, int id) {
     if (id < TB_ROW_ABOVE || id > TB_ALL) return false;
-    if (id <= TB_DEL && !locked(e)) cmd_table(e, id);
+    if (id <= TB_DEL && !locked(e)) cmd_table(e, id), uncover(e);
     if (id == TB_CUT) cut_out(e);
     if (id == TB_COPY) copy(e);
     if (id == TB_PASTE || id == TB_PASTE_PLAIN) paste(e, id == TB_PASTE_PLAIN);
@@ -567,7 +604,9 @@ static int column_at(const Editor *e, float x, float y, int *grid) { // the line
     for (int g = 0; g < e->grid.n && !e->opt.readonly; g++) {
         const Grid *t = &e->grid.v[g];
         if (y < t->y[0] || y > t->y[t->rows]) continue;
-        for (int c = 1; c < t->cols; c++) if (fabsf(x - t->x[c]) <= 4) { *grid = g; return c; }
+        int r = 0;
+        while (r + 1 < t->rows && y >= t->y[r + 1]) r++;
+        for (int c = 1; c < t->cols; c++) if (fabsf(x - t->x[c]) <= 4 && !grid_one(t, r, grid_place(t, c - 1), r, grid_place(t, c))) { *grid = g; return c; }
     }
     return -1;
 }
@@ -695,8 +734,8 @@ static void give_picture(const char *mime, Buf *out, void *user) {
     const Editor *e = editor_by_serial((void *)(uintptr_t)carried.editor);
     if (!e || carried.pic >= e->pics.n) return;
     const Picture *p = &e->pics.v[carried.pic];
-    const char *s = str_istarts(p->src, "data:") && str_istarts(p->src + 5, mime) ? strstr(p->src, ";base64,") : NULL;
-    if (s) base64_decode(s + 8, strlen(s + 8), out); // as it came
+    char type[48];
+    if (str_istarts(p->src, "data:") && str_istarts(p->src + 5, mime)) data_url(p->src, strlen(p->src), type, out); // as it came
     else if (p->im && str_eq(mime, "image/png")) png_encode(p->im->px, p->im->w, p->im->h, p->im->w, out);
 }
 static void offer_picture(Editor *e, UI *ui, Pos at_) {
@@ -730,7 +769,7 @@ static void drag_begin(Editor *e, UI *ui) {
     buf_free(&t);
     e->mode = M_DRAG;
 }
-static void drops(Editor *e, UI *ui, Id id, Rect r) { // text dragged here, from this editor or from anywhere
+static void drops_here(Editor *e, UI *ui, Id id, Rect r) { // text dragged here, from this editor or from anywhere
     static const char *const kinds[] = {"text/html", "text/plain"};
     e->drop_on = false;
     if (e->opt.readonly || ui_dragging(ui, "text/uri-list") || ui_dragging(ui, "image/*")) return;
@@ -773,9 +812,15 @@ static void drops(Editor *e, UI *ui, Id id, Rect r) { // text dragged here, from
         return;
     }
 }
+static void drops(Editor *e, UI *ui, Id id, Rect r) { // it is for this text, and not for another one that stands here when it comes
+    const u64 around = ui_drop_for(ui, 0), what[] = {around, e->serial};
+    ui_drop_for(ui, hash_bytes(what, sizeof what, 5) | 1);
+    drops_here(e, ui, id, r);
+    ui_drop_for(ui, around);
+}
 
 // ── Input ───────────────────────────────────────────────────────
-static void end_preedit(Editor *e) { e->pre.n = 0; e->pre_cursor = 0; }
+static void end_preedit(Editor *e) { if (e->pre.n) buf_free(&e->pre); e->pre_cursor = 0; }
 static void take_events(Editor *e, UI *ui, Id id, Rect r, Hit h) {
     int n;
     Event *ev = ui_events(ui, &n);
@@ -898,7 +943,8 @@ static void tell_input_method(Editor *e, UI *ui) {
     const Para *p = at(e, e->c.p);
     char around[2048] = "";
     int c = 0, a = 0;
-    if (!e->opt.password) {
+    const bool secret = e->opt.password || e->opt.secret;
+    if (!secret) {
         int from = MAX(0, e->c.b - 1000), to = MIN(p->n, e->c.b + 1000);
         while (from > 0 && ((u8)p->s[from] & 0xC0) == 0x80) from--;
         while (to < p->n && to > 0 && ((u8)p->s[to] & 0xC0) == 0x80) to--;
@@ -910,7 +956,7 @@ static void tell_input_method(Editor *e, UI *ui) {
     u64 told = hash_bytes(k, sizeof k, hash_str(around)) | 1;
     if (told == e->told) return;
     e->told = told;
-    win_text_input(ui->win, true, e->caret, e->opt.password ? NULL : around, c, a);
+    win_text_input(ui->win, true, e->caret, secret ? NULL : around, c, a);
 }
 
 // ── Spelling ────────────────────────────────────────────────────
@@ -968,23 +1014,12 @@ static void squiggle(DrawList *d, float x0, float x1, float y, Color c) {
 }
 
 // ── Drawing ─────────────────────────────────────────────────────
-static float light(Color c) { // relative luminance
-    float v[3];
-    for (int i = 0; i < 3; i++) {
-        float x = (float)(c >> (16 - 8 * i) & 255) / 255;
-        v[i] = x <= .04045f ? x / 12.92f : powf((x + .055f) / 1.055f, 2.4f);
-    }
-    return .2126f * v[0] + .7152f * v[1] + .0722f * v[2];
-}
-// Colours are chosen for the reader's white paper; on a dark sheet they are lifted until they can be read
-static Color readable(Color c, Color ground) {
-    float g = light(ground);
-    for (int i = 0; i < 10; i++) {
-        float a = light(c), hi = MAX(a, g), lo = MIN(a, g);
-        if ((hi + .05f) / (lo + .05f) >= 4) break;
-        c = mix(c, g < .3f ? 0xFFFFFFFF : 0xFF000000, .15f);
-    }
-    return c;
+// The colour of some words. On a ground of their own they are shown as others get them. Colours without one are chosen for white paper: on a
+// dark sheet they are lifted until they can be read, which hides nothing, for ink_out has seen to it that they can be read on white
+static Color ink_here(const Para *p, const Sty *s, const Theme *t, Color plain) {
+    Color ground = s->back ? s->back : p->kind == P_CODE ? 0 : p->ground, ink = ink_out(p, s);
+    if (ground) return ink ? ink : s->link ? ink_readable(t->link, ground, 4) : 0xFF17202C;
+    return s->link ? t->link : ink ? ink_readable(ink, t->sheet, 4) : plain;
 }
 typedef struct { Editor *e; UI *ui; const Theme *t; float x, y, top, low; } Look; // the editor's corner, and what can be seen
 static void draw_marker(const Look *k, int i, const Lay *l, Color c) {
@@ -996,8 +1031,10 @@ static void draw_marker(const Look *k, int i, const Lay *l, Color c) {
     if (st.family == FAM_MONO || (p->nspan && STY(e, p->span[0].sty).pic)) st = e->base;
     float base = k->y + b->y + l->line[0].base, side = k->x + (l->rtl ? b->x + b->w : b->x), size = st.size;
     if (p->kind == P_NUMBER) {
-        char no[16];
-        int n = snprintf(no, sizeof no, "%d.", e->number.v[i]);
+        char no[40];
+        text_count(p->count, e->number.v[i], no);
+        strcat(no, ".");
+        int n = (int)strlen(no);
         st.tabular = true;
         float w = text_width_l(d, st, no, n);
         dl_text(d, st, l->rtl ? side + 8 : side - 7 - w, base, c, no, n);
@@ -1021,6 +1058,7 @@ static void draw_picture(const Look *k, const Sty *s, Rect r) {
 }
 static void draw_para(const Look *k, int i) {
     Editor *e = k->e;
+    if (lay_covered(e, i)) return;
     const Theme *t = k->t;
     const Para *p = shown_para(e, i);
     const ParaBox *b = &e->box.v[i];
@@ -1070,16 +1108,19 @@ static void draw_para(const Look *k, int i) {
                 draw_picture(k, s, rect(x + c->x, base - h, w, h));
                 continue;
             }
-            Color col = s->link ? t->link : s->color ? readable(s->color, s->back ? s->back : t->sheet) : s->back ? (light(s->back) > .35f ? 0xFF17202C : 0xFFFFFFFF) : plain;
+            const Color col = ink_here(p, s, t, plain);
             TextStyle st = lay_style(e, p, c->sty), dev = st;
             dev.size *= e->scale;
             dev.track *= e->scale;
             Run run = *text_run_in(dev, p->s, p->n, c->from, c->to, c->rtl);
+            const float line = base;
+            if (s->flags & (ST_SUP | ST_SUB)) base = roundf(base + st.size * (s->flags & ST_SUP ? -.5f : .2f));
             dl_run(d, st, &run, x + c->x, base, col);
             float thick = MAX(1, roundf(st.size / 15 * e->scale)) / e->scale, w = c->w;
             if (m == l->first[n + 1] - 1) w = MIN(w, MAX(q->w - (c->x - l->piece[l->first[n]].x), 0)); // not under spaces that hang over the end
             if (s->flags & ST_UNDERLINE || s->link) dl_rect(d, rect(x + c->x, base + roundf(st.size * .13f), w, thick), s->link ? with_alpha(col, .6f) : col, 0);
             if (s->flags & ST_STRIKE) dl_rect(d, rect(x + c->x, base - roundf(st.size * .3f), w, thick), col, 0);
+            base = line;
         }
     }
     if (is_list(p) && y + l->line[0].h > k->top) draw_marker(k, i, l, with_alpha(plain, .7f));
@@ -1100,6 +1141,23 @@ static void draw_grounds(const Look *k) { // quote bars, code, tables: what lies
     Editor *e = k->e;
     DrawList *d = k->ui->d;
     Color line = k->t->dark ? 0x38FFFFFF : 0x3817202C;
+    for (int i = 0, j; i < e->doc.n; i = j) { // paragraphs with a ground, those in a row as one
+        const Para *p = at(e, i);
+        for (j = i + 1; p->ground && j < e->doc.n && at(e, j)->ground == p->ground && same_cell(p, at(e, j));) j++;
+        if (!p->ground || p->kind == P_CODE || lay_covered(e, i)) continue;
+        const ParaBox *a = &e->box.v[i], *z = &e->box.v[j - 1];
+        Rect r = rect(k->x + a->x - 6, k->y + a->y - 1, a->w + 12, z->y + z->h - a->y + 2);
+        for (int g = 0; p->tab && g < e->grid.n; g++) { // all of a cell
+            const Grid *q = &e->grid.v[g];
+            if (i < q->first || i >= q->end || i != cell_first(e, i) || j != cell_end(e, i)) continue;
+            int right = 1, down = 1;
+            while (p->col + right < q->cols && grid_one(q, p->row, p->col, p->row, p->col + right)) right++;
+            while (p->row + down < q->rows && grid_one(q, p->row, p->col, p->row + down, p->col)) down++;
+            const int c = MIN(grid_place(q, p->col), grid_place(q, p->col + right - 1));
+            r = rect(k->x + q->x[c], k->y + q->y[p->row], q->x[c + right] - q->x[c], q->y[p->row + down] - q->y[p->row]);
+        }
+        if (r.y < k->low && r.y + r.h > k->top) dl_rect(d, r, p->ground, p->tab ? 0 : 3);
+    }
     for (int i = 0; i < e->doc.n;) {
         const Para *p = at(e, i);
         int j = i + 1;
@@ -1135,8 +1193,16 @@ static void draw_grounds(const Look *k) { // quote bars, code, tables: what lies
         float x = k->x + g->x[0], y = k->y + g->y[0], w = g->x[g->cols] - g->x[0], h = g->y[g->rows] - g->y[0];
         if (y > k->low || y + h < k->top) continue;
         dl_border(d, rect(x, y, w + px, h + px), line, 0, px);
-        for (int r = 1; r < g->rows; r++) dl_rect(d, rect(x + px, k->y + g->y[r], w - px, px), line, 0);
-        for (int c = 1; c < g->cols; c++) dl_rect(d, rect(k->x + g->x[c], y + px, px, h - px), line, 0);
+        for (int r = 1; r < g->rows; r++) for (int a = 0, b; a < g->cols; a = b + 1) { // not through a cell that goes on
+            for (b = a; b < g->cols && !grid_one(g, r - 1, grid_place(g, b), r, grid_place(g, b));) b++;
+            const float from = g->x[a] + (a ? 0 : px), to = g->x[b];
+            if (b > a) dl_rect(d, rect(k->x + from, k->y + g->y[r], to - from, px), line, 0);
+        }
+        for (int c = 1; c < g->cols; c++) for (int a = 0, b; a < g->rows; a = b + 1) {
+            for (b = a; b < g->rows && !grid_one(g, b, grid_place(g, c - 1), b, grid_place(g, c));) b++;
+            const float from = g->y[a] + (a ? 0 : px);
+            if (b > a) dl_rect(d, rect(k->x + g->x[c], k->y + from, px, g->y[b] - from), line, 0);
+        }
     }
 }
 static void draw_chosen_picture(const Look *k) {
@@ -1182,8 +1248,9 @@ static void draw(Editor *e, UI *ui, Rect r) {
 
 // ── Screen readers ──────────────────────────────────────────────
 static void tell_reader(Editor *e, UI *ui, Id id, Rect r) {
-    const char *name = e->opt.placeholder ? e->opt.placeholder : "", *text = e->opt.password ? "" : at(e, e->c.p)->s;
-    bool wanted = ui_access_wanted(ui) && !e->opt.password;
+    const bool secret = e->opt.password || e->opt.secret;
+    const char *name = e->opt.placeholder ? e->opt.placeholder : "", *text = secret ? "" : at(e, e->c.p)->s;
+    bool wanted = ui_access_wanted(ui) && !secret;
     if (wanted && (e->plain_version != e->version || !e->plain.p)) {
         e->plain.n = 0;
         buf_add(&e->plain, "", 0);

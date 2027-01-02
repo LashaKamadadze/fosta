@@ -43,6 +43,7 @@ struct Seat {
     Finger fingers[2];
     int nfingers, down;  // that we follow; that are on the screen
     enum { TOUCH_NEW, TOUCH_SCROLL, TOUCH_HELD, TOUCH_DRAG, TOUCH_TWO, TOUCH_PAN, TOUCH_PINCH, TOUCH_DONE } touching;
+    bool swiped; // one finger had moved already when the second came: lifted, that is no tap for the menu
     float spread, cx, cy; // between two fingers: their distance and middle, as told last
     int press_timer;
 
@@ -222,7 +223,7 @@ static void press(Seat *s, u32 code, bool repeat) {
         key = (int)(latin ? keymap_latin(s->map, code, s->group) : keymap_base(s->map, code, s->group));
         if (!key && sym) key = (int)cp_lower(v);
     }
-    Buf text = {0};
+    Buf text = {.secret = true};
     if (c == COMPOSE_TEXT) buf_str(&text, composed);
     else if (!chord) for (int i = 0; i < n; i++) {
         u32 ch = syms[i] & (SYM_OTHER | SYM_DEAD | SYM_COMPOSE) ? 0 : SYM_VALUE(syms[i]);
@@ -293,8 +294,11 @@ static void on_keyboard(u32 id UNUSED, int op, Msg *m, void *user) {
     case 4: { // modifiers
         msg_u32(m);
         u32 depressed = msg_u32(m), latched = msg_u32(m), locked = msg_u32(m);
+        const int had = mods_of(s);
         s->mods = depressed | latched | locked;
         s->group = msg_u32(m);
+        if (mods_of(s) != had) motion(s);
+        data_drag_mods(mods_of(s) != had); // Ctrl alone: what is held over a mailbox would be copied now, and the pointer has not moved
         break;
     }
     case 5:
@@ -345,13 +349,14 @@ static void two_fingers(const Seat *s, float *spread, float *cx, float *cy) {
     *cx = (a->x + b->x) / 2;
     *cy = (a->y + b->y) / 2;
 }
-// Ends what the fingers were doing. at: where a button that is held is let go
-static void touch_end(Seat *s, float x, float y) {
+// Ends what the fingers were doing. at: where a button that is held is let go. taken: nobody has lifted them, so nothing is carried out
+static void touch_end(Seat *s, float x, float y, bool taken) {
     stop_press_timer(s);
     if (!s->touched) return;
     int was = s->touching;
     s->touching = TOUCH_DONE;
-    if (was == TOUCH_SCROLL || was == TOUCH_PAN) touch_scroll(s, s->fingers[0].x0, s->fingers[0].y0, 0, 0, true);
+    if (taken && was != TOUCH_NEW && was != TOUCH_DONE) touch_emit(s, (Event){.type = EV_CANCEL, .x = s->fingers[0].x0, .y = s->fingers[0].y0});
+    else if (was == TOUCH_SCROLL || was == TOUCH_PAN) touch_scroll(s, s->fingers[0].x0, s->fingers[0].y0, 0, 0, true);
     if (was == TOUCH_DRAG) finger_button(s, x, y, BTN_LEFT, false);
     if (was == TOUCH_DRAG || was == TOUCH_HELD) finger_gone(s);
 }
@@ -364,9 +369,13 @@ static void finger_down(Seat *s, Window *w, i32 id, float x, float y) {
         stop_press_timer(s);
         s->press_timer = loop_timer(LONG_PRESS, long_press, s);
         touch_scroll(s, x, y, 0, 0, false); // stops what still glides
-    } else if (!s->touched || w != s->touched || s->nfingers != 1 || s->touching == TOUCH_HELD || s->touching == TOUCH_DRAG || s->touching == TOUCH_DONE) return;
+    } else if (s->touched && s->touching == TOUCH_DRAG) { // what one finger carries goes back, wherever the second one comes down
+        touch_end(s, AWAY, AWAY, true);
+        return;
+    } else if (!s->touched || w != s->touched || s->nfingers != 1 || s->touching == TOUCH_HELD || s->touching == TOUCH_DONE) return;
     else {
-        touch_end(s, 0, 0);
+        s->swiped = s->touching != TOUCH_NEW;
+        touch_end(s, 0, 0, true);
         s->touching = TOUCH_TWO;
     }
     s->fingers[s->nfingers++] = (Finger){id, x, y, x, y};
@@ -417,10 +426,10 @@ static void finger_up(Seat *s, i32 id) {
         if (f.id != id) continue;
         int was = s->touching;
         if (was == TOUCH_HELD) stop_press_timer(s), s->touching = TOUCH_DONE; // the tap below ends the hovering
-        else touch_end(s, f.x, f.y);
+        else touch_end(s, f.x, f.y, false);
         if (was == TOUCH_NEW) tap(s, f.x0, f.y0, BTN_LEFT);
         if (was == TOUCH_HELD) tap(s, f.x0, f.y0, BTN_RIGHT);
-        if (was == TOUCH_TWO) tap(s, s->fingers[0].x0, s->fingers[0].y0, BTN_RIGHT);
+        if (was == TOUCH_TWO && !s->swiped) tap(s, s->fingers[0].x0, s->fingers[0].y0, BTN_RIGHT);
         break;
     }
     if (!s->down) s->touched = NULL;
@@ -453,7 +462,7 @@ static void on_touch(u32 id UNUSED, int op, Msg *m, void *user) {
             break;
         }
     } else if (op == 4) { // cancel: the compositor made a gesture of it
-        touch_end(s, AWAY, AWAY);
+        touch_end(s, AWAY, AWAY, true);
         s->touched = NULL;
         s->down = 0;
     }
@@ -461,7 +470,7 @@ static void on_touch(u32 id UNUSED, int op, Msg *m, void *user) {
 // A move, a resize or a drag has begun: from here on the finger is the compositor's
 static void finger_taken(void *user) {
     for (int i = 0; i < SEATS_MAX; i++) if (seats[i] && seats[i] == user) {
-        touch_end(seats[i], AWAY, AWAY);
+        touch_end(seats[i], AWAY, AWAY, false); // it was meant
         seats[i]->touched = NULL;
         seats[i]->down = 0; // we may never hear of its lifting
     }
@@ -469,9 +478,13 @@ static void finger_taken(void *user) {
 void input_taken(void) { if (active && active->touched) loop_post(finger_taken, active); }
 
 // ── Input method ────────────────────────────────────────────────
+static void ti_drop(char *s) { // it may be of a password
+    if (s) explicit_bzero(s, strlen(s));
+    free(s);
+}
 static void ti_clear(Seat *s) {
-    free(s->ti.preedit);
-    free(s->ti.commit);
+    ti_drop(s->ti.preedit);
+    ti_drop(s->ti.commit);
     memset(&s->ti, 0, sizeof s->ti);
 }
 static void text_state(Seat *s, const Window *w) {
@@ -486,7 +499,7 @@ static void text_state(Seat *s, const Window *w) {
     if (!s->ti_on) wire_send(s->text, 1, "");
     s->ti_on = true;
     wire_send(s->text, 3, "sii", w->ti_text ? w->ti_text : "", w->ti_cursor, w->ti_anchor);
-    wire_send(s->text, 5, "uu", 0u, 0u);
+    wire_send(s->text, 5, "uu", w->ti_secret ? 0xC0u : 0u, w->ti_secret ? 8u : 0u); // hidden, sensitive; a password
     Rect r = w->ti_caret;
     wire_send(s->text, 6, "iiii", (i32)CLAMP(r.x, -1e6f, 1e6f), (i32)CLAMP(r.y, -1e6f, 1e6f), (i32)CLAMP(r.w, 1, 1e6f), (i32)CLAMP(r.h, 1, 1e6f));
     wire_send(s->text, 7, "");
@@ -513,8 +526,8 @@ static void ti_done(Seat *s) {
         if (t.commit && *t.commit) win_emit(w, &(Event){.type = EV_TEXT, .text = t.commit});
         if (composing) win_emit(w, &(Event){.type = EV_PREEDIT, .text = t.preedit, .cursor = t.cursor});
     }
-    free(t.preedit);
-    free(t.commit);
+    ti_drop(t.preedit);
+    ti_drop(t.commit);
 }
 static void on_text(u32 id UNUSED, int op, Msg *m, void *user) {
     Seat *s = user;
@@ -527,12 +540,12 @@ static void on_text(u32 id UNUSED, int op, Msg *m, void *user) {
         break;
     case 1: ti_leave(s); break;
     case 2:
-        free(s->ti.preedit);
+        ti_drop(s->ti.preedit);
         s->ti.preedit = xstrdup(msg_str(m));
         s->ti.cursor = msg_range(m, -1, (i32)strlen(s->ti.preedit)); // -1: hidden
         break;
     case 3:
-        free(s->ti.commit);
+        ti_drop(s->ti.commit);
         s->ti.commit = xstrdup(msg_str(m));
         break;
     case 4:
@@ -554,7 +567,7 @@ static void lose_keyboard(Seat *s) {
     wire_destroy(&s->keyboard, s->version >= 3 ? 0 : -1);
 }
 static void lose_touch(Seat *s) {
-    touch_end(s, AWAY, AWAY);
+    touch_end(s, AWAY, AWAY, true);
     s->touched = NULL;
     s->down = 0;
     wire_destroy(&s->touch, s->version >= 3 ? 0 : -1);

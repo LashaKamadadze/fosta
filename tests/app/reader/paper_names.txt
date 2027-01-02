@@ -1,0 +1,9 @@
+# More names of files than one page holds: they go on over the pages, and the last page is reached
+size 1280 1000 1
+wait 300
+click "Lia Example, Many names" listitem
+wait 800
+cmd print
+expect "5 pages, A4"
+expect "Print" button
+key esc

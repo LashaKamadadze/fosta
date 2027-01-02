@@ -9,10 +9,12 @@
 #define LAYER_TOAST (~(Id)1)
 
 typedef struct { Id id, layer; Rect r; bool solid, control; } Zone; // r is clipped already; solid ones take presses
-typedef struct { Id id, layer, scroll; Rect r; bool text; } Stop;   // of the Tab key
-typedef struct { Id layer; Rect r; bool sideways; } Grab;            // a finger that moves here drags instead of scrolling
-typedef enum { WZ_SCROLL, WZ_BOTH, WZ_SIDE } WheelKind;
-typedef struct { Id id, layer; Rect r; WheelKind kind; } WheelZone;
+typedef struct { Id id, layer, scroll; Rect r; bool text; int covers; } Stop;   // of the Tab key
+typedef struct { Id id, layer; Rect r; } Cover;                      // ui_cover: what came before it in its layer is out of reach there. Others note how many there were when they came (covers)
+typedef struct { Id layer; Rect r; bool sideways; int covers; } Grab;            // a finger that moves here drags instead of scrolling
+typedef struct { Id id; u64 text, told; double since; } Live;
+typedef enum { WZ_SCROLL, WZ_BOTH, WZ_SIDE, WZ_ZOOM, WZ_VIEW } WheelKind; // WZ_VIEW: ui_ground, the view looks at the events itself
+typedef struct { Id id, layer; Rect r; WheelKind kind; int covers; } WheelZone;
 
 typedef enum { OV_POPUP, OV_MODAL, OV_MENU } OvKind;
 typedef struct {
@@ -26,6 +28,7 @@ typedef struct {
     bool hold_right;      // it stands nearer to the right edge of that
     bool at_point, above, over_field, dead, close, focus_set, esc_taken, esc_field; // esc_field: a field in it had Esc
     Id node;              // for screen readers: what everything in it belongs to
+    bool told; u64 shown; // what it says has been read out; the frame that came first
     bool keepable;        // its list points at nothing the views may free
     bool *open;           // modal: the caller's flag, between begin and end
     u64 seen, born;       // frames
@@ -72,7 +75,11 @@ typedef struct {
     float y;
     bool placed;
     u64 serial;
+    Rect at, button;     // where it stood in the frame before, and its button
+    bool gap;            // it has gone, and its room stays, for others stand above it
+    float room;          // that it takes up, more than it needs when it came into a gap
 } Toast;
+typedef struct { Rect from; u64 serial; double since; } Aim; // a button of a message stood there a moment ago
 
 typedef struct {
     double pos, vel, target;
@@ -117,9 +124,12 @@ struct UIState {
     Vec(Stop) stops, stops_new;
     Vec(WheelZone) wheels, wheels_new;
     Vec(Grab) grabs, grabs_new;
+    Vec(Cover) covers, covers_new;
     Vec(Id) texts;        // the text fields of this frame
     Vec(AccessNode) nodes;
     Id about_owner, about_node; // ui_access_active in this frame
+    Id about_rest;              // and with nobody as its owner
+    Live live[32]; int live_n;  // what is read out when it changes
     Ask ask;
     bool win_active;      // the window has the keyboard
     u64 sig;              // which zones were under the pointer
@@ -169,6 +179,7 @@ struct UIState {
     u64 claim_seen;
     Id focus_at_begin;
 
+    Rect here;            // ui_here
     Rect menu_key_r;      // of the thing whose menu was asked for by keyboard, in frame menu_key_at
     u64 menu_key_at;
     Id menu_for;          // the row around a focused button: gets the Menu key that the button had no use for
@@ -184,8 +195,13 @@ struct UIState {
     Vec(Ghost) ghosts;
     MenuState menu;
     Vec(Toast) toasts;
+    u64 toasts_stood[32]; // the last ones
+    int n_stood;
     Vec(Zone) toast_zones;
     u64 toast_serial;
+    Vec(Aim) aims;
+    double pointed;       // when the pointer moved last
+    u64 toast_pressed;    // the one whose button is held, though it has moved away from under the pointer
     Rect toast_area;
     bool toast_area_set;
     Rect toast_at;        // where the stack stands since the frame before; w 0: there was none
@@ -208,20 +224,25 @@ struct UIState {
     int axis;             // of the swipe: 0 undecided, 1 down, 2 sideways
     float acc_x, acc_y;
     float pan_dx, free_dx, free_dy;
+    Id zoom_target; float zoom_by; // Ctrl and the wheel, or a pinch: 1.08 is 8 % larger; 0: nothing came
     bool pan_end;
     Id pan_open;          // moves sideways and has not been told the end yet
-    float pan_sum;        // how far it has come
     double pan_until;     // steps of a wheel have no end of their own: they end after a rest; 0: fingers
-    Id pan_lost;          // its movement ended without the fingers being lifted: it gets back pan_back
-    float pan_back;
+    Id pan_lost;          // its movement ended without the fingers being lifted
     bool ime_on;            // a text field told the input method where it is
 
     // Dragging inside the app, or from outside
-    struct { bool active, outside, drop, accepted; char kind[64], label[128]; Buf data; int count; Vec(char *) mimes; const char *accept; Vec(Offer) offers; DragDataFn fn; void *user; } drag;
+    struct { bool active, outside, own, unsure, drop, accepted; char kind[64], label[128]; Buf data; int count; Vec(char *) mimes; const char *accept; Vec(Offer) offers; int landing; bool waits; u64 meant; bool drawn; Rect label_at; DragDataFn fn; void *user; } drag;
+    u64 drop_for;         // ui_drop_for
+    Vec(struct { int no; u64 what; }) landings; // what was let go of, and on what, until its data comes
+    bool drop_lost, drop_failed; // since the last frame: it came for something that is gone, or did not come
+    char a11y_title[200]; // see ui_access_title
+    struct { char kind[16], mime[96]; Buf data; } drag_back; // see ui_drag_back; kind "": nothing is out there
 
     // State by id
     Kept **tab;
     int ntab, tab_cap;
+    u64 secrets;         // the last frame with a field for a password
     double swept;
 };
 
@@ -263,6 +284,9 @@ const char *ui_key_text(UI *ui, const char *combo); // "ctrl+shift+k": "Ctrl Shi
 
 // ── ui_scroll.c ─────────────────────────────────────────────────
 void ui_wheel_event(UI *ui, const Event *e, double t);
+bool ui_zone_open(const UIState *s, const WheelZone *z, float x, float y); // it is there, and no later cover of its layer
+bool ui_hidden(const UIState *s, Id layer, int from, Rect r); // all of r lies under a cover that came after the first `from`: no keys go there, and nothing of it is told
+bool ui_under(UI *ui);            // the pointer is on something that will lie over what is being built
 void ui_pan_lost(UI *ui);         // something else goes on while fingers swipe: what they moved goes back
 void ui_scroll_show(UI *ui, Id id, float y, float h); // ui_scroll_to without the movement
 void ui_scroll_keys(UI *ui);     // what is left over of PgUp and friends
@@ -274,6 +298,7 @@ Overlay *ui_ov_push(UI *ui, OvKind kind, Id id, Rect anchor);
 void ui_ov_follow(UI *ui, Overlay *o); // the anchor moves along with what it belongs to
 int ui_layer_rank(UI *ui, Id layer);
 bool ui_ov_contains(const Overlay *o, float x, float y);
+bool ui_toast_aimed(UI *ui, float *x, float *y, bool down); // the left button goes down or up there: where the button of a message stands now that stood there a moment ago
 void ui_ov_sweep(UI *ui, bool all);
 void ui_ov_compose(UI *ui);      // dim, overlays, toasts, tooltip, what is being dragged
 void ui_overlay_free(UI *ui);

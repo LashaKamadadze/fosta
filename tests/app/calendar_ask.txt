@@ -57,6 +57,14 @@ expect "Delete a repeating event"
 key esc
 wait 300
 expect "Title" text
+# Enter deletes nothing
+click "Delete" button
+expect "Delete a repeating event"
+wait 200
+key enter
+wait 300
+absent "Delete a repeating event"
+expect "Title" text
 check undo Added Choir
 click "Save" button
 click "Only this one"

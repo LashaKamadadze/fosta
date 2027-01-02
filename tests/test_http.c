@@ -134,7 +134,13 @@ static bool answer(Peer *p, const char *path) { // false: close
         outs(p, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
         for (int i = 0; i < 100 && !stop_web; i++) { if (!outs(p, "9\r\ndata: x\n\n\r\n")) break; usleep(20000); }
         keep = false;
-    } else if (IS_PATH("/silence")) { char c; silent++; while (!stop_web && recv(p->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT)) usleep(20000); keep = false; } // until the other end has gone
+    } else if (IS_PATH("/listen")) { // like a server that pushes and has nothing to say
+        outs(p, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n");
+        char c;
+        while (!stop_web && recv(p->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT)) usleep(20000);
+        keep = false;
+    } else if (IS_PATH("/later")) { usleep(900000); outs(p, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"); }
+    else if (IS_PATH("/silence")) { char c; silent++; while (!stop_web && recv(p->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT)) usleep(20000); keep = false; } // until the other end has gone
     else if (IS_PATH("/raw/")) { // the answer is in the path itself
         url_decode(&b, path + 5, strcspn(path + 5, " "));
         out(p, b.p, b.n);
@@ -272,6 +278,10 @@ static void test_requests(HttpClient *h) {
     CHECK(strstr(r.body.p, "POST /echo HTTP/1.1\r\n") && strstr(r.body.p, "Authorization: Bearer x\r\n") && strstr(r.body.p, "Content-Length: 3\r\n") &&
           !strstr(r.body.p, "evil") && !strstr(r.body.p, ": 7") && last_body.n == 3, "%s", r.body.p);
     http_res_free(&r);
+    // A file with nothing in it is a file as well, and James asks what kind of one (1221)
+    CHECK(http_do(h, &(HttpReq){.method = "POST", .url = at_("/echo"), .headers = hd, .body = "", .body_n = 0}, &r));
+    CHECK(strstr(r.body.p, "Content-Length: 0\r\n") && strstr(r.body.p, "Content-Type: text/x\r\n"), "%s", r.body.p);
+    http_res_free(&r);
     static const char *const evil[] = {"X: a\r\nY: b", "X: a\nY: b", "X y: z", "X", ": x", "X: a\x7f"};
     before = requests;
     for (int i = 0; i < COUNT(evil); i++) {
@@ -318,6 +328,7 @@ static bool meter(size_t done, size_t total, void *user) {
     m->total = total;
     return !m->stop_at || done < m->stop_at;
 }
+static bool no_more(size_t done, size_t total, void *user) { (void)total; size_t *most = user; *most = MAX(*most, done); return false; }
 static void test_transfers(HttpClient *h) {
     enum { N = 5000000 };
     char *big = xmalloc(N);
@@ -330,6 +341,10 @@ static void test_transfers(HttpClient *h) {
     m = (Meter){.stop_at = 1000000};
     CHECK(!http_do(h, &(HttpReq){.url = at_("/plain"), .method = "POST", .body = big, .body_n = N, .progress = meter, .user = &m}, &r) && str_eq(r.err, "Cancelled."), "%s", r.err);
     CHECK(m.last < 2000000);
+    http_res_free(&r);
+    // Whoever sends is asked before the first byte: a letter may have been encrypted meanwhile (583)
+    size_t most = 0;
+    CHECK(!http_do(h, &(HttpReq){.url = at_("/plain"), .method = "POST", .body = "secret", .body_n = 6, .progress = no_more, .user = &most}, &r) && str_eq(r.err, "Cancelled.") && r.unsent && !most, "%s, %zu", r.err, most);
     http_res_free(&r);
     m = (Meter){0};
     CHECK(http_do(h, &(HttpReq){.url = at_("/big"), .progress = meter, .user = &m}, &r) && m.last == 3000000 && m.total == 3000000);
@@ -377,12 +392,32 @@ static void *sleep_soon(void *h) { at_it(); atomic_fetch_add(&nights, 3600); htt
 static void test_sleep(HttpClient *h) {
     HttpRes r;
     pthread_t th;
-    CHECK(http_do(h, &(HttpReq){.url = at_("/plain")}, &r)); http_res_free(&r);
+    CHECK(http_do(h, &(HttpReq){.url = at_("/plain")}, &r));
+    const u64 first_over = r.over;
+    http_res_free(&r);
     int lines = connections;
+    // Only over this connection, and no other
+    const u64 it = first_over;
+    CHECK(it && http_open(h, it) && !http_open(h, it + 1000) && !http_open(h, 0));
+    CHECK(http_do(h, &(HttpReq){.url = at_("/plain"), .over = it}, &r) && r.over == it && connections == lines, "%s", r.err); http_res_free(&r);
+    CHECK(!http_do(h, &(HttpReq){.url = at_("/plain"), .over = it + 1000}, &r) && r.stranger && r.unsent && connections == lines); http_res_free(&r);
+    CHECK(http_open(h, it)); // what did not go has not used it up
     CHECK(http_do(h, &(HttpReq){.url = at_("/plain")}, &r) && connections == lines); http_res_free(&r);
     atomic_fetch_add(&nights, 20); // whoever was at the other end may be gone, and would not say so
     http_awake(h); // nothing is running: nothing to end
+    CHECK(!http_open(h, it));
+    CHECK(!http_do(h, &(HttpReq){.method = "POST", .body = "x", .body_n = 1, .url = at_("/plain"), .over = it}, &r) && r.stranger && r.unsent && connections == lines, "%s", r.err); http_res_free(&r); // and none is opened for it
     CHECK(http_do(h, &(HttpReq){.url = at_("/plain")}, &r) && connections == lines + 1, "%s, %d lines", r.err, connections - lines); http_res_free(&r);
+    // The server closes it without a word: before it is asked, and just as it is. Neither goes anywhere else, though a GET may be repeated
+    for (int way = 0; way < 2; way++) {
+        CHECK(http_do(h, &(HttpReq){.url = at_("/hang-up")}, &r), "%s", r.err);
+        const u64 on = r.over;
+        http_res_free(&r);
+        lines = connections;
+        if (!way) for (int i = 0; i < 200 && http_open(h, on); i++) usleep(20000);
+        CHECK(!http_do(h, &(HttpReq){.url = at_("/plain"), .over = on}, &r) && (way || r.stranger) && connections == lines, "way %d: %s, %d opened", way, r.err, connections - lines); http_res_free(&r);
+    }
+    lines = connections;
     // It fell asleep over a request
     pthread_create(&th, NULL, sleep_soon, h);
     CHECK(!http_do(h, &(HttpReq){.url = at_("/silence"), .timeout = 2 * STEADY}, &r) && strstr(r.err, "slept"), "%s", r.err); http_res_free(&r);
@@ -431,6 +466,7 @@ static Key key;
 static Buf cert;
 static char proxied_to[300], proxy_auth[300];
 static int proxy_status = 200, behind_proxy;
+static unsigned proxy_slow; // microseconds before it answers
 static void serve_web(Server *s) { talk(&(Peer){.fd = s->fd, .tls = s}); }
 static void pump(int a, int b) {
     char t[16384];
@@ -458,7 +494,8 @@ static void *proxy(void *arg) {
         snprintf(proxy_auth, sizeof proxy_auth, "%.*s", a ? (int)strcspn(a, "\r") : 0, a ? a : "");
         char ans[100];
         snprintf(ans, sizeof ans, "HTTP/1.1 %d Whatever\r\nX: y\r\n\r\n", proxy_status);
-        if (str_starts(head, "GET ")) snprintf(ans, sizeof ans, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nproxy");
+        if (str_starts(head, "GET ") && proxy_status == 200) snprintf(ans, sizeof ans, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nproxy");
+        usleep(proxy_slow);
         send(c, ans, strlen(ans), MSG_NOSIGNAL);
         if (proxy_status == 200 && str_starts(head, "CONNECT ")) {
             struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons((u16)behind_proxy), .sin_addr = {htonl(INADDR_LOOPBACK)}};
@@ -470,6 +507,327 @@ static void *proxy(void *arg) {
     }
     return NULL;
 }
+// The proxy that the desktop has set: what its portal would say comes from here
+static struct { const char *says; double slow; atomic_int asked; char url[200]; } desk;
+static char *desk_says(const char *url) {
+    atomic_fetch_add(&desk.asked, 1);
+    snprintf(desk.url, sizeof desk.url, "%s", url);
+    for (double end = now_s() + desk.slow; now_s() < end;) usleep(20000);
+    return desk.says ? xstrdup(desk.says) : NULL;
+}
+static void *stop_soon(void *h) { usleep(300000); http_abort(h); return NULL; }
+// The name and password in the address of a proxy are for that one: not for the next, nor for the server when it goes on without
+static void whose_login(int proxy_port, int dead_port) {
+    char list[500], url[100];
+    HttpRes r;
+    desk.says = list;
+    snprintf(url, sizeof url, "http://0.0.0.0:%d/echo", web_port); // this computer by another name, about which the desktop is asked
+    static const struct { const char *login, *then, *want; } CASES[] = { // of the one that is not there; what comes after it; what the one that is there gets
+        {"nino:p%40ss@", "direct://", NULL}, {"nino:p%40ss@", "http://127.0.0.1:%d", ""}, {"nino:p%40ss@", "http://gia:x@127.0.0.1:%d", "Proxy-Authorization: Basic Z2lhOng="}, {"", "http://gia:x@127.0.0.1:%d", "Proxy-Authorization: Basic Z2lhOng="}};
+    for (int i = 0; i < COUNT(CASES); i++) {
+        snprintf(list, sizeof list, "http://%s127.0.0.1:%d\nhttp://%s127.0.0.1:%d\n", CASES[i].login, dead_port, CASES[i].login, dead_port);
+        snprintf(list + strlen(list), sizeof list - strlen(list), CASES[i].then, proxy_port);
+        *proxy_auth = 0;
+        HttpClient *h = http_new();
+        for (int again = 0; again < 2; again++) { // the second time on the same connection, where there is one
+            CHECK(http_do(h, &(HttpReq){.url = url}, &r) && r.status == 200, "%d: %d %s", i, r.status, r.err);
+            if (!CASES[i].want) CHECK(str_starts(last_request, "GET /echo") && !str_ifind(last_request, "Proxy-") && !strstr(last_request, "http://"), "%d: the server got %s", i, last_request);
+            else CHECK(str_eq(proxy_auth, CASES[i].want) && r.body.n == 5 && !memcmp(r.body.p, "proxy", 5), "%d: the proxy got %s", i, proxy_auth);
+            http_res_free(&r);
+        }
+        http_free(h);
+    }
+    proxy_status = 407; // without encryption it answers in the place of the server
+    snprintf(list, sizeof list, "http://127.0.0.1:%d", proxy_port);
+    HttpClient *h = http_new();
+    CHECK(!http_do(h, &(HttpReq){.url = url}, &r) && strstr(r.err, "name and password") && r.no_names, "%s", r.err);
+    http_res_free(&r);
+    http_free(h);
+    proxy_status = 200;
+}
+// The desktop is silent, or has gone: its last answer stands as long as the program runs. A new start is a process of its own here
+static char self[300];
+static char *started(const char *says, double slow, const char *host, double *took) { // what a new program gets at /plain of this host, or what it says. Malloc'd
+    char cmd[700], line[600] = "";
+    snprintf(cmd, sizeof cmd, "'%s' --start '%s' %.1f 'http://%s:%d/plain'", self, says, slow, host, web_port);
+    const double since = now_s();
+    FILE *f = popen(cmd, "r");
+    if (!f || !fgets(line, sizeof line, f)) snprintf(line, sizeof line, "nothing came");
+    if (f) pclose(f);
+    *took = now_s() - since;
+    line[strcspn(line, "\n")] = 0;
+    return xstrdup(line);
+}
+static int a_start(char **v) {
+    HttpRes r;
+    desk.says = str_eq(v[0], "-") ? NULL : v[0];
+    desk.slow = atof(v[1]);
+    http_ask_desktop = desk_says;
+    HttpClient *h = http_new();
+    const bool ok = http_do(h, &(HttpReq){.url = v[2]}, &r);
+    printf("%s\n", ok ? r.body.p : r.err);
+    fflush(stdout);
+    http_res_free(&r);
+    http_free(h);
+    _exit(0); // a question that hangs is still on its thread
+}
+typedef struct { const char *path; bool ok; double took; HttpRes r; atomic_int heard; pthread_t t; } Going;
+static void *tunnels(void *arg) { Going *g = arg; HttpClient *h = http_new(); g->ok = http_do(h, &(HttpReq){.url = "https://behind.test/plain"}, &g->r); http_free(h); return NULL; }
+static void nothing_known(void) { // the first of all: of what nobody has ever been told nobody goes straight, and no name server is asked
+    HttpRes r;
+    Srv srv[2];
+    char url[100];
+    http_ask_desktop = desk_says;
+    desk.says = NULL;
+    HttpClient *h = http_new();
+    snprintf(url, sizeof url, "http://0.0.0.0:%d/plain", web_port); // it could be reached
+    const int before = requests;
+    for (int i = 0; i < 3; i++) {
+        const int asked = atomic_load(&desk.asked);
+        CHECK(!http_do(h, &(HttpReq){.url = url}, &r) && strstr(r.err, "does not say") && r.no_names && !r.no_such && http_proxied(h), "%d: %s", i, r.err); http_res_free(&r);
+        CHECK(!http_do(h, &(HttpReq){.url = "https://behind.test/plain"}, &r) && strstr(r.err, "does not say") && r.no_names && !r.no_such && http_proxied(h), "%d: %s", i, r.err); http_res_free(&r);
+        CHECK(http_by_proxy(h, "behind.test"), "%d: a name server would be asked", i);
+        CHECK(dns_srv(h, "_jmap._tcp.behind.test", srv, 2) == 0 && atomic_load(&desk.asked) == asked + 4, "%d: asked %d times", i, atomic_load(&desk.asked) - asked);
+    }
+    CHECK(requests == before, "%d went straight", requests - before);
+    http_free(h);
+}
+static void no_answer(const char *good) {
+    double took;
+    // a new start of the program knows nothing of the one before. What the desktop says then, after how long, "-" nothing at all, "?" it is not there; and what comes of it
+    static const struct { const char *says; double slow; const char *want; } CASES[] = {{"P", 0, "proxy"}, {"-", 0, "does not say"}, {"direct://", 0, "hello"}, {"-", 0, "does not say"}, {"?", 0, "hello"},
+        {"direct://", 3, "hello"}, {"P", 3, "proxy"}, {"?", 0, "hello"}};
+    for (int i = 0; i < COUNT(CASES); i++) {
+        const int before = requests;
+        char *is = started(str_eq(CASES[i].says, "P") ? good : CASES[i].says, CASES[i].slow, "0.0.0.0", &took);
+        CHECK(strstr(is, CASES[i].want) && took < CASES[i].slow + 2, "%d: %s after %.1f s", i, is, took);
+        CHECK(requests - before == str_eq(CASES[i].want, "hello"), "%d: %d went straight", i, requests - before);
+        free(is);
+    }
+    // Within one run, for each client, and as soon as it speaks again
+    HttpClient *one = http_new(), *other = http_new();
+    HttpRes r;
+    char url[100];
+    snprintf(url, sizeof url, "http://0.0.0.0:%d/plain", web_port);
+    for (int i = 0; i < 4; i++) {
+        desk.says = i & 1 ? NULL : i ? "direct://" : good;
+        const char *want = i < 2 ? "proxy" : "hello";
+        for (int k = 0; k < 2; k++) {
+            http_ways_changed(false);
+            CHECK(http_do(k ? other : one, &(HttpReq){.url = url}, &r) && r.body.n == 5 && !memcmp(r.body.p, want, 5), "%d: %s %s", i, r.err, r.body.p ? r.body.p : ""); http_res_free(&r);
+        }
+        desk.says = desk.says ? desk.says : "direct://"; // behind.test was not asked about yet
+    }
+    desk.says = NULL;
+    setenv("NO_PROXY", "*", 1); // what the sentence advises
+    const int before = atomic_load(&desk.asked);
+    CHECK(http_do(other, &(HttpReq){.url = url}, &r) && r.status == 200 && memcmp(r.body.p, "proxy", 5) && atomic_load(&desk.asked) == before, "%s", r.err); http_res_free(&r);
+    unsetenv("NO_PROXY");
+    // It answers after we have gone on with what was known: then the next one goes the new way, and it is not asked for each request meanwhile
+    desk.says = good;
+    desk.slow = 3;
+    http_ways_changed(false);
+    const int asked = atomic_load(&desk.asked);
+    const double since = now_s();
+    for (int i = 0; i < 3; i++) { http_ways_changed(false); CHECK(http_do(one, &(HttpReq){.url = url}, &r) && r.body.n == 5 && !memcmp(r.body.p, "hello", 5), "%s", r.err); http_res_free(&r); }
+    CHECK(now_s() - since < 2.6 && atomic_load(&desk.asked) == asked + 1, "%.1f s, asked %d times", now_s() - since, atomic_load(&desk.asked) - asked);
+    while (now_s() - since < 3.3) usleep(50000);
+    desk.slow = 0;
+    CHECK(http_do(one, &(HttpReq){.url = url}, &r) && r.body.n == 5 && !memcmp(r.body.p, "proxy", 5), "%s", r.err); http_res_free(&r);
+    http_free(one); http_free(other);
+    // The next question is counted from the answer: a connection that took long to open does not put it off
+    Server s = {.key = &key, .chain = {&cert}, .serve = serve_web, .conns = 3};
+    srv_start(&s), behind_proxy = s.port;
+    one = http_new();
+    proxy_slow = 3200000;
+    CHECK(http_do(one, &(HttpReq){.url = "https://behind.test/plain"}, &r) && r.body.n == 5, "%s", r.err); http_res_free(&r);
+    proxy_slow = 0;
+    const int then = atomic_load(&desk.asked);
+    CHECK(http_do(one, &(HttpReq){.url = "https://behind.test/plain"}, &r) && atomic_load(&desk.asked) == then + 1, "%s: asked %d times", r.err, atomic_load(&desk.asked) - then); http_res_free(&r);
+    http_free(one);
+    // While the connection is being opened the desktop names another way: what was opened is closed unused
+    one = http_new();
+    proxy_slow = 1000000;
+    Going late = {.path = "/plain"};
+    pthread_create(&late.t, NULL, tunnels, &late);
+    usleep(400000);
+    desk.says = "direct://";
+    http_ways_changed(false);
+    CHECK(!http_by_proxy(one, "behind.test"));
+    pthread_join(late.t, NULL);
+    proxy_slow = 0;
+    CHECK(!late.ok && strstr(late.r.err, "behind.test") && !strstr(late.r.err, "proxy"), "%s", late.r.err); // straight, where nobody has this name
+    http_res_free(&late.r);
+    http_free(one);
+    desk.says = good;
+    one = http_new();
+    CHECK(http_by_proxy(one, "behind.test"));
+    http_free(one);
+    // And then silence: the tunnel is known, for a new client too, and no name server is asked past it
+    desk.says = NULL;
+    one = http_new();
+    Srv srv[2];
+    *proxied_to = 0;
+    CHECK(http_do(one, &(HttpReq){.url = "https://behind.test/plain"}, &r) && r.body.n == 5 && strstr(proxied_to, "behind.test") && http_proxied(one), "%s", r.err); http_res_free(&r);
+    CHECK(http_by_proxy(one, "behind.test") && dns_srv(one, "_jmap._tcp.behind.test", srv, 2) == 0 && !r.no_such);
+    http_free(one);
+    srv_wait(&s);
+}
+// What the desktop says changes while the program runs, and connections are open
+static bool hears(const void *p, size_t n, void *user) { (void)p, (void)n; atomic_fetch_add(&((Going *)user)->heard, 1); return true; }
+static void *going(void *arg) {
+    Going *g = arg;
+    char url[100];
+    HttpClient *h = http_new();
+    const double since = now_s();
+    snprintf(url, sizeof url, "http://0.0.0.0:%d%s", web_port, g->path);
+    const bool stream = !str_eq(g->path, "/later");
+    g->ok = http_do(h, &(HttpReq){.url = url, .timeout = 9, .on_data = stream ? hears : NULL, .user = g}, &g->r);
+    g->took = now_s() - since;
+    http_free(h);
+    return NULL;
+}
+static void it_changes(const char *good) {
+    HttpClient *h = http_new();
+    HttpRes r;
+    char url[100];
+    snprintf(url, sizeof url, "http://0.0.0.0:%d/plain", web_port);
+#define GOES(way) do { \
+        const bool ok = http_do(h, &(HttpReq){.url = url}, &r); \
+        CHECK(ok && r.body.n == 5 && !memcmp(r.body.p, way, 5), "%s", ok ? r.body.p : r.err); \
+        http_res_free(&r); } while (0)
+    for (int how = 0; how < 2; how++) { // it is told that there is news, and it finds out by itself
+        desk.says = "direct://";
+        http_free(h); h = http_new();
+        GOES("hello");
+        GOES("hello"); // the answer was another one than before, and that was news: it may ask once more
+        int asked = atomic_load(&desk.asked);
+        for (int i = 0; i < 5; i++) GOES("hello"); // it does not ask at every word
+        CHECK(atomic_load(&desk.asked) == asked, "%d", atomic_load(&desk.asked) - asked);
+        desk.says = good;
+        if (how) usleep(3200000); else http_ways_changed(false);
+        const int before = requests;
+        GOES("proxy");
+        CHECK(requests == before && atomic_load(&desk.asked) == asked + 1, "%d: asked %d times", how, atomic_load(&desk.asked) - asked);
+        // Nothing was changed, and no more than that is known: the same connection goes on
+        desk.says = "direct://";
+        GOES("hello");
+        http_ways_changed(false);
+        asked = atomic_load(&desk.asked);
+        GOES("hello");
+        CHECK(atomic_load(&desk.asked) == asked + 1);
+        // It says nothing now: what it said last stands
+        desk.says = NULL;
+        http_ways_changed(false);
+        GOES("hello");
+        CHECK(atomic_load(&desk.asked) == asked + 2);
+    }
+    Server s = {.key = &key, .chain = {&cert}, .serve = serve_web};
+    srv_start(&s), behind_proxy = s.port;
+    desk.says = good;
+    for (int i = 0; i < 2; i++) { CHECK(http_do(h, &(HttpReq){.url = "https://behind.test/plain"}, &r) && r.body.n == 5, "%s", r.err); http_res_free(&r); desk.says = NULL; http_ways_changed(false); }
+    http_free(h);
+    srv_wait(&s);
+    // Who listens is ended when it is sure, a request on its way is not: a letter that is being sent comes to its end, once
+    desk.says = "direct://";
+    Going listen = {.path = "/listen"}, sends = {.path = "/later"}, pings = {.path = "/events"};
+    pthread_create(&listen.t, NULL, going, &listen);
+    while (!atomic_load(&listen.heard)) usleep(10000);
+    http_ways_changed(false);
+    usleep(300000);
+    pthread_create(&sends.t, NULL, going, &sends);
+    usleep(300000);
+    const int before = requests;
+    http_ways_changed(true);
+    pthread_join(listen.t, NULL); pthread_join(sends.t, NULL);
+    CHECK(!listen.ok && listen.took > 0.5 && listen.took < 3 && strstr(listen.r.err, "connection was lost"), "%.1f s: %s", listen.took, listen.r.err);
+    CHECK(sends.ok && sends.r.body.n == 5 && requests == before, "%s", sends.r.err);
+    // Who listens and hears something now and then finds out by himself
+    pthread_create(&pings.t, NULL, going, &pings);
+    while (atomic_load(&pings.heard) < 5) usleep(10000);
+    http_ways_changed(false);
+    usleep(300000);
+    desk.says = good;
+    http_ways_changed(false);
+    pthread_join(pings.t, NULL);
+    CHECK(!pings.ok && pings.took < 1.5, "%.1f s", pings.took);
+    http_res_free(&listen.r); http_res_free(&sends.r); http_res_free(&pings.r);
+#undef GOES
+    // The search for a server waits for the desktop too, and can be stopped there
+    h = http_new();
+    desk.slow = 2;
+    pthread_t t;
+    Srv srv[2];
+    const double since = now_s();
+    pthread_create(&t, NULL, stop_soon, h);
+    CHECK(!dns_srv(h, "_jmap._tcp.behind.test", srv, 2) && now_s() - since < 1, "%.1f s", now_s() - since);
+    pthread_join(t, NULL);
+    while (now_s() - since < 2.3) usleep(50000);
+    desk.slow = 0;
+    http_free(h);
+}
+static void by_the_desktop(int proxy_port, int dead_port) {
+    char good[60], dead[60], list[300];
+    HttpRes r;
+    snprintf(good, sizeof good, "http://127.0.0.1:%d", proxy_port);
+    snprintf(dead, sizeof dead, "http://127.0.0.1:%d", dead_port);
+    nothing_known();
+    http_ask_desktop = desk_says;
+    // what it says (g: the good proxy, d: one that is not there, s: a kind we do not know, -: direct), and what comes of it
+    enum { THERE, REFUSED, DEAD, UNKNOWN, NO_WAY };
+    static const struct { const char *ways; int status, want; } CASES[] = {{"g", 200, THERE}, {"dg", 200, THERE}, {"sg", 200, THERE}, {"g-", 407, REFUSED}, {"gg", 403, REFUSED}, {"dg", 407, REFUSED}, {"sdg", 407, REFUSED}, {"dg", 403, REFUSED}, {"-g", 407, REFUSED},
+        {"d", 200, DEAD}, {"d-", 200, DEAD}, {"s", 200, UNKNOWN}, {"-", 200, NO_WAY}, {"-g", 200, THERE}, {"", 200, NO_WAY}};
+    for (int i = 0; i < COUNT(CASES); i++) {
+        Server s = {.key = &key, .chain = {&cert}, .serve = serve_web};
+        const bool there = CASES[i].want == THERE;
+        if (there) srv_start(&s), behind_proxy = s.port;
+        *list = *proxied_to = 0;
+        for (const char *w = CASES[i].ways; *w; w++) snprintf(list + strlen(list), sizeof list - strlen(list), "%s\n", *w == 'g' ? good : *w == 'd' ? dead : *w == 's' ? "socks5://127.0.0.1:1" : "direct://");
+        desk.says = list;
+        proxy_status = CASES[i].status;
+        HttpClient *h = http_new();
+        const int before = atomic_load(&desk.asked);
+        const bool ok = http_do(h, &(HttpReq){.url = "https://behind.test/plain?who=me"}, &r);
+        const char *words = CASES[i].want == REFUSED ? CASES[i].status == 407 ? "name and password" : "refused to connect" : CASES[i].want == DEAD ? "the settings of your desktop. 127.0.0.1" : CASES[i].want == UNKNOWN ? "needs an HTTP proxy" : "behind.test";
+        CHECK(ok == there && (there ? r.body.n == 5 : strstr(r.err, words) != NULL), "%s: %s", CASES[i].ways, r.err);
+        CHECK(!r.no_such || CASES[i].want == NO_WAY, "%s", CASES[i].ways);
+        CHECK(atomic_load(&desk.asked) == before + 1 && str_eq(desk.url, "https://behind.test:443/"), "%s: asked for %s", CASES[i].ways, desk.url);
+        CHECK(http_proxied(h) == (CASES[i].want != NO_WAY), "%s", CASES[i].ways);
+        CHECK(http_by_proxy(h, "behind.test") == (*CASES[i].ways && *CASES[i].ways != '-'), "%s", CASES[i].ways);
+        http_res_free(&r);
+        http_free(h);
+        if (there) srv_wait(&s);
+    }
+    proxy_status = 200;
+    whose_login(proxy_port, dead_port);
+    no_answer(good);
+    it_changes(good);
+    // Whom it is not asked about: this computer, what the environment leaves out, and everything when that names a proxy itself
+    HttpClient *h = http_new();
+    int before = atomic_load(&desk.asked);
+    desk.says = good;
+    CHECK(http_do(h, &(HttpReq){.url = at_("/plain")}, &r) && r.body.n == 5, "%s", r.err); http_res_free(&r);
+    setenv("NO_PROXY", ".test", 1);
+    CHECK(!http_do(h, &(HttpReq){.url = "https://behind.test/plain"}, &r) && !strstr(r.err, "proxy") && !http_proxied(h), "%s", r.err); http_res_free(&r);
+    unsetenv("NO_PROXY");
+    setenv("https_proxy", dead, 1);
+    CHECK(!http_do(h, &(HttpReq){.url = "https://behind.test/plain"}, &r) && strstr(r.err, "HTTPS_PROXY"), "%s", r.err); http_res_free(&r);
+    unsetenv("https_proxy");
+    CHECK(atomic_load(&desk.asked) == before, "asked %d times", atomic_load(&desk.asked) - before);
+    // While it thinks, whoever waits can be stopped
+    desk.slow = 3;
+    pthread_t t;
+    pthread_create(&t, NULL, stop_soon, h);
+    const double since = now_s();
+    CHECK(!http_do(h, &(HttpReq){.url = "https://behind.test/plain"}, &r) && now_s() - since < 2, "%.1f s: %s", now_s() - since, r.err);
+    http_res_free(&r);
+    pthread_join(t, NULL);
+    while (now_s() - since < 3.3) usleep(50000); // its thread still reads what it says
+    desk.slow = 0;
+    http_ask_desktop = NULL;
+    http_free(h);
+}
+
 static void test_https(void) {
     HttpClient *h = http_new();
     HttpRes r;
@@ -498,6 +856,22 @@ static void test_https(void) {
     http_res_free(&r);
     http_free(h);
     srv_wait(&s);
+    // The host of a picture must not know who comes back: no ticket goes along and none is kept, and the program does not say its name (667)
+    tls_forget_tickets();
+    s = (Server){.key = &key, .chain = {&cert}, .serve = serve_web, .tickets = 1, .conns = 5};
+    srv_start(&s);
+    behind_proxy = s.port;
+    static const struct { bool picture, forget, known; } COMES[] = {{false}, {.known = true}, {.picture = true}, {.picture = true, .forget = true}, {false}};
+    for (int i = 0; i < COUNT(COMES); i++) {
+        if (COMES[i].forget) tls_forget_tickets();
+        h = http_new();
+        CHECK(http_do(h, &(HttpReq){.url = "https://behind.test/echo", .public_only = COMES[i].picture}, &r) && r.status == 200, "%d: %s", i, r.err);
+        CHECK(r.body.p && !strstr(r.body.p, "User-Agent:") == COMES[i].picture && !strstr(r.body.p, "Cookie") && !strstr(r.body.p, "Referer"), "%d: %s", i, r.body.p);
+        CHECK(s.saw_psk == COMES[i].known, "%d: the server %s", i, s.saw_psk ? "knows who comes" : "does not know who comes");
+        http_res_free(&r);
+        http_free(h);
+    }
+    srv_wait(&s);
     h = http_new();
     // Without encryption, as pictures in letters are asked for: past HTTPS_PROXY, but not past one that is meant for all
     CHECK(!http_do(h, &(HttpReq){.url = "http://behind.test/a/b.png?c"}, &r) && !str_starts(proxied_to, "http:"), "%s", r.err); http_res_free(&r);
@@ -516,6 +890,9 @@ static void test_https(void) {
     proxy_status = 502;
     CHECK(!http_do(h, &(HttpReq){.url = "https://behind.test/plain"}, &r) && strstr(r.err, "refused to connect") && r.no_such && !r.no_names, "%s", r.err);
     http_res_free(&r);
+    proxy_status = 403; // it lets nobody go there: that is what whoever looks for his server has to hear, not that there is none
+    CHECK(!http_do(h, &(HttpReq){.url = "https://behind.test/plain"}, &r) && strstr(r.err, "refused to connect") && r.no_names && !r.no_such, "%s", r.err);
+    http_res_free(&r);
     int nobody;
     close(listen_here(&nobody));
     char there[100];
@@ -529,9 +906,10 @@ static void test_https(void) {
     http_res_free(&r);
     unsetenv("NO_PROXY");
     setenv("HTTPS_PROXY", "socks5://127.0.0.1:1", 1);
-    CHECK(!http_do(h, &(HttpReq){.url = "https://behind.test/plain"}, &r) && strstr(r.err, "http://host:port"), "%s", r.err);
+    CHECK(!http_do(h, &(HttpReq){.url = "https://behind.test/plain"}, &r) && strstr(r.err, "http://host:port") && r.no_names, "%s", r.err);
     http_res_free(&r);
     unsetenv("HTTPS_PROXY");
+    by_the_desktop(port, nobody);
     http_free(h);
     shutdown(fd, SHUT_RDWR);
     pthread_join(t, NULL);
@@ -613,6 +991,7 @@ static void *dns_tcp(void *arg) {
     return NULL;
 }
 static void test_dns(void) {
+    HttpClient *h = http_new();
     int port, tcp = listen_here(&port), udp = socket(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((u16)port), .sin_addr = {htonl(INADDR_LOOPBACK)}};
     CHECK(!bind(udp, (struct sockaddr *)&a, sizeof a));
@@ -624,18 +1003,31 @@ static void test_dns(void) {
     pthread_create(&t2, NULL, dns_tcp, (void *)(intptr_t)tcp);
     Srv s[4];
     const char *name = "_jmap._tcp.Example.com";
-    CHECK(dns_srv(name, s, 4) == 2 && str_eq(s[0].target, "first.example") && s[0].port == 443 && str_eq(s[1].target, "second.example") && s[1].port == 4443 && s[1].prio == 20);
-    CHECK(dns_srv(name, s, 1) == 1);
+    CHECK(dns_srv(h, name, s, 4) == 2 && str_eq(s[0].target, "first.example") && s[0].port == 443 && str_eq(s[1].target, "second.example") && s[1].port == 4443 && s[1].prio == 20);
+    CHECK(dns_srv(h, name, s, 1) == 1);
+    // Whoever has to go through a proxy does not want the name server at home to hear with whom he has his mail (671)
+    setenv("ALL_PROXY", "http://127.0.0.1:1", 1);
+    CHECK(dns_srv(h, name, s, 4) == 0);
+    setenv("NO_PROXY", "example.com", 1);
+    CHECK(dns_srv(h, name, s, 4) == 2);
+    unsetenv("ALL_PROXY"), unsetenv("NO_PROXY");
     dns_mood = D_TCP;
-    CHECK(dns_srv(name, s, 4) == 2 && str_eq(s[0].target, "first.example"), "over TCP");
+    CHECK(dns_srv(h, name, s, 4) == 2 && str_eq(s[0].target, "first.example"), "over TCP");
     dns_mood = D_ALIAS;
-    CHECK(dns_srv(name, s, 4) == 1 && str_eq(s[0].target, "a.example"), "alias");
-    for (dns_mood = D_LOOP; dns_mood <= D_NONE; dns_mood++) if (dns_mood != D_SHORT) CHECK(dns_srv(name, s, 4) == 0, "%d", dns_mood);
+    CHECK(dns_srv(h, name, s, 4) == 1 && str_eq(s[0].target, "a.example"), "alias");
+    for (dns_mood = D_LOOP; dns_mood <= D_NONE; dns_mood++) if (dns_mood != D_SHORT) CHECK(dns_srv(h, name, s, 4) == 0, "%d", dns_mood);
     dns_mood = D_DOT;
-    CHECK(dns_srv(name, s, 4) == 0);
+    CHECK(dns_srv(h, name, s, 4) == 0);
     dns_mood = D_SHORT;
-    CHECK(dns_srv(name, s, 4) <= 1);
-    CHECK(dns_srv("a..b", s, 4) == 0 && dns_srv("", s, 4) == 0);
+    CHECK(dns_srv(h, name, s, 4) <= 1);
+    CHECK(dns_srv(h, "a..b", s, 4) == 0 && dns_srv(h, "", s, 4) == 0);
+    dns_mood = D_NONE;
+    double since = now_s();
+    pthread_t stops;
+    pthread_create(&stops, NULL, stop_soon, h);
+    CHECK(dns_srv(h, name, s, 4) == 0 && now_s() - since < 1, "%.1f s", now_s() - since); // a name server that says nothing
+    pthread_join(stops, NULL);
+    http_free(h);
     // Forged answers: right server, wrong number or question. Read without the wait of a real question
     u8 q[] = {1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'a', 1, 'b', 0, 0, 33, 0, 1};
     Buf b = {0};
@@ -660,7 +1052,9 @@ static void test_dns(void) {
     close(tcp);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 5 && str_eq(argv[1], "--start")) return a_start(argv + 2);
+    if (readlink("/proc/self/exe", self, sizeof self - 1) < 0) return 2;
     work_begin();
     const char *vars[] = {"HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"};
     for (int i = 0; i < COUNT(vars); i++) unsetenv(vars[i]);

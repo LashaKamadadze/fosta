@@ -161,7 +161,9 @@ def imported_and_moved():
     a.do(f'do contacts-import "{DIR}/cards.vcf"', "wait 300"); a.quiet()
     for n, t in (("Import A", RED), ("Import B", GREEN)): becomes(lambda: size(photo(n)), f"{n}: its photo is on the server", 20); a.quiet(); time.sleep(1); check(looks(n, t), f"{n}: and here", here(n))
     check(photo("Kept") == kept, "the one that had a photo keeps it")
-    a.do(f'do contacts-export "{DIR}/out.vcf"'); check(open(DIR + "/out.vcf").read().count("PHOTO") >= 3, "exported they have their photos")
+    a.do(f'do contacts-export "{DIR}/out.vcf"')
+    until(lambda: os.path.exists(DIR + "/out.vcf"), 20)  # written beside the window, and it is there whole or not at all
+    check(open(DIR + "/out.vcf").read().count("PHOTO") >= 3, "exported they have their photos")
     a.do("cmd settings", 'click "Accounts" tab', 'click "Add an account" button', "wait 400"); sign_in(a, "beka"); becomes(lambda: seen("Open the inbox"), "beka is in too", 20); a.do("wait 300", 'click "Open the inbox"', "wait 600"); ready(a)
     moved, big = photo("Import A"), kept; hers = next(x["email"] for x in a.model("none")["accounts"] if x["email"].startswith("beka"))
     a.do(f'do contact-move "Import A" {hers}', f'do contact-move "Kept" {hers}', "wait 300")

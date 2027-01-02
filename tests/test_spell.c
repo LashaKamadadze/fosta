@@ -10,6 +10,7 @@ static double wall;
 #undef now_s
 #include "pim/pim.h"
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int bad, checks;
@@ -64,8 +65,22 @@ static void first(const char *word, const char *want) {
 static u32 seed = 11;
 static u32 rnd(void) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
 
-int main(void) {
+static int unread(void) { // the list is there, and cannot be read when the first word is learned (646)
+    char path[300];
+    Buf b = {0};
+    snprintf(path, sizeof path, "%s/fosta/words.txt", dir);
+    CHECK(!chmod(path, 0) && spell_load("en-xx"));
+    spell_learn("Batumi");
+    CHECK(spell_ok("Batumi", 6) && !chmod(path, 0600) && read_file(path, &b) && !strstr(b.p, "Batumi") && strstr(b.p, "Fosta"));
+    spell_learn("Poti");
+    b.n = 0;
+    CHECK(read_file(path, &b) && !strcmp(b.p, "Batumi\nFosta\nPoti\nფოსტა\n"));
+    buf_free(&b);
+    return bad != 0;
+}
+int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (argc > 1) { snprintf(dir, sizeof dir, "%s", argv[1]); return unread(); }
     CHECK(mkdtemp(dir) != NULL);
     char path[300];
     setenv("HOME", dir, 1); setenv("XDG_CONFIG_HOME", dir, 1); setenv("DICPATH", dir, 1); setenv("XDG_DATA_DIRS", "/nonexistent", 1); setenv("XDG_DATA_HOME", "/nonexistent", 1);
@@ -93,6 +108,22 @@ int main(void) {
     snprintf(path, sizeof path, "%s/fosta/words.txt", dir);
     Buf b = {0};
     CHECK(read_file(path, &b) && !strcmp(b.p, "Fosta\nფოსტა\n"));
+    // The list is a link to one kept elsewhere: it stays one, and what is learned goes there (646)
+    char real[300];
+    struct stat st;
+    snprintf(real, sizeof real, "%s/dotwords", dir);
+    CHECK(!rename(path, real) && !symlink(real, path));
+    spell_learn("Zugdidi");
+    b.n = 0;
+    CHECK(!lstat(path, &st) && S_ISLNK(st.st_mode) && read_file(real, &b) && !strcmp(b.p, "Fosta\nZugdidi\nფოსტა\n"));
+    CHECK(!unlink(path) && !rename(real, path) && write_file(path, "Fosta\nფოსტა\n", 22, 0600));
+    if (geteuid()) {
+        fflush(stdout);
+        pid_t p = fork();
+        if (!p) { execl("/proc/self/exe", "spell", dir, NULL); _exit(9); }
+        int how = 9;
+        CHECK(p > 0 && waitpid(p, &how, 0) == p && !how);
+    }
     CHECK(!spell_load("xx_YY,../../etc/passwd") && spell_ok("qqq", 3));
 
     // Noise: words, and dictionaries with holes in them

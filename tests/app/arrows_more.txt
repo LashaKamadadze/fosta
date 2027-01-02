@@ -1,0 +1,43 @@
+# Two places that said they could be walked by the arrows and could not: the groups beside the contacts,
+# and the bars that show when the guests of an event are free
+size 1440 900 1
+wait 300
+cmd go-contacts
+wait 400
+expect "Nino Beridze" listitem
+expect "Ketevan Japaridze" listitem
+key tab tab
+key down down
+key enter
+wait 300
+expect "Ketevan Japaridze" listitem
+absent "Nino Beridze" listitem
+key up up up
+key enter
+wait 300
+expect "Nino Beridze" listitem
+
+# an hour that is taken on a day far away, and the event after it
+cmd go-calendar
+wait 300
+key c
+wait 200
+type Dentist 12 march 2031 10:00 for 1 hour
+key enter
+check undo Added Dentist
+cmd go-mail
+key j
+cmd letter-event
+wait 500
+click "Starts" text
+key ctrl+a
+type 12 march 2031 11:00
+key tab
+wait 200
+absent "Someone is busy. Move to"
+click "Place" text
+key tab tab tab tab tab tab
+key left
+expect "Someone is busy. Move to"
+key right
+absent "Someone is busy. Move to"

@@ -1,8 +1,12 @@
 // The script that drives a run without a screen: docs/headless.md.
+#include "app/calendar.h"
 #include "app/compose.h"
+#include "app/reader.h"
 #include "app/shell.h"
 #include "base/loop.h"
+#include "mail/store.h"
 #include "ui/ui_impl.h"
+#include <unistd.h>
 #include <time.h>
 
 static const char *script_name = "";
@@ -167,6 +171,22 @@ static const Composer *written(int *n) { // the newest letter on a sheet, and ho
     for (int i = 0; i < app.composers.n; i++) if (!app.composers.v[i]->under) c = app.composers.v[i], ++*n;
     return c;
 }
+// "keep", and "check under same": whether the mail itself, what is chosen, what is open and how far and how large it is shown
+// are as they were. Whatever a hand does to something that lies over the letters, this stays
+static void under_now(char *says, size_t max) {
+    u64 mail = 1, chosen = 1;
+    int n = 0;
+    for (int id = 1, missing = 0; missing < 1000; id++) {
+        const Email *e = email_get(id);
+        if (!e) { missing++; continue; }
+        missing = 0, n++;
+        mail = hash_bytes(e->boxes.v, (size_t)e->boxes.n * sizeof *e->boxes.v, mail * 31 + (u64)id * 7 + (u64)e->flags);
+    }
+    for (int i = 0; i < app.selected.n; i++) chosen = hash_bytes(&app.selected.v[i], sizeof(int), chosen);
+    const int zoomed = (int)lroundf(reader_zoom() * 100), at = (int)lroundf(list_place()), read = (int)lroundf(reader_scrolled());
+    snprintf(says, max, "mail %08x of %d, zoom %d, list at %d, letter at %d, open %d, cursor %d, chosen %d (%08x), box %d", (u32)mail, n, zoomed, at, read, app.thread, app.cursor, app.selected.n, (u32)chosen, app.query.box);
+}
+static char under_was[300];
 static bool check_now(const char *what, const char *want, char *is, size_t max) {
     is[0] = 0;
     if (str_eq(what, "open")) snprintf(is, max, "%s", app.thread ? "yes" : "no");
@@ -208,6 +228,14 @@ static bool check_now(const char *what, const char *want, char *is, size_t max) 
     else if (str_eq(what, "undo")) { // what undo would take back begins like this
         snprintf(is, max, "%s", act_last() ? act_last() : "nothing");
         return str_istarts(is, want);
+    } else if (str_eq(what, "hour")) snprintf(is, max, "%.0f", (double)cal.hour_h); // how tall an hour is in the calendar
+    else if (str_eq(what, "under")) {
+        under_now(is, max);
+        return str_eq(is, under_was);
+    } else if (str_eq(what, "zoom")) snprintf(is, max, "%.0f", (double)(preview_zoom() > 0 ? preview_zoom() : reader_zoom()) * 100); // of the open file or else the letters, in per cent
+    else if (str_eq(what, "beside")) { // the day beside the mail: shut, over the letter, or how wide it is
+        const float w = beside_seen();
+        snprintf(is, max, beside_over() ? "over" : w > 0 ? "%.0f" : "shut", (double)w);
     } else script_fail("nothing to check with this name", what);
     return str_eq(is, want);
 }
@@ -215,16 +243,28 @@ static void script_check(const char *arg) {
     char what[16] = "", is[600];
     int used = 0;
     sscanf(arg, "%15s %n", what, &used);
+    if (str_eq(what, "under")) { // what the hand did has to have come to its end: a row flies for a moment before its letter is archived
+        for (double end = now_s() + 3; now_s() < end && (list_busy() || to_ui()->s->q.n);) settle(.01);
+        settle(.05);
+        if (!check_now(what, arg + used, is, sizeof is)) { // once: what has changed does not change back
+            char text[1000];
+            snprintf(text, sizeof text, "under is \"%s\", not \"%s\"", is, under_was);
+            script_fail(text, NULL);
+        }
+        return;
+    }
     for (int i = 0; i < 100 * patience(); i++) {
         if (check_now(what, arg + used, is, sizeof is)) return;
         settle(.01);
     }
-    char text[700];
+    char text[1000];
     snprintf(text, sizeof text, "%s is \"%s\", not \"%s\"", what, is, arg + used);
     script_fail(text, NULL);
 }
 
 static bool source_done;
+static char stolen[96];
+static Vec(struct { float x; float y; Buf uris; const char *mime; }) lands; // the first has the number 1
 static void source_write(const void *data, size_t n, const char *err, void *user) {
     if (err || !write_chosen(user, data, n, 0600)) script_fail(err ? err : "could not write", user);
     source_done = true;
@@ -253,10 +293,10 @@ static void script_command(char *line) {
         if (strstr(arg, "ctrl")) script_mods |= MOD_CTRL;
         if (strstr(arg, "shift")) script_mods |= MOD_SHIFT;
         if (strstr(arg, "alt")) script_mods |= MOD_ALT;
-    } else if (str_eq(word, "click") || str_eq(word, "rclick") || str_eq(word, "dclick") || str_eq(word, "mclick")) {
+    } else if (str_eq(word, "click") || str_eq(word, "rclick") || str_eq(word, "dclick") || str_eq(word, "mclick") || str_eq(word, "back")) {
         script_place(arg, &x, &y);
         send_motion(x, y, script_mods);
-        send_click(word[0] == 'r' ? BTN_RIGHT : word[0] == 'm' ? BTN_MIDDLE : BTN_LEFT, word[0] == 'd' ? 2 : 1, script_mods);
+        send_click(word[0] == 'r' ? BTN_RIGHT : word[0] == 'm' ? BTN_MIDDLE : word[0] == 'b' ? BTN_BACK : BTN_LEFT, word[0] == 'd' ? 2 : 1, script_mods);
     } else if (str_eq(word, "move")) {
         script_place(arg, &x, &y);
         send_motion(x, y, script_mods);
@@ -267,7 +307,8 @@ static void script_command(char *line) {
         send_button(BTN_LEFT, true, 1, script_mods);
         for (int i = 1; i <= 10; i++) send_motion(x + (a - x) * i / 10, y + (b - y) * i / 10, script_mods);
         if (word[4] == 0) send_button(BTN_LEFT, false, 1, script_mods);
-    } else if (str_eq(word, "release")) send_button(BTN_LEFT, false, 1, script_mods);
+    } else if (str_eq(word, "release")) // "release unsure": the compositor does not say whether Ctrl was down with it
+        headless_event(to_win(), &(Event){.type = EV_BUTTON, .x = at_x, .y = at_y, .button = BTN_LEFT, .clicks = 1, .mods = script_mods, .unsure = str_eq(arg, "unsure")}), taken(.012);
     else if (str_eq(word, "scroll") || str_eq(word, "swipe")) {
         const char *rest = script_place(arg, &x, &y);
         if (sscanf(rest, "%f %f", &a, &b) != 2) script_fail("expected X Y DX DY", arg);
@@ -280,18 +321,69 @@ static void script_command(char *line) {
         }
         if (smooth && !strstr(rest, "hold")) headless_event(to_win(), &(Event){.type = EV_SCROLL, .x = x, .y = y, .smooth = true, .stop = true});
         settle(.02);
-    } else if (str_eq(word, "drop") || str_eq(word, "dropover")) { // a file from another program
+    } else if (str_eq(word, "finger") || str_eq(word, "pinch") || str_eq(word, "press")) { // on a touch screen, as wl/input.c tells it
+        const char *rest = script_place(arg, &x, &y);
+        const int n = sscanf(rest, "%f %f", &a, &b);
+        if (n != (word[0] == 'f' ? 2 : word[1] == 'i' ? 1 : -1)) script_fail("finger PLACE DX DY, pinch PLACE STEPS or press PLACE", arg);
+        at_x = x, at_y = y;
+        if (word[1] != 'r') headless_event(to_win(), &(Event){.type = EV_SCROLL, .x = x, .y = y, .smooth = true, .touch = true});
+        for (int i = 0; word[0] == 'f' && i < 12; i++) headless_event(to_win(), &(Event){.type = EV_SCROLL, .x = x, .y = y, .dx = a / 12, .dy = b / 12, .smooth = true, .touch = true}), settle(.012);
+        if (word[0] == 'f' && strstr(rest, "cancel")) headless_event(to_win(), &(Event){.type = EV_CANCEL, .x = x, .y = y, .touch = true}); // the compositor has taken it, or a second finger came
+        else if (word[0] == 'f') headless_event(to_win(), &(Event){.type = EV_SCROLL, .x = x, .y = y, .smooth = true, .stop = true, .touch = true});
+        for (int i = 0; word[1] == 'i' && word[0] == 'p' && i < (int)fabsf(a); i++) headless_event(to_win(), &(Event){.type = EV_SCROLL, .x = x, .y = y, .dy = a > 0 ? -35 : 35, .mods = MOD_CTRL, .touch = true}), settle(.012);
+        if (word[1] == 'r') { // held, and lifted where it was: the right button
+            headless_event(to_win(), &(Event){.type = EV_MOTION, .x = x, .y = y, .touch = true}), taken(.3);
+            for (int down = 1; down >= 0; down--) headless_event(to_win(), &(Event){.type = EV_BUTTON, .x = x, .y = y, .button = BTN_RIGHT, .down = down, .clicks = 1, .touch = true}), taken(.012);
+            headless_event(to_win(), &(Event){.type = EV_LEAVE, .x = -1e4f, .y = -1e4f, .touch = true});
+        }
+        taken(.02);
+    } else if (str_eq(word, "arrives") || str_eq(word, "fails")) { // the data of what "lands" let go of; arrives 2: of the second. Or it does not come
+        const int no = *arg ? atoi(arg) : lands.n;
+        if (no < 1 || no > lands.n) script_fail("nothing with this number has landed", arg);
+        const typeof(*lands.v) *l = &lands.v[no - 1];
+        headless_event(to_win(), word[0] == 'f' ? &(Event){.type = EV_DRAG_LEAVE, .landed = no} : &(Event){.type = EV_DROP, .x = l->x, .y = l->y, .mime = l->mime, .data = l->uris.p, .size = l->uris.n, .landed = no}), settle(.03);
+    } else if (str_eq(word, "drop") || str_eq(word, "dropover") || str_eq(word, "lands")) { // a file from another program. lands: it takes its time, see arrives
         const char *path = script_place(arg, &x, &y);
         while (*path == ' ') path++;
-        char *full = realpath(path, NULL);
-        if (!full) script_fail("no such file", path);
+        if (word[0] == 'l' && str_starts(path, "text/plain ")) { // words instead of a file
+            Buf words = {0};
+            buf_str(&words, path + 11);
+            vec_push(&lands, ((typeof(*lands.v)){x, y, words, "text/plain"}));
+            for (int landed = 0; landed < 3; landed++) headless_event(to_win(), &(Event){.type = EV_DRAG_OVER, .x = x, .y = y, .mimes = (const char *const[]){"text/plain", NULL}, .landed = landed == 2 ? lands.n : 0}), settle(.03);
+            return;
+        }
         static const char *const mimes[] = {"text/uri-list", NULL};
         Buf uri = {0};
-        buf_fmt(&uri, "file://%s\r\n", full);
-        free(full);
+        const char *const between = access(path, F_OK) ? "+" : "\n"; // a file may have a + in its name
+        for (char *save, *one = strtok_r(arg + (path - arg), between, &save); one; one = strtok_r(NULL, between, &save)) { // several: PATH + PATH
+            while (*one == ' ') one++;
+            for (size_t n = strlen(one); n && one[n - 1] == ' ';) one[--n] = 0;
+            char *full = realpath(one, NULL);
+            if (!full) script_fail("no such file", one);
+            buf_fmt(&uri, "file://%s\r\n", full);
+            free(full);
+        }
         for (int i = 0; i < 3; i++) headless_event(to_win(), &(Event){.type = EV_DRAG_OVER, .x = x, .y = y, .mimes = mimes}), settle(.02);
+        if (word[0] == 'l') {
+            vec_push(&lands, ((typeof(*lands.v)){x, y, uri, "text/uri-list"}));
+            headless_event(to_win(), &(Event){.type = EV_DRAG_OVER, .x = x, .y = y, .mimes = mimes, .landed = lands.n}), settle(.03);
+            return;
+        }
         if (!word[4]) headless_event(to_win(), &(Event){.type = EV_DROP, .x = x, .y = y, .mime = mimes[0], .data = uri.p, .size = uri.n}), settle(.03);
         buf_free(&uri);
+    } else if (str_eq(word, "steal")) { // another program notes what our drag, which is over it, calls itself
+        const char *name = headless_offered("application/x-fosta");
+        if (!name) script_fail("no letters of ours are on their way", NULL);
+        snprintf(stolen, sizeof stolen, "%s", name);
+    } else if (str_eq(word, "foist")) { // foist PLACE SUBJECT: and offers the same name with the number of another letter
+        const char *subject = script_place(arg, &x, &y);
+        while (*subject == ' ') subject++;
+        int id = 0;
+        for (int i = 1; i < 2000 && !id; i++) if (email_get(i) && email_get(i)->subject && str_istarts(email_get(i)->subject, subject)) id = i;
+        if (!id || !*stolen) script_fail("no such letter, or nothing was stolen", subject);
+        const char *const mimes[] = {stolen, NULL};
+        for (int i = 0; i < 3; i++) headless_event(to_win(), &(Event){.type = EV_DRAG_OVER, .x = x, .y = y, .mimes = mimes}), settle(.02);
+        headless_event(to_win(), &(Event){.type = EV_DROP, .x = x, .y = y, .mime = stolen, .data = &id, .size = sizeof id}), settle(.03);
     } else if (str_eq(word, "source")) { // the open letter as it came
         Thread *t = thread_get(app.thread);
         if (!t || !t->emails.n) script_fail("no letter is open", NULL);
@@ -358,8 +450,12 @@ static void script_command(char *line) {
             }
         }
         script_fail("it tells", seen);
-    } else if (str_eq(word, "check")) script_check(arg);
-    else if (str_eq(word, "print")) {
+    } else if (str_eq(word, "keep")) settle(.3), under_now(under_was, sizeof under_was);
+    else if (str_eq(word, "check")) script_check(arg);
+    else if (str_eq(word, "saved")) { // only what somebody has put on its way by now: what a timer would bring later is not waited for
+        for (int i = 0; i < 100 * patience() && settings_looks(); i++) settle(.01);
+        if (settings_looks() || !jmap_late_through()) script_fail("the disk does not take it", NULL);
+    } else if (str_eq(word, "print")) {
         int threads = app.selected.n;
         printf("%s thread=%d cursor=%d selected=%d box=%d search=%s view=%d composers=%d last=%s\n", arg, app.thread, app.cursor, threads, app.query.box,
                app.search, app.view, app.composers.n, act_last() ? act_last() : "");

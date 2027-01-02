@@ -31,12 +31,19 @@ def ordinary():
     kinds = [("Ord plain", (head("Ord plain") + TEXT + "Hello\r\n").encode()), ("Ord html", (head("Ord html") + HTML + "<p>Hello</p><img src='https://x.example/a.png'>").encode()),
              ("Ord both", multi("Ord both", TEXT + "Hello", HTML + "<p>Hello</p>", kind="alternative")), ("Ord pdf", multi("Ord pdf", TEXT + "The menu", PDF)), ("Ord invitation", multi("Ord invitation", TEXT + "Come", ICS)),
              ("Ord list", (head("Ord list", more="List-Id: <l.example>\r\nList-Unsubscribe: <https://x.example/u>\r\n") + TEXT + "News\r\n").encode()), ("Ord signed", signed),
-             ("Ord thread", (first + TEXT + "One\r\n").encode()), ("Re: Ord thread", (head("Re: Ord thread", more=f"In-Reply-To: {its}\r\nReferences: {its} <never-seen@example.org>\r\n") + TEXT + "Two\r\n").encode())]
+             ("Ord thread", (first + TEXT + "One\r\n").encode()), ("Re: Ord thread", (head("Re: Ord thread", more=f"In-Reply-To: {its}\r\nReferences: {its}\r\n") + TEXT + "Two\r\n").encode()),
+             ("Ord lost", (head("Ord lost", more=f"In-Reply-To: <never-seen@example.org>\r\nReferences: {its} <never-seen@example.org>\r\n") + TEXT + "Three\r\n").encode())]
     try:
         d.close_window(); time.sleep(1.5); seen = []
         for i, (subject, raw) in enumerate(kinds):
             n_ = told(d, subject, raw); words = f"ordinary {SEEN[i]} answer"
             if not n_: continue
+            if subject == "Ord lost":  # an earlier letter is in no mailbox of ours, and Ana has a key: nobody can tell whether that one was encrypted, so it is shown before it goes
+                answer(d, n_, words); opened = until(lambda: d.windows() and any(words in str(x[2]) for x in d.nodes()), 25); time.sleep(5)
+                check(opened, f"{subject}: the words stand in an open letter"); check(not arrived(words), f"{subject}: not sent unasked", arrived(words))
+                check(any("is not in your mailbox, so Fosta cannot tell whether it was encrypted" in x[1] for x in d.nodes()), f"{subject}: and it says why")
+                seen.append((subject, "offered" if n_[1] else "NOT offered", "a window opens")); d.shot(os.environ["SHOTS"] + f"/ways-{i}.png"); put_away(d); d.close_window(); time.sleep(1)
+                continue
             t = time.time(); answer(d, n_, words); got = until(lambda: arrived(words), 25); w = bool(d.windows())
             seen.append((subject, "offered" if n_[1] else "NOT offered", "at once" if got and not w else "a window opens" if w else "nothing"))
             check(got and not w, f"{subject}: answered at once, without a window", (got, w)); check(len(got or []) == 1, f"{subject}: once", got)

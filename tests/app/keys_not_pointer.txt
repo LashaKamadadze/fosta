@@ -1,0 +1,47 @@
+# What is pressed by keyboard does not ask where the pointer happens to rest
+size 1440 900 1
+wait 400
+key j
+cmd letter-event
+wait 500
+click "Starts" text
+key ctrl+a
+type 12 march 2031 10:07
+key tab
+wait 200
+click "Place" text
+key tab tab tab tab tab tab
+# the pointer at the left end of the bars, where a click would mean the early morning
+move "When everyone is free" slider
+move 600 590
+key space
+wait 100
+tells "When everyone is free" 10:07
+key enter
+wait 100
+tells "When everyone is free" 10:07
+# the arrows go to the quarter before and after
+key right
+tells "When everyone is free" 10:15
+key right
+tells "When everyone is free" 10:30
+key left
+tells "When everyone is free" 10:15
+key esc
+wait 200
+click "Leave" button
+wait 300
+# The size of a table: the pointer rests on the squares, and the arrows choose all the same
+cmd compose
+wait 500
+click "Formatting"
+move "Table" button
+click "Table" button
+expect "Size of the table"
+move "Size of the table"
+tells "Size of the table" 4 rows, 5 columns
+key right
+tells "Size of the table" 4 rows, 6 columns
+key down
+wait 200
+tells "Size of the table" 5 rows, 6 columns

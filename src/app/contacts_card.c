@@ -70,7 +70,7 @@ void view_contact_card(void) {
     }
     if (wide_button(ui, &in, "mail", IC_SEARCH, tr("See all letters"))) act = A_MAIL;
     if (k) { if (wide_button(ui, &in, "open", IC_CONTACTS, tr("Open contact"))) act = A_OPEN; }
-    else if (wide_button(ui, &in, "add", IC_PLUS, tr("Add to contacts"))) act = A_ADD;
+    else if (contacts_kept() && wide_button(ui, &in, "add", IC_PLUS, tr("Add to contacts"))) act = A_ADD;
     if (wide_button(ui, &in, "block", IC_BLOCK, tr(blocked ? "Unblock" : "Block"))) act = A_BLOCK;
     ui_popup_end(ui);
     if (!act) return;

@@ -28,9 +28,10 @@ def rule(a, word):
     settings(a, "Rules"); a.do('click "Add a rule"', "wait 300", 'click "Sender" text', "type somebody", 'click "Action" combobox', "wait 200", 'click "Star" menuitem', "wait 200", 'click "Name of the rule"', f"type {word}")
 def rule_there(a, word):
     settings(a, "Rules"); return a.says(word)
-def mailbox(a, word): a.do("cmd go-inbox", 'move "Mailboxes"', "wait 200", 'click "New mailbox"', "wait 200", f"type {word}")
+# The heading with its plus is there from the first one on, before that a line that makes it
+def mailbox(a, word): a.do("cmd go-inbox"); a.tell('move "Mailboxes"'); a.do("wait 200", 'click "New mailbox"', "wait 200", f"type {word}")
 def mailbox_there(a, word): return until(lambda: ana.box(name=word), 8) and a.says(word)
-def label(a, word): a.do("cmd go-inbox", 'move "Labels"', "wait 200", 'click "New label"', "wait 200", f"type {word}")
+def label(a, word): a.do("cmd go-inbox"); a.tell('move "Labels"'); a.do("wait 200", 'click "New label"', "wait 200", f"type {word}")
 def label_there(a, word): return a.says(word)
 ONLY = os.environ.get("ONLY", "").split()
 THINGS = {"template": (template, template_there), "signature": (signature, signature_there), "reply": (reply, reply_there), "rule": (rule, rule_there),
@@ -249,7 +250,7 @@ def letters_to_the_last_word():
     for n, way, tray, goes in desk_ways():
         for sealed in (False, True):
             what = f"{way}{', Encrypt on' if sealed else ''}"
-            s, words = Screen(f"last{n}{int(sealed)}", tray=tray), f"ochre lantern {'abcdef'[n]} marmalade"
+            s, words = Screen(f"last{n}{int(sealed)}", tray=tray), f"{'umber' if sealed else 'ochre'} lantern {'abcdef'[n]} marmalade" # words of its own: the draft of the run before may come to the server late
             try:
                 s.d.fosta("mailto:?subject=Last%20words").wait(8)
                 s.d.see("Send", "button"); time.sleep(.8)
@@ -259,14 +260,15 @@ def letters_to_the_last_word():
                 s.type(words); time.sleep(.05)
                 goes(s); desk_ended(s, what)
                 if sealed:
-                    check(not in_reach("ochre lantern", s.home), f"{what}: no word of it can be read on the disk", in_reach("ochre lantern", s.home))
-                    check(not any("ochre" in body(e) for e in ana.emails(full=True)), f"{what}: nor on the server")
+                    check(not in_reach("umber lantern", s.home), f"{what}: no word of it can be read on the disk", in_reach("umber lantern", s.home))
+                    check(not any("umber" in body(e) for e in ana.emails(full=True)), f"{what}: nor on the server")
+                    if any("ochre" in body(e) for e in ana.emails(full=True)): note(f"{what}: the draft of the run before, without Encrypt, has come late")
                 started_again(s, way, tray)
                 if not sealed and until(lambda: any(words in body(e) for e in ana.emails(full=True)), 4): check(True, f"{what}: all of it is among the drafts")
                 else:
                     if not s.d.find("Letter", "entry"): s.d.press("Last words") # it lies ready at the lower edge
                     check(letter_says(s, words), f"{what}: it lies ready again, whole", [x[2] for x in s.d.nodes() if x[1] == "Letter"])
-                if sealed: check(s.d.find("Encrypted"), f"{what}: still to be encrypted"); check(not any("ochre" in body(e) for e in ana.emails(full=True)), f"{what}: and still not on the server")
+                if sealed: check(s.d.find("Encrypted"), f"{what}: still to be encrypted"); check(not any("umber" in body(e) for e in ana.emails(full=True)), f"{what}: and still not on the server")
                 else: ana.ask("Email/set", destroy=[e["id"] for e in ana.emails("Last words")])
             finally: s.end()
 

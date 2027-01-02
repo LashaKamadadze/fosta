@@ -71,12 +71,13 @@ bool __wrap_headless_shot(Window *w, const char *path) {
     for (int i = 0; i < s->ov.n; i++) if (!s->ov.v[i]->dead && (s->ov.v[i]->kind != OV_POPUP || !s->ov.v[i]->over_field)) least = i + 1; // a list of completions leaves the rest usable
     const Overlay *top = ui_ov_top(ui);
     // id, seen, mark, typing, stop, menu open, role, name
-    fprintf(f, "FOCUS\t%lx\t%d\t%d\t%d\t%d\t%d\t%s\t%s\n", s->focus, s->focus_vis, marks, ui_typing(ui), stop(s, s->focus), top && top->kind == OV_MENU,
-            on ? on->role : "", on ? flat(ui, on->name) : "");
+    const AccessNode *entry = top && top->kind == OV_MENU ? node(s, s->menu.sel_node) : NULL; // of a menu: what Enter would take
+    fprintf(f, "FOCUS\t%lx\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%s\t%lx@%.0f\n", s->focus, s->focus_vis, marks, ui_typing(ui), stop(s, s->focus), top && top->kind == OV_MENU,
+            on ? on->role : "", on ? flat(ui, on->name) : "", entry ? flat(ui, entry->name) : "", entry ? entry->id : 0, entry ? entry->r.x : 0.f);
     for (int i = 0; i < s->nodes.n; i++) {
         const AccessNode *a = &s->nodes.v[i];
-        if (ui_layer_rank(ui, a->layer) < least) continue; // behind a dialog
-        fprintf(f, "NODE\t%lx\t%d\t%.0f,%.0f,%.0f,%.0f\t%s\t%s\t%s\n", a->id, stop(s, a->id), a->r.x, a->r.y, a->r.w, a->r.h, a->role, str_eq(a->value, "disabled") ? "off" : "", flat(ui, a->name));
+        if (ui_layer_rank(ui, a->layer) < least || ui_hidden(s, a->layer, a->covers, a->r)) continue; // behind a dialog, or under what lies over it in the window
+        fprintf(f, "NODE\t%lx\t%d\t%.0f,%.0f,%.0f,%.0f\t%s\t%s\t%s\n", a->id, stop(s, a->id), a->r.x, a->r.y, a->r.w, a->r.h, str_eq(a->role, "text") && !ui_is_text(ui, a->id) ? "paragraph" : a->role, str_eq(a->value, "disabled") ? "off" : str_eq(a->value, "submenu") ? "sub" : "", flat(ui, a->name));
     }
     fclose(f);
     bool ok = write_chosen(path, text, n, 0600); // the program itself may write only into its own folders

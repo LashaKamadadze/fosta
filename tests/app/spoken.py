@@ -1,4 +1,5 @@
 """See spoken.sh. Real keys go in; what is collected is what gets the focus and what is announced."""
+import datetime
 import os
 import subprocess
 import sys
@@ -7,8 +8,8 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from desk import A11Y, Desk, GLib, until
 
-SELECTED = 1 << 23
-NAMES = {'enter': 'Return', 'esc': 'Escape', 'down': 'Down', 'up': 'Up', 'home': 'Home', 'end': 'End'}
+SELECTABLE, SELECTED = 1 << 22, 1 << 23
+NAMES = {'enter': 'Return', 'esc': 'Escape', 'down': 'Down', 'up': 'Up', 'home': 'Home', 'end': 'End', 'right': 'Right', 'left': 'Left'}
 d, bad, heard = Desk(sys.argv[1]), 0, []
 
 
@@ -40,6 +41,12 @@ def key(names, text=None, wait=0.4):
     if text:
         subprocess.run(['wtype', '-d', '20', text], env=d.env, check=True)
         pump(1.2)
+
+
+def chord(mod, k, wait=0.6):
+    heard.clear()
+    subprocess.run(['wtype', '-M', mod, '-k', k, '-m', mod], env=d.env, check=True)
+    pump(wait)
 
 
 def hears(*wanted):
@@ -81,6 +88,45 @@ try:
     key('enter')
     hears('list item: Nino, me')
     key('esc esc')
+    # "Not selected" would be said with every row that could be, while nobody chooses anything; with one chosen it is worth saying
+    rows = lambda: [bool(n[3] & SELECTABLE) for n in d.nodes() if n[0] == 'list item']
+    if any(rows()):
+        bad += 1
+        print('FAILED  rows are selectable though nothing is chosen')
+    key('x')
+    if not all(rows()):
+        bad += 1
+        print('FAILED  one is chosen, and the others do not say that they are not')
+    key('esc')
+    # The day beside the mail: that it is there, and in a narrow window it has the keys at once
+    subprocess.run(['wtype', '-M', 'ctrl', '-M', 'shift', '-k', 'backslash', '-m', 'shift', '-m', 'ctrl'], env=d.env, check=True)
+    pump(1)
+    hears('says: Day beside the mail: On')
+    # The planner and the contacts: their arrows work without the focus, and say where they are
+    chord('ctrl', '2')
+    key('c')
+    # A day on which the demo has nothing else before it: what is there every three days from today on falls on one of two days that follow each other at most
+    at = next(x for x in (datetime.date(2031, 3, 12), datetime.date(2031, 3, 11)) if (x - datetime.date.today()).days % 3)
+    day, after = (f'{x:%A} {x.day} March 2031' for x in (at, at + datetime.timedelta(days=1)))
+    key('', f'Dentist {at.day} march 2031 10:00 for 1 hour')
+    hears(f'says: {day}, 10:00 to 11:00')
+    key('enter', wait=1)
+    hears('says: Added Dentist to the calendar', f'list item: Dentist ({day}, 10:00 to 11:00)')
+    key('d')
+    hears('says: Day')
+    key('right')
+    hears(f'button: {after}')
+    key('left')
+    hears(f'button: {day}')
+    key('down')
+    hears(f'list item: Dentist ({day}, 10:00 to 11:00)')
+    key('enter', wait=1)
+    hears(f'says: Dentist. {day}, 10:00 to 11:00. 1 h, in ', '. Reminder 10 min before. Mariam')  # the card of the event, whole
+    key('esc')
+    chord('ctrl', '3')
+    key('down')
+    hears('list item: Nino Beridze (nino.beridze@post.example)')
+    chord('ctrl', '1')
     # The open mailbox, and only that, is selected
     for keys, name in (('', 'All inboxes'), ('g t', 'Sent'), ('g i', 'Inbox')):
         key(keys, wait=0.2)

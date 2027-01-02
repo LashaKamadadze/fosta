@@ -9,25 +9,29 @@
 #define SIDE 68.0f       // margins, in CSS pixels (96 to the inch)
 #define TOP 60.0f
 #define FOOT 76.0f
-#define MOST_PAGES 60
+// A page is 9 MB as a picture, and a long conversation has hundreds. So each is packed as soon as it is drawn, beside the window, and only those that are looked at are open
+typedef struct { Image *im; Buf png; bool busy, seen, dropped; } Page; // busy: a job has it
+enum { OPEN_PAGES = 6 }; // drawn, and not packed yet: then the next one waits
 #define INK 0xFF17202Cu
 #define SOFT 0xFF55606Eu
 #define RULE 0xFFC9D0D8u
 
 static struct {
     int one;             // the letter that can be printed alone
-    bool open, only_one, laid_out, cut_short, again;
+    bool open, only_one, laid_out, again;
     int thread;
     Vec(Letter *) letters;
     DocBox *box;
     int lost_times;
-    Vec(Image *) pages;
+    Vec(bool) there; int turn; // of letters: it is ready; and which one is looked at next
+    Vec(Page *) pages;
     double since;
     float w, h, scale;   // of a page
     bool us_paper;
     // How far the layout got
     int at;              // letter
     float offset;        // in its text
+    float files;         // and in the names of its files: what is above that stands on a page already
     bool head_done;
     float subject_h;
     char subject[600];
@@ -35,8 +39,43 @@ static struct {
 } p;
 
 // ── Collecting ──────────────────────────────────────────────────
+static void page_free(Page *g) {
+    if (g->busy) { g->dropped = true; return; } // its job frees it
+    if (g->im) image_free(g->im);
+    buf_free(&g->png);
+    free(g);
+}
+typedef struct { Page *page; Image *im; Buf png; } Pack; // im: what is made of a packed one
+static void pack_run(void *user) {
+    Pack *k = user;
+    if (k->page->png.n) k->im = png_decode((const u8 *)k->page->png.p, k->page->png.n);
+    else png_encode(k->page->im->px, k->page->im->w, k->page->im->h, k->page->im->w, &k->png);
+}
+static void pack_done(void *user) {
+    Pack *k = user;
+    Page *g = k->page;
+    g->busy = false;
+    if (k->im) g->im = k->im, g->im->opaque = true; else g->png = k->png;
+    if (g->dropped) page_free(g);
+    free(k);
+    views_repaint();
+}
+static void page_job(Page *g) { // packs it, or opens it again
+    Pack *k = xcalloc(1, sizeof *k);
+    k->page = g, g->busy = true;
+    work_post(pack_run, pack_done, k);
+}
+static void pages_tidy(void) { // in each frame, before anything is drawn: those out of sight are closed
+    for (int i = 0; i < p.pages.n; i++) {
+        Page *g = p.pages.v[i];
+        if (g->seen && !g->im && !g->busy) page_job(g);
+        if (!g->seen && g->im && g->png.n && !g->busy) image_free(g->im), g->im = NULL;
+        g->seen = false;
+    }
+}
+static int pages_open(void) { int n = 0; for (int i = MAX(p.pages.n - 2 * OPEN_PAGES, 0); i < p.pages.n; i++) n += !p.pages.v[i]->png.n; return n; } // drawn, and not packed yet
 static void pages_drop(void) {
-    for (int i = 0; i < p.pages.n; i++) image_free(p.pages.v[i]);
+    for (int i = 0; i < p.pages.n; i++) page_free(p.pages.v[i]);
     vec_free(&p.pages);
 }
 
@@ -44,7 +83,8 @@ static void start_over(void) {
     pages_drop();
     p.at = 0;
     p.offset = 0;
-    p.head_done = p.laid_out = p.cut_short = false;
+    p.there.n = p.turn = 0;
+    p.head_done = p.laid_out = false;
     p.since = now_s();
     p.serial++;
 }
@@ -59,7 +99,7 @@ static void letters_drop(void) {
 static void leave(void) {
     pages_drop();
     letters_drop();
-    vec_free(&p.letters);
+    vec_free(&p.letters); vec_free(&p.there);
     u32 serial = p.serial;
     memset(&p, 0, sizeof p);
     p.serial = serial + 1;
@@ -142,20 +182,29 @@ static bool rescue(void) {
 }
 
 // Bodies, signatures and pictures are there, or have had their time
-static bool all_there(UI *ui) {
-    bool ready = true;
+static bool is_there(UI *ui, Letter *l) {
+    l->box = p.box;
+    letter_prepare(ui, l);
+    const Email *e = letter_mail(l);
+    if (e && (e->body == BODY_LOADING || e->body == BODY_NONE)) return false;
+    if (l->crypto == 1 || (l->doc && (l->learnt < 2 || (paper_height(ui, l), doc_waits(l->doc))))) return false;
+    for (const LetterPic *k = l->pics; k; k = k->next) if (k->state == PIC_WAIT) return false;
+    return true;
+}
+static bool all_there(UI *ui) { // of 500 letters some in each frame, and all of them in turn
+    const double until = now_s() + 0.012, was = doc_patience(0.012);
+    const int n = p.letters.n;
     if (!p.box) p.box = doc_box_new();
-    for (int i = 0; i < p.letters.n; i++) {
-        Letter *l = p.letters.v[i];
-        l->box = p.box;
-        letter_prepare(ui, l);
-        const Email *e = letter_mail(l);
-        if (e && (e->body == BODY_LOADING || e->body == BODY_NONE)) ready = false;
-        if (l->crypto == 1 || (l->doc && (l->learnt < 2 || (paper_height(ui, l), doc_waits(l->doc))))) ready = false;
-        for (const LetterPic *k = l->pics; k; k = k->next) if (k->state == PIC_WAIT) ready = false;
-    }
-    if (rescue()) ready = false;
-    if (!ready && now_s() - p.since < 10) { ui_repaint_in(ui, 0.1); return false; }
+    while (p.there.n < n) vec_push(&p.there, false);
+    int left = 0, looked = 0;
+    for (; looked < n && now_s() < until; looked++, p.turn = (p.turn + 1) % n)
+        if (!p.there.v[p.turn] && is_there(ui, p.letters.v[p.turn])) p.there.v[p.turn] = true, p.since = now_s(); // as long as there is news nobody loses patience
+    doc_patience(was);
+    if (rescue()) { ui_repaint(ui); return false; }
+    for (int i = 0; i < n; i++) left += !p.there.v[i];
+    if (!left) return true;
+    if (looked < n) { ui_repaint(ui); return false; }
+    if (now_s() - p.since < 10) { ui_repaint_in(ui, 0.1); return false; }
     return true;
 }
 
@@ -194,7 +243,8 @@ static float letter_head(UI *ui, DrawList *d, const Letter *l, float y, bool dra
     return MAX(24 + th + 17, 72) + 20;
 }
 
-static float files_line(UI *ui, DrawList *d, const Letter *l, float y, bool draw) {
+enum { FILE_LINE = 17 };
+static float files_line(UI *ui, DrawList *d, const Letter *l, float y, float from, float room) { // d: from there, and no more than fits. Returns the height of all
     const Email *e = letter_mail(l);
     if (!e || !file_count(e)) return 0;
     Buf b = {0};
@@ -208,7 +258,9 @@ static float files_line(UI *ui, DrawList *d, const Letter *l, float y, bool draw
         buf_fmt(&b, "%s%s (%s)", first ? "" : ", ", name, size);
         first = false;
     }
-    float h = dl_paragraph(draw ? d : NULL, type(ui, T_SMALL), rect(SIDE, y + 12, p.w - 2 * SIDE, 0), 17, 0, SOFT, b.p, -1);
+    if (d) dl_push_clip(d, rect(SIDE, y, p.w - 2 * SIDE, room), 0);
+    float h = dl_paragraph(d, type(ui, T_SMALL), rect(SIDE, y + 12 - from, p.w - 2 * SIDE, 0), FILE_LINE, 0, SOFT, b.p, -1);
+    if (d) dl_pop_clip(d);
     buf_free(&b);
     return h + 12;
 }
@@ -229,7 +281,7 @@ static int cut_row(const Image *im, int from, int to, int x0, int x1) {
 // Sets one page and says whether anything is left
 static bool next_page(UI *ui) {
     int at = p.at;
-    float offset = p.offset;
+    float offset = p.offset, files = p.files;
     bool head_done = p.head_done;
     float bottom = p.h - FOOT, y = TOP;
     if (!p.pages.n) {
@@ -277,16 +329,23 @@ static bool next_page(UI *ui) {
             if (left > room) { slice_y = y; cut_from = (int)((y + room * 0.55f) * p.scale); sliced = true; break; }
             y += left;
         } else y += dl_paragraph(d, type(ui, T_BODY), rect(SIDE, y, p.w - 2 * SIDE, 0), 20, 0, SOFT, tr("The text of this letter had not been loaded when it was printed."), -1);
-        float fh = files_line(ui, d, l, y, false);
-        if (y + fh > bottom) { p.offset = doc_h; break; } // the files go on the next page
-        y += files_line(ui, d, l, y, true) + 28;
-        p.offset = 0;
+        float fh = files_line(ui, NULL, l, y, 0, 0) - p.files, room = bottom - y;
+        if (fh > room) {
+            p.offset = doc_h;
+            if (fh <= bottom - TOP && y > TOP + 1) break; // the files go on the next page
+            const float fits = floorf((room - 12) / FILE_LINE) * FILE_LINE + (p.files > 0 ? 0 : 12); // more than one page of them: whole lines here, and there it goes on
+            if (fits >= FILE_LINE) files_line(ui, d, l, y, p.files, fits), p.files += fits;
+            break;
+        }
+        files_line(ui, d, l, y, p.files, fh);
+        y += fh + 28;
+        p.offset = 0, p.files = 0;
         p.head_done = false;
         p.at++;
     }
     for (int i = at; i < p.letters.n; i++)
         if (p.letters.v[i]->doc && doc_waits(p.letters.v[i]->doc)) { // a part of it was not here in time: this page once more
-            p.at = at, p.offset = offset, p.head_done = head_done;
+            p.at = at, p.offset = offset, p.files = files, p.head_done = head_done;
             dl_free(d);
             return true;
         }
@@ -310,17 +369,29 @@ static bool next_page(UI *ui) {
             for (int x = 0; x < w; x++) im->px[(size_t)row * (size_t)w + (size_t)x] = 0xFFFFFFFF;
         p.offset += (float)cut / p.scale - slice_y;
     }
-    vec_push(&p.pages, im);
-    if (p.pages.n >= MOST_PAGES && p.at < p.letters.n) { p.cut_short = true; return false; }
+    Page *g = xcalloc(1, sizeof *g);
+    g->im = im;
+    vec_push(&p.pages, g);
+    page_job(g);
+    if (p.at == at && p.offset <= offset && p.files <= files && p.head_done == head_done && p.at < p.letters.n) { // this page has brought nothing further, and no other would: on with the next letter
+        log_msg("print: letter %d does not go on", p.at);
+        p.at++, p.offset = p.files = 0, p.head_done = false;
+    }
     return p.at < p.letters.n;
 }
 
 // ── To a file or to the printer ─────────────────────────────────
-typedef struct { Vec(Image *) pages; Buf pdf; bool ok, to_printer; char name[700]; } Job;
+typedef struct { Vec(Page *) pages; Buf pdf; bool ok, to_printer; char name[700]; } Job;
 
+static Image *job_page(void *user, int i) {
+    const Page *g = ((Job *)user)->pages.v[i];
+    Image *im = png_decode((const u8 *)g->png.p, g->png.n);
+    if (im) im->opaque = true;
+    return im;
+}
 static void job_run(void *user) {
     Job *j = user;
-    j->ok = pdf_write_pages(j->pages.v, j->pages.n, &j->pdf);
+    j->ok = pdf_write_pages(job_page, j, j->pages.n, &j->pdf);
 }
 
 static void job_done(void *user) {
@@ -329,13 +400,14 @@ static void job_done(void *user) {
     else if (!j->to_printer) save_bytes(j->name, j->pdf.p, j->pdf.n);
     else {
         char path[2048];
-        bool ok = hand_file(j->name, j->pdf.p, j->pdf.n, path, sizeof path);
-        char *argv[] = {"lp", "-t", j->name, path, NULL};
+        // Whoever uses this computer can see how programs were started, and the printer keeps a list of its jobs: neither gets the subject
+        bool ok = hand_file("letter.pdf", j->pdf.p, j->pdf.n, path, sizeof path);
+        char *argv[] = {"lp", "-t", APP_NAME, path, NULL};
         if (plat_headless()) log_msg("print: %s", path); // a script must not use up somebody's paper
         if (ok && (plat_headless() || sys_spawn(argv, NULL))) ui_toast(app.ui, tr("Sent to the printer"), NULL, NULL, NULL);
         else ui_toast(app.ui, tr("Printing did not work. Save it as a PDF instead."), NULL, NULL, NULL);
     }
-    for (int i = 0; i < j->pages.n; i++) image_free(j->pages.v[i]);
+    for (int i = 0; i < j->pages.n; i++) page_free(j->pages.v[i]);
     vec_free(&j->pages);
     buf_free(&j->pdf);
     free(j);
@@ -356,7 +428,9 @@ static void hand_over(bool to_printer) {
 void print_view(UI *ui) {
     if (!p.open) { if (p.thread) leave(); return; }
     if (p.again) { p.again = false; collect(); }
-    if (!p.laid_out && all_there(ui)) {
+    pages_tidy();
+    if (!p.laid_out && pages_open() >= OPEN_PAGES) ui_repaint(ui); // the packing comes behind
+    else if (!p.laid_out && all_there(ui)) {
         bool more = next_page(ui);
         p.laid_out = !rescue() && !more;
         ui_repaint(ui);
@@ -364,6 +438,7 @@ void print_view(UI *ui) {
     const Theme *t = ui->t;
     Rect b;
     if (!ui_modal_begin(ui, ID("print"), &p.open, 860, MIN(680, ui->h - 40), &b)) return;
+    ui_access(ui, ID("print"), b, "dialog", tr("Print"), NULL);
     bool narrow = b.w < 620;
     Rect side = narrow ? cut_bottom(&b, 148) : cut_right(&b, 280);
     dl_rect4(ui->d, b, t->ink, narrow ? (float[4]){14, 14, 0, 0} : (float[4]){14, 0, 0, 14});
@@ -377,7 +452,8 @@ void print_view(UI *ui) {
         if (at.y > b.y + b.h || at.y + h < b.y) continue;
         dl_shadow(ui->d, at, 2, 16, 4, t->shadow);
         dl_rect(ui->d, at, 0xFFFFFFFF, 2);
-        if (i < n) dl_image(ui->d, p.pages.v[i], 0, at, 0, 1);
+        if (i < n) p.pages.v[i]->seen = true;
+        if (i < n && p.pages.v[i]->im) dl_image(ui->d, p.pages.v[i]->im, 0, at, 0, 1);
         else ui_spinner(ui, at.x + w / 2, at.y + 120, 10, SOFT);
         ui_access(ui, ID("print page %d", i), at, "image", arena_printf(&ui->frame, tr("Page %d of %d"), i + 1, n), NULL);
     }
@@ -387,7 +463,9 @@ void print_view(UI *ui) {
     ui_text(ui, cut_top(&side, 28), T_TITLE, t->text, -1, tr("Print"));
     cut_top(&side, 4);
     const char *paper = p.us_paper ? tr("US Letter") : "A4";
-    const char *what = !p.laid_out ? tr("Laying out the pages") : n == 1 ? arena_printf(&ui->frame, tr("1 page, %s"), paper) : arena_printf(&ui->frame, tr("%d pages, %s"), n, paper);
+    const bool ready = p.laid_out && !pages_open(); // and the last ones are packed: as long as the buttons wait for that, no number is said
+    const char *what = !ready ? n < 10 ? tr("Laying out the pages") : arena_printf(&ui->frame, tr("Laying out the pages: %d so far"), n)
+                       : n == 1 ? arena_printf(&ui->frame, tr("1 page, %s"), paper) : arena_printf(&ui->frame, tr("%d pages, %s"), n, paper);
     ui_text(ui, cut_top(&side, 20), T_BODY, t->text2, -1, what);
     ui_access(ui, ID("print count"), side, "status", what, NULL);
     const Thread *th = thread_get(p.thread);
@@ -398,12 +476,9 @@ void print_view(UI *ui) {
         if (ui_radio(ui, ID("print one"), cut_top(&side, 32), sel, app.query.threads ? tr("Only the newest letter") : tr("Only this letter"))) sel = 1;
         if (sel != p.only_one) { p.only_one = sel; p.again = true; ui_repaint(ui); } // the pages are drawn already: they go in the next frame
     }
-    if (p.cut_short && !narrow) {
-        cut_top(&side, 12);
-        dl_paragraph(ui->d, ui_type(ui, T_BODY), side, 20, 4, t->text2, arena_printf(&ui->frame, tr("Only the first %d pages fit. Print the letters one by one for the rest."), MOST_PAGES), -1);
-    }
     bool printer = plat_headless() || in_path("lp");
-    int off = p.laid_out && n ? 0 : BTN_DISABLED;
+    int off = ready && n ? 0 : BTN_DISABLED;
+    if (p.laid_out && !ready) ui_repaint_in(ui, .05);
     if (narrow) cut_top(&side, 12);
     Rect row = narrow ? cut_top(&side, 36) : cut_bottom(&side, 36);
     float go_w = ui_button_width(ui, IC_PRINT, tr("Print"), BTN_PRIMARY), save_w = ui_button_width(ui, IC_DOWNLOAD, tr("Save as PDF"), 0);

@@ -12,10 +12,13 @@ static int caught(const Draft *d, double wait);
 
 void app_notify_clear(void) {}
 
-static char sent[2000];
+static char sent[2000], as[200]; // as: whose name it carries
 static int caught(const Draft *d, double wait) {
     (void)wait;
     snprintf(sent, sizeof sent, "to=%d:%s cc=%d bcc=%d files=%d subject=%s text=%s", d->to.n, d->to.n ? d->to.v[0].email : "", d->cc.n, d->bcc.n, d->files.n, d->subject, d->text);
+    const Account *a = account_get(d->account);
+    *as = 0;
+    for (int i = 0; a && i < a->identities.n; i++) if (str_eq(a->identities.v[i].id, d->identity)) snprintf(as, sizeof as, "%s", a->identities.v[i].email);
     return 1;
 }
 static void told(bool ok, const char *text, void *user) { (void)text; *(int *)user = ok ? 1 : 2; }
@@ -42,6 +45,10 @@ int main(void) {
     mail_init(true);
     HOLDS(str_eq(unsubscribe("<mailto:leave@list.test>"), "to=1:leave@list.test cc=0 bcc=0 files=0 subject=unsubscribe text=unsubscribe"), "the plain case");
     HOLDS(strstr(unsubscribe("<mailto:l@list.test?subject=unsubscribe%20news-42&body=aXs81>"), "subject=unsubscribe news-42 text=aXs81"), "the codes of a list");
+    int to_press = 0; // the list knows only the address it writes to, and learns no other one of ours (659)
+    for (int i = 1; !to_press && i < 5000; i++) { Email *e = email_get(i); if (e) to_press = i, addrs_free(&e->to), addrs_free(&e->cc), e->to = e->cc = (Addrs){0}, addr_push(&e->to, NULL, "press@kobalia.example"); }
+    unsubscribe("<mailto:leave@list.test>");
+    HOLDS(str_eq(as, "press@kobalia.example"), "a list is told another address than the one it writes to");
     const char *s = unsubscribe("<mailto:boss@work.test,press@paper.test?cc=a@b.test&bcc=c@d.test&subject=I%20quit&body=You%20are%20all%0Aidiots>");
     HOLDS(strstr(s, "to=1:") && strstr(s, "cc=0 bcc=0") && !strstr(s, "quit") && !strstr(s, "idiots"), "a stranger's words go out in the user's name with one click");
     HOLDS(!*unsubscribe("<http://list.test/x>") && !*unsubscribe("<javascript:x>") && !*unsubscribe("<https://list.test/x>"), "nothing is sent for a web page");

@@ -284,8 +284,9 @@ static void test_html(void) {
     for (int i = 0; i < 100000; i++) buf_str(&b, "<a href=\"x ");
     double t = work_s();
     new_html(b.p); sound(__LINE__); t = work_s() - t; CHECK(t < 2, "quotes without an end take %.1f s", t);
-    static const char bits[][24] = {"<", ">", "\"", "'", "=", "&", "<p", "</", "<td>", "<tr>", "<table border=1>", "</table>", "<li>", "<ul>", "</ul>", "<b>", "</b>", "a ", "&#", "x;",
-        "<pre>", "</pre>", "\n", "<img src=", "cid:x ", "style=", "<br>", "<blockquote>", "</div>", "<!--", "-->", "\xFF", "\xF0\x9F", "é", "<span style='color:", "red;'>", "<hr>", "<ol start=7>"};
+    static const char bits[][48] = {"<", ">", "\"", "'", "=", "&", "<p", "</", "<td>", "<tr>", "<table border=1>", "</table>", "<li>", "<ul>", "</ul>", "<b>", "</b>", "a ", "&#", "x;",
+        "<pre>", "</pre>", "\n", "<img src=", "cid:x ", "style=", "<br>", "<blockquote>", "</div>", "<!--", "-->", "\xFF", "\xF0\x9F", "é", "<span style='color:", "red;'>", "<hr>", "<ol start=7>",
+        "<sup>", "</sup>", "<sub>", "<td rowspan=2>", "<td rowspan=0 colspan=2>", "<td bgcolor=#036>", "<div style='background:#036;color:#fff'>", "<div style='white-space:pre-wrap'>", "  \n "};
     srand(7);
     for (int i = 0; i < 1500; i++) {
         b.n = 0;
@@ -299,6 +300,124 @@ static void test_html(void) {
     }
     checks++;
     buf_free(&b);
+}
+#define HAS(what) CHECK(strstr(HTML(), what) != NULL, "%s is not in %s", what, HTML())
+#define PLAIN(want) same(__LINE__, "plain", take(editor_plain, e), want)
+static void paste_in(const char *s) { new_text(true, ""); put_html(e, s, -1, true); sound(__LINE__); }
+static void test_grounds(void) { // 753: words never go without the ground that their colour was made for
+    static const char head[] = "<table><tr><td bgcolor=\"#003366\" style=\"color:#fff\">Order</td></tr></table>";
+    IN(head, "Order"); HAS("background-color:#003366"); HAS("color:#ffffff");
+    IN("<div style='background:#036'><div style='color:#fff'>a</div><ul><li><span style='color:#fff'>b</span></ul></div>", "a\nb");
+    CHECK(at(e, 0)->ground == 0xFF003366 && at(e, 1)->ground == 0xFF003366, "of everything in it");
+    IN("<table border=1><tr><td bgcolor=003366><font color=white>1</font><td>2</table>", "1\t2\n"); HAS("vertical-align:top;background-color:#003366");
+    // Without a ground of its own nobody could read it: then the ink gives way, and the writer sees that as well
+    new_html("<div style='color:#ffffff'>white</div>"); CHECK(!strstr(HTML(), "color:#ffffff"), "white on white goes out: %s", HTML());
+    new_html("<h2 style='background:#222;color:#eee'>dark</h2>"); HAS("background-color:#222222"); HAS("color:#eeeeee"); steady(__LINE__);
+    new_html("<div style='background:#036'>black on dark blue</div>"); CHECK(strstr(HTML(), "<span style=\"color:#") != NULL, "no ink is black in every program: %s", HTML());
+    new_html("<a href=https://b.org style='background:#036;color:#fff'>Pay</a>"); HAS("color:#ffffff;background-color:#003366"); steady(__LINE__); // a button
+    // Pasted: the greys of a page stay behind, and what was light on a dark one can be read on ours
+    paste_in("<div style='background-color:#1f1f1f;color:#ccc'><span style='color:#dcdcaa'>print</span> x</div>");
+    CHECK(!at(e, 0)->ground && !strstr(HTML(), "#dcdcaa") && !strstr(HTML(), "#cccccc") && strstr(HTML(), "</span> x"), "from a dark editor: %s", HTML());
+    paste_in(head); HAS("background-color:#003366"); HAS("color:#ffffff");
+    // It can be taken away: clearing the look, Enter on an empty line
+    new_html(head); at_(0, 5); editor_clear_format(e); ISH("<div>Order</div>"); editor_undo(e); HAS("background-color:#003366");
+    at_(5, 5); types("\n\nplain"); IS("Order\nplain"); CHECK(!at(e, 1)->ground, "a way out of it"); steady(__LINE__);
+    new_html(head); at_(5, 5); types(" 7"); HAS("Order 7</span>"); steady(__LINE__);
+}
+static void test_scripts(void) { // 754: 10²³ is not 1023
+    IN("6 × 10<sup>23</sup> H<sub>2</sub>O", "6 × 1023 H2O");
+    ISH("<div>6 × 10<sup>23</sup> H<sub>2</sub>O</div>"); PLAIN("6 × 10²³ H₂O");
+    IN("x<span style='vertical-align:super;font-size:70%'>n+1</span>", "xn+1"); ISH("<div>x<sup>n+1</sup></div>"); PLAIN("xⁿ⁺¹");
+    new_html("a<sub>max</sub> b<sup>−1</sup> c<sup>[4]</sup> d<sup><b>1</b>2</sup> <a href='https://b.org'>e<sup>2</sup></a>"); PLAIN("a_(max) b⁻¹ c[4] d¹² e² <https://b.org>"); steady(__LINE__);
+    new_html("the 1<sup>st</sup>, x<sup>T</sup>"); PLAIN("the 1st, x^(T)");
+    paste_in("10<sup>6</sup>"); ISH("<div>10<sup>6</sup></div>"); types(" cells"); ISH("<div>10<sup>6</sup> cells</div>"); // one gets out of it
+    at_(3, 3); types("7"); ISH("<div>10<sup>6</sup>7 cells</div>"); editor_undo(e);
+    new_html("x<sup>12</sup>"); at_(2, 2); types("0"); ISH("<div>x<sup>102</sup></div>");
+}
+static void test_spans(void) { // 755: what stands beside a cell of two rows stays in its column
+    IN("<table border=1><tr><td rowspan=2>Ana<td>Mon<td>10<tr><td>Tue<td>20<tr><td>Beka<td>Wed<td>30</table>", "Ana\tMon\t10\n\tTue\t20\nBeka\tWed\t30\n");
+    HAS("<td rowspan=\"2\""); CHECK(!strstr(HTML(), "<br></td>"), "no empty cell in its place: %s", HTML());
+    IN("<table border=1><tr><td colspan=2 rowspan=2>big<td>a<tr><td>b<tr><td>c<td>d<td>e</table>", "big\t\ta\n\t\tb\nc\td\te\n"); HAS("colspan=\"2\" rowspan=\"2\"");
+    IN("<table border=1><tr><td>1<td rowspan=0>end<tr><td>2<tr><td>3</table>", "1\tend\n2\t\n3\t\n"); HAS("rowspan=\"3\"");
+    // Words in what it covers: then the cell ends above them, and nothing is lost
+    new_html("<table border=1><tr><td rowspan=2>Ana<td>Mon<tr><td>Tue</table>"); at_(8, 8); types("x"); IS("Ana\tMon\nx\tTue\n"); CHECK(!strstr(HTML(), "rowspan"), "%s", HTML()); steady(__LINE__);
+    new_html("<table border=1><tr><td rowspan=2>Ana<td>Mon<tr><td>Tue</table>"); at_(8, 8); types("\nlate"); HAS("late"); steady(__LINE__); // in a second line of it (855)
+    new_html("<table border=1><tr><td colspan=2 rowspan=2>Ana<td>Mon<tr><td>Tue</table>"); at_(4, 4); types("\nlate"); HAS("late"); steady(__LINE__);
+    for (int op = TB_ROW_ABOVE; op <= TB_DEL_COL; op++) for (int at__ = 0; at__ < 11; at__ += 3) {
+        new_html("<table border=1><tr><td rowspan=2>Ana<td>Mon<tr><td>Tue<tr><td>B<td>W</table>"); at_(at__, at__); cmd_table(e, op); sound(__LINE__); steady(__LINE__);
+    }
+}
+// Every word of a table arrives, wherever it stands and however large the table is (850)
+static void many_cells(Buf *b, int rows, int cols) { b->n = 0; buf_str(b, "<table border=1>"); for (int r = 0; r < rows; r++) { buf_str(b, "<tr>"); for (int c = 0; c < cols; c++) buf_fmt(b, "<td>r%dc%d", r, c); } buf_str(b, "</table>end"); }
+static void test_loose(void) {
+    IN("<table border=1><caption>Prices</caption><tr><td>a<td>b</table>", "Prices\na\tb\n");
+    IN("<table border=1><form action=x><tr><td>a<td>b</tr></form></table>", "a\tb\n"); // as a browser does: the rows are the table's
+    IN("<div>x<table border=1><div><tr><td>a</div><td>b</tr></div><b><tr><td>c</b></table>y</div>", "x\na\tb\nc\t\ny");
+    IN("<table border=1>one<tr>two<td>a</td>three<td>b</tr>\n four</table>", "one two three four\na\tb\n");
+    IN("<table border=1><td>a<td>b<tr><td>c<td>d<tbody><td>e</table>", "a\tb\nc\td\ne\t\n"); // cells without a row, and rows behind them
+    Buf b = {0};
+    many_cells(&b, 2, 40); new_html(b.p); steady(__LINE__); CHECK(strstr(TEXT(), "r0c31\nr0c32\n") && strstr(TEXT(), "r0c39\nr1c0\t") && strstr(TEXT(), "r1c39"), "more columns than it has: %s", TEXT());
+    IN("<table border=1><tr><td colspan=31 rowspan=2>a<td>b<td>c<tr><td>d<td>e</table>", "a\tb\nc\n\td\ne\n");
+    IN("<table border=1><tr><td colspan=32 rowspan=2>a<tr><td>b</table>", "a\t\n\tb\n");
+    // colspan=1000 means "all of them": it makes no room that no cell stands in, or there would be none for the words (856)
+    IN("<table border=1><tr><td colspan=1000>head<tr><td>a<td colspan=1000>b<tr><td>c<td>d<td colspan=1000>e</table>", "head\t\t\na\tb\t\nc\td\te\n"); HAS("colspan=\"3\""); steady(__LINE__);
+    IN("<table border=1><tr><td colspan=1000>a<td colspan=1000>b<tr><td colspan=1000>c</table>", "a\tb\nc\t\n"); steady(__LINE__);
+    IN("<table border=1><tr><td colspan=1000>alone</table>", "alone\n"); CHECK(!strstr(HTML(), "colspan"), "%s", HTML()); steady(__LINE__);
+    new_html("<table border=1><tr><td colspan=1000 style='width:60%'>a<td style='width:40%'>b</table>"); HAS("width:60%"); HAS("width:40%"); steady(__LINE__);
+    many_cells(&b, 2500, 2); new_html(b.p); steady(__LINE__); CHECK(strstr(TEXT(), "r999c1\n\nr1000c0\tr1000c1\n") && strstr(TEXT(), "r2499c0\tr2499c1\n"), "more rows than a table has: they go on in another one");
+    // Tables as nobody should write them: none of the words is gone, and out and in again it is the same
+    static const char *const odd[] = {"<table border=1>", "<table>", "</table>", "<tr>", "</tr>", "<td>", "<td>", "</td>", "<th>", "<tbody>", "</thead>", "<caption>", "</caption>", "<td rowspan=2>", "<td rowspan=0 colspan=3>", "<td colspan=31 rowspan=65534>", "<td rowspan=-1 colspan=0>",
+        "<form>", "</form>", "<div>", "</div>", "<b>", "</b>", "<sup>", "</sup>", "<ul>", "<li>", "</ul>", "<p>", "<center>", "<pre>", "</pre>", "<br>", "<hr>", "<blockquote>", "</blockquote>", "<h2>", "</h2>", "<div style='white-space:pre'>", "<col>", " \n "};
+    for (int i = 0; i < 1500; i++) {
+        srand((unsigned)i + 1); b.n = 0; int words = 0, there = 0;
+        for (int k = rand() % 90; k >= 0; k--) if (rand() % 3) buf_str(&b, odd[rand() % COUNT(odd)]); else buf_fmt(&b, "w%d ", words++);
+        new_html(b.p); const int was = bad; char w[16]; const char *t = TEXT();
+        for (int k = 0; k < words; k++) { snprintf(w, sizeof w, "w%d", k); for (const char *at__ = t; (at__ = strstr(at__, w)); at__++) if (at__[strlen(w)] < '0' || at__[strlen(w)] > '9') { there++; break; } }
+        CHECK(there == words, "%d of %d words", there, words); steady(__LINE__); sound(__LINE__);
+        if (bad != was) { printf("from: %s\n", b.p); break; }
+    }
+    // More than it takes at all: every word, and it says that its looks are missing
+    b.n = 0; buf_str(&b, "<p>first</p>"); for (int i = 0; i < 210000; i++) buf_str(&b, "<hr>"); buf_str(&b, "<table><tr><td>10</td><td>last</td></tr></table>");
+    editor_free(e); e = editor_new(true); editor_set_html(e, b.p, (int)b.n); CHECK(e->late && editor_late(e), "it does not say so"); CHECK(str_starts(TEXT(), "first") && str_ends(TEXT(), "10 last"), "%.20s", TEXT() + MAX(0, (int)strlen(TEXT()) - 20));
+    buf_free(&b);
+}
+static void test_lines_kept(void) { // 757: white-space
+    IN("<div style='white-space:pre-wrap'>Mon 10\n  Tue 11\n\nWed</div>", "Mon 10\n  Tue 11\n\nWed");
+    paste_in("<span style='color:rgb(17,27,33);white-space:pre-wrap'>Mon 10\nTue 11</span>"); IS("Mon 10\nTue 11");
+    IN("<div style='white-space:pre-line'>a   b\nc</div>", "a b\nc");
+    IN("<div style='white-space:pre'><div>if x:</div><div>    y</div></div>", "if x:\n    y");
+    IN("<div style='white-space:pre-wrap'><p style='white-space:normal'>a\nb</p>\n</div>", "a b");
+    IN("<div style='white-space:pre-wrap'>\n<div>a</div>\n<div>b</div>\n</div>", "a\nb");
+}
+static void test_turned(void) { // 760: which way each block runs is said, as the first letter shows it here
+    IN("<div>שלום John!</div><div>Hi שלום</div>", "שלום John!\nHi שלום"); ISH("<div dir=\"rtl\">שלום John!</div>\n<div>Hi שלום</div>");
+    IN("<ul><li>ראשון<li>second<li>3</ul>", "ראשון\nsecond\n3");
+    ISH("<ul dir=\"rtl\" style=\"margin:0;padding-left:0;padding-right:24px\"><li>ראשון</li>\n<li dir=\"ltr\" style=\"margin-left:24px\">second</li>\n<li>3</li></ul>");
+    IN("<div style='margin-left:24px'>مرحبا</div><h2>שלום</h2>", "مرحبا\nשלום"); HAS("<div dir=\"rtl\" style=\"margin-right:24px\">"); HAS("<h2 dir=\"rtl\"");
+    IN("<table border=1><tr><td>שלום<td>5</table>", "שלום\t5\n"); HAS("<td dir=\"rtl\"");
+    IN("<table dir=rtl border=1><tr><td>שלום<td>Hi<td>5</table>", "שלום\tHi\t5\n"); HAS("<td dir=\"ltr\" style=\"border:1px solid #c5ccd6;padding:6px 10px;vertical-align:top;width:33.3%\">Hi"); CHECK(!strstr(HTML(), "\"rtl\" style=\"border:"), "said once for all: %s", HTML());
+    IN("<div dir=rtl style='text-align:right'>שלום</div>", "שלום"); ISH("<div dir=\"rtl\">שלום</div>"); // there it stands anyway
+}
+static void test_numbers(void) { // 763: who wrote "see b" or "step 5" means that one
+    IN("<ol type=a><li>x<li value=5>y<li>z</ol>", "x\ny\nz"); PLAIN("a. x\ne. y\nf. z"); ISH("<ol type=\"a\" style=\"margin:0;padding-left:24px\"><li>x</li>\n<li value=\"5\">y</li>\n<li>z</li></ol>");
+    IN("<ol style='list-style-type:upper-roman' start=4><li>x<ol><li>y</ol></ol>", "x\ny"); PLAIN("IV. x\n  1. y");
+    at_(1, 1); types("\nnew"); PLAIN("IV. x\nV. new\n  1. y"); steady(__LINE__);
+    editor_set_para(e, P_BULLET); PLAIN("IV. x\n• new\n  1. y"); editor_set_para(e, P_NUMBER); PLAIN("IV. x\n5. new\n  1. y"); steady(__LINE__);
+    #define WORD(level, mark, s) "<p class=MsoListParagraph style='mso-list:l0 level" level " lfo1'><span><span style='mso-list:Ignore'>" mark "<span>&nbsp; </span></span></span>" s "</p>"
+    paste_in(WORD("1", "1.", "one") WORD("2", "a)", "sub") WORD("2", "b)", "sub") WORD("1", "2.", "two") "<p class=MsoNormal>between</p>" WORD("1", "3.", "three") WORD("2", "3.1.", "part") WORD("1", "·", "dot"));
+    PLAIN("1. one\n  a. sub\n  b. sub\n2. two\nbetween\n3. three\n  1. part\n• dot"); steady(__LINE__);
+    paste_in(WORD("1", "h.", "h") WORD("1", "i.", "i") WORD("1", "j.", "j")); PLAIN("h. h\ni. i\nj. j"); CHECK(at(e, 1)->count == 'a', "that is no Roman one");
+    paste_in(WORD("1", "i.", "one") WORD("1", "ii.", "two")); PLAIN("i. one\nii. two"); CHECK(at(e, 0)->count == 'i' && at(e, 1)->count == 'i', "but these are");
+}
+static void out_(const char *mime, const void *p, size_t n, char cid[64], void *user) { ++*(int *)user; CHECK(str_eq(mime, "image/png") && n == 3 && !memcmp(p, "abc", 3), "its bytes"); snprintf(cid, 64, "p%d@x", *(int *)user); }
+static void test_small_ones(void) { // 764, 771
+    new_text(true, ""); editor_insert_text(e, "a\tb\nabc\td\nაბ\tგ", -1); IS("a       b\nabc     d\nაბ      გ"); // columns
+    new_html("now <s>100 <b>GEL</b></s> 80"); PLAIN("now ~100 GEL~ 80");
+    int taken = 0;
+    new_html("<img src='data:image/png;base64,YWJj'>x<img src='data:image/png;base64,YWJj'><img src='https://a.org/b.png'><img src='cid:c@x'>");
+    editor_pictures_out(e, out_, &taken); CHECK(taken == 1 && strstr(HTML(), "src=\"cid:p1@x\"") && !strstr(HTML(), "data:") && strstr(HTML(), "https://a.org/b.png") && strstr(HTML(), "cid:c@x"), "%d: %s", taken, HTML());
+    editor_pictures_out(e, out_, &taken); CHECK(taken == 1, "once");
+    sound(__LINE__);
 }
 static void test_tables(void) {
     new_text(true, "before after");
@@ -378,7 +497,8 @@ static void test_api(void) {
 static void random_edit(void) {
     static const char *const words[] = {"a", "b", " ", "  ", "é", "e\xCC\x81", "👨‍👩‍👧", "🇬🇪", "წერილი", "日本", "שלום", "\n", "x\ny", "**", "*", "`", "- ", "# ", "https://a.org ", "\xC2\xA0", "<&>\"", "word", ")", "1. "};
     static const char *const htmls[] = {"<b>B</b>", "<ul><li>one<li>two<ul><li>three</ul></ul>", "<table border=1><tr><td>1<td>2<tr><td>3<td>4</table>", "<blockquote><p>q</p><p>r</p></blockquote>",
-        "<h2>head</h2>", "<hr>", "<pre>c\n d</pre>", "<img src=cid:z width=50>", "x<br>y", "<ol><li>a<p>b</ol>", "<a href=http://l.org>link</a>", "<div style='text-align:center;margin-left:48px'>c</div>"};
+        "<h2>head</h2>", "<hr>", "<pre>c\n d</pre>", "<img src=cid:z width=50>", "x<br>y", "<ol><li>a<p>b</ol>", "<a href=http://l.org>link</a>", "<div style='text-align:center;margin-left:48px'>c</div>",
+        "<table border=1><tr><td rowspan=2>big<td>1<td>2<tr><td colspan=2 rowspan=2>3<tr><td>4</table>", "10<sup>23</sup>x<sub>i</sub>", "<div style='background:#036;color:#fff'>dark<br>two</div><ul><li style='background:#ffc'>l</ul>", "<div style='white-space:pre-wrap'>p  q\n  r</div>"};
     Buf t = {0};
     editor_text(e, &t);
     int n = (int)t.n;
@@ -457,13 +577,14 @@ static void test_wire(void) {
         "<h1>Head <a href='https://a.org/x?y=1&amp;z'>link</a></h1><p>one <b>bold <i>both</i></b> <span style='color:#c8385a;font-size:18px;background-color:#ffeeaa'>red</span></p>"
         "<ol start=4><li>four<ul><li>deep ღრმა</ul><li>five</ol><blockquote>said<blockquote>before</blockquote></blockquote><pre>  code\n\ttab</pre><hr>"
         "<table dir=rtl border=1><tr><td style='width:30%'>a<td>b<tr><td colspan=2>c<tr><td>d<td>e</table><p>x<br>y <img src='cid:p1@x' alt='a view' width=40 height=20>"
-        "<table border=1><tr><td>only<td></table><img src='https://a.org/p.png'><u>end</u><s>.</s>";
+        "<table border=1><tr><td>only<td></table><img src='https://a.org/p.png'><u>end</u><s>.</s>"
+        "<table border=1><tr><td rowspan=2 bgcolor='#003366'><font color=white>10<sup>6</sup><td>e<tr><td>f</table><div style='background:#036;color:#fff'>x<sub>2</sub></div>";
     Buf good = {0}, bad_ = {0};
     answer(&good, page, true);
     // The good one is taken over, and is the same as what the parser made
     editor_free(e);
     e = editor_new(true);
-    Paras v, w = html_parse(e, page, -1, false);
+    Paras v, w = html_parse(e, page, -1, false, NULL);
     Buf one = {0}, two = {0};
     paras_html(e, &w, 0, w.n, &one);
     CHECK(wire_take(e, (const u8 *)good.p, good.n, &v), "a good answer");
@@ -840,6 +961,89 @@ static void test_view(void) {
     CHECK(most <= 25, "%d frames for a cursor at rest", most);
 }
 // Every place in random letters: its cursor can be clicked, lines keep to their width, nothing breaks under random input
+// A cell over several columns and rows lies over them all: its words have the room, nobody gets into what is under it, and no line goes through it
+static void test_wide_cells(void) {
+    for (int rtl = 0; rtl < 2; rtl++) {
+        Buf h = {0};
+        buf_fmt(&h, "<div>up</div><table border=1%s><tr><td colspan=3>This head goes over all three of them<tr><td rowspan=2>two rows, a word or more in each<td>b<td>c<tr><td>d<td>e</table><div>below</div>", rtl ? " dir=rtl" : "");
+        show(true, h.p, 400);
+        buf_free(&h);
+        const Grid *g = &e->grid.v[0];
+        const int head = 1, tall = 4, b = 5, d = 8, below = e->doc.n - 1; // paragraphs: 2, 3 lie under the head, 7 under the tall one
+        CHECK(g->rows == 3 && g->cols == 3 && lay_covered(e, 2) && lay_covered(e, 3) && lay_covered(e, 7) && !lay_covered(e, head) && !lay_covered(e, tall) && !lay_covered(e, d), "what lies under what");
+        CHECK(e->box.v[head].w > 370 && lay_of(e, head)->n == 1, "the head has all the room: %.0f, %d lines", e->box.v[head].w, lay_of(e, head)->n);
+        CHECK(fabsf(e->box.v[head].x - g->x[0] - (e->box.v[tall].x - g->x[rtl ? 2 : 0])) < 1, "and begins at the edge: %.0f", e->box.v[head].x);
+        CHECK(e->box.v[tall].y + e->box.v[tall].h <= g->y[3] && g->y[2] - g->y[1] < e->box.v[tall].h, "the tall one stands in both rows");
+        for (int k = 0; k < 3; k++) { click(area.x + 60 + 130 * (float)k, area.y + (g->y[0] + g->y[1]) / 2, 1); CHECK(e->c.p == head, "a click anywhere in it: %d", e->c.p); }
+        click(area.x + (rtl ? 380 : 20), area.y + g->y[3] - 6, 1); CHECK(e->c.p == tall, "low in the tall one: %d", e->c.p);
+        // By the arrows from cell to cell, forward and back, never into what nobody sees
+        key(KEY_HOME, MOD_CTRL);
+        int seen = 0;
+        for (int i = 0; i < 300 && e->c.p < below; i++) { key(KEY_RIGHT, 0); CHECK(!lay_covered(e, e->c.p), "the arrow is under a cell"); seen |= 1 << e->c.p; }
+        CHECK(e->c.p == below && seen & 1 << head && seen & 1 << tall && seen & 1 << b && seen & 1 << d, "through all of them: %x", seen);
+        for (int i = 0; i < 300 && (e->c.p || e->c.b); i++) { key(KEY_LEFT, 0); CHECK(!lay_covered(e, e->c.p), "back, the arrow is under a cell"); }
+        CHECK(!e->c.p && !e->c.b, "and back again");
+        key(KEY_DOWN, 0); CHECK(e->c.p == head, "down: the head, %d", e->c.p); key(KEY_DOWN, 0); CHECK(at(e, e->c.p)->row == 1, "down: the second row");
+        set_sel(e, (Pos){tall, at(e, tall)->n}, (Pos){tall, at(e, tall)->n}); key(KEY_DOWN, 0); CHECK(e->c.p == below, "down from the tall one: out of the table, %d", e->c.p);
+        key(KEY_UP, 0); CHECK(at(e, e->c.p)->row > 0 && !lay_covered(e, e->c.p), "up into it again");
+        set_sel(e, (Pos){head, 0}, (Pos){head, 0});
+        key(KEY_TAB, 0); CHECK(e->c.p == tall, "Tab: %d", e->c.p); key(KEY_TAB, 0); CHECK(e->c.p == b, "Tab: %d", e->c.p); key(KEY_TAB, 0); key(KEY_TAB, 0); CHECK(e->c.p == d, "Tab over the tall one: %d", e->c.p);
+        key(KEY_TAB, MOD_SHIFT); key(KEY_TAB, MOD_SHIFT); key(KEY_TAB, MOD_SHIFT); CHECK(e->c.p == tall, "and back: %d", e->c.p); key(KEY_TAB, MOD_SHIFT); CHECK(e->c.p == head, "and back: %d", e->c.p);
+        key(KEY_END, 0); keys("x"); HAS("<td colspan=\"3\""); HAS("of themx"); HAS("rowspan=\"2\""); // it goes out as it stands here
+        steady(__LINE__);
+        // Backspace at the beginning of what follows a table goes into its last cell, and that may be one that reaches there from the left (or from above)
+        for (int last = 0; last < 2; last++) {
+            show(true, last ? "<table border=1><tr><td>a<td rowspan=2>tall<tr><td>b</table><div>below</div>" : "<table border=1><tr><td>a<td>b<tr><td colspan=2>wide</table><div>below</div>", 400);
+            set_sel(e, (Pos){e->doc.n - 1, 0}, (Pos){e->doc.n - 1, 0});
+            key(KEY_BACKSPACE, 0);
+            CHECK(!lay_covered(e, e->c.p) && !strcmp(at(e, e->c.p)->s, last ? "tall" : "wide") && e->c.b == 4, "backspace after the table: in '%s'", at(e, e->c.p)->s);
+            keys("!"); CHECK(strstr(TEXT(), last ? "tall!" : "wide!"), "and what is typed stands there: %s", TEXT());
+            steady(__LINE__);
+        }
+        show(true, rtl ? "<div>up</div><table border=1 dir=rtl><tr><td colspan=3>head<tr><td>a<td>b<td>c</table>" : "<div>up</div><table border=1><tr><td colspan=3>head<tr><td>a<td>b<td>c</table>", 400);
+        g = &e->grid.v[0];
+        // The line between two columns is no handle where a cell goes over it
+        const float line = g->x[1], was = line, high = area.y + (g->y[0] + g->y[1]) / 2;
+        drag(area.x + line, high, area.x + line + 40, high, 0); CHECK(fabsf(e->grid.v[0].x[1] - was) < 1, "nothing to be drawn there");
+        drag(area.x + line, area.y + g->y[1] + 8, area.x + line + 40, area.y + g->y[1] + 8, 0); CHECK(fabsf(e->grid.v[0].x[1] - was - 40) < 3, "but here: %.0f", e->grid.v[0].x[1] - was);
+    }
+    // A number alone runs as its table does, here as in what goes out (with 279)
+    show(true, "<table border=1 dir=rtl><tr><td>\u05D0\u05D1<td>36<td>ab</table>", 400);
+    CHECK(lay_of(e, 1)->rtl && lay_of(e, 0)->rtl && !lay_of(e, 2)->rtl, "numbers in a table from right to left");
+    { const Lay *l = lay_of(e, 1); CHECK(l->piece[0].x + l->piece[0].w > e->box.v[1].w - 2, "stand at the right: %.0f of %.0f", l->piece[0].x + l->piece[0].w, e->box.v[1].w); }
+    // Any table: no two cells lie over each other, each is there where it is clicked, and none is lost
+    for (int seed = 1; seed <= 150; seed++) {
+        srand((unsigned)seed * 31);
+        Buf h = {0};
+        int words = 0;
+        buf_fmt(&h, "<table border=1%s>", rand() % 3 ? "" : " dir=rtl");
+        for (int r = 1 + rand() % 5; r > 0; r--) {
+            buf_str(&h, "<tr>");
+            for (int c = 1 + rand() % 4; c > 0; c--) buf_fmt(&h, "<td colspan=%d rowspan=%d%s>w%dw%s</td>", rand() % 3 ? 1 : 1 + rand() % 4, rand() % 3 ? 1 : 1 + rand() % 3, rand() % 4 ? "" : " bgcolor=#ffeecc", ++words, rand() % 4 ? "" : " and some more words that need a second line");
+        }
+        buf_str(&h, "</table>");
+        show(true, h.p, (float)(250 + rand() % 400));
+        for (int w = 1; w <= words; w++) { char is[20]; snprintf(is, sizeof is, "w%dw", w); CHECK(strstr(TEXT(), is), "seed %d: %s is lost", seed, is); }
+        for (int p = 0; e->grid.n && p < e->grid.v[0].end; p++) {
+            const ParaBox *b = &e->box.v[p];
+            if (lay_covered(e, p)) { CHECK(!at(e, p)->n, "seed %d: words under a cell", seed); continue; }
+            bool eol;
+            if (b->w > 25) CHECK(lay_hit(e, b->x + b->w / 2, b->y + b->h / 2, &eol).p == p, "seed %d: cell %d is not where it is clicked", seed, p);
+            for (int q = p + 1; q < e->grid.v[0].end; q++) if (!lay_covered(e, q)) {
+                const ParaBox *z = &e->box.v[q];
+                CHECK(b->x + b->w <= z->x + 1 || z->x + z->w <= b->x + 1 || b->y + b->h <= z->y + 1 || z->y + z->h <= b->y + 1 || b->w <= 21 || z->w <= 21, "seed %d: %d lies over %d: %s", seed, p, q, h.p);
+            }
+        }
+        for (int i = 0; i < 25; i++) { // changed, it is still a table that can be shown and written out
+            key(((int[]){KEY_RIGHT, KEY_DOWN, KEY_TAB, KEY_UP, KEY_LEFT})[rand() % 5], 0); CHECK(!lay_covered(e, e->c.p), "seed %d: under a cell", seed);
+            if (!(rand() % 4) && at(e, e->c.p)->tab) cmd_table(e, TB_ROW_ABOVE + rand() % 6);
+            if (!(rand() % 4)) keys("z");
+            step(.01); sound(__LINE__);
+        }
+        steady(__LINE__);
+        buf_free(&h);
+    }
+}
 static void test_places(void) {
     // The first column of a table from right to left stands at the right; clicks and the line between columns know it
     show(true, "<table dir=rtl border=1><tr><td style='width:25%'>aa<td style='width:75%'>bb<tr><td>cc<td>dd</table>", 400);
@@ -857,7 +1061,8 @@ static void test_places(void) {
         int wrong = 0;
         for (int p = 0; p < e->doc.n; p++) {
             const Para *q = at(e, p);
-            if (q->tab && area.w < 200) continue; // columns narrower than a letter
+            if (q->tab && e->box.v[p].w < 24) continue; // columns narrower than a letter
+            if (lay_covered(e, p)) continue; // nobody sees it
             u8 lv[4096];
             if (q->n < 4096 && text_levels(q->s, q->n, -1, lv)) continue; // between two directions a cursor has two places
             for (int b = 0;; b = text_next_cluster(q->s, q->n, b)) {
@@ -1418,6 +1623,14 @@ int main(void) {
     test_paragraphs();
     test_markdown();
     test_html();
+    test_grounds();
+    test_scripts();
+    test_spans();
+    test_loose();
+    test_lines_kept();
+    test_turned();
+    test_numbers();
+    test_small_ones();
     test_tables();
     test_api();
     test_random();
@@ -1437,6 +1650,7 @@ int main(void) {
     test_paste();
     test_pointer();
     test_view();
+    test_wide_cells();
     test_places();
     test_way_out();
     test_drag_out();

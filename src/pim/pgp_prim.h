@@ -6,12 +6,12 @@
 typedef struct { const u8 *p; size_t n; } Bytes;
 
 // ── Reading: running over the end sets bad and yields zeros ─────
-typedef struct { const u8 *p, *end; bool bad; } Rd;
-static inline Rd pgp_rd_of(const void *p, size_t n) { return (Rd){p, (const u8 *)p + n, false}; }
+typedef struct { const u8 *p, *end; bool bad, exact; } Rd; // exact: numbers must be written the one right way, as version 6 wants it
+static inline Rd pgp_rd_of(const void *p, size_t n) { return (Rd){.p = p, .end = (const u8 *)p + n}; }
 static inline size_t pgp_rd_left(const Rd *r) { return (size_t)(r->end - r->p); }
 Bytes pgp_rd_bytes(Rd *r, size_t n);
 u32 pgp_rd_be(Rd *r, int n); // 1 to 4 bytes
-Bytes pgp_rd_mpi(Rd *r);     // without leading zeros
+Bytes pgp_rd_mpi(Rd *r);     // without leading zeros; with r->exact, and any or a wrong length, that is bad
 
 // ── Modes of AES ────────────────────────────────────────────────
 void pgp_cfb_encrypt(const Aes *a, const u8 iv[16], const u8 *in, u8 *out, size_t n);

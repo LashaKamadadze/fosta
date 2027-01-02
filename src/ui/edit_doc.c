@@ -12,12 +12,16 @@ Para *para_new(ParaKind kind) {
 Para *para_like(const Para *p) {
     Para *q = para_new(p->kind);
     q->level = p->level; q->quote = p->quote; q->align = p->align;
-    q->tab = p->tab; q->row = p->row; q->col = p->col; q->weight = p->weight; q->mirror = p->mirror;
+    q->tab = p->tab; q->row = p->row; q->col = p->col; q->weight = p->weight; q->mirror = p->mirror; q->over = p->over;
+    q->ground = p->ground; q->count = p->count;
     q->sty = p->sty;
     return q;
 }
+// Every key makes new paragraphs, and undo keeps the old ones: what was typed lies in dozens of them, a password too. None is
+// given back with its words, whoever it belongs to; that costs nothing beside what made them (780)
 void para_unref(Para *p) {
     if (!p || --p->refs) return;
+    explicit_bzero(p->s, (size_t)p->n);
     lay_free(p->lay);
     free(p->bad);
     free(p->span);
@@ -36,7 +40,13 @@ static size_t room_for(size_t n) { // what a block of n bytes was allocated with
 void para_add(Para *p, const char *s, int n, int sty) {
     if (n <= 0) return;
     size_t had = room_for((size_t)p->n + 1), want = room_for((size_t)p->n + (size_t)n + 1);
-    if (want != had) p->s = xrealloc(p->s, want);
+    if (want != had) { // not realloc, which leaves the old place as it was
+        char *more = xmalloc(want);
+        memcpy(more, p->s, (size_t)p->n + 1);
+        explicit_bzero(p->s, (size_t)p->n);
+        free(p->s);
+        p->s = more;
+    }
     memcpy(p->s + p->n, s, (size_t)n);
     p->n += n;
     p->s[p->n] = 0;
@@ -77,7 +87,7 @@ static u32 sty_slot(const Editor *e, const Sty *s) {
     return h;
 }
 int sty_of(Editor *e, Sty s) {
-    s.flags &= ST_BOLD | ST_ITALIC | ST_UNDERLINE | ST_STRIKE | ST_CODE;
+    s.flags &= ST_BOLD | ST_ITALIC | ST_UNDERLINE | ST_STRIKE | ST_CODE | (s.flags & ST_SUP ? ST_SUP : ST_SUB);
     if (e->stys.n * 2 >= e->sty_cap) {
         free(e->sty_hash);
         e->sty_cap = MAX(32, e->sty_cap * 2);
@@ -339,9 +349,9 @@ Pos doc_delete(Editor *e, Pos a, Pos b) {
     return pos_clamp(e, a);
 }
 static bool joins(const Para *p, bool cell) { return p->kind != P_RULE && (cell || !p->tab); }
-static bool plain_para(const Para *p) { return p->kind == P_BODY && !p->level && !p->quote && p->align < 0; }
+static bool plain_para(const Para *p) { return p->kind == P_BODY && !p->level && !p->quote && p->align < 0 && !p->ground; }
 static void take_look(Para *p, const Para *of) {
-    p->kind = of->kind; p->level = of->level; p->quote = of->quote; p->align = of->align; p->start = of->start;
+    p->kind = of->kind; p->level = of->level; p->quote = of->quote; p->align = of->align; p->start = of->start; p->count = of->count; p->ground = of->ground;
 }
 Pos doc_insert(Editor *e, Pos p, Paras *frag) {
     if (!frag->n) return p;
@@ -349,7 +359,7 @@ Pos doc_insert(Editor *e, Pos p, Paras *frag) {
     int last_tab = 0, new_tab = 0;
     for (int i = 0; i < frag->n; i++) {
         Para *q = frag->v[i];
-        if (t->tab || !q->tab) { q->tab = t->tab; q->row = t->row; q->col = t->col; q->weight = 0; q->mirror = t->mirror; last_tab = 0; continue; }
+        if (t->tab || !q->tab) { q->tab = t->tab; q->row = t->row; q->col = t->col; q->weight = 0; q->mirror = t->mirror; q->over = 0; last_tab = 0; continue; }
         if (q->tab != last_tab) last_tab = q->tab, new_tab = ++e->next_tab;
         q->tab = new_tab;
     }
@@ -426,7 +436,7 @@ Paras doc_copy(Editor *e, Pos a, Pos b) {
     bool inside = same_cell(at(e, a.p), at(e, b.p));
     for (int i = a.p; i <= b.p; i++) {
         Para *q = para_cut(at(e, i), i == a.p ? a.b : 0, i == b.p ? b.b : at(e, i)->n);
-        if (inside && at(e, a.p)->tab) q->tab = 0;
+        if (inside && at(e, a.p)->tab) q->tab = 0, q->over = 0;
         vec_push(&v, q);
     }
     table_fill(&v);
@@ -445,7 +455,7 @@ static void text_flush(Para *p, Buf *t, int sty) {
 }
 Paras text_paras(Editor *e, const char *s, int n, const Para *like, int sty) {
     Paras v = {0};
-    Buf t = {0};
+    Buf t = {.secret = true};
     if (n < 0) n = s ? (int)strlen(s) : 0;
     const char *end = s + n;
     Para *p = para_like(like);
@@ -462,7 +472,12 @@ Paras text_paras(Editor *e, const char *s, int n, const Para *like, int sty) {
             p = para_like(p);
             p->weight = 0;
             vec_push(&v, p);
-        } else if (c == '\t' && (e->rich || e->opt.single_line)) buf_str(&t, e->opt.single_line ? " " : "    ");
+        } else if (c == '\t' && (e->rich || e->opt.single_line)) { // to the next stop, as a terminal does it: so columns stand under each other
+            int at_ = 0;
+            for (int i = 0; i < p->n; i++) at_ += ((u8)p->s[i] & 0xC0) != 0x80;
+            for (size_t i = 0; i < t.n; i++) at_ += ((u8)t.p[i] & 0xC0) != 0x80;
+            for (int k = e->opt.single_line ? 1 : 8 - at_ % 8; k > 0; k--) buf_ch(&t, ' ');
+        }
         else if ((c >= 32 && c != 127 && c != 0xFFFC && c != 0xFEFF && !(c >= 0x80 && c < 0xA0)) || c == '\t') buf_utf8(&t, c);
     }
     text_flush(p, &t, sty);
@@ -476,6 +491,7 @@ static const char *para_broken(const Editor *e, const Para *p) {
     if (p->kind > P_RULE || p->kind == P_QUOTE || p->kind == P_TABLE || p->kind == P_IMAGE) return "a kind that is not kept";
     if (p->quote > 8 || p->level > 8 || p->align < -1 || p->align > 1) return "a level that cannot be";
     if (p->kind == P_RULE && p->n) return "text in a rule";
+    if (p->over > 3 || (p->over && !p->tab)) return "a cell that goes on where there is none";
     if ((int)strlen(p->s) != p->n) return "a wrong length";
     if (p->nspan ? p->span[p->nspan - 1].end != p->n : p->n) return "styles that do not reach the end";
     if (p->sty < 0 || p->sty >= e->stys.n) return "an unknown style";

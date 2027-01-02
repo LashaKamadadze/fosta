@@ -1,6 +1,7 @@
 #include "pim/pgp_mail.h"
 #include "pim/pgp_int.h"
 #include "mail/parts.h"
+#include "pim/mime_code.h"
 
 static void crlf(Buf *b, const char *p, size_t n) {
     for (size_t i = 0; i < n; i++) {
@@ -81,25 +82,23 @@ bool pgp_crypt_ready(CryptKind kind, const char *const *to, char missing[256]) {
     return to && to[0];
 }
 typedef Vec(const char *) Names;
-static void field_drop(Buf *headers, const char *field) { // with the lines that go on with it
-    Buf kept = {0};
-    bool gone = false;
-    size_t n = strlen(field);
-    buf_add(&kept, "", 0);
-    for (const char *p = headers->p, *end = p + headers->n, *e; p < end; p = e) {
-        e = memchr(p, '\n', (size_t)(end - p));
-        e = e ? e + 1 : end;
-        if (*p != ' ' && *p != '\t') gone = (size_t)(e - p) > n && !strncasecmp(p, field, n) && p[n + strspn(p + n, " \t")] == ':';
-        if (!gone) buf_add(&kept, p, (size_t)(e - p));
-    }
-    buf_free(headers);
-    *headers = kept;
+// One of them may come out of a header, where the domain is xn--…, and the other as it was typed (652)
+static bool same_address(const char *a, const char *b) {
+    if (str_ieq(a, b)) return true;
+    char *x = mime_wire_address(a), *y = mime_wire_address(b);
+    const bool same = *x && str_ieq(x, y);
+    free(x), free(y);
+    return same;
+}
+static bool among(const char *const *v, int n, const char *email) {
+    for (int i = 0; i < n; i++) if (same_address(v[i], email)) return true;
+    return false;
 }
 static bool in_field(const char *headers, const char *field, const char *email) {
     Addrs a = {0};
     bool found = false;
     pgp_field_addresses(headers, field, &a);
-    for (int i = 0; i < a.n; i++) { found |= str_ieq(a.v[i].email, email); free(a.v[i].email); }
+    for (int i = 0; i < a.n; i++) { found |= same_address(a.v[i].email, email); free(a.v[i].email); }
     vec_free(&a);
     return found;
 }
@@ -112,7 +111,7 @@ static bool crypt_mail(CryptKind kind, const char *msg, size_t n, const char *fr
     crlf(&whole, msg, n);
     if (!whole.p) buf_add(&whole, "", 0);
     split(&whole, &outer, &inner);
-    if (bcc == BCC_GONE) field_drop(&outer, "Bcc");
+    if (bcc == BCC_GONE) mime_field_drop(&outer, "Bcc");
     // Others can see for which keys a letter was encrypted, so whoever is only in Bcc must be hidden
     Names all = {0}, hidden = {0};
     for (int i = 0; to && to[i]; i++) {
@@ -175,26 +174,22 @@ bool pgp_crypt_mail(CryptKind kind, const char *msg, size_t n, const char *from,
                 const char *pass, Buf *out, char err[CRYPT_ERR]) {
     return crypt_mail(kind, msg, n, from, to, sign, encrypt, pass, BCC_HIDE, out, err);
 }
-bool pgp_crypt_letters(CryptKind kind, const char *msg, size_t n, const char *from, const char *const *to, bool sign, bool encrypt,
+bool pgp_crypt_letters(CryptKind kind, const char *msg, size_t n, const char *from, const char *const *to, const char *const *bcc, bool sign, bool encrypt,
                 const char *pass, Buf *out, char err[CRYPT_ERR]) {
     enum { MOST = 400 << 20 }; // all of them together: they lie in memory at once
-    const char *end = memmem(msg, n, "\r\n\r\n", 4), *other = memmem(msg, n, "\n\n", 2);
-    if (!end || (other && other < end)) end = other;
-    char *head = xstrndup(msg, end ? (size_t)(end - msg) + 1 : n);
-    Names open = {0}, hidden = {0};
-    for (int i = 0; to && to[i]; i++) {
-        bool twice = false, secret = in_field(head, "Bcc", to[i]) && !in_field(head, "To", to[i]) && !in_field(head, "Cc", to[i]) && !str_ieq(to[i], from);
-        for (int k = 0; k < open.n; k++) twice |= str_ieq(open.v[k], to[i]);
-        for (int k = 0; k < hidden.n; k++) twice |= str_ieq(hidden.v[k], to[i]);
-        if (twice) continue;
-        if (secret) vec_push(&hidden, to[i]); else vec_push(&open, to[i]);
+    Names open = {0}, hidden = {0}, all = {0};
+    for (int i = 0; to && to[i]; i++) { vec_push(&all, to[i]); if (!among(open.v, open.n, to[i])) vec_push(&open, to[i]); }
+    for (int i = 0; bcc && bcc[i]; i++) {
+        vec_push(&all, bcc[i]);
+        if (among(open.v, open.n, bcc[i]) || among(hidden.v, hidden.n, bcc[i])) continue;
+        if (same_address(bcc[i], from)) vec_push(&open, bcc[i]); else vec_push(&hidden, bcc[i]); // for the writer it is encrypted anyway
     }
-    free(head);
+    vec_push(&all, NULL);
     bool alone = !open.n && hidden.n, ok;
     if (alone) { vec_push(&open, hidden.v[0]); vec_del(&hidden, 0); }
     if (!encrypt || !hidden.n) {
-        ok = crypt_mail(kind, msg, n, from, to, sign, encrypt, pass, BCC_ALONE, out, err);
-        vec_free(&open), vec_free(&hidden);
+        ok = crypt_mail(kind, msg, n, from, all.v, sign, encrypt, pass, BCC_ALONE, out, err);
+        vec_free(&open), vec_free(&hidden), vec_free(&all);
         return ok;
     }
     vec_push(&open, NULL);
@@ -209,6 +204,6 @@ bool pgp_crypt_letters(CryptKind kind, const char *msg, size_t n, const char *fr
     }
     if (!ok) buf_free(out);
     buf_free(&one);
-    vec_free(&open), vec_free(&hidden);
+    vec_free(&open), vec_free(&hidden), vec_free(&all);
     return ok;
 }

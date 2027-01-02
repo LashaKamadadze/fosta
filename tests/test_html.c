@@ -545,6 +545,54 @@ static void slow(const char *what, const char *head, const char *again, int time
     page_free(d);
     buf_free(&b);
 }
+static void test_wide(void) { // 854: a column far to the right is no secret, a word that lies there alone is
+    for (int kind = 0; kind < 3; kind++) {
+        Buf b = {0}, o = {0}, sel = {0};
+        buf_str(&b, kind == 2 ? "<pre>" : kind ? "<table border=1 dir=rtl><tr>" : "<table border=1 width=5120><tr>");
+        for (int i = 0; i < 60; i++) buf_fmt(&b, kind == 2 ? "<span style=\"color:#a00\">w%02d = a_long_name</span> " : "<td nowrap>w%02d 12345.67</td>", i);
+        buf_str(&b, kind == 2 ? "</pre>" : "</tr></table>");
+        page_sanitize(b.p, b.n, &o);
+        Page *d = html(b.p, 700); page_plain(d, &sel);
+        int quoted = 0, copied = 0; char w[8];
+        for (int i = 0; i < 60; i++) snprintf(w, sizeof w, "w%02d", i), quoted += strstr(o.p, w) != NULL, copied += sel.p && strstr(sel.p, w);
+        CHECK(quoted == 60 && copied == 60, "%d: %d of 60 are quoted, %d copied", kind, quoted, copied);
+        page_free(d), buf_free(&b), buf_free(&o), buf_free(&sel);
+    }
+    static const char *const away[] = {"<div style=\"position:absolute;left:4000px\">SECRET</div>", "<div style=\"margin-left:9999px\">SECRET</div>", "<div style=\"text-indent:-9999px\">SECRET</div>",
+        "<table width=5000><tr><td width=4900>a</td><td>SECRET</td></tr></table>"};
+    for (int i = 0; i < COUNT(away); i++) { Buf b = {0}, o = {0}; buf_fmt(&b, "<p>words of the letter</p>%s", away[i]); page_sanitize(b.p, b.n, &o); CHECK(!strstr(o.p, "SECRET") && strstr(o.p, "words"), "%s: %s", away[i], o.p); buf_free(&b), buf_free(&o); }
+}
+static void test_as_text(void) { // 754, 757: the text part says the same as the letter
+    static const char *const of[][2] = {{"6 × 10<sup>23</sup>, H<sub>2</sub>O", "6 × 10²³, H₂O"}, {"x<sup>n+1</sup> a<sub>max</sub> b <sup>[4]</sup>", "xⁿ⁺¹ a_(max) b [4]"},
+        {"<div style=\"white-space:pre-wrap\">Mon 10\n  Tue 11\n\nWed</div><p>x\ny</p>", "Mon 10\n  Tue 11\n\nWed\n\nx y"}, {"<div style=\"white-space:pre-wrap\">\n<div>a</div>\n<div>b</div>\n</div>", "a\nb"},
+        {"\U0001F468\u200D\U0001F469\u200D\U0001F467 می\u200Cروم a\u200Bb", "\U0001F468\u200D\U0001F469\u200D\U0001F467 می\u200Cروم ab"},
+        {"The price is <s>100</s> <del>90</del> 80", "The price is ~100~ ~90~ 80"}, {"<ol type=\"a\"><li>x</li><li value=\"5\">y</li></ol><ol style=\"list-style-type:upper-roman\"><li>z</li></ol>", "a. x\ne. y\n\nI. z"},
+        {"<blockquote><sup>1</sup> theirs</blockquote>", "> ¹ theirs"}, {"<p>x</p><p><sup>2</sup> note<br><sup>n+1</sup></p>", "x\n\n² note\nⁿ⁺¹"}, {"a<br><sup> </sup><sup><p>b</p></sup>", "a\n\nb"}}; // 853
+    for (int i = 0; i < COUNT(of); i++) {
+        Buf b = {0};
+        page_to_text(of[i][0], strlen(of[i][0]), &b);
+        CHECK(str_eq(b.p, of[i][1]), "%s: %s", of[i][0], b.p);
+        buf_free(&b);
+    }
+}
+static void lines_are(const char *text, int want) { // how many of its lines stand on one of their own
+    DocOptions o = options(false);
+    Page *d = page_text(text, strlen(text), false, &o);
+    Buf b = {0};
+    page_layout(d, 700, 1);
+    page_plain(d, &b);
+    int n = 1;
+    for (const char *k = b.p; *k; k++) n += *k == '\n';
+    buf_free(&b);
+    CHECK(n == want, "%d lines, not %d: %s", n, want, text);
+    page_free(d);
+}
+static void test_lines_apart(void) { // 769: what nobody's program has broken is not put together
+    lines_are("https://example.com/files/annual-report-2025-final-version-for-print.pdf\nhttps://example.com/files/annual-report-2025-final-version-for-screen.pdf\nhttps://example.com/files/annual-report-2025-final-version-for-blind.pdf", 3);
+    lines_are("Bring to the meeting on Monday, everyone from the first floor (kitchen):\nKnives\nForks", 3);
+    lines_are("https://example.com/files/annual-report-2025-final-version-for-print.pdf\nTamar will bring it.", 2);
+    lines_are("This paragraph was broken by the program of whoever wrote it, which does so\nbehind every seventy-second letter or a little later: it is a single paragraph\nfor whoever reads it: not three lines.", 1);
+}
 static void test_slow(void) {
     slow("nested blocks", "", "<div>", 100000, "");
     slow("a long list", "<ol>", "<li>x", 20000, "");
@@ -1176,6 +1224,9 @@ int main(int argc, char **argv) {
     test_carousel();
     test_histories();
     test_styles_interned();
+    test_as_text();
+    test_wide();
+    test_lines_apart();
     test_slow();
     image_free(square);
     image_free(logo);

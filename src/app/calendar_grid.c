@@ -10,9 +10,13 @@
 #define STRIP_ROW 24.0f
 enum { STRIP_ROWS = 4 }; // shown before "3 more"
 
-static struct { int to; bool wanted; bool strip_open; float second; } g = {.to = -1}; // second: where the times of the other zone stand
+static struct {
+    float second;       // where the times of the other zone stand
+    bool letter;        // one is held over the hours: `over` is the time it would become an event at
+    Span over;
+} g;
 
-void grid_scroll_to(int minute) { g.to = minute; g.wanted = true; }
+void grid_scroll_to(int minute) { cal.hour_to = minute; cal.hour_wanted = true; }
 
 // Where everything is in this frame
 typedef struct {
@@ -30,12 +34,12 @@ static Day day_at_x(const Geo *q, Day first, float x) { return first + CLAMP((in
 // ── One event ───────────────────────────────────────────────────
 // How strong the wash is. Not answered yet: only an outline, to be filled in
 static float strength_of(const Item *it, bool hot, bool past) {
-    EventLook look = event_look(it->e);
-    return (look == LOOK_NORMAL ? past ? .5f : 1 : look == LOOK_MAYBE ? .45f : 0) + (hot || cal_is_chosen(it) ? .55f : 0);
+    EventLook look = event_look(it);
+    return (look == LOOK_NORMAL ? past ? .5f : 1 : look == LOOK_MAYBE ? .45f : 0) + (hot || cal_is_chosen(it) || it->e == cal.asked ? .55f : 0);
 }
 static void slip(UI *ui, Rect r, const Item *it, bool hot, bool lifted, bool past) {
-    EventLook look = event_look(it->e);
-    bool chosen = cal_is_chosen(it);
+    EventLook look = event_look(it);
+    bool chosen = cal_is_chosen(it) || it->e == cal.asked;
     cal_drawn(it, r);
     float radius = MIN(6, r.h / 3);
     if (lifted) dl_shadow(ui->d, r, radius, 18, 6, ui->t->shadow);
@@ -45,7 +49,7 @@ static void slip(UI *ui, Rect r, const Item *it, bool hot, bool lifted, bool pas
 }
 static void slip_words(UI *ui, Rect r, const Item *it, Span s, bool hot, bool past, bool live) {
     const CalEvent *e = it->e;
-    bool struck = event_look(e) == LOOK_DECLINED;
+    bool struck = event_look(it) == LOOK_DECLINED;
     // Events that are over have less ink under them; their words stay readable
     Color pen = struck ? ui->t->text2 : cal_pen(e, strength_of(it, hot, past)), quiet = pen;
     TextStyle head = medium(ui, T_SMALL), small = ui_type(ui, T_TINY);
@@ -125,8 +129,10 @@ static void slip_words(UI *ui, Rect r, const Item *it, Span s, bool hot, bool pa
 // What is about to be made: its time, and its name as far as it is written
 static bool made_now(Span *s) {
     if (hold.kind == HOLD_NEW) { *s = hold.now; return true; }
+    if (g.letter) { *s = g.over; return true; }
     return cal_quick_span(s);
 }
+static const char *made_title(void) { return hold.kind ? "" : g.letter ? cal_letter_title() : cal_quick_title(); }
 static void ghost(UI *ui, Rect r, Span s, bool named) {
     const Theme *t = ui->t;
     dl_rect(ui->d, r, mix(t->sheet, t->accent, t->dark ? .18f : .28f), 6);
@@ -135,7 +141,7 @@ static void ghost(UI *ui, Rect r, Span s, bool named) {
     char a[16], range[48];
     clock_text(a, sizeof a, s.from);
     range_text(range, sizeof range, s.from, s.to);
-    const char *when = text_width_l(ui->d, ui_type(ui, T_SMALL), range, (int)strlen(range)) < r.w - 11 ? range : a, *title = hold.kind ? "" : cal_quick_title();
+    const char *when = text_width_l(ui->d, ui_type(ui, T_SMALL), range, (int)strlen(range)) < r.w - 11 ? range : a, *title = made_title();
     TextStyle st = medium(ui, T_SMALL), small = ui_type(ui, T_TINY);
     Rect in = rect(r.x + 7, r.y, r.w - 11, r.h);
     if (!*title) { ui_text(ui, rect(in.x, in.y + (r.h < 28 ? 0 : 3), in.w, MIN(r.h, 20)), T_SMALL, t->text, -1, when); return; }
@@ -185,7 +191,7 @@ static void day_events(UI *ui, const Geo *q, Day d, float x, const Item *it, int
             if (hit.pressed) armed = at_top ? HOLD_START : at_end ? HOLD_END : HOLD_MOVE, armed_minute = minute_at(q, ui->my);
             if (hit.dragging && edit) hold_begin(armed, e, e->span, d, armed_minute);
             else item_hit(e, &hit, r);
-            if (cal_is_chosen(e) && ui_focus_visible(ui, id)) ui_focus_ring(ui, r, 6); // one stop for Tab, the arrows go on from there
+            if (cal_is_chosen(e) && ui_focus_visible(ui, cal.chosen_id = id)) ui_focus_ring(ui, r, 6); // one stop for Tab, the arrows go on from there
             char when[128];
             span_text(when, sizeof when, e->span);
             ui_access(ui, id, r, "event", event_title(e->e), when);
@@ -207,20 +213,19 @@ static void held_event(UI *ui, const Geo *q, Day d, float x, const Item *it, int
 }
 
 // ── The pointer over the hours ──────────────────────────────────
+static void scroll_along(UI *ui, Rect view, float *offset, float push) { // near the edge the page goes with what is held
+    *offset = CLAMP(*offset + CLAMP(push, -40, 40) * (float)MIN(ui->dt, .05) * 12, 0, MAX(24 * cal.hour_h + 2 * TOP_PAD - view.h, 0));
+    ui_repaint(ui);
+}
 static void hold_track(UI *ui, const Geo *q, Day first, float *offset, Rect strip, Rect view) {
     if (!hold.kind || hold.parked) return;
     if (ui_key(ui, KEY_ESC, 0)) { hold_cancel(); ui_capture_escape(ui); return; }
     ui_capture_escape(ui);
     ui_track(ui);
     ui_cursor(ui, hold.kind == HOLD_MOVE ? CUR_GRABBING : hold.kind == HOLD_NEW ? CUR_DEFAULT : CUR_ROW_RESIZE);
-    // Near the edge the page scrolls along
     float push = ui->my < view.y + 24 ? ui->my - view.y - 24 : ui->my > view.y + view.h - 24 ? ui->my - view.y - view.h + 24 : 0;
     bool over_strip = ui->my < strip.y + strip.h && strip.h > 0;
-    if (push != 0 && !over_strip) {
-        float max = 24 * cal.hour_h + 2 * TOP_PAD - view.h;
-        *offset = CLAMP(*offset + CLAMP(push, -40, 40) * (float)MIN(ui->dt, .05) * 12, 0, MAX(max, 0));
-        ui_repaint(ui);
-    }
+    if (push != 0 && !over_strip) scroll_along(ui, view, offset, push);
     Day d = day_at_x(q, first, ui->mx);
     int m = CLAMP(minute_at(q, ui->my), 0, DAY_MIN);
     Span s = hold.was;
@@ -288,7 +293,7 @@ static int rows_of(const Bar *b, int n) {
     return rows;
 }
 static void strip_page(UI *ui, const Geo *q, Rect strip, Day first, float dx, const Item *it, const Bar *b, int n, bool live) {
-    int rows = rows_of(b, n), shown = g.strip_open || rows <= STRIP_ROWS ? rows : STRIP_ROWS - 1;
+    int rows = rows_of(b, n), shown = cal.strip_open || rows <= STRIP_ROWS ? rows : STRIP_ROWS - 1;
     Day now = today();
     for (int i = 0; i < n; i++) {
         const Item *e = &it[b[i].tag];
@@ -302,21 +307,21 @@ static void strip_page(UI *ui, const Geo *q, Rect strip, Day first, float dx, co
             hot = h.hover;
             if (h.dragging && cal_can_edit(e->e) && e->span.all_day) hold_begin(HOLD_MOVE, e, e->span, day_at_x(q, first, ui->mx - h.drag_dx), 0);
             else item_hit(e, &h, r);
-            if (cal_is_chosen(e) && ui_focus_visible(ui, id)) ui_focus_ring(ui, r, 6); // one stop for Tab, the arrows go on from there
+            if (cal_is_chosen(e) && ui_focus_visible(ui, cal.chosen_id = id)) ui_focus_ring(ui, r, 6); // one stop for Tab, the arrows go on from there
             char when[128];
             span_text(when, sizeof when, e->span);
             ui_access(ui, id, r, "event", event_title(e->e), when);
         }
         slip(ui, r, e, hot, hold_item(e), past);
-        Color pen = event_look(e->e) == LOOK_DECLINED ? ui->t->text2 : cal_pen(e->e, strength_of(e, hot, past));
-        label_struck(ui, medium(ui, T_SMALL), rect(r.x + 7, r.y, r.w - 12, r.h), pen, event_title(e->e), event_look(e->e) == LOOK_DECLINED);
+        Color pen = event_look(e) == LOOK_DECLINED ? ui->t->text2 : cal_pen(e->e, strength_of(e, hot, past));
+        label_struck(ui, medium(ui, T_SMALL), rect(r.x + 7, r.y, r.w - 12, r.h), pen, event_title(e->e), event_look(e) == LOOK_DECLINED);
     }
     if (shown < rows)
         for (int c = 0; c < q->n; c++) {
             int more = 0;
             for (int i = 0; i < n; i++) more += b[i].row >= shown && b[i].first <= first + c && b[i].last >= first + c;
             Rect r = rect(q->days.x + dx + (float)c * q->col + 1, strip.y + 2 + (float)shown * STRIP_ROW, q->col - 7, STRIP_ROW - 3);
-            if (more && ui_button(ui, ID("strip-more%d", c), r, IC_NONE, arena_printf(&ui->frame, tr("%d more"), more), BTN_QUIET | BTN_SMALL | BTN_LEFT_ALIGN)) g.strip_open = true;
+            if (more && ui_button(ui, ID("strip-more%d", c), r, IC_NONE, arena_printf(&ui->frame, tr("%d more"), more), BTN_QUIET | BTN_SMALL | BTN_LEFT_ALIGN)) cal.strip_open = true;
         }
     Span q_s;
     bool made = live && made_now(&q_s) && q_s.all_day;
@@ -324,8 +329,34 @@ static void strip_page(UI *ui, const Geo *q, Rect strip, Day first, float dx, co
         Day a = MAX(q_s.first, first), z = MIN(q_s.last, first + q->n - 1);
         Rect r = rect(q->days.x + dx + (float)(a - first) * q->col + 1, strip.y + 2 + (float)MIN(rows, shown) * STRIP_ROW, (float)(z - a + 1) * q->col - 7, STRIP_ROW - 3);
         ghost(ui, r, q_s, false);
-        if (!hold.kind) ui_text(ui, inset(r, 7, 0), T_SMALL, ui->t->text, -1, cal_quick_title());
+        ui_text(ui, inset(r, 7, 0), T_SMALL, ui->t->text, -1, made_title());
     }
+}
+
+// ── A letter over the hours ─────────────────────────────────────
+static void letter_over(UI *ui, const Geo *q, Day first, float *offset, Rect strip, Rect view) {
+    const u64 page = (u64)(u32)first << 20 | (u32)(i32)*offset << 1 | 1; // this hour, for as long as nobody turns the page or scrolls
+    ui_drop_for(ui, page + 2);
+    const bool was = g.letter, whole_day = ui_drag_over(ui, strip, "emails");
+    ui_drop_for(ui, page);
+    g.letter = whole_day || ui_drag_over(ui, view, "emails");
+    ui_drop_for(ui, 0);
+    if (g.letter != was) ui_repaint(ui);
+    if (!g.letter) return;
+    ui_track(ui);
+    ui_drag_drawn(ui);
+    const Day d = day_at_x(q, first, ui->mx);
+    const float push = whole_day ? 0 : ui->my < view.y + 24 ? ui->my - view.y - 24 : ui->my > view.y + view.h - 24 ? ui->my - view.y - view.h + 24 : 0;
+    if (push != 0) scroll_along(ui, view, offset, push);
+    const int m = CLAMP(minute_at(q, ui->my) / 30 * 30, 0, DAY_MIN - 60);
+    g.over = whole_day ? (Span){.first = d, .last = d, .to = DAY_MIN, .all_day = true} : (Span){.first = d, .last = d, .from = m, .to = m + 60};
+    size_t n;
+    ui_drop_for(ui, whole_day ? page + 2 : page);
+    const int *v = ui_drop(ui, whole_day ? strip : view, "emails", &n);
+    ui_drop_for(ui, 0);
+    if (!v) return;
+    g.letter = false;
+    cal_event_from(v, (int)(n / sizeof *v), &g.over);
 }
 
 // ── The names of the days ───────────────────────────────────────
@@ -346,23 +377,28 @@ static void heads_page(UI *ui, const Geo *q, Rect head, Day first, float dx, boo
         TextStyle st = num;
         st.weight = is_now ? 600 : 400;
         float w = text_width_l(ui->d, st, n, (int)strlen(n)), cy = head.y + 10 + ui_line(ui, 33);
-        Rect chip = rect(x + 3, cy - 14, w + 12, 28);
+        const float nx = x + (is_now ? MAX(9, 19 - w / 2) : 9); // the ring of today begins inside its own column, also around a single digit
+        Rect chip = rect(nx - 6, cy - 14, w + 12, 28);
         if (live) {
             Hit h = ui_hit(ui, ID("head%d", d), r);
             if (h.hover && q->n > 1) dl_rect(ui->d, chip, t->hover, 6), ui_cursor(ui, CUR_POINTER);
             else if (d == cal.day && !is_now && q->n > 1) dl_rect(ui->d, chip, t->select, 6);
-            if (h.clicked) cal_go(d, q->n > 1 ? CAL_DAY : CAL_WEEK);
+            if (h.clicked && cal.beside) cal.pick = true;
+            else if (h.clicked) cal_go(d, q->n > 1 ? CAL_DAY : CAL_WEEK);
+            if (d == cal.day) cal.day_id = ID("head%d", d);
             if (d == cal.day && ui_focus_visible(ui, ID("head%d", d))) ui_focus_ring(ui, chip, 6);
             char name[96];
             day_text_long(name, sizeof name, d);
             ui_access(ui, ID("head%d", d), r, "button", name, is_now ? "today" : NULL);
         }
+        if (live) items_left_say(ui, ID("left%d", d), rect(x + 60, head.y + 10, q->col - 70, ui_line(ui, 16)), d, 1);
         float base = cy + st.size * .36f;
-        dl_text(ui->d, st, x + 9, base, c, n, (int)strlen(n));
-        if (is_now) today_ring(ui, x + 9 + w / 2, cy, 17, q->col > 78);
+        dl_text(ui->d, st, nx, base, c, n, (int)strlen(n));
+        if (is_now) today_ring(ui, nx + w / 2, cy, 17, q->col > 78);
         if (q->n == 1) {
-            float at = x + (is_now ? 66 : 9 + w + 10);
-            dl_text(ui->d, small, at, cy + small.size * .36f, t->text2, month_name(m), (int)strlen(month_name(m)));
+            float at = (is_now ? MAX(x + 66, nx + w / 2 + 46) : x + 9 + w + 10); // clear of the waves
+            float end = at + dl_text(ui->d, small, at, cy + small.size * .36f, t->text2, month_name(m), (int)strlen(month_name(m)));
+            if (cal.beside) dl_icon(ui->d, IC_CHEVRON_DOWN, end + 4, cy - 6, 14, t->text3); // the small month opens from here
         }
     }
 }
@@ -386,6 +422,7 @@ static void zone_corner(UI *ui, Rect r) {
         // The globe shows up under the pointer or the keyboard; the corner stays quiet otherwise
         Rect gl = rect(r.x + 9, r.y + 30, 26, 26);
         bool near = ui_hit(ui, ID("cal-corner"), r).hover || ui_has_focus(ui, id) || ui_menu_is_open(ui, fixed_id("cal-zones"));
+        if (cal.beside) return;
         if (near && ui_icon_button(ui, id, gl, IC_GLOBE, tr("Show a second time zone"), BTN_SMALL)) ui_menu_open_rect(ui, fixed_id("cal-zones"), gl);
         if (!near) ui_focusable(ui, id, gl), ui_access(ui, id, gl, "button", tr("Show a second time zone"), NULL);
     } else {
@@ -443,14 +480,14 @@ void grid_view(Rect r) {
         Day e;
         cal_period(pages[p].day, cal.mode, &start[p], &e);
         // A held event may have left its own page
-        n[p] = items_between(start[p] - (hold.kind ? 370 : 0), e + (hold.kind ? 370 : 0), &it[p]);
+        n[p] = items_drawn(start[p] - (hold.kind ? 370 : 0), e + (hold.kind ? 370 : 0), &it[p]);
         nb[p] = strip_rows(ui, start[p], q.n, it[p], n[p], &bars[p]);
         if (p == 0) rows = rows_of(bars[p], nb[p]);
     }
     Span made;
     if (made_now(&made) && made.all_day) rows++;
-    int shown = g.strip_open ? rows : MIN(rows, STRIP_ROWS);
-    if (rows <= STRIP_ROWS) g.strip_open = false;
+    int shown = cal.strip_open ? rows : MIN(rows, STRIP_ROWS);
+    if (rows <= STRIP_ROWS) cal.strip_open = false;
     float sh = ui_anim(ui, ID("cal-strip"), rows ? (float)shown * STRIP_ROW + 5 : 14, .14f);
     Rect strip = cut_top(&r, roundf(sh));
     Rect over = rect(q.days.x, head.y, width, head.h + strip.h);
@@ -458,28 +495,26 @@ void grid_view(Rect r) {
     // Hours
     Id sid = ID("cal-hours");
     float content = 24 * cal.hour_h + 2 * TOP_PAD;
-    if (g.wanted) {
+    if (cal.hour_wanted) {
         int m;
         Day d = day_of(time(NULL), NULL, &m);
         // From seven in the morning, or as late as it takes to see now and what follows
-        int to = g.to >= 0 ? g.to : m;
+        int to = cal.hour_to >= 0 ? cal.hour_to : m;
         float want = d >= first && d <= last ? (float)m / 60 * cal.hour_h - r.h * .5f : 0;
         want = CLAMP(MAX(want, 7 * cal.hour_h - 4), 0, MAX(0, content - r.h));
-        if (g.to >= 0) {
+        if (cal.hour_to >= 0) {
             ui_scroll_to(ui, sid, TOP_PAD + (float)to / 60 * cal.hour_h - 40, MIN(160, r.h - 1)); // stays where it is when that is in sight
         } else *ui_scroll_offset(ui, sid) = want;
-        g.wanted = false;
+        cal.hour_wanted = false;
     }
-    // ctrl and the wheel: taller or shorter hours, around the pointer
-    if (ui->mods & MOD_CTRL && inside(r, ui->mx, ui->my)) {
-        float wx, wy;
-        if (ui_wheel(ui, r, &wx, &wy) && wy != 0) {
-            float *off = ui_scroll_offset(ui, sid), at = (ui->my - r.y + *off - TOP_PAD) / cal.hour_h;
-            cal.hour_h = CLAMP(cal.hour_h * expf(-wy * .004f), 32, 128);
-            *off = CLAMP(at * cal.hour_h + TOP_PAD - (ui->my - r.y), 0, MAX(0, 24 * cal.hour_h + 2 * TOP_PAD - r.h));
-            content = 24 * cal.hour_h + 2 * TOP_PAD;
-            setting_set("calendar.hour", arena_printf(&ui->frame, "%.0f", (double)cal.hour_h));
-        }
+    // Ctrl and the wheel, or a pinch: taller or shorter hours, around the pointer
+    const float larger = ui_zoom(ui, ID("cal-zoom"), r);
+    if (larger != 1) {
+        float *off = ui_scroll_offset(ui, sid), at = (ui->my - r.y + *off - TOP_PAD) / cal.hour_h;
+        cal.hour_h = CLAMP(cal.hour_h * larger, 32, 128);
+        *off = CLAMP(at * cal.hour_h + TOP_PAD - (ui->my - r.y), 0, MAX(0, 24 * cal.hour_h + 2 * TOP_PAD - r.h));
+        content = 24 * cal.hour_h + 2 * TOP_PAD;
+        setting_set("calendar.hour", arena_printf(&ui->frame, "%.0f", (double)cal.hour_h));
     }
     Scroll s = ui_scroll_begin(ui, sid, r, content);
     q.top = r.y - *s.offset + TOP_PAD;
@@ -557,7 +592,7 @@ void grid_view(Rect r) {
             char text[16];
             clock_text(text, sizeof text, at[i]);
             float y = roundf(y_of(&q, at[i]));
-            dl_rect(ui->d, rect(r.x + 8, y - 9, times - 10, 18), t->sheet, 0);
+            dl_rect(ui->d, rect(r.x + 8, y - 9, times - 10, 18), cal.beside ? t->desk : t->sheet, 0);
             TextStyle st = ui_type(ui, T_TINY);
             st.weight = 600;
             dl_label(ui->d, st, rect(r.x + 14, y - 8, times - 14, 16), -1, t->text, text, (int)strlen(text));
@@ -569,7 +604,7 @@ void grid_view(Rect r) {
             float px = ui->mx - gh.drag_dx, py = ui->my - gh.drag_dy;
             Day d = day_at_x(&q, first, px);
             hold_begin(HOLD_NEW, NULL, (Span){.first = d, .last = d}, d, CLAMP(minute_at(&q, py), 0, DAY_MIN - STEP));
-        } else if (gh.double_clicked && cal_default()) {
+        } else if ((gh.double_clicked || (cal.beside && gh.clicked)) && cal_default()) { // beside the mail one press is enough
             int m = CLAMP(minute_at(&q, ui->my) / 30 * 30, 0, DAY_MIN - 60);
             Day d = day_at_x(&q, first, ui->mx);
             Span made_here = {.first = d, .last = d, .from = m, .to = m + 60};
@@ -581,6 +616,7 @@ void grid_view(Rect r) {
     }
     hold_track(ui, &q, start[0], s.offset, over, hours);
     ui_scroll_end(ui, &s);
+    letter_over(ui, &q, start[0], s.offset, over, hours);
 
     // The heads and the strip lie over the hours
     dl_rect(ui->d, rect(q.days.x, strip.y + strip.h - 1, width, 1), t->line, 0);

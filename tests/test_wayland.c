@@ -43,7 +43,7 @@ static int seats = 1;
 static bool old; // a compositor with version 1 of the basics only
 static Buf in;
 static int fds_got[64], nfds;
-static struct { int commits, attaches, damages, acks, dest_w, dest_h; int cursors, hot_x, drags; u32 move_seat, dragged; char last_token[64]; } seen;
+static struct { u32 hint, purpose; char around[40]; int commits, attaches, damages, acks, dest_w, dest_h; int cursors, hot_x, drags; u32 move_seat, dragged; char last_token[64]; } seen;
 static u32 last_frame, last_buffer, attached;
 // What each configure asked for, by serial, and what the buffers hold: checked at every commit
 enum { SIZES = 256 };
@@ -155,6 +155,8 @@ static void request(u32 id, int op, const u32 *a, size_t words) {
     else if (IS("wl_data_device_manager", 1)) made(a[0], "device");
     else if (IS("zwp_primary_selection_device_manager_v1", 1)) made(a[0], "primary");
     else if (IS("zwp_text_input_manager_v3", 1)) made(a[0], "text");
+    else if (IS("text", 3)) snprintf(seen.around, sizeof seen.around, "%.*s", (int)a[0], (const char *)(a + 1));
+    else if (IS("text", 5)) seen.hint = a[0], seen.purpose = a[1];
     else if (IS("xdg_activation_v1", 1)) made(a[0], "token");
     else if (IS("xdg_activation_v1", 2)) snprintf(seen.last_token, sizeof seen.last_token, "%.*s", (int)MIN(a[0], 60u), (const char *)(a + 1));
 }
@@ -226,12 +228,13 @@ static void on_event(Window *w, const Event *e, void *user UNUSED) {
     case EV_MOTION: if (e->touch) buf_fmt(&events, "at%.0f,%.0f ", e->x, e->y); break;
     case EV_SCROLL: buf_fmt(&events, "%sscroll %.0f,%.0f%s%s ", e->mods & MOD_CTRL ? "ctrl+" : "", e->dx, e->dy, e->smooth ? "~" : "", e->stop ? "." : ""); break;
     case EV_LEAVE: buf_str(&events, "leave "); break;
+    case EV_CANCEL: buf_str(&events, "cancel "); break;
     case EV_FOCUS: buf_fmt(&events, "focus%d ", e->focused); break;
     case EV_RESIZE: win_size(w, &ww, &h, &s); buf_fmt(&events, "size %.0fx%.0f*%.2f ", ww, h, s); break;
     case EV_CLOSE: buf_str(&events, "close "); break;
-    case EV_DRAG_OVER: buf_fmt(&events, "over %s ", e->mimes[0] ? e->mimes[0] : "-"); win_drag_accept(w, "text/uri-list", false); break;
-    case EV_DRAG_LEAVE: buf_str(&events, "dragleave "); break;
-    case EV_DROP: buf_fmt(&events, "drop %s %s ", e->mime, (const char *)e->data); break;
+    case EV_DRAG_OVER: if (e->landed) buf_fmt(&events, "lands%d ", e->landed); else buf_fmt(&events, "over %s ", e->mimes[0] ? e->mimes[0] : "-"); win_drag_accept(w, "text/uri-list", false); break;
+    case EV_DRAG_LEAVE: if (e->landed) buf_fmt(&events, "lost%d ", e->landed); else buf_str(&events, "dragleave "); break;
+    case EV_DROP: buf_fmt(&events, "drop%d %s %s ", e->landed, e->mime, (const char *)e->data); break;
     default: break;
     }
 }
@@ -352,11 +355,18 @@ static void touch(void) {
     finger(0, 5, 30, 30);
     hold();
     finger(2, 5, 60, 40);
-    finger(0, 6, 90, 90); // a second finger does not disturb it
+    finger(0, 6, 90, 90); // a second finger gives it up: what was carried goes back and is not let go of where it happens to be, for nobody lifts two fingers on purpose over the trash
     finger(2, 5, 70, 50);
     finger(1, 5, 0, 0);
     finger(1, 6, 0, 0);
-    expect("scroll 0,0~ at30,30 down0@30,30*1 at60,40 at70,50 up0@70,50*1 leave ");
+    expect("scroll 0,0~ at30,30 down0@30,30*1 at60,40 cancel up0@-10000,-10000*1 leave ");
+    // one that only holds, and has moved nothing yet: the second one does not disturb it, and lifted it asks for the menu
+    finger(0, 5, 30, 30);
+    hold();
+    finger(0, 6, 90, 90);
+    finger(1, 5, 0, 0);
+    finger(1, 6, 0, 0);
+    expect("scroll 0,0~ at30,30 at30,30 down1@30,30*1 up1@30,30*1 leave ");
     // Two fingers: tap, scroll, pinch
     finger(0, 1, 100, 100);
     finger(0, 2, 150, 100);
@@ -383,7 +393,7 @@ static void touch(void) {
     hold();
     finger(2, 1, 100, 150);
     finger(3, 0, 0, 0);
-    expect("scroll 0,0~ at100,100 down0@100,100*1 at100,150 up0@-10000,-10000*1 leave ");
+    expect("scroll 0,0~ at100,100 down0@100,100*1 at100,150 cancel up0@-10000,-10000*1 leave ");
     finger(0, 1, 100, 100);
     finger(2, 1, 100, 120);
     turn();
@@ -492,6 +502,16 @@ static void keyboard(Window *w) {
     event(t, 3, "s", "漢");
     event(t, 5, "u", 2u);
     expect("preedit かん preedit  text 漢 ");
+    // A password: it is told what it is, and nothing of it (672)
+    win_text_input(w, true, rect(1, 2, 3, 4), "dear", 4, 4);
+    expect("");
+    assert(!strcmp(seen.around, "dear") && !seen.hint && !seen.purpose);
+    win_text_input(w, true, rect(1, 2, 3, 4), NULL, 0, 0);
+    expect("");
+    assert(!*seen.around && seen.hint == 0xC0 && seen.purpose == 8);
+    win_text_input(w, true, rect(1, 2, 3, 4), "", 0, 0);
+    expect("");
+    assert(!seen.hint && !seen.purpose);
 }
 static void pointer(void) {
     u32 p = find("pointer"), s = find("surface");
@@ -569,7 +589,31 @@ static void clipboard_and_drops(void) {
     turn();
     assert(nfds == 1 && write(fds_got[0], "file:///x", 9) == 9);
     forget_fds();
-    expect("drop text/uri-list file:///x ");
+    expect("lands1 drop1 text/uri-list file:///x ");
+    // Two on their way: what belongs to which is told by a number, in whatever order they come
+    int mine[3];
+    for (int i = 0; i < 3; i++) {
+        offer++;
+        event(d, 0, "u", offer);
+        made(offer & 0xFFF, "");
+        event(offer, 0, "s", "text/uri-list");
+        event(d, 1, "uuffu", 81u, s, 1.0, 2.0, offer);
+        event(d, 4, "");
+        turn();
+        assert(nfds == 1 && (mine[i] = dup(fds_got[0])) >= 0);
+        forget_fds();
+    }
+    expect("over text/uri-list lands2 over text/uri-list lands3 over text/uri-list lands4 ");
+    assert(write(mine[1], "file:///b", 9) == 9);
+    close(mine[1]);
+    turn();
+    assert(write(mine[0], "file:///a", 9) == 9);
+    close(mine[0]);
+    turn();
+    expect("drop3 text/uri-list file:///b drop2 text/uri-list file:///a ");
+    close(mine[2]); // nothing in it: an empty list
+    turn();
+    expect("drop4 text/uri-list  ");
 }
 
 static u32 second(const char *kind, u32 first) { for (u32 i = first + 1; i < OBJS; i++) if (!strcmp(objs[i].kind, kind)) return i; return 0; }

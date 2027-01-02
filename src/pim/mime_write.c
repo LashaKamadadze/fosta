@@ -1,4 +1,5 @@
 // Messages, put together: RFC 5322, 2045 to 2049, 2231, 3676.
+#include "pim/civil.h"
 #include "pim/mime_code.h"
 #include <time.h>
 
@@ -112,7 +113,7 @@ static void punycode(const char *s, size_t n, Buf *out) {
         code++;
     }
 }
-static char *wire_address(const char *email) {
+char *mime_wire_address(const char *email) {
     Buf b = {0};
     buf_add(&b, "", 0);
     char *s = clean(email), *at = strrchr(s, '@');
@@ -137,7 +138,7 @@ static void put_addrs(Buf *out, const char *name, const Addrs *a) {
     Line l = {out, 0};
     bool any = false;
     for (int i = 0; i < a->n; i++) {
-        char *mail = wire_address(a->v[i].email), *who = clean(a->v[i].name);
+        char *mail = mime_wire_address(a->v[i].email), *who = clean(a->v[i].name);
         if (*mail) {
             if (!any) { put(&l, name, strlen(name)); put(&l, ": ", 2); }
             else {
@@ -221,7 +222,7 @@ static void flow(const char *s, Buf *out) { // format=flowed: soft line ends aft
                 cut = NULL;
                 for (const char *t = q; t < end; t++) {
                     if (((u8)*t & 0xC0) != 0x80) c++;
-                    if (*t == ' ' && t + 1 < end && t[1] != ' ' && (c <= 74 || !cut)) cut = t + 1;
+                    if (*t == ' ' && t + 1 < end && t[1] != ' ' && (c <= 74 || !cut) && !(t - q == 2 && !memcmp(q, "--", 2))) cut = t + 1; // "-- " alone on a line would begin the signature
                     if (c > 74 && cut) break;
                 }
                 if (!cut) cut = end;
@@ -287,9 +288,12 @@ static void put_name(Buf *out, const char *param, const char *name) { // RFC 223
     }
     buf_free(&e);
 }
+static u64 marks; // in a box, which may not ask for chance: what they are made of, one after the other. 0: of chance
+void mime_marks(u64 seed) { marks = seed; }
 static void boundary_new(char out[40]) {
     u8 r[12];
-    random_bytes(r, sizeof r);
+    if (marks) memcpy(r, &marks, 8), memcpy(r + 8, &(u32){(u32)(marks >> 7)}, 4), marks = hash_bytes(&marks, sizeof marks, 1) | 1;
+    else random_bytes(r, sizeof r);
     memcpy(out, "=_", 3); // cannot occur in quoted-printable or base64
     for (int i = 0; i < 12; i++) snprintf(out + 2 + i * 2, 3, "%02x", r[i]);
 }
@@ -299,10 +303,12 @@ static bool safe_type(const char *t) {
     for (const char *s = t; *s; s++) if (!((*s >= '0' && *s <= '9') || ((*s | 32) >= 'a' && (*s | 32) <= 'z') || strchr("/.+-_", *s))) return false;
     return true;
 }
-static void file_part(Buf *out, const OutFile *f, bool embedded) {
+extern bool draft_bytes(const OutFile *f, Buf *out) __attribute__((weak)); // mail/draft_json.h: the one door. Single tests go without
+static bool file_part(Buf *out, const OutFile *f, bool embedded) { // false: it could not be read, or it is not the one that was attached
+    bool whole = true;
     Buf own = {0};
     const Buf *data = &f->data;
-    if (!f->data.n && f->path && read_file(f->path, &own)) data = &own;
+    if (!f->data.n && (f->path || f->was)) { whole = draft_bytes && draft_bytes(f, &own) && (!f->size || own.n == f->size); data = &own; }
     const char *slash = f->path ? strrchr(f->path, '/') : NULL;
     char *name = clean(f->name && *f->name ? f->name : slash ? slash + 1 : "");
     const char *type = safe_type(f->type) && !str_starts(f->type, "multipart/") ? f->type : mime_type_of(name);
@@ -335,6 +341,7 @@ static void file_part(Buf *out, const OutFile *f, bool embedded) {
     else mime_b64_lines(data->p, data->n, "\r\n", out);
     free(name);
     buf_free(&own);
+    return whole;
 }
 
 // ── The message ─────────────────────────────────────────────────
@@ -344,7 +351,7 @@ static bool in_text(const Draft *d, const OutFile *f) {
     for (; s; s = strstr(s + 4, "cid:")) if (str_starts(s + 4, f->cid)) return true;
     return false;
 }
-static void put_html(Buf *out, const Draft *d) {
+static void put_html(Buf *out, const Draft *d, int *bad) {
     int images = 0;
     char b[40];
     for (int i = 0; i < d->files.n; i++) images += in_text(d, &d->files.v[i]);
@@ -355,11 +362,11 @@ static void put_html(Buf *out, const Draft *d) {
     for (int i = 0; i < d->files.n; i++) {
         if (!in_text(d, &d->files.v[i])) continue;
         buf_fmt(out, "\r\n--%s\r\n", b);
-        file_part(out, &d->files.v[i], true);
+        if (!file_part(out, &d->files.v[i], true)) *bad = i;
     }
     buf_fmt(out, "\r\n--%s--\r\n", b);
 }
-static void put_body(Buf *out, const Draft *d) {
+static void put_body(Buf *out, const Draft *d, int *bad) {
     bool html = !d->plain && d->html && *d->html;
     Buf text = {0}, flowed = {0};
     if (d->text && *d->text) buf_str(&text, d->text);
@@ -376,25 +383,47 @@ static void put_body(Buf *out, const Draft *d) {
         buf_fmt(out, "Content-Type: multipart/alternative; boundary=\"%s\"\r\n\r\n--%s\r\n", b, b);
         text_part(out, "text/plain", flowed.p, flowed.n, "; format=flowed");
         buf_fmt(out, "\r\n--%s\r\n", b);
-        put_html(out, d);
+        put_html(out, d, bad);
         buf_fmt(out, "\r\n--%s--\r\n", b);
     } else text_part(out, "text/plain", flowed.p, flowed.n, "; format=flowed");
     buf_free(&text); buf_free(&valid); buf_free(&flowed);
 }
-void mime_build(const Draft *d, const Identity *from, Buf *out) {
+static int entity(const Draft *d, const Buf *answer, Buf *out) { // all but the head
+    int bad = -1, attached = 0;
+    for (int i = 0; i < d->files.n; i++) attached += !in_text(d, &d->files.v[i]);
+    char b[40];
+    boundary_new(b);
+    if (answer) {
+        buf_fmt(out, "Content-Type: multipart/alternative; boundary=\"%s\"\r\n\r\n--%s\r\n", b, b);
+        put_body(out, d, &bad);
+        buf_fmt(out, "\r\n--%s\r\n", b);
+        text_part(out, "text/calendar; method=REPLY", answer->p, answer->n, "");
+        buf_fmt(out, "\r\n--%s--\r\n", b);
+    } else if (attached) {
+        buf_fmt(out, "Content-Type: multipart/mixed; boundary=\"%s\"\r\n\r\n--%s\r\n", b, b);
+        put_body(out, d, &bad);
+        for (int i = 0; i < d->files.n; i++) {
+            if (in_text(d, &d->files.v[i])) continue;
+            buf_fmt(out, "\r\n--%s\r\n", b);
+            if (!file_part(out, &d->files.v[i], false)) bad = i;
+        }
+        buf_fmt(out, "\r\n--%s--\r\n", b);
+    } else put_body(out, d, &bad);
+    return bad;
+}
+static int build(const Draft *d, const Identity *from, const Buf *answer, Buf *out) {
     Addrs me = {0};
     if (from) vec_push(&me, ((Addr){from->name, from->email}));
     put_date(out, d->send_at ? d->send_at : (i64)time(NULL));
     put_addrs(out, "From", &me);
-    if (d->reply_to.n) put_addrs(out, "Reply-To", &d->reply_to);
-    else if (from) put_addrs(out, "Reply-To", &from->reply_to);
+    put_addrs(out, "Reply-To", &d->reply_to); // that of the sender stands there already, where one can see it (letter_answers_to)
     put_addrs(out, "To", &d->to);
     put_addrs(out, "Cc", &d->cc);
     put_addrs(out, "Bcc", &d->bcc);
     header(out, "Subject", d->subject);
     u8 r[16];
     random_bytes(r, sizeof r);
-    char *mail = wire_address(from ? from->email : ""), *at = strrchr(mail, '@');
+    char *mail = mime_wire_address(from ? from->email : ""), *at = strrchr(mail, '@');
     buf_str(out, "Message-ID: <");
     for (int i = 0; i < 16; i++) buf_fmt(out, "%02x", r[i]);
     buf_fmt(out, "@%s>\r\n", at && at[1] ? at + 1 : "localhost");
@@ -407,20 +436,24 @@ void mime_build(const Draft *d, const Identity *from, Buf *out) {
     if (d->priority) buf_fmt(out, "Importance: %s\r\nX-Priority: %d\r\n", d->priority > 0 ? "high" : "low", d->priority > 0 ? 1 : 5);
     if (d->ask_receipt) put_addrs(out, "Disposition-Notification-To", &me);
     buf_str(out, "MIME-Version: 1.0\r\n");
-    int attached = 0;
-    for (int i = 0; i < d->files.n; i++) attached += !in_text(d, &d->files.v[i]);
-    if (attached) {
-        char b[40];
-        boundary_new(b);
-        buf_fmt(out, "Content-Type: multipart/mixed; boundary=\"%s\"\r\n\r\n--%s\r\n", b, b);
-        put_body(out, d);
-        for (int i = 0; i < d->files.n; i++) {
-            if (in_text(d, &d->files.v[i])) continue;
-            buf_fmt(out, "\r\n--%s\r\n", b);
-            file_part(out, &d->files.v[i], false);
-        }
-        buf_fmt(out, "\r\n--%s--\r\n", b);
-    } else put_body(out, d);
     free(mail);
     vec_free(&me);
+    return entity(d, answer, out);
 }
+int mime_build(const Draft *d, const Identity *from, Buf *out) { return build(d, from, NULL, out); }
+void mime_build_answer(const Draft *d, const Identity *from, const Buf *ics, Buf *out) { build(d, from, ics, out); }
+void mime_head_found(const Draft *d, const Addr *from, const char *ids[3], Buf *out) {
+    static const char *const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}, *const names[3] = {"Message-ID", "In-Reply-To", "References"};
+    const Addrs who = {.v = (Addr *)from, .n = 1};
+    int y, m, day;
+    const i64 days = floor_div(d->send_at, 86400);
+    const int s = (int)(d->send_at - days * 86400);
+    civil_from(days, &y, &m, &day);
+    if (d->send_at) buf_fmt(out, "Date: %d %s %04d %02d:%02d:%02d +0000\r\n", day, months[m - 1], CLAMP(y, 1, 9999), s / 3600, s / 60 % 60, s % 60);
+    put_addrs(out, "From", &who); put_addrs(out, "To", &d->to); put_addrs(out, "Cc", &d->cc); put_addrs(out, "Bcc", &d->bcc);
+    header(out, "Subject", d->subject);
+    for (int i = 0; i < 3; i++) put_ids(out, names[i], ids[i], NULL);
+    if (d->priority) buf_fmt(out, "Importance: %s\r\n", d->priority > 0 ? "high" : "low");
+    buf_str(out, "MIME-Version: 1.0\r\n");
+}
+void mime_body_found(const Draft *d, Buf *out) { entity(d, NULL, out); }

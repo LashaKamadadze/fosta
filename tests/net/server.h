@@ -10,12 +10,12 @@
 typedef enum {
     B_NONE,
     // ServerHello
-    B_SESSION, B_SUITE, B_COMPRESSION, B_OLD, B_DOWNGRADE, B_VERSION, B_EXT_TWICE, B_EXT_UNKNOWN, B_NO_SHARE, B_GROUP, B_ZERO_POINT, B_OFF_CURVE,
+    B_SESSION, B_SUITE, B_COMPRESSION, B_OLD, B_DOWNGRADE, B_VERSION, B_OLD_NUMBER, B_EXT_TWICE, B_EXT_UNKNOWN, B_NO_SHARE, B_GROUP, B_ZERO_POINT, B_OFF_CURVE,
     B_HELLO_SHORT, B_HELLO_LONG, B_PSK_UNASKED, B_PSK_INDEX, B_HELLO_JOINED, B_HELLO_COOKIE,
     // HelloRetryRequest
     B_RETRY_TWICE, B_RETRY_SAME, B_RETRY_NOTHING, B_RETRY_SUITE, B_RETRY_GROUP,
     // The encrypted messages
-    B_ALPN, B_EE_UNKNOWN, B_EE_SHARE, B_EE_SKIPPED, B_CERT_EMPTY, B_CERT_CONTEXT, B_CERT_SKIPPED, B_CERT_GARBAGE, B_CERT_EXT, B_VERIFY_BAD, B_VERIFY_PKCS1, B_VERIFY_OTHER_KEY,
+    B_ALPN, B_EE_NAME, B_EE_UNKNOWN, B_EE_SHARE, B_EE_SKIPPED, B_CERT_EMPTY, B_CERT_CONTEXT, B_CERT_SKIPPED, B_CERT_GARBAGE, B_CERT_EXT, B_VERIFY_BAD, B_VERIFY_PKCS1, B_VERIFY_OTHER_KEY,
     B_VERIFY_CLIENT, B_VERIFY_SKIPPED, B_FINISHED_BAD, B_FINISHED_SHORT, B_FINISHED_JOINED, B_CERT_TWICE, B_REQUEST_BARE,
     B_STAPLE_KIND, B_STAPLE_EMPTY, B_STAPLE_LONG, B_STAPLE_TWICE, B_STAPLE_EARLY,
     // Records
@@ -32,7 +32,10 @@ typedef struct Server {
     // What to do
     Bug bug;
     int suite, group, retry_group, conns; // 0: the usual
-    bool retry_cookie, request_cert, refuse_tickets, dribble, pad, update, forget_notify;
+    bool retry_cookie, request_cert, refuse_tickets, dribble, pad, forget_notify;
+    bool odd; // every record but the first of a connection says version 9.9, which means nothing
+    int records; // sent on this connection
+    int update; // so many times in a row it asks for new keys, before each answer
     int tickets;
     const Key *key, *other_key;
     const Buf *chain[4], *staple[4]; // staple: what it has been told about each of them (OCSP)
@@ -41,6 +44,7 @@ typedef struct Server {
     // What came of it
     int port, listener, alert, fd;
     bool done, resumed, client_ok, saw_psk, saw_alpn, saw_early, saw_status;
+    int updates; // how many times the client took new keys
     char sni[128];
     // Inside
     pthread_t thread;
@@ -49,6 +53,7 @@ typedef struct Server {
     u8 rx_secret[48], tx_secret[48], c_ap[48], res[48];
     struct SrvKeys { u8 key[32], iv[12]; Aes aes; u64 seq; bool on; } rx, tx;
     u8 psk[48];
+    u32 ticket_age;    // in milliseconds, as the client says
     int psk_suite;
     bool have_psk;
     Buf in; // handshake bytes
@@ -110,15 +115,16 @@ static bool srv_raw(Server *s, const void *p, size_t n) {
 }
 static bool srv_record(Server *s, int type, const void *p, size_t n, size_t zeros) {
     Buf b = {0}, in = {0};
+    const u8 v = s->records++ && s->odd ? 9 : 3;
     if (!s->tx.on) {
-        buf_add(&b, (u8[]){(u8)type, 3, 3, (u8)(n >> 8), (u8)n}, 5);
+        buf_add(&b, (u8[]){(u8)type, v, v, (u8)(n >> 8), (u8)n}, 5);
         buf_add(&b, p, n);
     } else {
         u8 nonce[12], tag[16];
         buf_add(&in, p, n);
         buf_ch(&in, (char)type);
         while (zeros--) buf_ch(&in, 0);
-        u8 h[5] = {23, 3, 3, (u8)((in.n + 16) >> 8), (u8)(in.n + 16)};
+        u8 h[5] = {23, v, v, (u8)((in.n + 16) >> 8), (u8)(in.n + 16)};
         u8 *out = xmalloc(in.n);
         srv_nonce(&s->tx, nonce);
         if (s->suite == 0x1303) chapoly_seal(s->tx.key, nonce, h, 5, (u8 *)in.p, in.n, out, tag);
@@ -227,7 +233,7 @@ static const u8 *srv_share(const Hello *h, int group, size_t *n) {
 static void srv_hello(Server *s, Buf *b, const Hello *h, const u8 *random, int group, const u8 *share, size_t sn, bool retry) {
     size_t m = msg_open(b, 2);
     Bug g = s->bug;
-    w(b, 0x0303, 2);
+    w(b, g == B_OLD_NUMBER ? 0x1234 : 0x0303, 2);
     buf_add(b, random, 32);
     if (g == B_DOWNGRADE) memcpy(b->p + b->n - 8, "DOWNGRD\1", 8);
     w(b, 32, 1);
@@ -272,7 +278,8 @@ static bool srv_psk_ok(Server *s, const Buf *ch, const Hello *h, const Hash *bef
     if (!h->psk || !s->have_psk || s->refuse_tickets || s->psk_suite != s->suite) return false;
     size_t ids = (size_t)h->psk[0] << 8 | h->psk[1];
     if (ids != 2 + 6 + 4 || memcmp(h->psk + 4, "ticket", 6)) return false;
-    const u8 *binder = h->psk + 2 + ids + 3;
+    const u8 *age = h->psk + 4 + 6, *binder = h->psk + 2 + ids + 3;
+    s->ticket_age = ((u32)age[0] << 24 | (u32)age[1] << 16 | (u32)age[2] << 8 | age[3]) - 0x11223344;
     u8 zero[48] = {0}, early[48], key[48], want[48];
     Hash t = *before;
     hash_add(&t, ch->p, (size_t)(h->psk + 2 + ids - (u8 *)ch->p));
@@ -360,6 +367,7 @@ static bool srv_handshake(Server *s) {
 
     size_t mo = msg_open(&b, 8), ex = wo(&b, 2);
     if (s->saw_alpn) { w(&b, 16, 2); size_t e = wo(&b, 2), l = wo(&b, 2); w(&b, 8, 1); buf_str(&b, g == B_ALPN ? "http/0.9" : "http/1.1"); wc(&b, l, 2); wc(&b, e, 2); }
+    if (g == B_EE_NAME) { w(&b, 0, 2); w(&b, 0, 2); }
     if (g == B_EE_UNKNOWN) { w(&b, 0x1234, 2); w(&b, 0, 2); }
     if (g == B_STAPLE_EARLY) { w(&b, 5, 2); w(&b, 0, 2); }
     if (g == B_EE_SHARE) { w(&b, 51, 2); w(&b, 2, 2); w(&b, 0x1D, 2); }
@@ -487,7 +495,7 @@ static bool srv_write(Server *s, const void *p, size_t n) {
 static ssize_t srv_read(Server *s, void *p, size_t n) { // whole records; n at least 16384
     for (;;) {
         int type = srv_next(s);
-        if (type == 22 && s->data_n == 5 && s->data[0] == 24) { srv_roll(s, &s->rx, s->c_ap); continue; }
+        if (type == 22 && s->data_n == 5 && s->data[0] == 24) { s->updates++; srv_roll(s, &s->rx, s->c_ap); continue; }
         if (type != 23) return s->alert == 0 && type == -1 ? 0 : -1;
         memcpy(p, s->data, MIN(n, s->data_n));
         return (ssize_t)s->data_n;
@@ -499,7 +507,7 @@ static void srv_echo(Server *s) {
     for (;;) {
         ssize_t n = srv_read(s, b, sizeof b);
         if (n <= 0) break;
-        if (s->update) { srv_record(s, 22, "\x18\0\0\1\1", 5, 0); srv_roll(s, &s->tx, s->tx_secret); }
+        for (int i = 0; i < s->update; i++) { srv_record(s, 22, "\x18\0\0\1\1", 5, 0); srv_roll(s, &s->tx, s->tx_secret); }
         switch (s->bug) {
         case B_CUT: srv_write(s, b, (size_t)n); shutdown(s->fd, SHUT_RDWR); return;
         case B_CUT_RECORD: srv_raw(s, "\x17\3\3\1\0abc", 8); shutdown(s->fd, SHUT_RDWR); return;
@@ -530,6 +538,7 @@ static void *srv_run(void *p) {
         s->rx.on = s->tx.on = s->resumed = s->client_ok = false;
         s->alert = -1;
         s->in.n = 0;
+        s->records = 0;
         if (srv_handshake(s)) {
             for (int k = 0; k < s->tickets; k++) srv_ticket(s, false);
             if (s->serve) s->serve(s);

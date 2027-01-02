@@ -19,6 +19,7 @@ bufferAccessOutOfBounds	src/(crypto/aead|draw/image_jpeg)\.c	registers of the pr
 varFuncNullUB	.	NULL is a pointer on every system with Wayland
 clang-analyzer-core\.uninitialized\.Assign|clang-analyzer-core\.UndefinedBinaryOperatorResult|clang-analyzer-core\.CallAndMessage|-Wanalyzer-use-of-uninitialized-value|-Wanalyzer-out-of-bounds	src/pim/pdf_color\.c	every operator checks before how much lies on the stack (need[]), and a function without inputs is refused
 clang-analyzer-core\.uninitialized\.Assign	src/crypto/(crypto_int\.h|hash\.c)	cleared, or filled by the call, just before
+clang-analyzer-core\.UndefinedBinaryOperatorResult	src/crypto/crypto_int\.h:.*'>>'	mont_mul has filled all words of the number, and a key has as many as its bytes need (key_load); the analyzer does not follow that count (read)
 clang-analyzer-core\.uninitialized\.Assign|clang-analyzer-core\.CallAndMessage	src/draw/render\.c	the row was painted by the call before
 clang-analyzer-core\.UndefinedBinaryOperatorResult	src/(draw/icons|font/fit|mail/people|net/tls|pim/charset|pim/smime_store)\.c	tables with an entry at the end; names that str_eq has just compared; a digit of two that is shifted out
 clang-analyzer-core\.CallAndMessage|-Wanalyzer-use-of-uninitialized-value	src/app/calendar_grid\.c	there is always one page
@@ -61,3 +62,12 @@ clang-analyzer-core\.NullDereference	src/html/doc_box\.c	without a letter the wi
 -Wanalyzer-null-dereference	src/html/doc_serve\.c.*‘l’	without a letter only an opening is taken, else the wire is bad and it ends (read)
 -Wanalyzer-use-after-free	src/mail/draft\.c.*‘x’	export_done takes it out of the list before it frees it (read)
 -Wanalyzer-fd-leak	src/sys/instance\.c.*Place	handed back in the Place (read)
+clang-analyzer-core\.NullDereference	src/app/reader_data\.c	an address is there only when there was a letter to read it from
+clang-analyzer-core\.NullDereference	src/mail/calmodel\.c	a changed day has its event: head_of gives back what it was given where there is none
+clang-analyzer-core\.NullDereference	src/mail/rules\.c	seen_as has found it, so the list is not empty
+clang-analyzer-core\.NullDereference	src/pim/pgp_(auto|ring)\.c	just added; or a count of 0
+-Wanalyzer-null-dereference	src/mail/jmap_map\.c	patched: without a new value the old one is passed over before
+nullPointerRedundantCheck	src/mail/calmodel\.c	"stays" is only true with an old one (read)
+ctunullpointer	src/mail/calmodel\.c	head_of gives back what it was given, and it is asked only where there is an event (every call read, 31 December)
+funcArgOrderDifferent	src/mail/jmap_map\.c.*event_patch_json	the same order, only other names
+autoVariables	src/pim/vcard\.c	put_whole gives the writer a buffer of its own, and the one before back at its end

@@ -15,6 +15,7 @@ typedef struct {
     Color color;      // of the icon or dot, 0: as text
     bool parent, closed, add, gap;
     int trouble;      // a letter in it: 1 may have arrived, nobody can tell; 2 could not be sent
+    const char *why;  // the same in words
     bool ours;        // a mailbox in its place in the tree: before and after it others can be put
     const char *key;  // of a heading: what remembers whether it is closed
 } Item;
@@ -32,7 +33,7 @@ static struct { Kind kind; int id; double since; } hold; // a drag resting on a 
 static const u32 inks[] = {0xC8385A, 0x2C5F93, 0x23806B, 0xB9791F, 0x7B4A8E, 0x50677F, 0xA94F35, 0x5E7A32};
 static const char *const ink_names[] = {"Carmine", "Prussian blue", "Viridian", "Ochre", "Plum", "Slate", "Brick", "Moss"};
 // The inks are made for stamps; as small signs on the dark ground they need more light
-static Color ink_shown(u32 c) { return mix(c | 0xFF000000, 0xFFFFFFFF, app.ui->t->dark ? .3f : 0); }
+Color ink_shown(u32 c) { return mix(c | 0xFF000000, 0xFFFFFFFF, app.ui->t->dark ? .3f : 0); }
 
 // ── What is listed ──────────────────────────────────────────────
 // What is done with one line may replace mailboxes and labels while the others are still to be drawn: so no line
@@ -79,34 +80,46 @@ static int rows_in(const Mailbox *b) {
     if (n_known < COUNT(known)) known[n_known].box = b->id, known[n_known++].n = n;
     return n;
 }
+static bool lies_in(const Email *e, int box) { for (int i = 0; i < e->boxes.n; i++) if (e->boxes.v[i] == box) return true; return false; }
 static bool any_planned(int box) { // the server counts only what it has: without a connection the letters sent later are known here alone
     for (int i = 0; i < outbox_count(); i++) {
         OutItem o = outbox_at(i);
         const Email *e = o.state == 3 ? email_get(o.email) : NULL;
-        for (int k = 0; e && k < e->boxes.n; k++) if (e->boxes.v[k] == box) return true;
+        if (e && lies_in(e, box)) return true;
     }
     return false;
 }
-static int any_stuck(int account) { // refused, or lost on the way: that must not be seen only by whoever looks into Sent
-    int worst = 0;
-    for (int i = 0; i < outbox_count(); i++) {
+static OutItem any_stuck(const Mailbox *b) { // refused, or lost on the way: that must not be seen only by whoever looks into Sent, or into Scheduled where it lies there
+    OutItem worst = {0};
+    const Mailbox *later = NULL;
+    for (int i = 0; i < box_count() && !later; i++) if (box_at(i)->account == b->account && box_at(i)->role == ROLE_SCHEDULED) later = box_at(i);
+    for (int i = 0; i < outbox_count() && (b->role == ROLE_SENT || b->role == ROLE_SCHEDULED); i++) {
         OutItem o = outbox_at(i);
         const Email *e = o.state == 2 ? email_get(o.email) : NULL;
-        if (e && e->account == account) worst = MAX(worst, o.doubt ? 1 : 2);
+        if (!e || e->account != b->account || (later && lies_in(e, later->id)) != (b->role == ROLE_SCHEDULED)) continue;
+        if (!worst.id || (worst.doubt && !o.doubt)) worst = o;
     }
     return worst;
 }
 static void add_role(Mailbox *b) {
-    bool any = b->total || (b->role == ROLE_SCHEDULED && any_planned(b->id));
+    const OutItem stuck = any_stuck(b);
+    bool any = b->total || (b->role == ROLE_SCHEDULED && (any_planned(b->id) || stuck.id));
     int count = b->role == ROLE_INBOX ? b->unread : b->role == ROLE_DRAFTS || b->role == ROLE_SCHEDULED || b->role == ROLE_SNOOZED ? any ? rows_in(b) : 0 : 0;
     if ((b->role == ROLE_SCHEDULED || b->role == ROLE_TEMPLATES) && !any) return; // shown once there is something in it
-    vec_push(&items, ((Item){.kind = IT_BOX, .id = b->id, .label = box_title(b->id), .icon = role_icon(b->role), .count = count, .account = b->account, .trouble = b->role == ROLE_SENT ? any_stuck(b->account) : 0,
+    vec_push(&items, ((Item){.kind = IT_BOX, .id = b->id, .label = box_title(b->id), .icon = role_icon(b->role), .count = count, .account = b->account, .trouble = !stuck.id ? 0 : stuck.doubt ? 1 : 2, .why = stuck.id ? letter_stuck(&stuck) : NULL,
                              .color = b->color ? ink_shown(b->color) : 0}));
 }
 static bool add_head(const char *label, const char *key, bool add, int account) {
     bool closed = head_closed(key);
     vec_push(&items, ((Item){.kind = IT_HEAD, .label = label, .key = key, .closed = closed, .add = add, .account = account, .gap = true}));
     return !closed;
+}
+static void add_first(const char *label, const char *key, int account, bool gap) { // instead of a heading with nothing under it: the line that makes the first one
+    vec_push(&items, ((Item){.kind = IT_HEAD, .label = label, .key = key, .icon = IC_PLUS, .account = account, .gap = gap}));
+}
+static bool none_yet(int account) {
+    for (int i = 0; i < box_count(); i++) if (box_at(i)->account == account && box_at(i)->role == ROLE_NONE) return false;
+    return !(edit.on && edit.kind == IT_NEW_BOX && edit.account == account);
 }
 static const Role order[] = {ROLE_INBOX, ROLE_DRAFTS, ROLE_SENT, ROLE_SNOOZED, ROLE_SCHEDULED, ROLE_ARCHIVE, ROLE_JUNK, ROLE_TRASH, ROLE_TEMPLATES};
 static bool is_shared(int account) { Account *a = account_get(account); return a && a->parent; }
@@ -157,13 +170,15 @@ static void collect(void) {
                                              .color = box_at(k)->color ? ink_shown(box_at(k)->color) : 0}));
             }
         }
-        if (accounts > 1) add_children(acc->id, 0, 0);
+        if (!acc->readonly && none_yet(acc->id)) add_first(tr("New mailbox"), "sidebar.mailboxes", acc->id, accounts == 1);
+        else if (accounts > 1) add_children(acc->id, 0, 0);
         else if (add_head(tr("Mailboxes"), "sidebar.mailboxes", true, acc->id)) add_children(acc->id, 0, 0);
         if (edit.on && edit.kind == IT_NEW_BOX && !edit.parent && edit.account == acc->id) vec_push(&items, ((Item){.kind = IT_NEW_BOX, .icon = IC_FOLDER}));
         add_shared(acc->id);
     }
     bool naming = edit.on && edit.kind == IT_NEW_LABEL;
-    if (add_head(tr("Labels"), "sidebar.labels", true, 0) || naming) {
+    if (!label_count() && !naming) add_first(tr("New label"), "sidebar.labels", 0, true);
+    else if (add_head(tr("Labels"), "sidebar.labels", true, 0) || naming) {
         for (int i = 0; i < label_count(); i++) {
             Label *l = label_at(i);
             vec_push(&items, ((Item){.kind = IT_LABEL, .id = l->id, .label = l->name, .color = ink_shown(l->color)}));
@@ -205,20 +220,6 @@ void sidebar_name_saved(int smart) {
     setting_set("sidebar.searches", NULL);
     edit_begin(IT_SAVED, smart, box_title(smart));
 }
-static void saved_rename(int smart, const char *name) { // there is only saving anew under the other name
-    for (int i = 0; i < saved_count(); i++) {
-        const char *q;
-        int id;
-        const char *was = saved_at(i, &q, &id);
-        if (id != smart || !strcmp(was, name)) continue;
-        char *copy = xstrdup(q);
-        search_unsave(smart);
-        int now = search_save(name, copy);
-        if (app.query.box == smart) app.query.box = now;
-        free(copy);
-        return;
-    }
-}
 static void edit_done(bool keep) {
     char *name = edit.text.p ? edit.text.p : "";
     while (*name == ' ') name++;
@@ -226,7 +227,7 @@ static void edit_done(bool keep) {
         Label *l = edit.kind == IT_LABEL ? label_get(edit.id) : NULL;
         if (edit.kind == IT_BOX) box_rename(edit.id, name);
         else if (l) label_update(edit.id, name, l->color);
-        else if (edit.kind == IT_SAVED) saved_rename(edit.id, name);
+        else if (edit.kind == IT_SAVED) search_rename(edit.id, name);
         else if (edit.kind == IT_NEW_BOX) box_create(edit.account, name, edit.parent);
         else if (edit.kind == IT_NEW_LABEL) label_create(name, inks[label_count() % COUNT(inks)]);
     }
@@ -265,7 +266,7 @@ static void step(int box, int dir) {
 }
 
 // ── Menus ───────────────────────────────────────────────────────
-enum { M_RENAME = 1, M_NEW, M_NEW_INSIDE, M_FAVORITE, M_READ, M_EMPTY, M_DELETE, M_TOP, M_UP, M_DOWN, M_COLOR = 100 };
+enum { M_RENAME = 1, M_NEW, M_NEW_INSIDE, M_FAVORITE, M_READ, M_EMPTY, M_DELETE, M_TOP, M_UP, M_DOWN, M_SHARE, M_COLOR = 100 };
 static void item_menu(void) {
     UI *ui = app.ui;
     Id id = ID("item menu");
@@ -288,6 +289,7 @@ static void item_menu(void) {
             }
             if (b->parent) m[n++] = (MenuItem){.label = tr("Move to the top level"), .icon = IC_FOLDER, .id = M_TOP, .disabled = !b->may_rename};
         }
+        if (b && may_share(SHARE_BOX, b->id)) m[n++] = (MenuItem){.label = tr("Share"), .icon = IC_PEOPLE, .id = M_SHARE};
         if (b && (b->role == ROLE_TRASH || b->role == ROLE_JUNK)) m[n++] = (MenuItem){.label = b->role == ROLE_TRASH ? tr("Empty the trash") : tr("Empty spam"), .icon = IC_TRASH, .id = M_EMPTY, .danger = true, .disabled = !b->total || (shared && !b->may_remove)};
     } else m[n++] = (MenuItem){.label = tr("Rename"), .icon = IC_COMPOSE, .id = M_RENAME};
     int colors = -1;
@@ -327,6 +329,7 @@ static void item_menu(void) {
     case M_UP: step(menu.id, -1); break;
     case M_DOWN: step(menu.id, 1); break;
     case M_EMPTY: ask_empty(menu.id); break;
+    case M_SHARE: share_open(SHARE_BOX, menu.id); break;
     case M_DELETE:
         if (l) ask_delete_label(l->id);
         else if (menu.kind == IT_SAVED) { search_unsave(menu.id); if (app.query.box == menu.id) cmd_run(CMD_GO_INBOX); }
@@ -346,8 +349,18 @@ static void head_draw(const Item *it, Rect r, int index) {
     Id id = ID("item %d", index);
     Hit h = ui_hit(ui, id, r);
     if (index == stop) ui_focusable(ui, id, r);
-    ui_access(ui, id, r, "button", it->label, it->closed ? "collapsed" : "expanded");
+    ui_access(ui, id, r, "button", it->label, it->icon ? NULL : it->closed ? "collapsed" : "expanded");
     float x = r.x + 20;
+    if (it->icon) {
+        if (h.hover) dl_rect(ui->d, inset(r, 8, 1), t->hover, 6);
+        dl_icon(ui->d, it->icon, x, r.y + (r.h - 16) / 2, 16, t->text2);
+        ui_text(ui, rect(r.x + 48, r.y, r.w - 64, r.h), T_BODY, t->text2, -1, it->label);
+        if (index == stop && ui_focus_visible(ui, id)) ui_focus_ring(ui, inset(r, 8, 1), 6);
+        if (!h.clicked) return;
+        setting_set(it->key, NULL); // it may have been closed when there were some
+        if (it->account) sidebar_create(it->account, 0); else edit_begin(IT_NEW_LABEL, 0, "");
+        return;
+    }
     if (it->kind == IT_ACCOUNT && is_shared(it->account)) ui_tooltip(ui, id, r, account_get(it->account)->email); // the heading has the short name
     if (it->kind == IT_ACCOUNT) {
         account_dot(x + 4, r.y + r.h / 2, it->color);
@@ -410,14 +423,13 @@ static void box_drop(const Item *it, const Mailbox *b, Rect r) {
     if (ui_drop(ui, r, MIME_BOX, &bytes) && !stays) box_place(id, parent, before);
 }
 bool list_take_files(Rect r, int box); // list.c: dropped from another program
-int list_dragged(const int **v);       // list.c: the letters that are being dragged
 static bool copies; // letters held over this line would be copied there
 // Each account has an archive, a trash and a spam mailbox of its own, and a letter finds it, whichever of them one meets.
-// Into others it can only go within its account
+// Into others it goes over, also into another account
 static bool each_its_own(const Mailbox *b) { return b->role == ROLE_ARCHIVE || b->role == ROLE_TRASH || b->role == ROLE_JUNK; }
 static bool any_from(const Mailbox *b) {
     const int *v;
-    for (int i = 0, n = list_dragged(&v); i < n; i++) if (email_get(v[i]) && email_get(v[i])->account == b->account) return true;
+    for (int i = 0, n = list_dragged(&v); i < n; i++) if (email_get(v[i]) && (email_get(v[i])->account == b->account || act_crosses(v[i], b->id))) return true;
     return each_its_own(b);
 }
 static const Mailbox *lent_from(void) { // the mailbox looked at, when it is somebody else's: he may allow less
@@ -428,7 +440,7 @@ static void drop_said(const int *v, int n, const Mailbox *b, const char *before,
     int strange = 0;
     for (int i = 0; i < n; i++) {
         const Email *e = email_get(v[i]);
-        strange += e && b && !each_its_own(b) && e->account != b->account;
+        strange += e && b && !each_its_own(b) && e->account != b->account && e->flags & F_DRAFT;
     }
     if (act_last() != before) {
         clear_selection();
@@ -436,9 +448,30 @@ static void drop_said(const int *v, int n, const Mailbox *b, const char *before,
         if (!more) toast_undo();
     } else if (letters_wait(v, n)) return;
     else if (!more) deed_said(before); // why nothing was done
-    if (strange) ui_toast(app.ui, tr("Letters can only be moved within their own account."), NULL, NULL, NULL);
+    if (strange) ui_toast(app.ui, drafts_stay_text(), NULL, NULL, NULL);
 }
-static void take_drop(const Item *it, Rect r) {
+// What was let go of over a mailbox when nobody can tell whether Ctrl was down: then it is asked, and until then nothing happens
+#define WHICH (hash_str("move or copy") >> 2 | 1)
+static struct { int *v, n, box, from; } asked;
+static void ask_which(const int *v, int n, int box) {
+    free(asked.v);
+    asked.v = memcpy(xmalloc((size_t)n * sizeof *v), v, (size_t)n * sizeof *v), asked.n = n, asked.box = box, asked.from = mailbox_meant();
+    ui_menu_open(app.ui, WHICH, app.ui->mx, app.ui->my);
+}
+static void which_menu(void) {
+    const Mailbox *b = box_get(asked.box);
+    if (!b || !ui_menu_is_open(app.ui, WHICH)) return;
+    const MenuItem m[] = {{.label = box_title(b->id)}, {.label = tr("Move to a mailbox"), .icon = IC_FOLDER, .id = 1}, {.label = tr("Copy to a mailbox"), .icon = IC_COPY, .id = 2}};
+    const int got = ui_menu(app.ui, WHICH, m, COUNT(m), false);
+    if (!got) return;
+    const char *before = act_last();
+    act_left_alone();
+    if (got == 2) act_copy(asked.v, asked.n, b->id);
+    else if (b->role == ROLE_ARCHIVE) act_archive_from(asked.v, asked.n, asked.from);
+    else act_move_from(asked.v, asked.n, b->id, asked.from);
+    drop_said(asked.v, asked.n, b, before, false);
+}
+static void drop_on(const Item *it, Rect r) {
     UI *ui = app.ui;
     size_t bytes;
     Mailbox *b = it->kind == IT_BOX && it->id > 0 ? box_get(it->id) : NULL;
@@ -452,8 +485,7 @@ static void take_drop(const Item *it, Rect r) {
     const bool copying = ui->mods & MOD_CTRL || (lent && !lent->may_remove); // out of that one letters can only be copied
     if (lent && !b && !lent->may_keywords) takes = false;
     const int *held_v;
-    const bool strangers = b && copying && list_dragged(&held_v) && email_get(held_v[0]) && email_get(held_v[0])->account != b->account; // a copy goes nowhere by itself
-    if (takes && b && (strangers || !any_from(b))) { // it does not light up; let go of here, a word says why
+    if (takes && b && !any_from(b)) { // it does not light up; let go of here, a word says why
         const int *v = ui_drop(ui, r, "emails", &bytes);
         if (v) drop_said(v, (int)(bytes / sizeof(int)), b, act_last(), false);
         takes = false;
@@ -483,6 +515,9 @@ static void take_drop(const Item *it, Rect r) {
     const int *v = takes ? ui_drop(ui, r, "emails", &bytes) : NULL;
     if (v && bytes >= sizeof(int)) {
         int n = (int)(bytes / sizeof(int));
+        const bool unsure = b && it->kind == IT_BOX && ui_drop_unsure(ui) && !(lent && !lent->may_remove); // also when Ctrl was down at the beginning; out of one where nothing can be taken away it is a copy in any case
+        if (unsure && (b->role == ROLE_TRASH || b->role == ROLE_JUNK)) return; // with Ctrl nothing goes there
+        if (unsure) { ask_which(v, n, b->id); return; }
         const char *before = act_last();
         act_left_alone();
         if (it->kind == IT_LABEL) act_label(v, n, it->id, true);
@@ -490,10 +525,16 @@ static void take_drop(const Item *it, Rect r) {
         else if (copying) act_copy(v, n, b->id);
         else if (b->role == ROLE_TRASH) letters_trash((int *)v, n); // out of the mailbox that is looked at, and no other; where none is meant the whole conversation
         else if (b->role == ROLE_JUNK) act_junk(v, n, true);
+        else if (b->role == ROLE_ARCHIVE) act_archive_from(v, n, mailbox_meant());
         else act_move_from(v, n, b->id, mailbox_meant());
         drop_said(v, n, b, before, b && b->role == ROLE_TRASH); // that one has said more
     }
     if (b && b->role == ROLE_NONE) box_drop(it, b, r);
+}
+static void take_drop(const Item *it, Rect r) {
+    ui_drop_for(app.ui, (u64)it->kind << 32 | (u32)it->id);
+    drop_on(it, r);
+    ui_drop_for(app.ui, 0);
 }
 static bool item_current(const Item *it) {
     if (app.view != VIEW_MAIL || app.search[0]) return false;
@@ -550,9 +591,11 @@ static void item_draw(const Item *it, Rect r, int index) {
     }
     if (it->trouble) {
         dl_icon(ui->d, IC_WARNING, right - 16, r.y + 8, 16, it->trouble > 1 ? t->danger : t->warn);
-        ui_access_hint(ui, id, it->trouble > 1 ? tr("Could not be sent") : tr("It may have arrived"));
+        ui_access_hint(ui, id, it->why);
         right -= 24;
     }
+    const Mailbox *here = it->kind == IT_BOX && it->id > 0 ? box_get(it->id) : NULL;
+    if (here && here->shared) shared_sign(right - 14, r.y + 9), right -= 22, ui_access_hint(ui, id, it->trouble ? it->why : it->count ? arena_printf(&ui->frame, "%d, %s", it->count, tr("Shared with others")) : tr("Shared with others"));
     ui_text(ui, rect(x + 28, r.y, right - x - 28, r.h), unread || current ? T_BODY_MED : T_BODY, t->text, -1, it->label);
     if (index == stop && ui_focus_visible(ui, id)) ui_focus_ring(ui, wash, 6);
     if (h.clicked) item_run(it);
@@ -606,7 +649,8 @@ void view_sidebar(Rect r) {
     const char *label = app.view == VIEW_CALENDAR ? tr("New event") : app.view == VIEW_CONTACTS ? tr("New contact") : tr("New letter");
     Icon icon = app.view == VIEW_CALENDAR || app.view == VIEW_CONTACTS ? IC_PLUS : IC_COMPOSE;
     Rect button = rect(bar.x + 12, bar.y + 8, bar.w - 24, 36);
-    if (ui_button(ui, ID("compose"), button, icon, label, app.view == VIEW_CONTACTS ? BTN_PLAIN : BTN_PRIMARY)) cmd_run(CMD_COMPOSE); // a contact has its own yellow button
+    const bool kept = app.view == VIEW_CALENDAR ? calendars_kept() : app.view != VIEW_CONTACTS || contacts_kept(); // else what is written would be lost
+    if (kept && ui_button(ui, ID("compose"), button, icon, label, app.view == VIEW_CONTACTS ? BTN_PLAIN : BTN_PRIMARY)) cmd_run(CMD_COMPOSE); // a contact has its own yellow button
 
     Rect foot = cut_bottom(&r, 48);
     if (has_quota()) storage(cut_bottom(&r, 44));
@@ -622,6 +666,7 @@ void view_sidebar(Rect r) {
         return;
     }
     collect();
+    which_menu();
     item_menu(); // before the rows: the press that opens it must not reach it
     float h = 0;
     for (int i = 0; i < items.n; i++) h += ITEM_H + (items.v[i].gap ? 12 : 0);

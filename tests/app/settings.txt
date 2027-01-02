@@ -90,6 +90,8 @@ click "Privacy" tab
 expect "Load pictures from the internet"
 click "About" tab
 expect "Export everything"
+# The demo has nothing of its own to delete, and those folders are the person's (1043)
+never "Delete everything"
 click "Close"
 absent "Search settings"
 
@@ -114,4 +116,11 @@ wait 200
 expect "Details" button
 click "Close"
 wait 200
+# Nobody can block himself, and nothing says that he has (1046)
+cmd go-sent
+wait 300
+key j
+wait 100
+cmd block
+never "Blocked mariam@"
 quit

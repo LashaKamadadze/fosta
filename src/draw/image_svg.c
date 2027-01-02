@@ -14,6 +14,7 @@ typedef struct {
     Arena mem;
     Node *root;
     Vec(Node *) ids; // every element that has one
+    int *named, named_n; u32 named_cap; // where in ids a name stands, plus 1: see by_id. For so many of them, in so many places
     Vec(Rule) rules;
     double vw, vh;   // for percentages
     int budget;      // elements still allowed to be drawn: <use> can multiply them
@@ -134,9 +135,26 @@ static void parse_xml(Svg *g, const char *s, size_t n) {
         if (!closed && depth < 200) at = e, depth++;
     }
 }
+static u32 id_place(const Svg *g, const char *s, size_t n) { return (u32)hash_bytes(s, n, (u64)(uintptr_t)g) & (g->named_cap - 1); } // where g lies is different each time: nobody can write names that all fall together
+static bool is_named(const Svg *g, u32 at, const char *s, size_t n) { const char *id = attr(g->ids.v[g->named[at] - 1], "id"); return strlen(id) == n && !memcmp(id, s, n); }
 static Node *by_id(Svg *g, const char *s, size_t n) {
-    if (!work(20 * (i64)g->ids.n + 20)) return NULL;
-    for (int i = 0; i < g->ids.n; i++) { const char *id = attr(g->ids.v[i], "id"); if (id && strlen(id) == n && !memcmp(id, s, n)) return g->ids.v[i]; }
+    if (!work(40)) return NULL;
+    if (g->named_n != g->ids.n) { // by a table: 20,000 elements that each ask for one of 20,000 names took seconds
+        for (g->named_cap = 16; g->named_cap < (u32)g->ids.n * 2; g->named_cap *= 2) {}
+        g->named = arena_alloc(&g->mem, g->named_cap * sizeof *g->named);
+        g->named_n = g->ids.n;
+        for (int i = 0; i < g->ids.n; i++) {
+            const char *id = attr(g->ids.v[i], "id");
+            const size_t len = strlen(id);
+            u32 at = id_place(g, id, len);
+            while (g->named[at] && !is_named(g, at, id, len)) { if (!work(20)) return NULL; at = (at + 1) & (g->named_cap - 1); }
+            if (!g->named[at]) g->named[at] = i + 1; // of several with one name the first counts
+        }
+    }
+    for (u32 at = id_place(g, s, n); g->named && g->named[at]; at = (at + 1) & (g->named_cap - 1)) {
+        if (is_named(g, at, s, n)) return g->ids.v[g->named[at] - 1];
+        if (!work(20)) return NULL;
+    }
     return NULL;
 }
 static Node *by_ref(Svg *g, const char *s) { // "#id" or "url(#id)"

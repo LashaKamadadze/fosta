@@ -1,6 +1,9 @@
-// uses: base/base.c pim/ics.c pim/ics_line.c pim/ics_rule.c pim/zone.c pim/charset.c
+// uses: base/base.c pim/ics.c pim/ics_line.c pim/ics_rule.c pim/zone.c pim/charset.c mail/plain.c
 #include "pim/ics_line.h"
 #include "pim/zone.h"
+#include "some_events.h"
+#include "zone_names.h"
+#include <time.h>
 
 static int bad, checks;
 #define CHECK(x) (checks++, (x) ? 0 : (bad++, printf("%s:%d: %s\n", __FILE__, __LINE__, #x)))
@@ -12,7 +15,7 @@ static void same(const char *got, const char *want, const char *what, int line) 
 }
 #define SAME(got, want) same(got, want, #got, __LINE__)
 static void drop(CalEvent *e) {
-    free(e->uid); free(e->title); free(e->place); free(e->notes); free(e->url); free(e->zone); free(e->rrule);
+    free(e->uid); free(e->title); free(e->place); free(e->notes); free(e->url); free(e->zone); free(e->zone_odd); free(e->rrule);
     for (int i = 0; i < e->guests.n; i++) { free(e->guests.v[i].name); free(e->guests.v[i].email); }
     vec_free(&e->guests); vec_free(&e->exdates); vec_free(&e->alarms);
     free(e);
@@ -153,6 +156,58 @@ static void test_texts(void) {
     SAME(t, "Every w");
 }
 
+// ── Moving a series, and rules in other words ───────────────────
+static i64 berlin(int m, int d, int h, int mi) { return zone_to_utc("Europe/Berlin", 2031, m, d, h, mi, 0); }
+static void test_moving(void) {
+    static const struct { const char *rule; int d; const char *moved; } DAYS[] = { // Tuesday 4 March 2031, 9:00, by so many days and to 10:30
+        {"FREQ=WEEKLY", 1, "FREQ=WEEKLY"}, {"FREQ=WEEKLY;BYDAY=TU", 1, "FREQ=WEEKLY;BYDAY=WE"}, {"FREQ=WEEKLY;COUNT=5;BYDAY=TU,SU", 1, "FREQ=WEEKLY;COUNT=5;BYDAY=MO,WE"},
+        {"FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,SU", 1, "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;WKST=TU"}, {"FREQ=WEEKLY;INTERVAL=2;BYDAY=TU;WKST=SU", -1, "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO;WKST=SA"},
+        {"FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR", 7, "FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR"}, {"FREQ=MONTHLY;BYDAY=1TU", 7, "FREQ=MONTHLY;BYDAY=2TU"}, {"FREQ=MONTHLY;BYDAY=-1TU", 2, "FREQ=MONTHLY;BYDAY=-1TH"},
+        {"FREQ=MONTHLY;BYMONTHDAY=4", 3, "FREQ=MONTHLY;BYMONTHDAY=7"}, {"FREQ=MONTHLY;BYDAY=FR;BYMONTHDAY=13", 3, "FREQ=MONTHLY;BYDAY=FR;BYMONTHDAY=13"}, {"FREQ=YEARLY;BYMONTHDAY=4;BYMONTH=3", 28, "FREQ=YEARLY;BYMONTHDAY=1;BYMONTH=4"},
+        {"FREQ=DAILY;UNTIL=20310311T080000Z", 1, "FREQ=DAILY;UNTIL=20310312T093000Z"}, {"FREQ=DAILY;UNTIL=20310311", 0, "FREQ=DAILY;UNTIL=20310311T235959Z"}, // the whole of that day: till 0:59:59 in Berlin, and a half more
+        {"FREQ=DAILY;COUNT=2\nRDATE:20310310T080000Z,20310404T070000Z", 0, "FREQ=DAILY;COUNT=2\nRDATE:20310310T093000Z,20310404T083000Z"}};
+    CalEvent a = {.zone = "Europe/Berlin", .start = berlin(3, 4, 9, 0)}, day = {.all_day = true, .start = berlin(3, 4, 1, 0)}, b = a;
+    for (int i = 0; i < COUNT(DAYS); i++) {
+        a.rrule = (char *)DAYS[i].rule;
+        char *is = rrule_moved(&a, a.start, &a, berlin(3, 4 + DAYS[i].d, 10, 30));
+        if (!strcmp(DAYS[i].rule, "FREQ=DAILY;UNTIL=20310311")) SAME(is, "FREQ=DAILY;UNTIL=20310312T002959Z"); else same(is, DAYS[i].moved, DAYS[i].rule, __LINE__);
+        free(is);
+    }
+    // Whether the others go along with one that is moved (858)
+    static const struct { const char *rule; int from, to; bool follows; } GOES[] = { // March 2031
+        {"FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1", 31, 28, false}, {"FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;COUNT=6", 31, 28, false}, {"FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1", 31, 31, true}, {"FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=1", 3, 4, false},
+        {"FREQ=MONTHLY;BYDAY=FR;BYMONTHDAY=13,14,15,16,17,18,19,20", 14, 17, false}, {"FREQ=YEARLY;BYYEARDAY=63", 4, 5, false}, {"FREQ=MONTHLY;BYDAY=FR;BYSETPOS=-1", 28, 27, true}, {"FREQ=MONTHLY;BYDAY=2TU", 11, 12, true}, {"FREQ=MONTHLY;BYMONTHDAY=-1", 31, 30, true},
+        {"FREQ=WEEKLY;BYDAY=TU", 4, 5, true}, {"FREQ=WEEKLY;BYDAY=TU", 4, 11, true}, {"FREQ=DAILY", 4, 5, true}, {"FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR", 4, 5, true}, {"FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR", 4, 11, true}, {"FREQ=MONTHLY", 4, 20, true}, {"FREQ=YEARLY", 4, 20, true},
+        {"FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;COUNT=1", 31, 28, true}, {NULL, 4, 5, true}};
+    for (int i = 0; i < COUNT(GOES); i++) {
+        CalEvent e = {.zone = "Europe/Berlin", .start = berlin(3, GOES[i].from, 9, 0), .rrule = (char *)GOES[i].rule}, all = {.all_day = true, .start = civil_days(2031, 3, GOES[i].from) * 86400, .rrule = (char *)GOES[i].rule};
+        checks++;
+        if (rrule_follows(&e, e.start, &e, berlin(3, GOES[i].to, 10, 30)) != GOES[i].follows) { bad++; printf("%s from %d to %d\n", GOES[i].rule, GOES[i].from, GOES[i].to); }
+        CHECK(rrule_follows(&all, all.start, &all, civil_days(2031, 3, GOES[i].to) * 86400) == GOES[i].follows);
+    }
+    // Days and the clock, not seconds: over the night of 30 March, into another zone, to a date and back
+    CHECK(event_shifted(&a, berlin(3, 28, 9, 0), &a, berlin(3, 31, 9, 0), berlin(4, 4, 9, 0)) == berlin(4, 7, 9, 0));
+    CHECK(event_shifted(&a, berlin(3, 25, 2, 30), &a, berlin(3, 25, 4, 0), berlin(3, 30, 2, 30)) == berlin(3, 30, 4, 0)); // that night 2:30 was 3:30
+    CHECK(event_shifted(&a, berlin(4, 1, 9, 0), &a, berlin(4, 1, 9, 0), berlin(3, 30, 3, 30)) == berlin(3, 30, 3, 30));
+    b.zone = "America/New_York";
+    CHECK(event_shifted(&a, berlin(4, 8, 9, 0), &b, zone_to_utc("America/New_York", 2031, 4, 8, 9, 0, 0), berlin(3, 25, 9, 0)) == zone_to_utc("America/New_York", 2031, 3, 25, 9, 0, 0));
+    CHECK(event_shifted(&a, berlin(3, 18, 9, 0), &day, day.start + 14 * 86400, berlin(4, 1, 0, 30)) == day.start + 28 * 86400);
+    CHECK(event_shifted(&day, day.start + 14 * 86400, &a, berlin(3, 18, 10, 0), day.start + 28 * 86400) == berlin(4, 1, 10, 0));
+    a.rrule = "FREQ=DAILY;UNTIL=20310329T080000Z";
+    char *is = rrule_moved(&a, a.start, &day, day.start); SAME(is, "FREQ=DAILY;UNTIL=20310329"); free(is);
+    a.rrule = "FREQ=DAILY;UNTIL=20310329T075959Z"; is = rrule_moved(&a, a.start, &day, day.start); SAME(is, "FREQ=DAILY;UNTIL=20310328"); free(is); // a second before that one began
+    // The same rule, as one's own form, the server and others write it; and what only looks like it
+    static const struct { const char *a, *b; bool same; } WORDS[] = {
+        {"FREQ=WEEKLY;BYDAY=TU;COUNT=10", "FREQ=WEEKLY;COUNT=10;BYDAY=TU", true}, {"FREQ=WEEKLY", "RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=TU;WKST=SU", true}, {"FREQ=MONTHLY", "FREQ=MONTHLY;BYMONTHDAY=4", true},
+        {"FREQ=YEARLY", "FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=4", true}, {"FREQ=DAILY;UNTIL=20310311", "UNTIL=20310311T225959Z;FREQ=DAILY", true}, {"FREQ=MONTHLY;BYDAY=1TU,-1FR", "FREQ=MONTHLY;BYDAY=-1FR,1TU", true},
+        {"FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,SU", "FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,SU;WKST=SU", false}, {"FREQ=WEEKLY;COUNT=10", "FREQ=WEEKLY;COUNT=9", false}, {"FREQ=WEEKLY;BYDAY=TU", "FREQ=WEEKLY;BYDAY=TU,TH", false},
+        {"FREQ=WEEKLY", "FREQ=WEEKLY\nRDATE:20310310T080000Z", false}, {"FREQ=DAILY", "", false}, {"FREQ=DAILY;UNTIL=20310311", "FREQ=DAILY;UNTIL=20310312", false}, {NULL, "", true}};
+    for (int i = 0; i < COUNT(WORDS); i++) {
+        a.rrule = (char *)WORDS[i].a; b = a; b.rrule = (char *)WORDS[i].b;
+        if (CHECK(rrule_same(&a, &b) == WORDS[i].same && rrule_same(&b, &a) == WORDS[i].same)) printf("    %s and %s\n", WORDS[i].a, WORDS[i].b);
+    }
+}
+
 // ── Files as other programs write them ──────────────────────────
 static const char outlook[] =
     "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nPRODID:Microsoft Exchange Server 2010\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Customized Time Zone\r\n"
@@ -226,6 +281,163 @@ static void test_parse(void) {
     buf_free(&b);
 }
 
+// ── Zones by other names ────────────────────────────────────────
+static CalEvent **read_ics(const char *text, int want) {
+    CalEvent **v;
+    char method[16];
+    int n = ics_parse(text, strlen(text), &v, method);
+    CHECK(n == want);
+    if (n == want) return v;
+    printf("  %d events in\n%s\n", n, text);
+    exit(1);
+}
+static bool a_real_zone(const char *name) { return name && zone_name_sure(name) && !strpbrk(name, "() ") && str_eq(zone_name_sure(name), name); }
+static void one_name(const char *name, const char *is, bool with_rules) { // monthly, and once in the summer; the rules of that zone beside it under another name
+    const Zone *z = zone_find(is);
+    const i64 start = zone_to_utc(is, 2027, 1, 13, 9, 30, 0);
+    Buf b = {0};
+    buf_str(&b, "BEGIN:VCALENDAR\r\n");
+    if (with_rules) zone_vtimezone(z, name, start, &b);
+    for (int i = 0; i < 2; i++) {
+        buf_fmt(&b, "BEGIN:VEVENT\r\nUID:%d\r\n", i);
+        for (int k = 0; k < 2; k++) { Buf l = {0}; buf_fmt(&l, "DT%s;TZID=", k ? "END" : "START"); ics_line_param_value(name, &l); buf_fmt(&l, ":2027%s13T1%d3000", i ? "07" : "01", k); ics_line_write(l.p, l.n, &b); buf_free(&l); }
+        buf_fmt(&b, "%sEND:VEVENT\r\n", i ? "" : "RRULE:FREQ=MONTHLY;COUNT=12\r\n");
+    }
+    CalEvent **v = read_ics(b.p, 2);
+    i64 t[12];
+    if (!a_real_zone(v[0]->zone) || !a_real_zone(v[1]->zone)) CHECK(!"the name of a real zone"), printf("  \"%s\" became %s\n", name, v[0]->zone ? v[0]->zone : "nothing");
+    if (with_rules) {
+        bool ok = rrule_expand(v[0], 0, 1ll << 40, t, 12) == 12 && v[1]->start == zone_to_utc(is, 2027, 7, 13, 10, 30, 0) && v[1]->end == v[1]->start + 3600;
+        for (int i = 0; i < 12; i++) ok &= t[i] == zone_to_utc(is, 2027, i + 1, 13, 10, 30, 0);
+        if (!ok) CHECK(!"its hours"), printf("  \"%s\" is not %s but %s\n", name, is, v[0]->zone ? v[0]->zone : "nothing");
+    }
+    checks += 2;
+    drop_all(v, 2);
+    buf_free(&b);
+}
+static void test_names(void) {
+    // Names of before, which some systems leave out, and new ones, which old systems do not know yet: one of the two is enough
+    static const char *const pairs[][2] = {{"US/Eastern", "America/New_York"}, {"Asia/Calcutta", "Asia/Kolkata"}, {"America/Indianapolis", "America/Indiana/Indianapolis"}, {"Europe/Kiev", "Europe/Kyiv"}, {"Asia/Saigon", "Asia/Ho_Chi_Minh"}};
+    for (int i = 0; i < COUNT(pairs); i++) for (int m = 1; m <= 12; m++) CHECK(zone_name_sure(pairs[i][0]) && zone_name_sure(pairs[i][1]) && zone_to_utc(pairs[i][0], 2027, m, 15, 12, 0, 0) == zone_to_utc(pairs[i][1], 2027, m, 15, 12, 0, 0));
+    for (int i = 0; i < COUNT(zone_names); i++) {
+        const char *is = zone_names[i][3];
+        for (int m = 1; m <= 12; m++) CHECK(zone_name_sure(zone_names[i][0]) && zone_to_utc(zone_name_sure(zone_names[i][0]), 2027, m, 15, 12, 0, 0) == zone_to_utc(is, 2027, m, 15, 12, 0, 0)); // known by its key alone
+        for (int k = 0; k < 3; k++) {
+            const char *name = zone_names[i][k];
+            if (!*name) continue;
+            for (int r = 0; r < 2; r++) one_name(name, is, r);
+            char old[200] = ""; // "(GMT+01.00) Paris/Madrid/Brussels/Copenhagen"
+            if (!k || name[4] == ')') continue;
+            snprintf(old, sizeof old, "(GMT%.3s.%s", name + 4, name + 8);
+            for (char *c; (c = strstr(old, ", "));) *c = '/', memmove(c + 1, c + 2, strlen(c + 1));
+            for (int r = 0; r < 2; r++) one_name(old, is, r);
+        }
+    }
+    one_name("Custom, as in the head office", "America/New_York", true);
+    // Without its rules, a city that is named knows them
+    SAME(zone_name_of("(GMT+01.00) Paris/Madrid/Brussels/Copenhagen"), "Europe/Brussels");
+    CHECK(zone_to_utc(zone_name_of("(UTC+01:00) Amsterdam, Berlin, Bern, Rom, Stockholm, Wien"), 2027, 7, 1, 12, 0, 0) == zone_to_utc("Europe/Berlin", 2027, 7, 1, 12, 0, 0));
+    SAME(zone_name_of("UTC+3"), "Etc/GMT-3"); SAME(zone_name_of("(UTC+01:00) Nowhere"), "Etc/GMT-1"); SAME(zone_name_of("GMT-05:30"), "UTC");
+    CHECK(!zone_name_sure("UTC+3") && !zone_name_sure("(UTC+01:00) Nowhere") && !zone_name_sure("Nowhere"));
+    // The rules of that time: the clocks of America changed in April and October until 2006. And those of no zone at all: this hour is right
+    #define OLD(day) "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:(GMT-05.00) Eastern\r\nBEGIN:STANDARD\r\nDTSTART:19671029T020000\r\nRRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=10;UNTIL=20061029T060000Z\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nEND:STANDARD\r\n" \
+        "BEGIN:DAYLIGHT\r\nDTSTART:19870405T020000\r\nRRULE:FREQ=YEARLY;BYDAY=1SU;BYMONTH=4;UNTIL=20060402T070000Z\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\nEND:DAYLIGHT\r\n" \
+        "BEGIN:DAYLIGHT\r\nDTSTART:20070311T020000\r\nRRULE:FREQ=YEARLY;BYDAY=2SU;BYMONTH=3\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\nEND:DAYLIGHT\r\n" \
+        "BEGIN:STANDARD\r\nDTSTART:20071104T020000\r\nRRULE:FREQ=YEARLY;BYDAY=1SU;BYMONTH=11\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n" \
+        "BEGIN:VEVENT\r\nUID:o\r\nDTSTART;TZID=(GMT-05.00) Eastern:" day "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    static const struct { const char *text, *at; } old[] = {{OLD("20060320T090000"), "2006-03-20T14:00:00Z"}, {OLD("20061030T090000"), "2006-10-30T14:00:00Z"}, {OLD("20070320T090000"), "2007-03-20T13:00:00Z"}, {OLD("20301101T090000"), "2030-11-01T13:00:00Z"}};
+    for (int i = 0; i < COUNT(old); i++) {
+        CalEvent **v = read_ics(old[i].text, 1);
+        CHECK(v[0]->start == time_parse_iso(old[i].at) && a_real_zone(v[0]->zone));
+        drop_all(v, 1);
+    }
+    #define ODD(from, to) "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Ship\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:" from "\r\nTZOFFSETTO:" to "\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n" \
+        "BEGIN:VEVENT\r\nUID:o\r\nDTSTART;TZID=Ship:20270713T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    CalEvent **v = read_ics(ODD("+0200", "+0200"), 1);
+    CHECK(v[0]->start == time_parse_iso("2027-07-13T07:00:00Z") && a_real_zone(v[0]->zone));
+    drop_all(v, 1);
+    v = read_ics(ODD("+0217", "+0217"), 1);
+    CHECK(v[0]->start == time_parse_iso("2027-07-13T06:43:00Z") && str_eq(v[0]->zone, "UTC"));
+    drop_all(v, 1);
+}
+
+static void test_twice(void) { // half past two comes twice on that night, and the event ends at the second one
+    CalEvent e = {.uid = "t", .zone = "Europe/Berlin", .start = time_parse_iso("2032-10-30T20:00:00Z"), .end = time_parse_iso("2032-10-31T01:30:00Z")};
+    const CalEvent *p = &e;
+    Buf b = {0};
+    ics_write(&p, 1, NULL, &b);
+    CalEvent **v = read_ics(b.p, 1);
+    CHECK(v[0]->start == e.start && v[0]->end == e.end && strstr(b.p, "DURATION:PT19800S\r\n") && !strstr(b.p, "DTEND"));
+    drop_all(v, 1);
+    buf_free(&b);
+}
+
+// ── Days of a series that are of another kind ───────────────────
+static const char *line_of(const char *text, const char *name) { // the last one that begins so
+    static char out[200];
+    const char *at = NULL;
+    for (const char *s = text; (s = strstr(s, name)); s++) at = s;
+    snprintf(out, sizeof out, "%.*s", at ? (int)strcspn(at, "\r\n") : 0, at ? at : "");
+    return out;
+}
+static void test_kinds(void) {
+    #define DAY(series, day) "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:s\r\n" day "\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:s\r\n" series "\r\nRRULE:FREQ=WEEKLY;COUNT=6\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    static const struct { const char *text, *day, *written; bool all_day; } CASES[] = {
+        {DAY("DTSTART;TZID=Europe/Berlin:20310304T100000", "RECURRENCE-ID;TZID=Europe/Berlin:20310311T100000\r\nDTSTART;VALUE=DATE:20310311"), "2031-03-11T09:00:00Z", "RECURRENCE-ID;TZID=Europe/Berlin:20310311T100000", true},
+        {DAY("DTSTART;TZID=Europe/Berlin:20310304T100000", "RECURRENCE-ID:20310311T090000Z\r\nDTSTART;VALUE=DATE:20310311"), "2031-03-11T09:00:00Z", "RECURRENCE-ID;TZID=Europe/Berlin:20310311T100000", true},
+        {DAY("DTSTART;TZID=Europe/Berlin:20310304T100000", "RECURRENCE-ID;VALUE=DATE:20310311\r\nDTSTART;VALUE=DATE:20310311"), "2031-03-11T09:00:00Z", "RECURRENCE-ID;TZID=Europe/Berlin:20310311T100000", true}, // as we wrote it
+        {DAY("DTSTART;TZID=Europe/Berlin:20310304T100000", "RECURRENCE-ID;TZID=Europe/Berlin:20310401T100000\r\nDTSTART;TZID=America/New_York:20310401T100000"), "2031-04-01T08:00:00Z", "RECURRENCE-ID;TZID=Europe/Berlin:20310401T100000", false},
+        {DAY("DTSTART;VALUE=DATE:20310304", "RECURRENCE-ID;VALUE=DATE:20310311\r\nDTSTART;TZID=Europe/Berlin:20310311T100000"), "2031-03-11T00:00:00Z", "RECURRENCE-ID;VALUE=DATE:20310311", false},
+        {DAY("DTSTART;TZID=Europe/Berlin:20310304T000000\r\nX-MICROSOFT-CDO-ALLDAYEVENT:TRUE", "RECURRENCE-ID;TZID=Europe/Berlin:20310311T000000\r\nDTSTART;TZID=Europe/Berlin:20310311T100000"), "2031-03-11T00:00:00Z", "RECURRENCE-ID;VALUE=DATE:20310311", false}};
+    for (int i = 0; i < COUNT(CASES); i++) {
+        CalEvent **v = read_ics(CASES[i].text, 2);
+        Buf b = {0};
+        for (int k = 0; k < 2; k++) {
+            i64 t[6];
+            bool there = false;
+            for (int j = rrule_expand(v[1], 0, 1ll << 40, t, 6); j-- > 0;) there |= t[j] == v[0]->recurrence;
+            if (v[0]->recurrence != time_parse_iso(CASES[i].day) || v[0]->all_day != CASES[i].all_day || !there) CHECK(!"the day that it stands for"), printf("  case %d, pass %d\n", i, k);
+            b.n = 0;
+            ics_write((const CalEvent *const *)v, 2, NULL, &b);
+            SAME(line_of(b.p, "RECURRENCE-ID"), CASES[i].written);
+            drop_all(v, 2);
+            v = read_ics(b.p, 2);
+        }
+        // By itself, as an answer goes out: a moment stays a moment
+        b.n = 0;
+        ics_write((const CalEvent *const *)v, 1, "REPLY", &b);
+        CHECK(!v[0]->recurrence || (strstr(line_of(b.p, "RECURRENCE-ID"), "VALUE=DATE") != NULL) == (v[0]->all_day && v[0]->recurrence % 86400 == 0) || !v[0]->all_day);
+        drop_all(v, 2);
+        buf_free(&b);
+    }
+}
+
+// An answer need not say when the meeting is (RFC 5546, 3.2.3); anything else without a start is no event. And Stalwart writes the link of an event as something attached, which a file with a name is not
+static void test_answers(void) {
+    #define ANSWER(method, more) "BEGIN:VCALENDAR\r\nMETHOD:" method "\r\nBEGIN:VEVENT\r\nUID:s\r\nATTENDEE;PARTSTAT=DECLINED:mailto:b@x.example\r\nORGANIZER:mailto:a@x.example\r\nDTSTAMP:20310301T080000Z\r\n" more "END:VEVENT\r\nEND:VCALENDAR\r\n"
+    static const struct { const char *text; int n; const char *day; } CASES[] = {
+        {ANSWER("REPLY", ""), 1, NULL}, {ANSWER("reply", "RECURRENCE-ID:20310311T090000Z\r\n"), 1, "2031-03-11T09:00:00Z"}, {ANSWER("REPLY", "RECURRENCE-ID;TZID=Europe/Berlin:20310311T100000\r\n"), 1, "2031-03-11T09:00:00Z"},
+        {ANSWER("REQUEST", ""), 0, NULL}, {ANSWER("PUBLISH", ""), 0, NULL}, {"BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:s\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n", 0, NULL}};
+    for (int i = 0; i < COUNT(CASES); i++) {
+        CalEvent **v;
+        char method[16];
+        const int n = ics_parse(CASES[i].text, strlen(CASES[i].text), &v, method);
+        CHECK(n == CASES[i].n);
+        if (n == 1 && CASES[i].n) { CHECK(!v[0]->start && v[0]->guests.n && v[0]->recurrence == (CASES[i].day ? time_parse_iso(CASES[i].day) : 0)); }
+        drop_all(v, n);
+    }
+    static const struct { const char *line, *url; } LINKS[] = {{"ATTACH:https://meet.example/a", "https://meet.example/a"}, {"ATTACH:https://meet.example/a\r\nURL:https://b.example/", "https://b.example/"}, {"ATTACH;FMTTYPE=application/pdf:https://x.example/a.pdf", NULL},
+        {"ATTACH;FILENAME=a.pdf:https://x.example/a", NULL}, {"ATTACH:cid:part3@x.example", NULL}, {"ATTACH:javascript:alert(1)", NULL}};
+    for (int i = 0; i < COUNT(LINKS); i++) {
+        Buf b = {0};
+        buf_fmt(&b, "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:s\r\nDTSTART:20310311T090000Z\r\n%s\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n", LINKS[i].line);
+        CalEvent **v = read_ics(b.p, 1);
+        SAME(v[0]->url ? v[0]->url : "", LINKS[i].url ? LINKS[i].url : "");
+        drop_all(v, 1);
+        buf_free(&b);
+    }
+}
+
 // ── Noise ───────────────────────────────────────────────────────
 static u32 seed = 7;
 static u32 rnd(void) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
@@ -256,9 +468,117 @@ static void test_noise(void) {
     buf_free(&b);
     buf_free(&o);
 }
+// ── There and back ──────────────────────────────────────────────
+static void test_back(void) {
+    for (int c = 1; c <= 400; c++) {
+        SomeEvents v = some_calendar((u32)c);
+        Buf b = {0};
+        ics_write((const CalEvent *const *)v.v, v.n, NULL, &b);
+        CalEvent **w = read_ics(b.p, v.n);
+        for (int i = 0; i < v.n; i++) { CHECK(same_event(v.v[i], w[i], true, c, __LINE__)); SAME(w[i]->rrule, v.v[i]->rrule); }
+        drop_all(w, v.n);
+        // The same out of Outlook: Berlin and New York by the names that people see
+        Buf o = {0};
+        for (const char *s = b.p; *s;) {
+            static const char *const NAMES[][2] = {{"Europe/Berlin", "(UTC+01:00) Amsterdam, Berlin, Bern, Rom, Stockholm, Wien"}, {"America/New_York", "(UTC-05:00) Eastern Zeit (USA & Kanada)"}, {"Asia/Kolkata", "(GMT+05.30) Neu-Delhi/Mumbai"}};
+            int k = 0;
+            while (k < COUNT(NAMES) && !(s > b.p + 5 && !strncmp(s, NAMES[k][0], strlen(NAMES[k][0])) && (!strncmp(s - 5, "TZID", 4)))) k++;
+            if (k == COUNT(NAMES)) { buf_ch(&o, *s++); continue; }
+            if (s[-1] == ':') ics_line_escape(NAMES[k][1], &o); else ics_line_param_value(NAMES[k][1], &o);
+            s += strlen(NAMES[k][0]);
+        }
+        w = read_ics(o.p, v.n);
+        for (int i = 0; i < v.n; i++) { CHECK(same_event(v.v[i], w[i], false, c, __LINE__)); CHECK(w[i]->all_day || a_real_zone(w[i]->zone)); }
+        drop_all(w, v.n);
+        drop_all(v.v, v.n);
+        buf_free(&b); buf_free(&o);
+    }
+}
+// ── As Outlook, Exchange and Google write it ────────────────────
+// Our own texts, of the shape that [MS-OXCICAL], [MS-STANOICAL] and public bug reports show. The zone is Tbilisi here, four hours ahead
+#define MS "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nPRODID:Microsoft Exchange Server 2010\r\nVERSION:2.0\r\n"
+#define EAST "BEGIN:VTIMEZONE\r\nTZID:%s\r\nBEGIN:STANDARD\r\nDTSTART:16010101T020000\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nRRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=1SU;BYMONTH=11\r\nEND:STANDARD\r\n" \
+    "BEGIN:DAYLIGHT\r\nDTSTART:16010101T020000\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\nRRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=2SU;BYMONTH=3\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n"
+#define GOID(date) "040000008200E00074C5B7101A82E008" date "00000000A0B1C2D3E4F5DC0100000000000000001000000000112233445566778899AABBCCDDEE"
+static void test_outlook(void) {
+    static const struct { const char *tzid; bool defined; const char *zone; i64 utc; } ZONES[] = { // at ten o'clock on 2 February 2031, and whether the file says what the name means
+        {"Eastern Standard Time", true, "America/New_York", 15}, {"Eastern Standard Time", false, "America/New_York", 15}, {"\"(UTC-05:00) Eastern Time (US & Canada)\"", false, "America/New_York", 15},
+        {"(UTC-05:00) Eastern Time (US & Canada)", true, "America/New_York", 15}, {"(UTC-05:00) Eastern Time (US & Canada)", false, "America/New_York", 15}, // with a colon, and no quotes
+        {"Customized Time Zone", true, "America/New_York", 15}, {"tzone://Microsoft/Custom", true, "America/New_York", 15}, {"\"tzone://Microsoft/Custom\"", true, "America/New_York", 15},
+        {"tzone://Microsoft/Utc", false, "UTC", 10}, {"\"tzone://Microsoft/Utc\"", false, "UTC", 10},
+        {"/America/New_York", false, "America/New_York", 15}, {"/freeassociation.sourceforge.net/Tzfile/America/New_York", false, "America/New_York", 15},
+        {"Customized Time Zone", false, NULL, 6}, {"tzone://Microsoft/Custom", false, NULL, 6}}; // nobody knows: as if it were ours, and there is no zone, so that the letter can say so
+    CalEvent **v;
+    char method[16];
+    for (int i = 0; i < COUNT(ZONES); i++) {
+        const char *z = ZONES[i].tzid;
+        char plain[80];
+        snprintf(plain, sizeof plain, "%.*s", (int)strcspn(z + (*z == '"'), "\""), z + (*z == '"'));
+        Buf b = {0};
+        buf_str(&b, MS);
+        if (ZONES[i].defined) buf_fmt(&b, EAST, plain);
+        buf_fmt(&b, "BEGIN:VEVENT\r\nUID:z\r\nDTSTART;TZID=%s:20310202T100000\r\nDTEND;TZID=%s:20310202T113000\r\nEXDATE;TZID=%s:20310209T100000,20310216T100000\r\nRRULE:FREQ=WEEKLY;COUNT=5\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n", z, z, z);
+        int n = ics_parse(b.p, b.n, &v, method);
+        const i64 day = time_parse_iso("2031-02-02T00:00:00Z");
+        same(n == 1 ? v[0]->zone : "there is no event", ZONES[i].zone, z, __LINE__);
+        CHECK(n == 1 && v[0]->start == day + ZONES[i].utc * 3600 && v[0]->end - v[0]->start == 5400 && v[0]->exdates.n == 2 && v[0]->exdates.v[1] == v[0]->start + 14 * 86400);
+        drop_all(v, n);
+        buf_free(&b);
+    }
+    // One day of a series: at midnight, as Exchange publishes it, and by a uid that holds the day. Without a RECURRENCE-ID such a uid is not touched
+    static const char series[] = "BEGIN:VEVENT\r\nUID:" GOID("00000000") "\r\nSUMMARY:All\r\nDTSTART;TZID=Eastern Standard Time:20310204T100000\r\nRRULE:FREQ=WEEKLY;COUNT=5\r\nEND:VEVENT\r\n";
+    static const char *const DAYS[] = {"UID:" GOID("00000000") "\r\nRECURRENCE-ID;TZID=Eastern Standard Time:20310211T100000", "UID:" GOID("00000000") "\r\nRECURRENCE-ID;TZID=Eastern Standard Time:20310211T000000",
+        "UID:" GOID("07EF020B") "\r\nRECURRENCE-ID;TZID=Eastern Standard Time:20310211T100000", "UID:" GOID("00000000") "\r\nRECURRENCE-ID:20310211T150000Z"};
+    for (int i = 0; i < COUNT(DAYS); i++) {
+        Buf b = {0};
+        buf_str(&b, MS); buf_str(&b, series);
+        buf_fmt(&b, "BEGIN:VEVENT\r\n%s\r\nSUMMARY:One\r\nDTSTART;TZID=Eastern Standard Time:20310212T140000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n", DAYS[i]);
+        int n = ics_parse(b.p, b.n, &v, method);
+        CHECK(n == 2 && v[1]->recurrence == time_parse_iso("2031-02-11T15:00:00Z") && v[1]->start == time_parse_iso("2031-02-12T19:00:00Z"));
+        if (n == 2) SAME(v[1]->uid, v[0]->uid);
+        drop_all(v, n);
+        buf_free(&b);
+    }
+    static const char dated[] = MS "BEGIN:VEVENT\r\nUID:" GOID("07EF020B") "\r\nDTSTART:20310212T140000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    int n = ics_parse(dated, sizeof dated - 1, &v, method);
+    CHECK(n == 1); if (n) SAME(v[0]->uid, GOID("07EF020B"));
+    drop_all(v, n);
+    // A series at midnight has its days at midnight
+    static const char night[] = MS "BEGIN:VEVENT\r\nUID:n\r\nDTSTART;TZID=Eastern Standard Time:20310204T000000\r\nRRULE:FREQ=DAILY;COUNT=5\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:n\r\nRECURRENCE-ID;TZID=Eastern Standard Time:20310205T000000\r\nDTSTART;TZID=Eastern Standard Time:20310205T030000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    n = ics_parse(night, sizeof night - 1, &v, method);
+    CHECK(n == 2 && v[1]->recurrence == time_parse_iso("2031-02-05T05:00:00Z"));
+    drop_all(v, n);
+    // Folded by octets, within a letter: with a space and with a tab. One such place must not turn all the others into something else
+    static const char *const LETTERS[] = {"Fahrpläne und გთხოვთ მოიტანეთ", "Übung €", "Встреча"};
+    for (int i = 0; i < COUNT(LETTERS); i++) for (size_t cut = 1; cut < strlen(LETTERS[i]); cut++) for (int tab = 0; tab < 2; tab++) {
+        Buf b = {0};
+        buf_fmt(&b, MS "BEGIN:VEVENT\r\nUID:f\r\nLOCATION:ოთახი 2\r\nDTSTART:20310202T100000Z\r\nSUMMARY:%.*s%s%s\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n", (int)cut, LETTERS[i], tab ? "\r\n\t" : "\r\n ", LETTERS[i] + cut);
+        n = ics_parse(b.p, b.n, &v, method);
+        CHECK(n == 1); if (n) { SAME(v[0]->title, LETTERS[i]); SAME(v[0]->place, "ოთახი 2"); }
+        drop_all(v, n);
+        buf_free(&b);
+    }
+    // What Outlook adds: whole days by its own word for it; the call, not the address of a telephone exchange; words that are only there as a page
+    static const char extras[] = MS "BEGIN:VEVENT\r\nUID:x\r\nDTSTART;TZID=Eastern Standard Time:20310202T000000\r\nDTEND;TZID=Eastern Standard Time:20310204T000000\r\nX-MICROSOFT-CDO-ALLDAYEVENT:TRUE\r\nX-MICROSOFT-CDO-BUSYSTATUS:FREE\r\n"
+        "X-MICROSOFT-ONLINEMEETINGCONFLINK:conf:sip:petra@contoso.example\\;gruu\r\nX-MICROSOFT-SKYPETEAMSMEETINGURL:https://teams.microsoft.com/l/meetup-join/19%3ameeting_X%40thread.v2/0\r\n"
+        "X-ALT-DESC;FMTTYPE=text/html:<html><head><style>p{color:red}</style></head><body><p>Caf&eacute\\; &amp\\; more</p><p>Second</p></body></html>\r\n"
+        "ORGANIZER;CN=Boss;SENT-BY=\"mailto:secretary@contoso.example\":mailto:boss@contoso.example\r\nATTENDEE;PARTSTAT=ACCEPTED:MAILTO:Ana@Example.org\r\nATTENDEE;CUTYPE=ROOM;ROLE=NON-PARTICIPANT;PARTSTAT=ACCEPTED;CN=Room 2:mailto:room2@contoso.example\r\n"
+        "ATTENDEE;ROLE=REQ-PARTICIPANT;CN=\"Wyss, Petra\":mailto:petra@contoso.example\r\nATTENDEE;PARTSTAT=TENTATIVE;DELEGATED-FROM=\"mailto:dato@example.org\":mailto:beka@example.org\r\nSEQUENCE:2\r\nDTSTAMP:20310101T000000Z\r\nDTSTAMP:20310102T000000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    n = ics_parse(extras, sizeof extras - 1, &v, method);
+    CHECK(n == 1);
+    if (n) {
+        const CalEvent *e = v[0];
+        CHECK(e->all_day && e->start == time_parse_iso("2031-02-02T00:00:00Z") && e->end - e->start == 2 * 86400 && !e->busy && e->sequence == 2 && e->stamp == time_parse_iso("2031-01-02T00:00:00Z"));
+        SAME(e->url, "https://teams.microsoft.com/l/meetup-join/19%3ameeting_X%40thread.v2/0");
+        CHECK(e->notes && strstr(e->notes, "Café & more") && strstr(e->notes, "Second") && !strstr(e->notes, "color"));
+        CHECK(e->guests.n == 5 && e->guests.v[0].organizer && e->guests.v[1].status == 1 && e->guests.v[2].optional && e->guests.v[4].status == 3);
+        if (e->guests.n == 5) { SAME(e->guests.v[0].email, "boss@contoso.example"); SAME(e->guests.v[1].email, "Ana@Example.org"); SAME(e->guests.v[3].name, "Wyss, Petra"); }
+    }
+    drop_all(v, n);
+}
 int main(void) {
     setenv("TZ", "Asia/Tbilisi", 1);
-    test_zones(); test_rules(); test_texts(); test_parse(); test_noise();
+    test_zones(); test_rules(); test_moving(); test_texts(); test_parse(); test_names(); test_twice(); test_kinds(); test_answers(); test_back(); test_noise(); test_outlook();
     printf("ics: %d checks, %d bad\n", checks, bad);
     return bad != 0;
 }

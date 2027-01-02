@@ -6,13 +6,7 @@ wait 200
 click "Reading" tab
 click "Group letters into conversations" switch
 key esc
-drop "House" treeitem tests/app/files/sixty.mbox
-wait 200
-drop "House" treeitem tests/app/files/sixty.mbox
-wait 200
-drop "House" treeitem tests/app/files/sixty.mbox
-wait 200
-drop "House" treeitem tests/app/files/sixty.mbox
+drop "House" treeitem tests/app/files/many.mbox
 wait 500
 click "House" treeitem
 wait 300

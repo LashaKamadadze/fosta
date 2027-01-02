@@ -20,7 +20,7 @@ struct Conn {
     Tls *tls[2];
     struct Layer { Conn *c; int level; } layer[2];
     double timeout, deadline; // deadline 0: none
-    bool timed_out, at_once;
+    bool timed_out, at_once, apart;
     Cancel own, *stop;
     char host[256], err[ERR_TEXT];
 };
@@ -314,6 +314,7 @@ static bool io_write(void *user, const void *p, size_t n) {
     struct Layer *l = user;
     return layer_write(l->c, l->level, p, n);
 }
+void net_apart(Conn *c) { c->apart = true; }
 bool net_start_tls(Conn *c, const char *host, int port, double timeout, char err[ERR_TEXT]) {
     char ascii[256];
     if (c->layers == 2 || !host_ascii(host, ascii)) {
@@ -323,6 +324,7 @@ bool net_start_tls(Conn *c, const char *host, int port, double timeout, char err
     int i = c->layers;
     c->layer[i] = (struct Layer){c, i};
     c->tls[i] = tls_new(ascii, port, (TlsIo){io_read, io_write, &c->layer[i]});
+    if (c->apart) tls_apart(c->tls[i]);
     snprintf(c->host, sizeof c->host, "%s", ascii);
     double keep = c->timeout;
     c->timeout = 0;

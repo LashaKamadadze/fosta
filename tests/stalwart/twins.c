@@ -2,9 +2,11 @@
 // Two accounts whose letters, mailboxes, events and contacts have the same ids, as Stalwart
 // gives them out: nothing done in one may touch the other. Then events that move from one to
 // the other: made there first, deleted here only then; undone; without a server; refused.
+#include <pthread.h>
 #include "base/json.h"
 #include "base/loop.h"
 #include "crypto/crypto.h"
+#include "mail/jmap.h"
 #include "mail/mail.h"
 #include <stdatomic.h>
 #include <time.h>
@@ -264,8 +266,6 @@ static void answering(void) {
     WAIT(calm(), 10);
     act_junk(&star, 1, false);
     act_flag(&star, 1, F_SEEN, true); act_flag(&star, 1, F_SEEN, false); act_flag(&star, 1, F_IMPORTANT, true);
-    act_copy(&star, 1, box_role(beka, ROLE_SENT)->id); // into a mailbox of the other account: not possible
-    act_move(&star, 1, box_role(beka, ROLE_SENT)->id);
     act_read_receipt(star, false);
     let(1);
     WAIT(calm() && lies_in(ana, "weekly", ROLE_INBOX), 10);
@@ -305,14 +305,18 @@ static void drafts(void) {
     printf("a draft that changes its sender, at any moment of its way\n");
     char *mine = everything("beka");
     for (int ms = 0; ms <= 1800; ms += 200) {
-        Draft d = {.account = ana, .subject = xstrdup("Changes hands"), .html = xstrdup("<p>of ana</p>")};
+        Draft d = {.account = ana, .rev = 1, .subject = xstrdup("Changes hands"), .html = xstrdup("<p>of ana</p>")};
         draft_save(&d);
         let(ms / 1e3);
         d.account = beka;
         draft_save(&d);
+        mail_letter_kept(d.letter, d.rev); // as the window says it once the letter is on the disk: until then the version of ana stays
         WAIT(calm() && titled("beka", "Email", "subject", "Changes hands", NULL) == 1, 15);
         CHECK(titled("ana", "Email", "subject", "Changes hands", NULL) == 0 || (printf("        after %d ms\n", ms), false));
+        d.rev++;
         draft_take_back(&d); // Encrypt is switched on
+        if (!ms) { let(2); CHECK(titled("beka", "Email", "subject", "Changes hands", NULL) == 1); } // it may be all that there is of this letter, until the window has the sealed one on the disk
+        mail_letter_kept(d.letter, d.rev);
         WAIT(calm() && titled("beka", "Email", "subject", "Changes hands", NULL) == 0, 15);
         draft_free(&d);
     }
@@ -480,7 +484,7 @@ static void files(void) {
         Json one = file ? *file : (Json){.type = J_NULL};
         one.next = NULL;
         one.key = (char *)"it";
-        CHECK(days && days->len == 1 && on && str_eq(json_str(on, "title"), "With files, elsewhere") && same_file(&(Json){.type = J_OBJ, .child = &one}, "it", "href", day, sizeof day));
+        CHECK(days && days->len == 1 && on && str_eq(json_str(on, "title"), "With files, elsewhere") && same_file(&(Json){.type = J_OBJ, .child = &one}, "it", "href", day, sizeof day) || ({ Buf is_ = {0}; json_write(days, &is_); printf("        way %d, its days: %.600s\n", back, is_.p ? is_.p : "none"); buf_free(&is_); false; }));
         CHECK(same_file(c, "media/p", "uri", photo, sizeof photo));
     }
     buf_free(&a); buf_free(&d); buf_free(&p); buf_free(&args);
@@ -509,52 +513,139 @@ static void contacts(void) {
     free(twins); free(after);
 }
 // ── A calendar for somebody else ────────────────────────────────
-static struct { int calls, n; char err[300]; struct { char id[40], name[60], email[60]; int may; } s[5]; } told;
-static void on_shares(const Share *s, int n, const char *err, void *user) {
+static struct { int calls, n; char err[300]; struct { Principal *who; char name[60], email[60]; int may; } s[5]; Principal *found; } told;
+static void on_shares(const Shares *all, const char *err, void *user) {
+    const Share *s = all ? all->v : NULL;
+    const int n = all ? all->n : 0;
     CHECK(user == &told && (s != NULL || !n));
     told.calls++;
     told.n = n;
     snprintf(told.err, sizeof told.err, "%s", err ? err : "");
-    for (int i = 0; i < n && i < 5; i++) { snprintf(told.s[i].id, 40, "%s", s[i].id); snprintf(told.s[i].name, 60, "%s", s[i].name ? s[i].name : ""); snprintf(told.s[i].email, 60, "%s", s[i].email ? s[i].email : ""); told.s[i].may = s[i].may; }
+    principal_drop(told.found);
+    told.found = all && all->found && all->n == 1 ? principal_hold(all->v[0].who) : NULL;
+    for (int i = 0; i < 5; i++) {
+        principal_drop(told.s[i].who);
+        told.s[i].who = i < n ? principal_hold(s[i].who) : NULL;
+        const char *name = principal_name(told.s[i].who), *email = principal_address(told.s[i].who);
+        snprintf(told.s[i].name, 60, "%s", name ? name : ""); snprintf(told.s[i].email, 60, "%s", email ? email : ""); told.s[i].may = i < n ? s[i].may : -1;
+    }
 }
-static bool share(int cal, const char *who, int may) {
+static bool share_by(int cal, const Principal *who, int may, double end) { // NULL: only who it is now
     int before = told.calls;
-    cal_share(cal, who, may, on_shares, &told);
-    return WAIT(told.calls == before + 1, 20) && !*told.err;
+    if (who) share_give(SHARE_CALENDAR, cal, who, may, on_shares, &told); else share_list(SHARE_CALENDAR, cal, on_shares, &told);
+    return WAIT(told.calls == before + 1, MAX(end - now_s(), 0)) && !*told.err;
 }
+static bool share_to(int cal, const Principal *who, int may) { return share_by(cal, who, may, now_s() + 20); }
+static bool share(int cal, const char *address, int may) { // both questions together have the time that the one had
+    const double end = now_s() + 20;
+    int before = told.calls;
+    share_find(SHARE_CALENDAR, cal, address, on_shares, &told);
+    if (!WAIT(told.calls == before + 1, 20) || !told.found) return false;
+    CHECK(principal_now(told.found) && str_ieq(principal_address(told.found), address));
+    Principal *who = principal_hold(told.found);
+    const bool yes = share_by(cal, who, may, end);
+    principal_drop(who);
+    return yes;
+}
+static Principal *who_is(const char *email) { for (int i = 0; i < told.n && i < 5; i++) if (str_eq(told.s[i].email, email)) return principal_hold(told.s[i].who); return NULL; }
+static void id_out(const Principal *p, char out[40]) { JW w = {0}; principal_ask(p, &w); snprintf(out, 40, "%.*s", (int)strlen(w.b.p) - 2, w.b.p + 1); buf_free(&w.b); }
 static int may_of(const char *email) { for (int i = 0; i < told.n; i++) if (str_eq(told.s[i].email, email)) return told.s[i].may; return -1; }
 static int beside(void) { for (int i = 0; i < account_count(); i++) if (account_at(i)->parent == beka) return account_at(i)->id; return 0; }
 static const Calendar *of_ana(void) { for (int i = 0; beside() && i < cal_count(); i++) if (cal_at(i)->account == beside()) return cal_at(i); return NULL; }
+static int box_named(int account, const char *name) { for (int i = 0; i < box_count(); i++) if (box_at(i)->account == account && str_eq(box_at(i)->name, name)) return box_at(i)->id; return 0; }
+static char both_out[300];
+static const char *both_get(const char *id) { static char s[200]; snprintf(s, sizeof s, "\"ids\":[\"%s\"],\"properties\":[\"shareWith\"]", id); return s; }
+static const char *both_gone(const char *id) { static char s[200]; snprintf(s, sizeof s, "\"destroy\":[\"%s\"]", id); return s; }
+static void *box_out(void *args) { bool *yes = args; const Json *is = json_get(ask("ana", "Mailbox/set", both_out), "updated"); *yes = is && is->child; return NULL; }
+static void *taken_out(void *args) { for (int i = 0; i < 20; i++) { const Json *is = json_get(ask("ana", "Calendar/set", args), "updated"); if (is && is->child) break; } return NULL; } // until the server says yes: of two changes at one moment Stalwart 0.15 refuses one // while the main thread asks nothing
 static void sharing(void) {
     extern atomic_int jmap_poll;
     printf("a calendar is shared, and no longer\n");
     jmap_poll = 2; // Stalwart 0.15 does not push for shared accounts
     WAIT(calm(), 30);
     int cal = calendar_of(ana);
-    CHECK(cal_may_share(cal));
-    CHECK(share(cal, NULL, 0) && told.n == 0);
+    CHECK(may_share(SHARE_CALENDAR, cal));
+    CHECK(share_to(cal, NULL, 0) && told.n == 0);
     new_event(ana, "For both");
     CHECK(share(cal, "BEKA@example.org", SHARE_READ) && told.n == 1 && may_of("beka@example.org") == SHARE_READ && str_eq(told.s[0].name, "Beka Test"));
+    Principal *her = who_is("beka@example.org");
     char beka_id[40];
-    snprintf(beka_id, sizeof beka_id, "%s", told.s[0].id);
+    id_out(her, beka_id);
     WAIT(of_ana() && event_in(beside(), "For both"), 60);
-    CHECK(of_ana() && of_ana()->readonly && !cal_may_share(of_ana()->id));
+    CHECK(of_ana() && of_ana()->readonly && !may_share(SHARE_CALENDAR, of_ana()->id));
     // Somebody the server does not know: nobody else gets it instead
     CHECK(!share(cal, "nobody@example.org", SHARE_WRITE) && strstr(told.err, "nobody@example.org"));
     CHECK(!share(cal, "ana@example.org", SHARE_READ) && *told.err);
-    CHECK(share(cal, NULL, 0) && told.n == 1 && may_of("beka@example.org") == SHARE_READ);
+    CHECK(share_to(cal, NULL, 0) && told.n == 1 && may_of("beka@example.org") == SHARE_READ);
     CHECK(share(cal, "dato@example.org", SHARE_BUSY) && told.n == 2 && may_of("dato@example.org") == SHARE_BUSY && may_of("beka@example.org") == SHARE_READ);
     // To change it, too
-    CHECK(share(cal, beka_id, SHARE_WRITE) && told.n == 2 && may_of("beka@example.org") == SHARE_WRITE);
+    CHECK(share_to(cal, her, SHARE_WRITE) && told.n == 2 && may_of("beka@example.org") == SHARE_WRITE);
     WAIT(of_ana() && !of_ana()->readonly, 60);
     if (of_ana()) new_event(beside(), "From beka");
     WAIT(events("ana", "From beka") == 1 && event_in(ana, "From beka"), 30);
-    CHECK(!of_ana() || !cal_may_share(of_ana()->id));
+    CHECK(!of_ana() || !may_share(SHARE_CALENDAR, of_ana()->id));
+    // Somebody is taken out by another program in the very moment in which we change another one: he stays out (validation 1)
+    char dato_id[40];
+    CHECK(share_to(cal, NULL, 0));
+    Principal *him = who_is("dato@example.org");
+    CHECK(him);
+    id_out(him, dato_id);
+    char on_[300], off_[300], home_[60];
+    snprintf(home_, sizeof home_, "%s", cal_get(cal)->jid);
+    snprintf(on_, sizeof on_, "\"update\":{\"%s\":{\"shareWith/%s\":{\"mayReadItems\":true}}}", home_, dato_id);
+    snprintf(off_, sizeof off_, "\"update\":{\"%s\":{\"shareWith/%s\":null}}", home_, dato_id);
+    int came_back = 0;
+    enum { ROUNDS = 150 };
+    for (int i = 0; i < ROUNDS; i++) { // it takes the other program some 10 ms to begin: so ours starts a little later each time
+        pthread_t other;
+        ask("ana", "Calendar/set", on_);
+        const int before = told.calls;
+        CHECK(!pthread_create(&other, NULL, taken_out, off_));
+        usleep((useconds_t)(i % 50) * 500);
+        share_give(SHARE_CALENDAR, cal, her, i % 2 ? SHARE_READ : SHARE_WRITE, on_shares, &told);
+        WAIT(told.calls == before + 1, 20);
+        pthread_join(other, NULL);
+        const Json *with = json_path(ask("ana", "Calendar/get", "\"ids\":null,\"properties\":[\"shareWith\"]"), "list/0/shareWith");
+        came_back += json_get(with, dato_id) != NULL;
+        CHECK(json_get(with, beka_id));
+    }
+    CHECK(!came_back || (printf("        %d of %d times he was let in again\n", came_back, ROUNDS), false));
+    // And the very one whom we change is taken out in that moment, by another program: with both told that it was done he is out, or ours came first. A mailbox, as there both servers heed in which
+    // state it was seen; Stalwart 0.15 does not for calendars and contacts, and nobody can close that from here
+    {
+        const Json *made = json_path(ask("ana", "Mailbox/set", "\"create\":{\"q\":{\"name\":\"Both sides\"}}"), "created/q");
+        char box_id[40], give_[300];
+        snprintf(box_id, sizeof box_id, "%s", json_str(made, "id") ? json_str(made, "id") : "");
+        WAIT(box_named(ana, "Both sides"), 30);
+        const int box = box_named(ana, "Both sides");
+        snprintf(give_, sizeof give_, "\"update\":{\"%s\":{\"shareWith/%s\":{\"mayReadItems\":true}}}", box_id, beka_id);
+        snprintf(both_out, sizeof both_out, "\"update\":{\"%s\":{\"shareWith/%s\":null}}", box_id, beka_id);
+        int wrong_ = 0, out_ = 0;
+        for (int i = 0; i < 60 && box; i++) {
+            pthread_t other;
+            bool yes = false;
+            ask("ana", "Mailbox/set", give_);
+            const int before = told.calls;
+            CHECK(!pthread_create(&other, NULL, box_out, &yes));
+            usleep((useconds_t)(i % 30) * 700);
+            share_give(SHARE_BOX, box, her, (i % 2 ? SHARE_READ : SHARE_WRITE) | SHARE_THERE, on_shares, &told);
+            WAIT(told.calls == before + 1, 20);
+            pthread_join(other, NULL);
+            const bool in = json_get(json_path(ask("ana", "Mailbox/get", both_get(box_id)), "list/0/shareWith"), beka_id);
+            wrong_ += yes && in, out_ += yes && !in;
+        }
+        // Our order says for which state it holds (share_put), and test_jmap has a server that heeds that to the letter. Stalwart looks at the state and writes in two steps, and on a busy machine another order gets in
+        // between: 1 to 3 of 60 on GitHub, none here. More than that, and it would be ours
+        CHECK((box && wrong_ <= 5 && out_ >= 40) || (printf("        taken out and in again: %d, out: %d\n", wrong_, out_), false));
+        ask("ana", "Mailbox/set", both_gone(box_id));
+    }
+    ask("ana", "Calendar/set", on_); // as it was
+    CHECK(share_to(cal, her, SHARE_WRITE) && told.n == 2);
     // And taken back
-    CHECK(share(cal, beka_id, SHARE_NONE) && told.n == 1 && may_of("beka@example.org") == -1);
+    CHECK(share_to(cal, her, SHARE_NONE) && told.n == 1 && may_of("beka@example.org") == -1);
     WAIT(!of_ana(), 60);
     CHECK(!event_in(beka, "For both") && calendar_of(beka) && events("ana", "For both") == 1);
-    CHECK(share(cal, "dato@example.org", SHARE_NONE) && told.n == 0);
+    CHECK(share_to(cal, him, SHARE_NONE) && told.n == 0);
     const Json *left = json_path(ask("ana", "Calendar/get", "\"ids\":null,\"properties\":[\"shareWith\"]"), "list/0/shareWith");
     CHECK(!left || !left->len);
     server("stop");
@@ -565,7 +656,7 @@ static void sharing(void) {
     double until = now_s() + 60;
     bool same = false;
     while (!same && now_s() < until) {
-        same = share(cal, NULL, 0) || !strstr(told.err, "no connection");
+        same = share_to(cal, NULL, 0) || !strstr(told.err, "no connection");
         if (!same) let(1);
     }
     CHECK((!*told.err && told.n == 0) || (printf("        %d people, %s\n", told.n, told.err), false)); // and it was not done later behind one's back

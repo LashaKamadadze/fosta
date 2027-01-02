@@ -5,6 +5,7 @@ set -u
 unset out # nix develop exports it
 root=$(cd "$(dirname "$0")/../.." && pwd); build=${1:-$root/build}; mkdir -p "$build"
 PATH=$(nix build --no-link --print-out-paths nixpkgs#gnupg nixpkgs#sequoia-sq nixpkgs#rsop | grep -v -- '-man$' | sed 's#$#/bin#' | tr '\n' ':')$PATH
+for x in gpg gpgconf sq rsop; do command -v $x >/dev/null || { echo "FAILED $x is missing"; exit 1; }; done # without one of them less would be looked at
 tool=$build/pgp-tool
 san=; [ -n "${SAN:-}" ] && san="-fsanitize=address,undefined"
 (cd "$root" && gcc -std=gnu23 -O2 -g $san -Isrc -o "$tool" tests/pgp/tool.c src/pim/{pgp,smime,mime}*.c src/mail/{parts,plain}.c src/pim/charset.c src/draw/inflate.c src/base/base.c src/crypto/*.c -lm -lpthread) || exit 1
@@ -196,7 +197,7 @@ for f in thunderbird_with_autocrypt text_from_alice_encrypted; do
   seen $f.eml "$who" "$(grep -c "prefer-encrypt=mutual" "$delta/$f.eml" | sed 's/[2-9]/1/')"
 done
 # This one has two valid fields, which counts as none; with the first alone it counts
-rm -rf "$XDG_DATA_HOME/fosta/keys/peers"; f=$delta/thunderbird_with_multiple_autocrypts.eml; $tool seen "$f"; ok "two fields" 1 "" $tool peer alice@example.org
+rm -rf "$XDG_DATA_HOME/fosta/tool-peers"; f=$delta/thunderbird_with_multiple_autocrypts.eml; $tool seen "$f"; ok "two fields" 1 "" $tool peer alice@example.org
 awk '/^[A-Za-z]/{skip = /^Autocrypt:/ && n++} !skip' "$f" > "$t/m"; $tool seen "$t/m"; ok "one of them" 0 "accepted=0" $tool peer alice@example.org
 ok "no field from a revoked key" 1 "no key" $tool field lado@work.example
 $tool generate "Mzia" mzia@x.ge pw; $tool field mzia@x.ge | sed '1d; s/^ //' | tr -d '\r\n' | base64 -d > "$t/mzia.bin"; export GNUPGHOME=$t/gpg4; mkdir -m 700 "$GNUPGHOME"
@@ -212,4 +213,5 @@ gpg --batch --yes --quiet --pinentry-mode loopback --passphrase $code --cipher-a
 ok "wrong setup code" 1 "does not open" $tool setup "$t/m" "${code/1742/1743}"; ok "half a setup code" 1 "36 digits" $tool setup "$t/m" 1742-0185
 ok "setup message" 0 "" $tool setup "$t/m" "${code//-/ }"; ok "the key is ours" 0 "Handed <handed@x.ge> +secret +encrypts" $tool keys
 gpgconf --kill all
+[ $((good + bad)) = 194 ] || { echo "FAILED $((good + bad)) checks, and there are 194: something was left out"; bad=$((bad + 1)); }
 echo "$good good, $bad bad"; exit $((bad > 0))

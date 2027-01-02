@@ -120,7 +120,8 @@ static u64 states_of(const Frame *f, const A11yNode *n, const Role *role) {
     if (n->r.w > 0 && n->r.h > 0 && n->r.x < f->w && n->r.y < f->h && n->r.x + n->r.w > 0 && n->r.y + n->r.h > 0) s |= BIT(ST_SHOWING);
     if (does & CAN_FOCUS) s |= BIT(ST_FOCUSABLE);
     if (does & CHECKS) s |= BIT(ST_CHECKABLE) | (on ? BIT(ST_CHECKED) : 0) | (mixed ? BIT(ST_INDETERMINATE) : 0);
-    if (does & SELECTS) s |= BIT(ST_SELECTABLE) | (on ? BIT(ST_SELECTED) : 0);
+    // "Not selected" is said of whatever could be: only where some of the others are, and the view says so. A row the arrows come to is no choice
+    if (does & SELECTS) s |= on ? BIT(ST_SELECTABLE) | BIT(ST_SELECTED) : str_eq(n->value, "unselected") ? BIT(ST_SELECTABLE) : 0;
     if (does & EDITS) s |= (n->flags & A11Y_READONLY ? BIT(ST_READ_ONLY) : BIT(ST_EDITABLE)) | BIT(ST_SELECTABLE_TEXT) |
                            BIT(n->flags & A11Y_MULTILINE ? ST_MULTI_LINE : ST_SINGLE_LINE);
     if (does & MODAL) s |= BIT(ST_MODAL);
@@ -139,8 +140,10 @@ static void add_node(Frame *f, const A11yNode *n) {
     else if (role->does & EDITS) x.text = keep(f, n->value);
     else if (role->does & IS_TEXT) x.text = n->value && *n->value ? keep(f, n->value) : x.name;
     bool state = role->does & (CHECKS | SELECTS) && (!n->value || says_on(n->value) || !strcmp(n->value, "0") || !strcmp(n->value, "2") ||
-                 str_ieq(n->value, "off") || str_ieq(n->value, "mixed") || !strcmp(n->value, say("Off")));
-    const char *more = x.text || state ? NULL : n->value, *hint = str_eq(n->hint, n->name) ? NULL : n->hint; // "unread", "3 of 10 GB"
+                 str_ieq(n->value, "off") || str_ieq(n->value, "mixed") || str_eq(n->value, "unselected") || !strcmp(n->value, say("Off")));
+    char number[32];
+    snprintf(number, sizeof number, "%g", n->number);
+    const char *more = x.text || state || (n->lo < n->hi && str_eq(n->value, number)) ? NULL : n->value, *hint = str_eq(n->hint, n->name) ? NULL : n->hint; // "unread", "3 of 10 GB"
     x.hint = more && *more ? hint && *hint ? arena_printf(&f->a, "%s, %s", more, hint) : keep(f, more) : keep(f, hint);
     if (x.text && n->flags & A11Y_CARET) {
         int len = (int)strlen(x.text), k = role->does & SECRET ? 3 : 1; // bullets are three bytes, and passwords mostly plain

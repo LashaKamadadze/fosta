@@ -1,6 +1,7 @@
 // "What and when" on one line: understood while it is typed.
 #include "app/calendar.h"
 #include "app/shell.h"
+#include "sys/a11y.h"
 #include <math.h>
 #include <time.h>
 
@@ -76,8 +77,9 @@ CalEvent *event_from_said(const Said *w, const Span *base, int calendar) {
 }
 
 void cal_quick_open(Rect anchor, const Span *s) {
-    if (!cal_default()) { ui_toast(app.ui, tr("Add a calendar first. The ones you have are read-only."), NULL, NULL, NULL); return; }
+    if (!cal_default()) { ui_toast(app.ui, cal_nowhere(), NULL, NULL, NULL); return; }
     if (anchor.w <= 0) anchor = cal.new_at;
+    if (cal.beside) anchor = cal_aside(app.ui, anchor, MIN(372, app.ui->w - 16), ui_line(app.ui, 180));
     q.open = true;
     q.started = false;
     q.drawn = s != NULL;
@@ -173,7 +175,7 @@ void cal_quick_view(void) {
         Item *it;
         int k = items_between(s.first, s.last, &it);
         for (int i = 0; i < k; i++)
-            if (!it[i].span.all_day && it[i].e->busy && it[i].start < b && it[i].end > a && event_look(it[i].e) != LOOK_DECLINED) {
+            if (!it[i].span.all_day && it[i].e->busy && it[i].start < b && it[i].end > a && event_look(&it[i]) != LOOK_DECLINED) {
                 lines[n++] = (Line){IC_WARNING, arena_printf(&ui->frame, tr("At the same time as “%s”"), event_title(it[i].e)), true};
                 break;
             }
@@ -208,6 +210,18 @@ void cal_quick_view(void) {
         words_parse(q.text.p ? q.text.p : "", time(NULL), NULL, &q.said);
         written = q.text.n > 0;
         ui_repaint(ui);
+    }
+    // What is understood, for who cannot see it: once the hands rest
+    static double typed;
+    if (!written) typed = 0;
+    if (got & FIELD_CHANGED) typed = ui_access_wanted(ui) ? ui->now : 0;
+    if (typed > 0 && ui->now - typed < .8) ui_repaint_in(ui, typed + .81 - ui->now);
+    else if (typed > 0) {
+        Buf told = {0};
+        for (int i = 0; i < n; i++) buf_fmt(&told, "%s%s", i ? ". " : "", lines[i].text);
+        if (told.n) a11y_say(told.p, false);
+        buf_free(&told);
+        typed = 0;
     }
     if (n) cut_top(&in, 8);
     else {

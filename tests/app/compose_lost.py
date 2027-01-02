@@ -296,7 +296,11 @@ def too_long_for_the_room(quits):
         note(f"after the next start: arrived {n}, whole in Drafts {kept}, whole in Sent {sent}, open {h.tell('check writing 1')[0]}")
         check((n == 1 and sent == 1) or (n == 0 and kept == 1), "every word is there, in one place", (n, kept, sent))
     else:
-        check(until(lambda: len(arrived()) == 1, 60), "when the server answers again it goes", len(arrived()))
+        # Nothing goes before the disk knows that it was tried, or the next run might send it twice (1126, disk_knows): a letter longer than the room put by waits, and it is said
+        check(until(lambda: h.says("The disk is full. Letters wait here until there is room on it."), 20), "the server answers again, and it is said why the letter waits"); h.shot("lost-long-waits")
+        time.sleep(45); check(not arrived() and not whole("sent") and whole("drafts"), "as long as the disk is full it stays where it is", (len(arrived()), len(whole("sent")), len(whole("drafts"))))
+        h.free(); sh("mount", "-t", "tmpfs", "-o", "remount,size=64m", "none", h.data) # what waits for the disk has several versions of it, and is larger than the 12 MB of this one
+        check(until(lambda: len(arrived()) == 1, 60), "with room again it goes by itself", len(arrived()))
         time.sleep(8)
         check(len(arrived()) == 1 and text(arrived()[0]).count("Many words") >= 40000 and len(whole("sent")) == 1, "once, and whole", (len(arrived()), len(whole("sent"))))
         h.ask_to_quit(); check(h.ends(), "and the program ends without a question")
@@ -321,7 +325,7 @@ def after_a_crash(name, offline_too):
     if offline_too:
         net(False); offline(h)
     h.do("type , more words", "wait 1500")
-    if not offline_too: until(lambda: "more words" in str(mine()[0]["bodyValues"]), 5)
+    if not offline_too: until(lambda: "more words" in str([d["bodyValues"] for d in mine()]), 5) # it may be replaced just between two questions
     h.do("wait 500")
     h.kill()
     h = Home("crash-" + name)

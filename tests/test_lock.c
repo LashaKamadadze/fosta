@@ -5,6 +5,8 @@
 #include <assert.h>
 #include <sys/stat.h>
 #include <time.h>
+static void lock_got(void *to, int why) { *(int *)to = why; }
+static bool set_lock(const char *pass) { int why = -1; lock_set(pass, lock_got, &why); return !why; } // alone it is written at once
 
 // The view is not what is tested here
 App app;
@@ -26,6 +28,7 @@ NOT_HERE(Account *, pref_own_at, int i UNUSED)
 NOT_HERE(float, pref_line, Type t UNUSED)
 NOT_HERE(bool, prefs_unfinished, void)
 NOT_HERE(bool, quit_asked, void)
+NOT_HERE(void, pref_wipe, Buf *b UNUSED)
 NOT_HERE(Type, pref_fit, const char *s UNUSED, float w UNUSED, Type f UNUSED, bool x UNUSED)
 NOT_HERE(TextStyle, ui_type, UI *u UNUSED, Type t UNUSED)
 NOT_HERE(float, dl_paragraph, DrawList *d UNUSED, TextStyle t UNUSED, Rect r UNUSED, float l UNUSED, int m UNUSED, Color c UNUSED, const char *s UNUSED, int n UNUSED)
@@ -38,7 +41,7 @@ int main(void) {
     assert(mkdtemp(dir));
     setenv("XDG_DATA_HOME", dir, 1);
     assert(!lock_enabled());
-    assert(lock_set("ღია კარი 7") && lock_enabled());
+    assert(set_lock("ღია კარი 7") && lock_enabled());
     double t = now_s();
     assert(lock_check("ღია კარი 7"));
     printf("one try takes %.2f s\n", now_s() - t);
@@ -48,13 +51,13 @@ int main(void) {
     assert(!stat(path, &st) && (st.st_mode & 0777) == 0600);
     Buf a = {0}, b = {0};
     assert(read_file(path, &a) && !strstr(a.p, "7\n7") && str_starts(a.p, "pbkdf2-sha256 "));
-    assert(lock_set("ღია კარი 7") && read_file(path, &b) && strcmp(a.p, b.p)); // another salt every time
+    assert(set_lock("ღია კარი 7") && read_file(path, &b) && strcmp(a.p, b.p)); // another salt every time
     // Against another program's PBKDF2 (python3 -c "hashlib.pbkdf2_hmac('sha256', b'secret', bytes(range(16)), 1000).hex()")
     const char *made = "pbkdf2-sha256 1000 000102030405060708090a0b0c0d0e0f 4efb2bbb6d2eb58ea8deaed54417ae2fd87fd50a8a8568709363da60d4560606\n";
     assert(write_file(path, made, strlen(made), 0600) && lock_check("secret") && !lock_check("Secret"));
     // A damaged file does not open the door
     assert(write_file(path, "pbkdf2-sha256 1000 00", 21, 0600) && !lock_check("secret"));
-    assert(lock_set(NULL) && !lock_enabled() && lock_check("anything"));
+    assert(set_lock(NULL) && !lock_enabled() && lock_check("anything"));
     char cmd[1200];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
     buf_free(&a);

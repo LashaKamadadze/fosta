@@ -48,6 +48,8 @@ def the_letter(kind, subject):
     check(a.tell('expect "Fosta has to be running then"')[0], f"{kind}: sent later, it waits here, and that is said")
     a.do("key esc", "wait 200", "key ctrl+enter", "wait 500")
     seen, most = time.time() + 25, 0
+    if kind == "smime":  # the authority here publishes no list of what it has withdrawn, and that is asked
+        check(until(lambda: a.tell('expect "Send anyway" button')[0], seen - time.time()), "smime: asked, for nobody can know whether the certificates still hold"); a.do('click "Send anyway" button')
     while time.time() < seen and not (beka.where(subject) and dato.where(subject)): most = max(most, len(drafts(ana))); time.sleep(.1)
     check(beka.where(subject) == ["inbox"] and dato.where(subject) == ["inbox"], f"{kind}: both have it", (beka.where(subject), dato.where(subject)))
     a.quiet(); until(lambda: not drafts(ana), 10)

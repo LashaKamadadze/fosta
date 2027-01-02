@@ -320,19 +320,24 @@ void table_view(Composer *c, UI *ui) {
     enum { ROWS = 6, COLS = 8, CELL = 24 };
     Id pop = comp_id(c, "table");
     Rect b;
-    if (!ui_popup_is_open(ui, pop) || !ui_popup_begin(ui, pop, COLS * CELL + 24, ROWS * CELL + 46, &b)) return;
+    static float mx, my; // where the pointer rests: only when it moves does it choose, or the arrows could not
+    static Id last;      // the one that was open in the last frame
+    if (!ui_popup_is_open(ui, pop)) { if (last == pop) last = 0; return; }
+    if (!ui_popup_begin(ui, pop, COLS * CELL + 24, ROWS * CELL + 46, &b)) return;
     int rows = 0, cols = 0;
     Rect grid = {b.x + 12, b.y + 12, COLS * CELL, ROWS * CELL};
     Id id = ui_id(ui, "table-grid");
     Hit h = ui_hit(ui, id, grid);
+    ui_focusable(ui, id, grid);
+    if (last != pop) ui_focus(ui, id); // the arrows are its own, and not the text's
     int *keys = ui_state(ui, ui_id(ui, "table-size"), 2 * sizeof(int));
     if (!keys[0]) keys[0] = keys[1] = 2;
     if (ui_key(ui, KEY_RIGHT, 0)) keys[1] = MIN(keys[1] + 1, COLS);
     if (ui_key(ui, KEY_LEFT, 0)) keys[1] = MAX(keys[1] - 1, 1);
     if (ui_key(ui, KEY_DOWN, 0)) keys[0] = MIN(keys[0] + 1, ROWS);
     if (ui_key(ui, KEY_UP, 0)) keys[0] = MAX(keys[0] - 1, 1);
-    if (h.hover) keys[0] = CLAMP((int)((ui->my - grid.y) / CELL) + 1, 1, ROWS), keys[1] = CLAMP((int)((ui->mx - grid.x) / CELL) + 1, 1, COLS);
-    rows = keys[0], cols = keys[1];
+    if (last == pop && h.hover && (ui->mx != mx || ui->my != my)) keys[0] = CLAMP((int)((ui->my - grid.y) / CELL) + 1, 1, ROWS), keys[1] = CLAMP((int)((ui->mx - grid.x) / CELL) + 1, 1, COLS);
+    rows = keys[0], cols = keys[1], last = pop, mx = ui->mx, my = ui->my;
     for (int y = 0; y < ROWS; y++)
         for (int x = 0; x < COLS; x++) {
             Rect k = {grid.x + (float)x * CELL + 2, grid.y + (float)y * CELL + 2, CELL - 4, CELL - 4};
@@ -340,8 +345,9 @@ void table_view(Composer *c, UI *ui) {
             if (on) dl_rect(ui->d, k, ui->t->accent_soft, 3);
             dl_border(ui->d, k, on ? ui->t->accent_line : ui->t->line, 3, 1);
         }
-    ui_textf(ui, (Rect){b.x + 14, b.y + b.h - 32, b.w - 28, 24}, T_SMALL, ui->t->text2, -1, tr("%d rows, %d columns"), rows, cols);
-    ui_access(ui, id, grid, "grid", tr("Size of the table"), NULL);
+    const char *size = arena_printf(&ui->frame, tr("%d rows, %d columns"), rows, cols);
+    ui_text(ui, (Rect){b.x + 14, b.y + b.h - 32, b.w - 28, 24}, T_SMALL, ui->t->text2, -1, size);
+    ui_access(ui, id, grid, "grid", tr("Size of the table"), size);
     bool done = h.clicked || ui_key(ui, KEY_ENTER, 0);
     ui_popup_end(ui);
     if (!done) return;

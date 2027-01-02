@@ -65,6 +65,7 @@ TextStyle lay_style(const Editor *e, const Para *p, int sty) {
         t.size = roundf(size * ratio * 2) / 2;
     }
     if (s->size > 0) { t.size = s->size * e->ui->text_scale; t.track = 0; }
+    if (s->flags & (ST_SUP | ST_SUB)) t.size = roundf(t.size * 1.5f) / 2, t.track = 0;
     if (s->flags & ST_BOLD) t.weight = heading ? 700 : 600;
     if (s->flags & ST_ITALIC) t.italic = true;
     return t;
@@ -146,7 +147,7 @@ static void line_height(Editor *e, const Para *p, Line *l, float most) {
     l->h = roundf((up + down) * e->scale) / e->scale;
 }
 static Lay *wrap(Editor *e, const Para *p, float most) {
-    int dir = p->n ? text_base_dir(p->s, p->n) : 0;
+    const int dir = turns(p, p->tab && p->mirror); // as it goes out
     scratch(p->n + 1);
     bool mixed = p->n && text_levels(p->s, p->n, dir, levels);
     measure(e, p, most, mixed);
@@ -181,10 +182,11 @@ static Lay *wrap(Editor *e, const Para *p, float most) {
         v.v[i].y = l->h;
         l->h += v.v[i].h;
     }
+    if (e->opt.secret) explicit_bzero(adv, (size_t)(p->n + 1) * sizeof *adv); // how wide each character is says which one it is
     return l;
 }
 static u64 lay_key(const Editor *e, const Para *p, float most) {
-    u64 key = hash_bytes(&most, sizeof most, e->look);
+    u64 key = hash_bytes(&most, sizeof most, e->look + (p->tab && p->mirror));
     for (int k = 0; k < p->nspan && e->pics.n > 1; k++) { // only where the picture is things change when it comes
         if (!STY(e, p->span[k].sty).pic) continue;
         float size[2];
@@ -336,21 +338,31 @@ static float table_lay(Editor *e, int from, float y) {
     }
     g.x[g.cols] = (float)(quote * QUOTE_IN) + w;
     g.y[0] = y;
+    g.of = table_cells(&e->doc, from, end, g.rows, g.cols);
+    float *need = xcalloc((size_t)g.rows, sizeof *need); // how far down the cells go that end in this row and began in an earlier one
     for (int i = from, r = 0; r < g.rows; r++) {
-        float low = 0;
+        float low = need[r];
         for (int c = 0; c < g.cols; c++) {
-            int to = cell_end(e, i);
-            int k = grid_place(&g, c);
-            low = MAX(low, stack(e, i, to, g.x[k] + CELL_X, g.y[r] + CELL_Y, g.x[k + 1] - g.x[k] - 2 * CELL_X, quote));
+            int to = cell_end(e, i), right = 1, down = 1;
+            if (g.of[r * g.cols + c] != r * g.cols + c) { // another one lies over it: it has a place, and nobody sees it
+                for (; i < to; i++) e->box.v[i] = (ParaBox){g.x[grid_place(&g, c)] + CELL_X, g.y[r] + CELL_Y, 20, 0, false};
+                continue;
+            }
+            while (c + right < g.cols && grid_one(&g, r, c, r, c + right)) right++;
+            while (r + down < g.rows && grid_one(&g, r, c, r + down, c)) down++;
+            const int k = MIN(grid_place(&g, c), grid_place(&g, c + right - 1));
+            const float ends = stack(e, i, to, g.x[k] + CELL_X, g.y[r] + CELL_Y, g.x[k + right] - g.x[k] - 2 * CELL_X, quote);
+            if (down == 1) low = MAX(low, ends); else need[r + down - 1] = MAX(need[r + down - 1], ends);
             i = to;
         }
-        g.y[r + 1] = roundf(low + CELL_Y);
+        g.y[r + 1] = roundf(MAX(low, g.y[r] + CELL_Y) + CELL_Y);
     }
+    free(need);
     vec_push(&e->grid, g);
     return g.y[g.rows];
 }
 static void grids_free(Editor *e) {
-    for (int i = 0; i < e->grid.n; i++) { free(e->grid.v[i].x); free(e->grid.v[i].y); }
+    for (int i = 0; i < e->grid.n; i++) { free(e->grid.v[i].x); free(e->grid.v[i].y); free(e->grid.v[i].of); }
     e->grid.n = 0;
 }
 void lay_again(Editor *e) {
@@ -536,6 +548,22 @@ static int cell_para(const Editor *e, const Grid *g, int row, int col) { // the 
     for (int i = g->first; i < g->end; i++) if (at(e, i)->row == row && at(e, i)->col == col) return i;
     return g->first;
 }
+static int cell_shown(const Editor *e, const Grid *g, int row, int col) { // the same, of the one that lies over it, if there is one
+    const int is = g->of[row * g->cols + col];
+    return cell_para(e, g, is / g->cols, is % g->cols);
+}
+bool lay_covered(Editor *e, int p) { // an empty cell under one that reaches over it: nobody sees it, so nobody gets into it
+    if (!at(e, p)->over) return false;
+    lay_again(e);
+    const Grid *g = grid_of(e, p);
+    return g && g->of[at(e, p)->row * g->cols + at(e, p)->col] != at(e, p)->row * g->cols + at(e, p)->col;
+}
+Pos lay_shown(Editor *e, Pos p) { // the end of the cell that lies over it
+    if (!lay_covered(e, p.p)) return p;
+    const Grid *g = grid_of(e, p.p);
+    const int last = cell_end(e, cell_shown(e, g, at(e, p.p)->row, at(e, p.p)->col)) - 1;
+    return (Pos){last, at(e, last)->n};
+}
 static int col_by_x(const Grid *g, float x) {
     int c = 0;
     while (c + 1 < g->cols && x >= g->x[c + 1]) c++;
@@ -551,7 +579,7 @@ Pos lay_hit(Editor *e, float x, float y, bool *eol) {
             if (y < g->y[g->rows] + 4) {
                 int r = 0;
                 while (r + 1 < g->rows && y >= g->y[r + 1]) r++;
-                p = cell_para(e, g, r, col_by_x(g, x));
+                p = cell_shown(e, g, r, col_by_x(g, x));
                 end = cell_end(e, p);
                 while (p + 1 < end && y >= e->box.v[p + 1].y) p++;
                 break;
@@ -581,11 +609,12 @@ Pos lay_vertical(Editor *e, Pos pos, bool *eol, float goal, int dir) {
     const Grid *g = p->tab ? grid_of(e, pos.p) : NULL;
     if (g && (to < g->first || to >= g->end || !same_cell(p, at(e, to)))) { // to the same column of the next row, or out
         int row = p->row + dir;
-        to = row < 0 ? g->first - 1 : row >= g->rows ? g->end : cell_para(e, g, row, p->col);
+        while (dir > 0 && row < g->rows && grid_one(g, row, p->col, p->row, p->col)) row++;
+        to = row < 0 ? g->first - 1 : row >= g->rows ? g->end : cell_shown(e, g, row, p->col);
         if (dir < 0 && row >= 0) to = cell_end(e, to) - 1;
     } else if (!g && to >= 0 && to < e->doc.n && at(e, to)->tab) {
         g = grid_of(e, to);
-        to = cell_para(e, g, dir > 0 ? 0 : g->rows - 1, col_by_x(g, goal));
+        to = cell_shown(e, g, dir > 0 ? 0 : g->rows - 1, col_by_x(g, goal));
         if (dir < 0) to = cell_end(e, to) - 1;
     }
     *eol = false;

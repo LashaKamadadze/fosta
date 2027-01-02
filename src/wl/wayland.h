@@ -80,6 +80,7 @@ void data_publish(bool primary);
 const char *data_offered(bool primary, const char *want);
 bool data_fetch(bool primary, const char *mime, ClipFn fn, void *user);
 bool data_dragging(void);
+void data_drag_mods(bool changed); // the compositor has told which keys are down
 void data_drag(Window *w, const Image *icon);
 void data_drag_accept(Window *w, const char *mime, bool move);
 void data_shutdown(void);

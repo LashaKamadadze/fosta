@@ -9,10 +9,15 @@ Image *image_new(int w, int h) {
     return im;
 }
 void image_free(Image *im) {
-    if (!im) return;
+    if (!im || __atomic_fetch_sub(&im->held, 1, __ATOMIC_ACQ_REL) > 0) return;
     free(im->px);
+    free(im->file); free(im->kept);
     free(im->delay_ms);
     free(im);
+}
+Image *image_hold(Image *im) {
+    if (im) __atomic_fetch_add(&im->held, 1, __ATOMIC_RELAXED);
+    return im;
 }
 Image *image_work_done(Image *im) {
     bool stop = work_cancelled();

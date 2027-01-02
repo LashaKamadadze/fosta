@@ -347,6 +347,38 @@ int text_base_dir(const char *s, int n) {
     }
     return 0;
 }
+void text_count(char kind, int n, char out[32]) {
+    static const struct { int v; const char *s; } r[] = {{1000, "m"}, {900, "cm"}, {500, "d"}, {400, "cd"}, {100, "c"}, {90, "xc"}, {50, "l"}, {40, "xl"}, {10, "x"}, {9, "ix"}, {5, "v"}, {4, "iv"}, {1, "i"}};
+    const bool alpha = (kind | 32) == 'a', roman = (kind | 32) == 'i';
+    char t[32];
+    int k = 0, o = 0;
+    if (n < 1 || (!alpha && !roman) || (roman && n > 3999)) { snprintf(out, 32, "%d", n); return; }
+    if (alpha) {
+        for (int x = n; x > 0; x = (x - 1) / 26) t[k++] = (char)(kind + (x - 1) % 26);
+        while (k) out[o++] = t[--k];
+    } else for (int i = 0; i < COUNT(r); i++) for (; n >= r[i].v; n -= r[i].v) for (const char *c = r[i].s; *c; c++) out[o++] = (char)(kind == 'I' ? *c - 32 : *c);
+    out[o] = 0;
+}
+void text_script(const char *s, int n, bool sup, Buf *out) {
+    static const char from[] = "0123456789+-=()ni", *const up[] = {"⁰", "¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹", "⁺", "⁻", "⁼", "⁽", "⁾", "ⁿ", "ⁱ"},
+                      *const down[] = {"₀", "₁", "₂", "₃", "₄", "₅", "₆", "₇", "₈", "₉", "₊", "₋", "₌", "₍", "₎"};
+    Buf t = {0};
+    bool all = n > 0;
+    for (int i = 0; i < n && all; i++) {
+        const bool minus = i + 2 < n && !memcmp(s + i, "\xE2\x88\x92", 3); // as it is set in print
+        const char *at = minus ? strchr(from, '-') : s[i] ? strchr(from, s[i]) : NULL;
+        all = at && at - from < (sup ? COUNT(up) : COUNT(down));
+        if (all) buf_str(&t, sup ? up[at - from] : down[at - from]), i += minus ? 2 : 0;
+    }
+    static const char *const ending[] = {"st", "nd", "rd", "th", "e", "er", "re", "ère", "ème", "o", "a", "TM", "SM", "R"}; // 1st, 2e, Nº: they say the same on the line
+    const char *end = s + n;
+    for (int i = 0; i < COUNT(ending) && sup; i++) if (strlen(ending[i]) == (size_t)n && !strncmp(ending[i], s, (size_t)n)) { buf_add(out, s, (size_t)n); goto done; }
+    if (all) buf_add(out, t.p, t.n);
+    else if (n > 0 && cp_is_word(utf8_next(&(const char *){s}, end))) buf_fmt(out, "%s(%.*s)", sup ? "^" : "_", n, s);
+    else buf_add(out, s, (size_t)MAX(n, 0)); // [1] does not grow together with the word before it
+done:
+    buf_free(&t);
+}
 static bool bc_removed(u8 c) { return (c >= BC_LRE && c <= BC_PDF) || c == BC_BN; }
 static bool bc_neutral(u8 c) { return (c >= BC_B && c <= BC_ON) || (c >= BC_LRI && c <= BC_PDI); }
 

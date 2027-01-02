@@ -18,6 +18,7 @@ typedef struct {
     Image *icon;
     bool resident, urgent;
     void (*fn)(const char *, const char *, const char *, void *);
+    void (*taken)(void *);
     void *user;
 } Live;
 
@@ -102,6 +103,9 @@ static void sent(Bus *b, const Msg *r, void *user) {
         return;
     }
     l->server = server;
+    void (*const taken)(void *) = l->waiting ? NULL : l->taken; // waiting: that was the text before this one
+    if (taken) l->taken = NULL, taken(l->user), l = by_id((int)(intptr_t)user);
+    if (!l) return;
     if (l->closing) { close_on_server(server); forget(l); return; }
     if (l->waiting) send_waiting(); // changed in the meantime
 }
@@ -250,12 +254,14 @@ int notify(const Note *n, void (*fn)(const char *, const char *, const char *, v
     l->resident = n->resident;
     l->urgent = n->urgent;
     l->fn = fn;
+    l->taken = n->taken;
     l->user = user;
     l->waiting = true;
     l->closing = false;
     send_waiting();
     return id;
 }
+bool notify_there(int id) { const Live *l = by_id(id); return l && !l->closing; }
 void notify_close(int id) {
     Live *l = by_id(id);
     if (!l) return;

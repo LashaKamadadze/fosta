@@ -18,13 +18,13 @@ engine | HTTP: an answer cut short counts as whole | net/http.c | if (!r) return
 engine | HTTP: callers may smuggle our own headers | net/http.c | for (int i = 0; i < COUNT(ours); i++) if (is_header(h, ours[i])) return false; | 
 settings | any passphrase opens the lock | app/lock.c | bool ok = ct_equal(got, l.hash, 32); | bool ok = true;
 settings | a damaged lock file opens the program | app/lock.c | if (!lock_read(&l)) return false; | if (!lock_read(&l)) return true;
-calendar | reminders are told again and again | app/calendar_remind.c | rem.told.v[i].at == at) return true; | rem.told.v[i].at == at) return false;
+calendar | reminders are told again and again | app/calendar_remind.c | str_eq(v[i].uid, e->uid ? e->uid : "")) return true; | str_eq(v[i].uid, e->uid ? e->uid : "")) return false;
 calendar | every other week becomes every week | app/calendar_repeat.c | r->every = CLAMP(atoi(val), 1, 999); return true; | r->every = 1; return true;
 calendar | a birthday in the future is taken | app/contacts_data.c | if (has_year && w.date > today()) return false; | 
 calendar | the 31st of February is a date | app/calendar_words.c | if (!real_date(c, b, a)) return false; | 
 compose | no word about a missing subject | app/compose_send.c | else if (blank(d->subject)) problem( | else if (0) problem(
 compose | the better address is offered and not taken | app/compose_send.c | a->v[p->index].email = xstrdup(p->better); | a->v[p->index].email = xstrdup("wrong@example.org");
-compose | after sending there is no Undo | app/compose_send.c | else if (undo <= 0) ui_toast( | else if (1) ui_toast(
+compose | after sending there is no Undo | app/compose_send.c | else if (left <= 0) ui_toast( | else if (1) ui_toast(
 reader | an unknown sender who looks like a friend gets no warning | app/reader_data.c | l->warning >= WARN_LINKS \|\| known \|\| known_sender(from->email, l->email)) return; | 1) return;
 reader | an encrypted letter shows before it is known what it is | app/reader_data.c | if (!b \|\| b->body != BODY_READY \|\| l->crypto == 1) return; | if (!b \|\| b->body != BODY_READY) return;
 html | the shown address and the real one may differ | html/links.c | if (same_site(shown, real)) return false; | return false;
@@ -55,7 +55,7 @@ wl | a window closed with a key held leaves the repeat running | wl/input.c | s-
 calendar | an import counts the contacts of the one before | app/contacts_table.c | \n    memset(&brought, 0, sizeof brought); | 
 settings | what came while no window was there counts for the next import | app/prefs.c | contacts_brought(NULL, 0);\n    brought.letters | brought.letters
 settings | an import counts the letters of the one before | app/prefs.c | brought.letters = brought.box = 0, | brought.box = 0,
-model | an import counts the events of the one before | mail/calmodel.c | \n    imported.n = 0; | 
+model | an import counts the events of the one before | mail/calmodel.c | imported.n = imported_series.n = came_new = came_newer = 0; | imported_series.n = 0;
 ui | redo is gone | ui/edit.c | { editor_redo(e); return true; } | { return true; }
 ui | a letter that may only be read can be changed | ui/edit.c | if (!e \|\| !data \|\| e->opt.readonly) return; | if (!e \|\| !data) return;
 ui | Enter breaks the line in a field of one line | ui/edit.c | if (e->opt.single_line) return false; | 
@@ -63,8 +63,20 @@ ui | what lies under a menu can be pressed | ui/ui.c | if (under_popup(ui, key =
 ui | the popup timer is lost | ui/ui.c | if (s->timer && s->timer_due <= due + .001 && s->timer_due > ui_clock()) return; | if (s->timer) return;
 engine | a certificate that has run out is accepted | crypto/x509.c | if (k->now > c->not_after) { | if (0) {
 engine | a certificate that is not valid yet is accepted | crypto/x509.c | if (k->now < c->not_before) { | if (0) {
-engine | a store that was made shorter loses the old one before the new is safe | mail/store.c | ok = ok && !fsync(fd) && !rename(tmp.p, s->path); | ok = !rename(tmp.p, s->path);
-engine | the store never becomes shorter | mail/store.c | s->end > 2 * s->live_bytes + 4 * SMALL) compact(s); | 0) compact(s);
+engine | a store that was made shorter loses the old one before the new is safe | mail/store.c | ok = ok && same && !fsync(fd); | ok = ok && same;
+engine | the store never becomes shorter | mail/store.c | s->end > 2 * s->live_bytes + STORE_SPARE, much | 0, much
+engine | an older list of accounts that is tried again takes the place of a newer one | mail/store.c | if (x->path && x->no > j.no && str_eq(x->path, j.path)) return; | 
+engine | an order that is too large for a record is carried out, and nobody knows of it | mail/jmap_ops.c | if (!r->submission && jmap_too_large(r)) { | if (0) {
+compose | a file of a letter has no copy, and that is not said | app/compose_keep.c | n->bare = ok ? bare : 0; | n->bare = 0;
+engine | the box has not got that a letter was taken back, and it counts as certain | mail/store.c | if (all.n) line_early_up(s, &all, true); else lost_is(s, false); | lost_is(s, false); if (all.n) line_early_up(s, &all, true);
+engine | what is not written yet counts as on the disk with the sync of another | mail/store.c | const u64 upto = atomic_load(&s->written); | const u64 upto = atomic_load(&s->written) + (u64)atomic_load(&s->late_n);
+compose | the disk does not note that Encrypt is on, and that is not said | app/compose_keep.c | c->seal_unsure ^= bit; | 
+model | the sealed copy of a file is known by its size, and not by its bytes | mail/draft.c | (int)(f->sum & 0x7fffffff) | (int)f->size
+model | a file goes that is not the one that was attached | mail/draft_json.c | (!f->sum \|\| draft_sum(&(OutFile){.data = raw}) == f->sum) | true
+engine | a choice that the disk refused, and that was said, is set by the next start all the same | mail/store.c | else if (why && ram >= 0 && line.v[0].in_ram && | else if (0 && why && line.v[0].in_ram &&
+engine | the next start writes an older choice before the last one, and the power may go between the two | mail/store.c | && !ram_newer(&b, end, &h, path) | 
+compose | a file that gets its true size calls the end of the program off | app/compose.c | if (window_presses() != c->pressed) c->leaving = 0; | c->leaving = 0;
+compose | the last words of a letter that stays after all are never saved | app/compose.c | if (c->sent_at > 0) { compose_save_soon(c); return; } | if (c->sent_at > 0) return;
 sys | a signal of a stranger on the bus is believed | sys/bus.c | (!x->sender \|\| (from && str_eq(from, m->sender))) | true
 sys | the program starts a second time | sys/instance.c | if (passed > 0) return 0; | if (passed > 0) return 1;
 draw | text stands without kerning | font/shape.c | {"kern", "mark", | {"xxxx", "mark",
@@ -83,3 +95,59 @@ pim | a private key is deleted without asking | pim/smime_store.c | if (key && !
 pim | many huge photos in one file hold the program up | pim/vcard.c | if (b.n && t->spent < .4 + (double)t->bytes * 400e-9) { | if (b.n) {
 pim | a passphrase is no longer asked for in another language | pim/pgp_say.c | const char *s = k ? asks[i] : tr(asks[i]), | const char *s = asks[i],
 pim | a genuine SHA-1 signature over a letter counts as good | pim/pgp.c | if (s.hash == 2) { | if (0) {
+pim | a signature of a certificate that was withdrawn is good | pim/smime_crl.c | if (w->is != LIST_WITHDRAWN) return true; | return true;
+pim | a date that a thief may have written counts | pim/smime_crl.c | return fine && before; | return before;
+pim | a list that nobody signed is believed | crypto/x509.c | return strong_key(issuer) && check_sig(issuer, how.sig_alg, how.sig_hash, how.pss_salt, body.whole, sig); | return true;
+pim | a list of an authority that may not sign lists is believed | crypto/x509.c | if (issuer->key_usage >= 0 && !(issuer->key_usage & KU_CRL)) return false; | 
+pim | a list for another place says that all is well | crypto/x509.c | h->here = ok && share_a_name((Der){(u8 *)names.p, names.n}, want->names); | h->here = true;
+pim | a delta says that all is well | pim/smime_crl.c | const bool fits = !h->delta && h->here && | const bool fits = h->here &&
+pim | a list that has run out says that all is well | pim/smime_crl.c | const bool now = holds_now(h); | const bool now = true;
+pim | a list is loaded although the person does not want it | pim/smime_crl.c | if (!may) { said->off = true; return false; } | 
+pim | a letter is encrypted for a certificate that was withdrawn | pim/smime_store.c | && !withdrawn(s, x) == !gone) best | ) best
+pim | what a delta says is not heard | pim/smime_crl.c | return d->delta && !h->delta && holds_now(d) | return false && holds_now(d)
+pim | a delta to a later list is laid over an older one | pim/smime_crl.c | && d->number[0] && by_number(get_number(d->base), get_number(h->number)) <= 0 && | && d->number[0] &&
+pim | entries of other issuers count as ours | crypto/x509.c | if (ours) fn(serial.body, when, e.reason, user); | fn(serial.body, when, e.reason, user);
+pim | a list for some reasons speaks for all | crypto/x509.c | if (take(&seq.body, 0x83, &it) && !take_reasons(it.body, &h->reasons)) return false; | take(&seq.body, 0x83, &it);
+pim | somebody of any root may keep the list | pim/smime_crl.c | && n && same(path[n - 1], l->root)) | && n)
+pim | whoever keeps the list may have been withdrawn himself | pim/smime_crl.c | if (w.is == LIST_WITHDRAWN) { if (!said->why) said->why = NO_USE; return false; } | 
+pim | a letter brings its own proof that all is well | pim/smime_crl.c | &want, place.reasons, !web, &given | &want, place.reasons, true, &given
+pim | an old list brings back what was withdrawn for good | pim/smime_store.c |     memo_join(now, said);\n |     if (said->on[0].of > now->of) now->when = 0;\n    memo_join(now, said);\n
+pim | a delta lifts what was withdrawn for good | pim/smime_store.c |     if (now.when) w.is = LIST_WITHDRAWN, w.when = now.when, |     if (now.when && w.is != LIST_GOOD) w.is = LIST_WITHDRAWN, w.when = now.when,
+pim | a harmless reason hides the lost key of the authority above | pim/smime_crl.c | if (a->is != LIST_WITHDRAWN \|\| b->is != LIST_WITHDRAWN) return | if (true) return
+pim | on a full disk it is forgotten what was withdrawn | pim/smime_store.c | if (now->lost \|\| !memo_write(now)) vec_push(&unsaved, *now); | if (!memo_write(now) && now->lost) vec_push(&unsaved, *now);
+pim | a list of the same second lifts a hold | pim/smime_store.c | : held && !m->on[i].held; | : true;
+pim | who signs lists and is no authority is not found | pim/smime_crl.c | return c->is_ca \|\| (c->key_usage >= 0 && c->key_usage & (KU_CRL \| KU_CERTS)); | return c->is_ca;
+pim | of many certificates only the first ones are looked at | pim/smime_crl.c | bool there = !cert_same_name(x->subject, c.issuer); | bool there = false;
+pim | what is still awaited is not said | pim/smime_crl.c | all.coming = coming, all.unsure = unsure, all.to = to; | all.unsure = unsure, all.to = to;
+pim | whoever is not known counts as good | pim/smime_crl.c |     return LISTS_ASK;\n |     return LISTS_CLEAR;\n
+pim | one of the chain is not known, and nobody says so | pim/smime_crl.c | unsure \|= w.unsure \|\| not_known(w.is); | unsure \|= w.unsure;
+pim | a signed withdrawal does not count on a list that is no use otherwise | pim/smime_crl.c |     if (e.reason != HOLD) memo_gone(&said->rec, e.when, e.reason, h->from);\n    else if |     if (e.reason == HOLD) if
+pim | a delta that does not go with the list is passed over | pim/smime_crl.c |     doubt(said, behind ? TOO_OLD : NO_USE);\n | 
+pim | a delta that cannot be had is passed over | pim/smime_crl.c | doubt(said, said->why ? said->why : NOT_LOADED); | ;
+pim | the list that a delta was made for is not fetched | pim/smime_crl.c |     said->behind \|= behind; |     (void)behind;
+pim | without a way up to a root it counts as good | pim/smime_crl.c | else w.is = LIST_UNSURE, w.why = NO_CHAIN, w.unsure = true; | else w.is = LIST_GOOD;
+pim | a yes to one doubt is a yes to every other | pim/smime_crl.c | if (!strcmp(accepted[i], d)) return true; | return true;
+pim | it is encrypted for whoever is not known | pim/smime.c | if (!smime_may_seal(c, &is)) { | if (0) {
+pim | somebody takes back what was for good | pim/smime_store.c | if (!m->when \|\| smime_worse(reason, when, m->reason, m->when)) m->when | m->when
+pim | more people than a few push each other out | pim/smime_crl.c | MOST_KNOWN = 6000 | MOST_KNOWN = 400
+pim | an older hold takes the place of a newer one | pim/smime_store.c | const bool later = of != m->on[i].of ? | const bool later = held ? true : of != m->on[i].of ?
+pim | a list for other reasons lifts a hold | pim/smime_store.c | if (reasons >> (i + 1) & 1) {\n        const bool ordered | if (reasons) {\n        const bool ordered
+pim | a record that cannot be read counts as none | pim/smime_store.c | b.n == 2 * SLOT && slot_read(b.p + i * SLOT, &one[i]);\n    NoteState is = good[0] \|\| good[1] ? NOTE_READ : NOTE_LOST; | b.n == 2 * SLOT && slot_read(b.p + i * SLOT, &one[i]);\n    NoteState is = NOTE_READ;
+pim | the record is written over the one place that holds | pim/smime_store.c | out.turn % 2 * SLOT | 0
+pim | a large list leaves the small one in memory | pim/smime_crl.c |     for (int i = tables.n; i-- > 0;) if (!strcmp(tables.v[i].key, key) \|\| |     for (int i = tables.n; i-- > 0 && b->n <= 1 << 20;) if (!strcmp(tables.v[i].key, key) \|\|
+pim | what is more than is looked at is dropped without a word | pim/smime_crl.c |     l.cut = n_certs > MOST_CERTS \|\| n_lists > MOST_LISTS \|\| bytes > MOST_BYTES;\n | 
+pim | a ninth place is not missed | pim/smime_crl.c |         if (another && k == MOST_PLACES) doubt(&said, TOO_MANY);\n | 
+pim | a ninth delta is not missed | pim/smime_crl.c | if (k == MOST_PLACES) { doubt(said, TOO_MANY); break; } | if (k == MOST_PLACES) break;
+pim | somebody who is withdrawn while the others are looked at gets the letter | pim/smime.c | if (is.is == LIST_WITHDRAWN) gone = i; else if (!smime_may_seal(to.v[i], &is)) over = i; | ;
+pim | an open letter stays good when its list has run out | pim/smime_crl.c | w->to && smime_list_left(w) < 0) | false)
+pim | that nobody can check is asked about at each letter | pim/smime_crl.c |     if (w->is == LIST_NOWHERE && w->asked) return LISTS_KNOWN; |     if (false) return LISTS_KNOWN;
+pim | asked once holds for another chain as well | pim/smime_store.c | *m.asked && !strcmp(m.asked, chain); | *m.asked;
+pim | what is said against him beside a lost record does not count | pim/smime_store.c | if (now->lost && !grown) return was; | if (now->lost) return *now = before, was;
+pim | a list that a letter brings is not heard for the second certificate | pim/smime.c |     hear_all(o, &certs);\n | 
+pim | that there were more lists is forgotten when the web answers | pim/smime_crl.c | l.cut \|= cut, l.mute = mute; | l.mute = mute;
+pim | the last look before the keys are wrapped asks nothing | pim/smime.c | else if (!smime_may_seal(to.v[i], &is)) over = i; | 
+pim | how long whoever signs the list is vouched for does not count | pim/smime_crl.c |     if (w.to && (!said->to \|\| w.to < said->to)) said->to = w.to; |     ;
+pim | with the certificate its record is deleted | pim/smime_store.c |     gone(fingerprint, ".marks");\n |     gone(fingerprint, ".marks"), gone(fingerprint, ".withdrawn");\n
+pim | of one second the number does not count | pim/smime_store.c | ordered ? number > m->on[i].number : held | false ? number > m->on[i].number : held
+pim | an open letter does not hear what another one brought | pim/smime_store.c |     if (other) smime_list_stale(id);\n | 
+pim | no room for the record, and nobody tries again | pim/smime_store.c | if (now->lost \|\| !memo_write(now)) vec_push(&unsaved, *now); | if (now->lost \|\| (!memo_write(now) && grown)) vec_push(&unsaved, *now);

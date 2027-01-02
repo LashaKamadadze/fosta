@@ -14,10 +14,10 @@ check undo Archived
 absent "Tiksha Ceramics, The winter kiln is open"
 key ctrl+shift+z
 expect "Redone: Imported 1 letter into Inbox"
-# Twice the same: only the second goes
+# Twice the same: it does not come in again, and there is nothing to take back but the first (734)
 drop 440 400 tests/app/reader/mail/odd-forged.eml
-expect "Imported 1 letter into Inbox"
-click "Undo" button
+wait 500
+expect "There were no new letters. 1 was there already."
 check undo Imported 1 letter
 key ctrl+z
 check undo Archived

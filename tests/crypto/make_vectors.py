@@ -65,7 +65,8 @@ def wycheproof(folder):
     for g, t, r in tests("x25519"):
         yield "x25519", t, r, line("x25519", H(t["private"]), H(t["public"]), H(t["shared"]))
     for g, t, r in tests("ed25519"):
-        yield "ed25519", t, r, line("ed25519verify", H(g["publicKey"]["pk"]), H(t["msg"]), H(t["sig"]), r == "valid")
+        # "acceptable": keys of small or mixed order. RFC 8032 leaves it open; our formula, without the cofactor, takes these
+        yield "ed25519", t, r, line("ed25519verify", H(g["publicKey"]["pk"]), H(t["msg"]), H(t["sig"]), r != "invalid")
     for c in (256, 384):
         for g, t, r in tests("ecdh_secp%dr1_ecpoint" % c):
             pub = H(t["public"])

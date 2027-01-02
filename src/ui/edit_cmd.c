@@ -132,7 +132,9 @@ static int sty_here(const Editor *e, Pos p) { // of a character typed at p
     const Para *q = at(e, p.p);
     int i = p.b ? para_sty_before(q, p.b) : q->n ? para_sty(q, 0) : q->sty;
     Sty s = STY(e, i);
-    if (s.link && (!p.b || p.b >= q->n || STY(e, para_sty(q, p.b)).link != s.link)) s.link = 0; // a link does not grow at its ends
+    const Sty *behind = p.b && p.b < q->n ? &STY(e, para_sty(q, p.b)) : NULL;
+    if (s.link && (!behind || behind->link != s.link)) s.link = 0; // a link does not grow at its ends
+    if (!behind || (behind->flags ^ s.flags) & (ST_SUP | ST_SUB)) s.flags &= ~(u32)(ST_SUP | ST_SUB); // nor does an exponent: nothing else would lead out of it
     s.pic = 0;
     s.pic_w = 0;
     return sty_of((Editor *)e, s);
@@ -234,7 +236,7 @@ void editor_set_link(Editor *e, const char *url) {
 
 // ── Changing paragraphs ─────────────────────────────────────────
 typedef struct { int what, value; } ParaChange;
-enum { PC_KIND, PC_QUOTE, PC_LEVEL, PC_ALIGN };
+enum { PC_KIND, PC_QUOTE, PC_LEVEL, PC_ALIGN, PC_GROUND };
 static void sel_paras(const Editor *e, int *first, int *last) {
     Pos a = sel_from(e), b = sel_to(e);
     *first = a.p;
@@ -257,13 +259,15 @@ static void paras_change(Editor *e, ParaChange c) {
         if (p->kind == P_RULE) { if (c.what == PC_QUOTE) q->quote = (u8)CLAMP(c.value, 0, 8); continue; }
         if (c.what == PC_QUOTE) q->quote = (u8)CLAMP(c.value, 0, 8);
         else if (c.what == PC_ALIGN) { if (p->kind != P_CODE) q->align = (i8)CLAMP(c.value, -1, 1); }
+        else if (c.what == PC_GROUND) q->ground = 0;
         else if (c.what == PC_LEVEL) {
             if (p->kind != P_BODY && !is_list(p)) continue;
             int most = is_list(p) && c.value > 0 ? MAX(p->level, level_most(e, &v, first, i)) : 8;
             q->level = (u8)CLAMP(p->level + c.value, 0, most);
         } else {
             q->kind = (u8)c.value;
-            q->start = 0;
+            q->start = 0, q->count = 0;
+            if (q->kind == P_CODE) q->ground = 0; // it has its own
             if (!is_list(q) || !is_list(p)) q->level = is_list(q) && p->kind == P_BODY ? (u8)MAX(0, p->level - 1) : 0;
             if (q->kind == P_CODE) {
                 q->align = -1;
@@ -316,6 +320,9 @@ void editor_clear_format(Editor *e) {
     bool whole = !a.b && b.b == at(e, b.p)->n;
     restyle(e, a, b, fn_clear, NULL);
     if (whole && at(e, a.p)->kind >= P_H1 && at(e, a.p)->kind <= P_H3) paras_change(e, (ParaChange){PC_KIND, P_BODY});
+    bool ground = false;
+    for (int i = a.p; whole && i <= b.p && i < e->doc.n; i++) ground |= at(e, i)->ground != 0;
+    if (ground) paras_change(e, (ParaChange){PC_GROUND, 0});
     e->typing = 0;
 }
 
@@ -514,6 +521,7 @@ void cmd_enter(Editor *e, bool soft) {
         e->a = e->c = (Pos){0, 0};
     } else if (!p->n && is_list(p)) set_kind(e, c.p, p->level ? p->kind : P_BODY, MAX(0, p->level - 1), p->quote, 0);
     else if (!p->n && (heading || (p->kind == P_CODE && c.p && at(e, c.p - 1)->kind == P_CODE))) set_kind(e, c.p, P_BODY, 0, p->quote, 0);
+    else if (!p->n && p->kind == P_BODY && p->ground && !p->tab) paras_change(e, (ParaChange){PC_GROUND, 0});
     else if (!p->n && p->kind == P_BODY && p->level) set_kind(e, c.p, P_BODY, p->level - 1, p->quote, 0);
     else if (!p->n && p->kind == P_BODY && p->quote) set_kind(e, c.p, P_BODY, 0, p->quote - 1, 0);
     else {
@@ -637,6 +645,7 @@ bool cmd_tab(Editor *e, bool back) {
     int first, end, rows, cols;
     table_bounds(e, p, &first, &end, &rows, &cols);
     int to = back ? cell_first(e, p) - 1 : cell_end(e, p);
+    while (to >= first && to < end && lay_covered(e, to)) to = back ? cell_first(e, to) - 1 : cell_end(e, to);
     if (to < first) return false;
     if (to >= end) {
         cmd_table(e, TB_ROW_BELOW);
@@ -790,6 +799,7 @@ void editor_selected_html(Editor *e, Buf *out) {
 }
 bool editor_empty(Editor *e) { return !as_set(e) && e->doc.n == 1 && !at(e, 0)->n && at(e, 0)->kind != P_RULE; }
 bool editor_late(const Editor *e) { return late_shown(e); }
+bool editor_only_words(Editor *e) { if (!as_set(e) || !e->late->open) return false; late_end(e); return true; }
 u64 editor_version(Editor *e) { return e->version; }
 int editor_find(Editor *e, const char *needle, int from) {
     if (!needle || !*needle) return -1;

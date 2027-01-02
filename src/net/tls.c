@@ -25,7 +25,7 @@ struct Tls {
     TlsIo io;
     char host[256], where[280], err[768];
     State state;
-    bool dead, ended, hello_sent, retried, ccs_sent, cert_wanted, resumed;
+    bool dead, ended, hello_sent, retried, ccs_sent, cert_wanted, resumed, apart, keys_owed, heard; // apart: see tls_apart; keys_owed: it asked for new ones; heard: a first record has come, so this is TLS
     int suite, kind; // cipher suite and the size of its hash
     // Records
     u8 in[2 * (5 + REC_CIPHER)], plain[REC_CIPHER];
@@ -265,10 +265,11 @@ static bool read_record(Tls *t) {
         const u8 *h = t->in + t->in_at;
         int type = h[0];
         size_t n = (size_t)h[3] << 8 | h[4];
-        if (type < RT_CCS || type > RT_DATA || h[1] != 3) {
+        if (type < RT_CCS || type > RT_DATA || (!t->heard && h[1] != 3)) { // the version says whether this is TLS at all, and means nothing after that (5.1)
             if (t->state == WAIT_HELLO && !t->hs.n) return fail(t, -1, tr("%s does not answer with TLS. Check the port, and whether the server expects encryption there."), t->where);
             return broken(t, AL_UNEXPECTED, "unknown record");
         }
+        t->heard = true;
         if (n > (type == RT_DATA && t->rx.on ? REC_CIPHER : REC_PLAIN)) return broken(t, AL_OVERFLOW, "record too long");
         if (!need(t, 5 + n)) return false;
         h = t->in + t->in_at;
@@ -389,7 +390,7 @@ static bool ticket_take(const char *where, Ticket *out) { // the newest
     pthread_mutex_unlock(&ticket_lock);
     return found;
 }
-void tls_forget_tickets(void) {
+CLEAN_VOID(tls_forget_tickets, BELOW_4K, (void), ()) {
     pthread_mutex_lock(&ticket_lock);
     for (int i = 0; i < TICKETS; i++) ticket_free(&tickets[i].t);
     pthread_mutex_unlock(&ticket_lock);
@@ -597,7 +598,7 @@ static void handshake_secrets(Tls *t, const u8 *dhe, size_t dn) {
 }
 static bool on_server_hello(Tls *t, const Msg *m) {
     Rd b = m->body;
-    int legacy = (int)rd(&b, 2);
+    const int old = (int)rd(&b, 2);
     Rd random = rd_bytes(&b, 32), session = rd_vec(&b, 1);
     int suite = (int)rd(&b, 2), compression = (int)rd(&b, 1);
     Rd exts = {.p = b.p};
@@ -618,7 +619,9 @@ static bool on_server_hello(Tls *t, const Msg *m) {
             return fail(t, AL_ILLEGAL, tr("Something between this computer and %.120s is weakening the encryption. Do not use this network for mail."), t->host);
         return too_old(t, AL_VERSION);
     }
-    if (legacy != 0x0303 || compression) return broken(t, AL_ILLEGAL, "bad ServerHello");
+    // RFC 8446 lets us pass over the old number, its successor (draft 8446bis-14) does not. BoringSSL refuses as well: no server that Chrome can talk to has another one
+    if (old != 0x0303) return broken(t, AL_ILLEGAL, "version nobody offered");
+    if (compression) return broken(t, AL_ILLEGAL, "bad ServerHello");
     if (session.n != 32 || memcmp(session.p, t->session, 32)) return broken(t, AL_ILLEGAL, "wrong session id");
     bool retry = !memcmp(random.p, RETRY, 32);
     Ext ex[3] = {0};
@@ -660,6 +663,7 @@ static bool on_exts(Tls *t, const Msg *m) {
     Ext ex[3] = {0};
     if (b.bad || b.n) return broken(t, AL_DECODE, "malformed EncryptedExtensions");
     if (!read_exts(t, list, (const int[]){EX_NAME, EX_GROUPS, EX_ALPN, -1}, ex)) return false;
+    if (ex[0].body.p && host_address(t->host, (u8[16]){0})) return broken(t, AL_UNSUPPORTED_EXT, "extension nobody asked for");
     if (ex[0].body.p && ex[0].body.n) return broken(t, AL_DECODE, "malformed name");
     Rd alpn = ex[2].body;
     if (alpn.p) {
@@ -738,7 +742,7 @@ static bool on_verify(Tls *t, const Msg *m) {
     return true;
 }
 static void send_finished(Tls *t) {
-    Buf b = {0};
+    Buf b = {.secret = true};
     put_ccs(t);
     if (t->cert_wanted) {
         buf_add(&b, "\x0b\0\0\x04\0\0\0\0", 8); // no certificate
@@ -807,7 +811,8 @@ static bool on_ticket(Tls *t, const Msg *m) {
     size_t n = (size_t)hash_len(t->kind);
     expand_label(t->kind, t->res_master, "resumption", nonce.p, nonce.n, k.secret, n);
     buf_add(&k.id, id.p, id.n);
-    ticket_keep(t->where, &k);
+    if (t->apart) ticket_free(&k); else ticket_keep(t->where, &k);
+    wipe(&k, sizeof k);
     return true;
 }
 static void send_key_update(Tls *t, bool ask) {
@@ -818,6 +823,7 @@ static void send_key_update(Tls *t, bool ask) {
     put_handshake(t, &b);
     buf_free(&b);
     next_secret(t, t->c_ap, &t->tx);
+    t->keys_owed = false;
 }
 static bool on_key_update(Tls *t, const Msg *m) {
     if (m->body.n != 1) return broken(t, AL_DECODE, "malformed key update");
@@ -826,8 +832,8 @@ static bool on_key_update(Tls *t, const Msg *m) {
     if (!at_boundary(t, m)) return false;
     if (++t->quiet > MAX_IDLE_RECORDS) return broken(t, AL_UNEXPECTED, "too many key updates");
     next_secret(t, t->s_ap, &t->rx);
-    if (ask) send_key_update(t, false);
-    return flush(t);
+    t->keys_owed |= ask; // it goes out before our next data: one answer, however often it asks meanwhile (4.6.3)
+    return true;
 }
 
 // ── The state machine ───────────────────────────────────────────
@@ -852,10 +858,10 @@ static bool on_msg(Tls *t, const Msg *m) {
     }
     return broken(t, AL_UNEXPECTED, "message out of order");
 }
-bool tls_handshake(Tls *t) {
+CLEAN(bool, tls_handshake, BELOW_256K, (Tls *t), (t)) { // with what it takes to look at the certificates
     random_bytes(t->random, 32);
     random_bytes(t->session, 32);
-    if (ticket_take(t->where, &t->psk)) log_msg("tls: %s: offering a ticket", t->host);
+    if (!t->apart && ticket_take(t->where, &t->psk)) log_msg("tls: %s: offering a ticket", t->host);
     if (!send_hello(t, 0)) return false;
     while (t->state != OPEN) {
         Msg m;
@@ -870,7 +876,8 @@ bool tls_handshake(Tls *t) {
 }
 
 // ── Data ────────────────────────────────────────────────────────
-int tls_fill(Tls *t) {
+// Whoever reads or writes: a letter with a password in it, and the keys may change
+CLEAN(int, tls_fill, BELOW_16K, (Tls *t), (t)) {
     while (!t->plain_n) {
         if (t->ended && !t->dead) return 0;
         if (t->dead) return -1;
@@ -890,7 +897,7 @@ int tls_fill(Tls *t) {
     }
     return 1;
 }
-ssize_t tls_read(Tls *t, void *p, size_t n) {
+CLEAN(ssize_t, tls_read, BELOW_4K, (Tls *t, void *p, size_t n), (t, p, n)) {
     int r = tls_fill(t);
     if (r <= 0) return r;
     n = MIN(n, t->plain_n);
@@ -900,11 +907,11 @@ ssize_t tls_read(Tls *t, void *p, size_t n) {
     t->plain_n -= n;
     return (ssize_t)n;
 }
-bool tls_write(Tls *t, const void *p, size_t n) {
+CLEAN(bool, tls_write, BELOW_16K, (Tls *t, const void *p, size_t n), (t, p, n)) {
     const u8 *s = p;
     while (n && !t->dead && t->state == OPEN) {
         size_t k = MIN(n, (size_t)REC_PLAIN);
-        if (t->tx.seq >= REKEY_AFTER) send_key_update(t, false); // long before AES-GCM wears out
+        if (t->keys_owed || t->tx.seq >= REKEY_AFTER) send_key_update(t, false); // long before AES-GCM wears out
         put_record(t, RT_DATA, s, k);
         if (!flush(t)) return false;
         s += k;
@@ -918,11 +925,13 @@ const char *tls_error(const Tls *t) { return t->err; }
 Tls *tls_new(const char *host, int port, TlsIo io) {
     Tls *t = xcalloc(1, sizeof *t);
     t->io = io;
+    t->hs.secret = true;
     snprintf(t->host, sizeof t->host, "%s", host);
     snprintf(t->where, sizeof t->where, "%s, port %d,", host, port);
     return t;
 }
-void tls_free(Tls *t, bool say_goodbye) {
+void tls_apart(Tls *t) { t->apart = true; }
+CLEAN_VOID(tls_free, BELOW_16K, (Tls *t, bool say_goodbye), (t, say_goodbye)) {
     if (!t) return;
     if (say_goodbye && !t->dead && t->state == OPEN) send_alert(t, 1, AL_CLOSE);
     Buf *bufs[] = {&t->hs, &t->out, &t->hello1, &t->cookie, &t->cert_msg};

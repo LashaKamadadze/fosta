@@ -156,10 +156,11 @@ static void write_rule(void) {
     if (!ru.name.n) { // a rule without a name is called after what it does
         Buf b = {0};
         say_then(&b, &r.thens.v[0]);
+        if (b.n && *b.p >= 'a' && *b.p <= 'z') *b.p -= 32; // the sentence has it in its middle, here it stands alone
         r.name = name = b.p;
     }
     int id = rule_save(&r);
-    if (!ru.id) ru.id = id;
+    ru.id = id; // another one, if it had gone meanwhile
     ru.dirty = false;
     free(name);
     rule_drop(&r);
@@ -346,7 +347,8 @@ static bool if_row(int i) { // false: taken away
     want[n] = MAX(MIN(150, r.w * .28f), choice_width(fields, COUNT(fields))), order[n++] = FIELD;
     if (header) want[n] = 110, order[n++] = NAME;
     if (c->field != RF_ATTACH) want[n] = MAX(MIN(170, r.w * .32f), choice_width(how, how_n)), order[n++] = HOW;
-    want[n] = 130, order[n++] = VALUE;
+    const char *hint = sized ? tr("5 MB") : c->field == RF_FROM || c->field == RF_TO ? tr("name or address") : tr("words");
+    want[n] = MAX(130, ceilf(text_width_l(ui->d, ui_type(ui, T_BODY), hint, -1)) + 28), order[n++] = VALUE; // the hint is whole
     Rect parts[PARTS];
     pf.y += 40.f * (float)(flow(r, want, n, parts) - 1);
     for (int k = 0; k < n; k++) at[order[k]] = parts[k];
@@ -368,7 +370,6 @@ static bool if_row(int i) { // false: taken away
         }
         int op = select_of(ID("op"), at[HOW], how, what, how_v, how_n, c->op);
         if (op != (int)c->op) { c->op = op; touch(); }
-        const char *hint = c->field == RF_SIZE ? tr("5 MB") : c->field == RF_FROM || c->field == RF_TO ? tr("name or address") : tr("words");
         if (c->op != RO_EXISTS) {
             if (pref_field(ID("value"), at[VALUE], &c->value, (FieldOpt){.placeholder = hint, .type = T_BODY}) & FIELD_CHANGED) touch();
             pref_name(ID("value"), at[VALUE], what, hint);
@@ -396,7 +397,7 @@ static bool then_row(int i) {
     Rect target = rect(parts[1].x, parts[1].y, MIN(parts[1].w, 260), 32);
     if (t->action == RA_MOVE || t->action == RA_COPY) {
         Mailbox *b = box_get(t->box);
-        if (ui_button(ui, ID("box"), target, b ? box_icon(b->id) : IC_FOLDER, b ? box_title(b->id) : tr("Choose a mailbox"), BTN_LEFT_ALIGN)) pick_box(target, box_chosen, (void *)(intptr_t)i);
+        if (ui_button(ui, ID("box"), target, b ? box_icon(b->id) : IC_FOLDER, b ? box_title(b->id) : tr("Choose a mailbox"), BTN_LEFT_ALIGN)) pick_box(target, ru.account, 0, box_chosen, (void *)(intptr_t)i);
     } else if (t->action == RA_LABEL) {
         int n = MIN(label_count(), 64), at = -1;
         const char *items[64];

@@ -2,7 +2,7 @@
 # What Fosta costs: builds the release in $B (build/perf), then
 #   perf.sh                  start, memory and rest, then every scene of perf_frames.c
 #   perf.sh start [RUNS]     only the first (sway and D-Bus of its own, without a screen)
-#   perf.sh list letter scroll long compose pages big    only these scenes
+#   perf.sh list beside letter scroll long compose pages big    only these scenes
 # Look at the load it prints: times mean something below about 4; instructions always do.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

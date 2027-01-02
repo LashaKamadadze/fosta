@@ -77,7 +77,7 @@ def sent_and_drafts_of_digits():
     note(f"{[(b['name'], b['role'], b['id']) for b in ana.boxes() if not b['name'].startswith('Shelf')]}")
     a.do('do send "Held for a while" beka@example.org later 600')
     becomes(lambda: ana.where("Held for a while") and "scheduled" in str(ana.where("Held for a while")).lower(), "it lies among the scheduled ones", 15) or note(str(ana.where("Held for a while")))
-    a.do('do unsend "Held for a while"')
+    check(until(lambda: a.tell('do unsend "Held for a while"')[0], 5, .2), "it can be taken back") # not in the very moment in which the server has it and its answer is still on the way
     same(lambda: ana.where("Held for a while"), ["drafts"], "taken back it is a draft", 15)
 
 @test("names")
@@ -249,7 +249,7 @@ def file_that_is_nowhere():
 def with_file(subject, text, name, data, **more):
     """A letter with a file, put on the server behind the program's back"""
     up = json.loads(ana.http("/jmap/upload/" + ana.id + "/", data, "application/pdf"))
-    return ana.ask("Email/set", create={"n": {"from": [{"email": "beka@example.org"}], "to": [{"email": "outside@example.net"}], "subject": subject, "bodyValues": {"t": {"value": text}},
+    return ana.ask("Email/set", create={"n": {"from": [{"email": "ana@example.org" if "$draft" in more["keywords"] else "beka@example.org"}], "to": [{"email": "outside@example.net"}], "subject": subject, "bodyValues": {"t": {"value": text}},
         "textBody": [{"partId": "t", "type": "text/plain"}], "attachments": [{"blobId": up["blobId"], "type": "application/pdf", "name": name}], **more}})["created"]["n"]["id"]
 def open_letter(subject): return next((w for w in app[0].json("writing") if w["subject"] == subject), {})
 def write_on(subject, *words):

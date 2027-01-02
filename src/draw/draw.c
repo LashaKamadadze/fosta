@@ -507,9 +507,8 @@ bool dl_own_images(DrawList *d, size_t max_pixels) {
         const Image *im = seen.v[s];
         size_t bytes = (size_t)im->w * (size_t)im->h * (size_t)MAX(im->frames, 1) * 4;
         Image *copy = xcalloc(1, sizeof *copy);
-        *copy = *im; // the id too, so that what was scaled for it is found again
-        copy->delay_ms = NULL;
-        copy->px = xmalloc(bytes);
+        // The id too, so that what was scaled for it is found again. Its file, its name and who holds it stay its own: a copy with those would free them with the next frame, or never go
+        *copy = (Image){.w = im->w, .h = im->h, .opaque = im->opaque, .frames = im->frames, .id = im->id, .px = xmalloc(bytes)};
         memcpy(copy->px, im->px, bytes);
         for (int i = 0; i < d->cmds.n; i++) {
             const Image **p = picture_of(d, &d->cmds.v[i]);

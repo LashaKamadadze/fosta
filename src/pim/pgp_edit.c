@@ -34,16 +34,15 @@ static void make_pair(bool encrypts, u32 created, const char *pass, Buf *pub, Bu
     pgp_put_mpi(pub, point, 33);
     if (encrypts) buf_add(pub, kdf, sizeof kdf);
     for (int i = 0; i < 32; i++) big[i] = s->d[encrypts ? 31 - i : i];
-    Buf mpi = {0};
+    Buf mpi = {.secret = true};
     pgp_put_mpi(&mpi, big, 32);
     pgp_key_secret_put((Bytes){(u8 *)pub->p, pub->n}, encrypts, &mpi, pass, all);
-    wipe(mpi.p, mpi.n);
     buf_free(&mpi);
     wipe(big, sizeof big);
 }
-bool pgp_generate(const char *name, const char *email, const char *pass, char err[CRYPT_ERR]) {
+CLEAN(bool, pgp_generate, BELOW_256K, (const char *name, const char *email, const char *pass, char err[CRYPT_ERR]), (name, email, pass, err)) {
     err[0] = 0;
-    Buf uid = {0}, pub[2] = {0}, all[2] = {0}, subs = {0}, sig = {0}, out = {0};
+    Buf uid = {0}, pub[2] = {0}, all[2] = {{.secret = true}, {.secret = true}}, subs = {0}, sig = {0}, out = {.secret = true};
     if (!uid_text(name, email, &uid)) { CRYPT_SAY(err, tr("A key needs an email address.")); return false; }
     i64 now = time(NULL);
     Secret s[2];
@@ -76,25 +75,26 @@ bool pgp_generate(const char *name, const char *email, const char *pass, char er
     ok = ok && pgp_sigmake_end(&m, &s[0], now, &subs, &sig);
     pgp_pkt_put(&out, PKT_SECSUB, all[1].p, all[1].n);
     pgp_pkt_put(&out, PKT_SIG, sig.p, sig.n);
-    int added = 0;
-    ok = ok && pgp_ring_add((u8 *)out.p, out.n, &added, err) && added;
+    Imported im = {0};
+    ok = ok && pgp_ring_add((u8 *)out.p, out.n, &im) && im.added;
+    if (im.refused) CRYPT_SAY(err, "%s", im.bad.p);
+    buf_free(&im.good); buf_free(&im.bad);
     // Now, while the key is open, also the means to call it back when the passphrase is forgotten
     Rd in = pgp_rd_of(out.p, out.n);
     bool more;
     char path[4096];
-    PgpCert *c = ok ? pgp_cert_read(&in, &more) : NULL;
+    PgpCert *c = ok ? pgp_cert_read(&in, &more, NULL) : NULL;
     if (c) {
         Buf text = {0};
-        pgp_cert_judge(c, now);
         pgp_rev_make(c, &s[0], now, &text);
-        ok = text.n && pgp_rev_path(c, path, sizeof path) && write_file(path, text.p, text.n, 0600);
+        // The key is there all the same, and in use. It is made up for with the next change of the key (pgp_ring_edit)
+        if (!text.n || !pgp_rev_path(c, path, sizeof path) || !write_file(path, text.p, text.n, 0600)) CRYPT_SAY(err, tr("The key is ready, but the file that can cancel it later could not be saved. Check that there is room on the disk."));
         buf_free(&text);
         pgp_cert_free(c);
     }
     if (!ok && !err[0]) CRYPT_SAY(err, tr("The key could not be made."));
     wipe(s, sizeof s);
-    wipe(out.p, out.n);
-    for (int i = 0; i < 2; i++) { wipe(all[i].p, all[i].n); buf_free(&all[i]); buf_free(&pub[i]); }
+    for (int i = 0; i < 2; i++) { buf_free(&all[i]); buf_free(&pub[i]); }
     buf_free(&uid); buf_free(&subs); buf_free(&sig); buf_free(&out);
     return ok;
 }
@@ -107,15 +107,13 @@ static bool edit_pass(const PgpCert *c, const Secret *s, i64 now, void *arg, Buf
     for (int i = 0; i < c->c.n; i++) {
         const Comp *x = &c->c.v[i];
         if (!pgp_key_has_secret(&x->key)) { pgp_comp_write(x, true, out); continue; }
-        Buf plain = {0}, body = {0};
+        Buf plain = {.secret = true}, body = {.secret = true};
         Unlock u = pgp_key_plain(&x->key, i > 0, a->old, &plain);
         if (u == UNLOCK_OK) {
             pgp_key_secret_put(x->key.pub, i > 0, &plain, a->now, &body);
             pgp_pkt_put(out, x->tag, body.p, body.n);
             for (int k = 0; k < x->sigs.n; k++) pgp_pkt_put(out, PKT_SIG, x->sigs.v[k].p, x->sigs.v[k].n);
         } else pgp_unlock_error(u, c->name, err);
-        if (plain.p) wipe(plain.p, plain.n);
-        if (body.p) wipe(body.p, body.n);
         buf_free(&plain);
         buf_free(&body);
         if (u != UNLOCK_OK) return false;

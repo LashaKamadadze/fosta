@@ -1,18 +1,24 @@
 // uses: base/base.c
-// Constant time, checked with valgrind: secrets are marked as not initialised, and memcheck
+// What constant time needs first, checked with valgrind: secrets are marked as not initialised, and memcheck
 // then complains about every branch and every address that depends on one. It does not see
 // instructions that are slow for some values; the code has no division by or of a secret.
 #include "base/base.h"
 #include <sys/wait.h>
 #include <unistd.h>
 
-#if defined __x86_64__ && !defined __SANITIZE_ADDRESS__
+#if (defined __x86_64__ || defined __aarch64__) && !defined __SANITIZE_ADDRESS__
 // Valgrind's own way in: rotations that do nothing, then an exchange that does nothing
 static u64 ask(u64 what, const void *p, u64 n) {
     volatile u64 args[6] = {what, (u64)p, n, 0, 0, 0};
+#ifdef __aarch64__
+    register u64 r __asm__("x3") = 0;
+    register volatile u64 *a __asm__("x4") = args;
+    __asm__ volatile("ror x12, x12, #3\n ror x12, x12, #13\n ror x12, x12, #51\n ror x12, x12, #61\n orr x10, x10, x10" : "+r"(r) : "r"(a) : "cc", "memory");
+#else
     u64 r = 0;
     __asm__ volatile("rolq $3, %%rdi; rolq $13, %%rdi; rolq $61, %%rdi; rolq $51, %%rdi; xchgq %%rbx, %%rbx"
                      : "=d"(r) : "a"(args), "0"(r) : "cc", "memory");
+#endif
     return r;
 }
 static void secret(void *p, size_t n) { ask(0x4d430001, p, n); }
@@ -31,6 +37,11 @@ static void secret_random(void *p, size_t n) {
 #undef random_bytes
 // Both versions of AES and ChaCha20
 #include "../src/crypto/aead.c"
+// What OpenPGP and S/MIME add. Not asked: Triple DES (tables, only for old files), Argon2id (looks where the passphrase
+// tells it, by design), and the padding of CBC, whose length comes out in any case
+#define ct_is_zero prim_is_zero
+#include "../src/pim/pgp_prim.c"
+#undef ct_is_zero
 
 // Made for this test
 static const u8 N[128] = {
@@ -52,7 +63,7 @@ static const u8 D[128] = {
     0xba, 0x47, 0xba, 0x85, 0xbd, 0x54, 0x05, 0x8d,
 };
 static const char *const names[] = {"hash", "hmac, hkdf, pbkdf2", "base64", "chacha20-poly1305", "aes-gcm", "aes-gcm, bitsliced",
-                                    "x25519", "ed25519", "p-256", "p-384", "rsa", "rsa, another exponent"};
+                                    "x25519", "ed25519", "p-256", "p-384", "rsa", "rsa, another exponent", "rsa padding", "eax, ocb, cfb", "key wrap", "pbkdf2, pkcs #12"};
 
 static void with_cipher(bool sliced) {
     u8 key[32] = {1}, msg[700] = {2}, ct[700], tag[16], back[700];
@@ -140,7 +151,10 @@ static void run(int which) {
         if (!chapoly_open(key, (const u8[12]){1}, "aad", 3, out, sizeof msg, tag, msg)) die("chapoly");
         break;
     case 4:
-        if (!has_aesni()) puts("(no AES instructions here: the next line is the bitsliced code again)");
+#ifdef X86
+        if (!has_aesni())
+#endif
+            puts("(no AES instructions here: the next line is the bitsliced code again)");
         [[fallthrough]];
     case 5: with_cipher(which == 5); break;
     case 6:
@@ -157,6 +171,43 @@ static void run(int which) {
     case 8: with_curve(EC_P256); break;
     case 9: with_curve(EC_P384); break;
     case 10: case 11: with_rsa(which == 11); break;
+    case 12: // whether it was right may only be known from what is given back, which nobody looks at here
+        for (int k = 0; k < 3; k++) {
+            u8 em[256] = {0, 2, 9, 9, 9, 9, 9, 9, 9, 9, 9};
+            em[k == 1 ? 1 : 255] ^= 1;
+            memset(em + 11, 7, 200);
+            secret(em, sizeof em);
+            pgp_rsa_unpad_pkcs1(em, sizeof em, out, 32);
+            pgp_rsa_unpad_oaep(256, 160, em, sizeof em, out, 32);
+        }
+        break;
+    case 13:
+        for (int alg = AEAD_EAX; alg <= AEAD_OCB; alg++) {
+            Aes a;
+            aes_init(&a, key, 256);
+            public(&a.rounds, sizeof a.rounds);
+            pgp_aead_seal(alg, &a, (const u8[16]){1}, "aad", 3, msg, sizeof msg, out, tag);
+            public(out, sizeof msg);
+            public(tag, sizeof tag);
+            if (!pgp_aead_open(alg, &a, (const u8[16]){1}, "aad", 3, out, sizeof msg, tag, msg)) die("aead");
+            pgp_cfb_encrypt(&a, (const u8[16]){1}, msg, out, sizeof msg);
+            pgp_cfb_decrypt(&a, (const u8[16]){1}, out, msg, sizeof msg);
+        }
+        break;
+    case 14:
+        Aes kek;
+        aes_init(&kek, key, 256);
+        public(&kek.rounds, sizeof kek.rounds);
+        pgp_key_wrap(&kek, msg, 32, out);
+        public(out, 40);
+        if (!pgp_key_unwrap(&kek, out, 40, out)) die("unwrap");
+        out[3] ^= 1;
+        pgp_key_unwrap(&kek, out, 40, out);
+        break;
+    case 15:
+        pgp_pbkdf2(384, msg, 20, (const u8 *)"salt", 4, 3, out, 60);
+        pgp_pkcs12_kdf(160, 1, msg, 20, (const u8 *)"salt", 4, 3, out, 60);
+        break;
     default: // a leak on purpose, to know that the method sees one
         volatile char seen = 0;
         if (which == 101) seen = "ab"[key[0] & 1];
@@ -175,21 +226,21 @@ static int under_valgrind(char *self, int which, bool quiet) {
         _exit(77);
     }
     int status = 0;
-    waitpid(child, &status, 0);
+    if (child < 0 || waitpid(child, &status, 0) != child) return 1; // nobody has looked
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 int main(int argc, char **argv) {
     if (argc > 1) { run(atoi(argv[1])); return 0; }
     int bad = 0, leak = under_valgrind(argv[0], 100, true);
-    if (leak == 77) { puts("skipped: no valgrind"); return 0; }
+    if (leak == 77) { puts("valgrind is not there, and without it nothing is checked"); return 1; }
     if (leak != 9 || under_valgrind(argv[0], 101, true) != 9) { puts("valgrind does not see a leak made on purpose"); return 1; }
     for (int i = 0; i < COUNT(names); i++) {
         int r = under_valgrind(argv[0], i, false);
         if (r) bad++;
-        printf("%s: %s\n", names[i], r ? "NOT constant time, or it failed" : "constant time");
+        printf("%s: %s\n", names[i], r ? "a branch or an address depends on a secret, or it failed" : "no branch and no address depends on a secret");
     }
     return bad != 0;
 }
 #else
-int main(void) { puts("skipped: needs x86-64, without sanitizers"); return 0; }
+int main(void) { puts("skipped: needs x86-64 or aarch64, without sanitizers"); return 0; }
 #endif

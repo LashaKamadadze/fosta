@@ -24,7 +24,9 @@ type Ana Kapanadze
 expect "Hello, Ana"
 click "Server" text
 type 127.0.0.1:1
-click "Password" password
+# The password comes behind the server, and the user name behind that: who only knows the first two does not type the one into the other (882)
+key tab
+key tab
 type not a real one
 wait 300
 shot $shots/welcome-3.png
@@ -33,6 +35,7 @@ wait 200
 shot $shots/welcome-4.png
 wait 4000
 expect "Sign in"
+expect "127.0.0.1 is there, but nothing answers"
 shot $shots/welcome-5.png
 click "Another address"
 expect "Continue"

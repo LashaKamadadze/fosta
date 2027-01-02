@@ -1,6 +1,7 @@
-// uses: base/base.c base/json.c base/loop.c mail/jmap.c mail/jmap_net.c mail/jmap_auth.c mail/jmap_sync.c mail/jmap_ops.c mail/jmap_send.c mail/jmap_blob.c mail/jmap_search.c mail/jmap_map.c mail/draft_json.c mail/parts.c mail/store.c net/*.c crypto/*.c draw/image*.c sys/box.c sys/box_image.c sys/box_lock.c draw/inflate.c pim/zone.c pim/ics*.c pim/charset.c pim/mime_code.c mail/plain.c
+// uses: base/base.c base/json.c base/loop.c mail/jmap.c mail/jmap_net.c mail/principal.c mail/jmap_auth.c mail/jmap_sync.c mail/jmap_ops.c mail/jmap_bring.c mail/jmap_send.c pim/mime.c pim/mime_head.c pim/mime_write.c mail/jmap_blob.c mail/jmap_search.c mail/jmap_map.c mail/draft_json.c mail/parts.c mail/store.c net/*.c crypto/*.c draw/image*.c sys/box.c sys/box_image.c sys/box_lock.c draw/inflate.c pim/zone.c pim/ics*.c pim/charset.c pim/mime_code.c mail/plain.c
 // The engine against a real server, started by run.sh. What the engine did is
 // looked up on the server with curl, not with the engine's own code.
+#include "../some_events.h"
 #include "draw/image.h"
 #include "../engine_model.h"
 #include <math.h>
@@ -113,7 +114,7 @@ static Draft *letter(int id, int account, const char *to, const char *subject, c
     return d;
 }
 static int temp = 100;
-static int send_draft(Draft *d) { Op *o = op_new(OP_SEND, d->account); o->draft = d; o->temp = ++temp; engine_push(o); return temp; }
+static int send_draft(Draft *d) { Op *o = op_new(OP_SEND, d->account); o->draft = d; o->temp = ++temp; if (d->send_at > time(NULL) + 120) o->name = xstrdup("later"); engine_push(o); return temp; } // as out_order (mail/draft.c) has it: without that word the seconds are only those for an Undo
 static void restart(void) { engine_stop(); while (loop_step(0), false) {} model_clear(); loop_step(0); engine_start(); }
 
 // ── The tests ───────────────────────────────────────────────────
@@ -313,7 +314,7 @@ static void sending(void) {
     d = letter(5, ana, "nobody@example.org", "To one of two", "x");
     vec_push(&d->cc, ((Addr){NULL, xstrdup("beka@example.org")}));
     send_draft(d);
-    WAIT(M.sent_ok == ok + 1 && by_subject(beka, "To one of two"), 10);
+    WAIT(M.sent_bad == 4 && M.sent_ok == ok && in_parts.partly && by_subject(beka, "To one of two"), 10); // it has gone, and the outbox keeps it all the same: somebody has not got it (593)
     CHECK(str_ifind(M.why, "nobody@example.org"));
     loop_step(0.5);
     CHECK(!by_subject(ana, "Bad") && !by_subject(ana, "Unsigned") && !by_subject(ana, "To nobody"));
@@ -368,6 +369,7 @@ static void undo(void) {
     CHECK(!(e->flags & F_DRAFT) && M.sent_ok == before + 1);
     o = op_new(OP_UNSEND, ana);
     o->temp = t;
+    o->name = xstrdup("later"); // likewise (unsend_out)
     engine_push(o);
     WAIT(!by_subject(ana, "Tomorrow") && engine_pending() == 0, 10);
     CHECK(M.failed == 0);
@@ -472,6 +474,49 @@ static void calendar(void) {
     if (M.failed) printf("        %s\n", M.why);
     event_clear(&e);
 }
+static void send_event(Op *o, char *json) { o->kind = xstrdup("CalendarEvent"); o->json = json; engine_push(o); }
+static void there_and_back(void) { // whole calendars, with single dates (RDATE), deleted and changed days, whole days in timed series: what the server gives back is what it got
+    title("calendar: what a file can hold, there and back");
+    for (int c = 1; c <= 12; c++) {
+        SomeEvents v = some_calendar((u32)c + 2000);
+        for (int i = 0; i < v.n; i++) { char uid[40]; snprintf(uid, sizeof uid, "%s-back-%d", v.v[i]->uid, c); free(v.v[i]->uid); v.v[i]->uid = xstrdup(uid); }
+        for (int i = 0; i < v.n; i++) {
+            CalEvent *e = v.v[i];
+            if (e->recurrence) continue;
+            const int failed = M.failed;
+            Op *o = op_new(OP_PUT, ana);
+            o->temp = ++temp;
+            send_event(o, event_to_json(e, NULL, NULL));
+            WAIT(engine_pending() == 0, 20);
+            if (M.failed > failed) { CHECK(!"it is taken"); printf("        %s: %s, zone %s, rule %s\n", e->uid, M.why, e->zone ? e->zone : "-", e->rrule ? e->rrule : "-"); continue; }
+            char id[300];
+            snprintf(id, sizeof id, "%s", M.made_jid);
+            WAIT(event_at(ana, id), 10);
+            for (int k = 0; k < v.n; k++) if (v.v[k]->recurrence && str_eq(v.v[k]->uid, e->uid)) send_event(op_on(OP_PUT, ana, id), event_exception_json(e, v.v[k]->recurrence, v.v[k]));
+            WAIT(engine_pending() == 0, 20);
+            CHECK(M.failed == failed);
+            if (M.failed > failed) printf("        %s: a changed day: %s\n", e->uid, M.why);
+            for (int k = 0; k < v.n; k++) {
+                const CalEvent *x = v.v[k];
+                if (!str_eq(x->uid, e->uid)) continue;
+                char xid[340];
+                snprintf(xid, sizeof xid, "%s", id);
+                if (x->recurrence) {
+                    int d[6];
+                    zone_from_utc(e->all_day ? "UTC" : e->zone, x->recurrence, d);
+                    snprintf(xid, sizeof xid, "%s/%04d-%02d-%02dT%02d:%02d:%02d", id, d[0], d[1], d[2], d[3], d[4], d[5]);
+                }
+                WAIT(event_at(ana, xid) && (x->recurrence || event_at(ana, xid)->start == x->start), 10);
+                CHECK(event_at(ana, xid) && same_event(x, event_at(ana, xid), !x->recurrence, c, __LINE__));
+                if (!event_at(ana, xid)) { char *was = event_to_json(e, NULL, NULL), *day = x->recurrence ? event_exception_json(e, x->recurrence, x) : NULL; Buf b = {0}; json_write(server_event(id), &b); printf("        %s is not there\n        sent %s\n        %s\n        it has %s\n", xid, was, day ? day : "", b.p); free(was); free(day); buf_free(&b); }
+            }
+            send_event(op_on(OP_DEL, ana, id), NULL);
+            WAIT(engine_pending() == 0, 20);
+        }
+        for (int i = 0; i < v.n; i++) ics_event_free(v.v[i]);
+        vec_free(&v);
+    }
+}
 static int child_of(int parent) { for (int i = 0; i < account_count(); i++) if (account_at(i)->parent == parent) return account_at(i)->id; return 0; }
 static struct { bool done, known; int n; Busy b[10]; } busy;
 static void on_busy(const char *email, const Busy *b, int n, bool known, void *user) {
@@ -563,7 +608,9 @@ static void sharing(void) {
     account_remove(c); // the person does not want to see it
     engine_sync();
     loop_step(1);
-    CHECK(!child_of(beka) && by_subject(ana, "Seen by two"));
+    CHECK(!child_of(beka));
+    WAIT(by_subject(ana, "Seen by two"), 15); // she reads her own store after the start, and on a slow machine that takes a while
+    CHECK(!child_of(beka));
     WAIT(ready(ana) && ready(beka), 15);
     snprintf(args, sizeof args, "\"update\":{\"%s\":{\"shareWith/%s\":null},\"%s\":{\"shareWith/%s\":null}}", inbox = box_role(ana, ROLE_INBOX)->jid, b, team, b);
     ask("ana", "Mailbox/set", args);
@@ -659,7 +706,7 @@ static void contacts(void) {
     vec_push(&c.phones, ((Field){"mobile", "+995 555 12 34 56"}));
     vec_push(&c.addresses, ((Field){"home", "Rustaveli 1, Tbilisi"}));
     Op *o = op_new(OP_PUT, ana);
-    o->kind = xstrdup("ContactCard"); o->temp = ++temp; o->json = contact_to_json(&c, NULL, NULL);
+    o->kind = xstrdup("ContactCard"); o->temp = ++temp; o->json = contact_to_json(&c, NULL);
     engine_push(o);
     WAIT(engine_pending() == 0 && contact_named("Nino Beridze"), 10);
     Contact *n = contact_named("Nino Beridze");
@@ -669,13 +716,13 @@ static void contacts(void) {
     Contact later = c;
     later.company = NULL; later.name = (char[]){"Nino B."};
     o = op_on(OP_PUT, ana, n->jid);
-    o->kind = xstrdup("ContactCard"); o->json = contact_to_json(&later, &c, NULL);
+    o->kind = xstrdup("ContactCard"); char *card = engine_object(ana, "ContactCard", n->jid); o->json = contact_patch_json(card, &c, &later, NULL); free(card);
     engine_push(o);
     WAIT(contact_named("Nino B.") && !contact_named("Nino B.")->company, 10);
     Contact g = {.name = (char[]){"Friends"}, .is_group = true};
     vec_push(&g.members, contact_named("Nino B.")->id);
     o = op_new(OP_PUT, ana);
-    o->kind = xstrdup("ContactCard"); o->temp = ++temp; o->json = contact_to_json(&g, NULL, member_jid);
+    o->kind = xstrdup("ContactCard"); o->temp = ++temp; o->json = contact_to_json(&g, member_jid);
     engine_push(o);
     WAIT(contact_named("Friends"), 10);
     CHECK(contact_named("Friends")->is_group && contact_named("Friends")->members.n == 1 && contact_named("Friends")->members.v[0] == contact_named("Nino B.")->id);
@@ -710,8 +757,12 @@ static void account_things(void) {
     o = op_new(OP_VACATION, ana);
     o->json = xstrdup("{\"isEnabled\":false}");
     engine_push(o);
+    char over[2][20]; // what it was made from: one that has been written over by somebody else since is not replaced (714)
+    snprintf(over[0], sizeof over[0], "%016llx", (unsigned long long)hash_str(""));
     o = op_new(OP_SIEVE, ana);
+    o->parent = xstrdup(over[0]);
     o->name = xstrdup("fosta"); o->json = xstrdup("require [\"fileinto\", \"imap4flags\"];\r\nif header :contains \"subject\" \"sorted\" { addflag \"$flagged\"; fileinto \"Archive\"; }\r\n");
+    snprintf(over[1], sizeof over[1], "%016llx", (unsigned long long)hash_str(o->json));
     engine_push(o);
     WAIT(engine_pending() == 0, 10);
     if (M.failed) printf("        %s\n", M.why);
@@ -720,6 +771,7 @@ static void account_things(void) {
     for (const Json *x = scripts->child; x; x = x->next) active |= str_eq(json_str(x, "name"), "fosta") && json_bool(x, "isActive", false);
     CHECK(M.failed == 0 && active);
     o = op_new(OP_SIEVE, ana);
+    o->parent = xstrdup(over[1]);
     o->name = xstrdup("fosta"); o->json = xstrdup("this is no sieve {");
     engine_push(o);
     WAIT(M.failed == 1, 10);
@@ -761,7 +813,7 @@ static void files(void) {
     Buf eml = {0};
     int done = 0;
     buf_str(&eml, "From: Old <old@example.net>\r\nTo: ana@example.org\r\nSubject: Imported\r\nDate: Mon, 3 Feb 2020 10:00:00 +0400\r\n\r\nhi\r\n");
-    engine_import(ana, eml.p, eml.n, box_role(ana, ROLE_INBOX)->jid, on_import, &done);
+    engine_import(ana, eml.p, eml.n, box_role(ana, ROLE_INBOX)->jid, &(ImportAs){.flags = F_SEEN}, on_import, &done);
     WAIT(done, 10);
     WAIT(by_subject(ana, "Imported"), 5);
     CHECK(done == 1 && by_subject(ana, "Imported")->date == utc(2020, 2, 3, 6));
@@ -879,6 +931,7 @@ static void crash(void) { // killed while sending, again and again: each letter 
         if (!p) {
             close(fd[0]);
             M.thread = pthread_self();
+            mail_files_begin(); // as main.c: what a slow disk had not taken when the last one was killed
             engine_start();
             for (int i = next; i < LETTERS; i++) {
                 char s[40];
@@ -904,6 +957,7 @@ static void crash(void) { // killed while sending, again and again: each letter 
         close(fd[0]);
         waitpid(p, NULL, 0);
     }
+    mail_files_begin();
     engine_start();
     WAIT(account_get(ana) && account_get(ana)->state == ACC_OK && engine_pending() == 0, 60);
     int once = 0, twice = 0, none = 0, asked = 0;
@@ -982,8 +1036,9 @@ int main(int argc, char **argv) {
     loop_init();
     srand(5);
     if (getenv("ONLY_CRASH")) { srand((unsigned)atoi(getenv("ONLY_CRASH"))); setup(); first_sync(); crash(); engine_stop(); model_clear(); goto end; }
+    if (getenv("ONLY_BACK")) { setup(); first_sync(); there_and_back(); engine_stop(); model_clear(); goto end; }
     if (str_eq(only, "big")) { big(); engine_stop(); model_clear(); goto end; }
-    setup(); first_sync(); bodies(); push(); flags(); boxes(); sending(); drafts(); undo(); searching(); calendar(); contacts(); account_things(); files(); sharing(); oauth(); limited(); offline(); crash();
+    setup(); first_sync(); bodies(); push(); flags(); boxes(); sending(); drafts(); undo(); searching(); calendar(); there_and_back(); contacts(); account_things(); files(); sharing(); oauth(); limited(); offline(); crash();
     if (!str_eq(only, "quick")) big();
     removing();
 end:

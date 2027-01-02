@@ -2,27 +2,34 @@
 // over the foot of the letter, or inside the text.
 #include "draw/image_box.h"
 #include "app/compose.h"
+#include "mail/draft_json.h"
 #include "base/loop.h"
+#include "crypto/crypto.h"
 #include <errno.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 // ── Names and types ─────────────────────────────────────────────
+static const char *const types[][2] = {
+    {"pdf", "application/pdf"}, {"png", "image/png"}, {"jpg", "image/jpeg"}, {"jpeg", "image/jpeg"}, {"gif", "image/gif"}, {"webp", "image/webp"},
+    {"bmp", "image/bmp"}, {"svg", "image/svg+xml"}, {"heic", "image/heic"}, {"txt", "text/plain"}, {"md", "text/markdown"}, {"csv", "text/csv"},
+    {"html", "text/html"}, {"htm", "text/html"}, {"ics", "text/calendar"}, {"vcf", "text/vcard"}, {"eml", "message/rfc822"}, {"msg", "application/vnd.ms-outlook"}, {"json", "application/json"},
+    {"xml", "application/xml"}, {"zip", "application/zip"}, {"gz", "application/gzip"}, {"xz", "application/x-xz"}, {"7z", "application/x-7z-compressed"},
+    {"tar", "application/x-tar"}, {"rar", "application/vnd.rar"}, {"doc", "application/msword"},
+    {"docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}, {"xls", "application/vnd.ms-excel"},
+    {"xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}, {"ppt", "application/vnd.ms-powerpoint"},
+    {"pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"}, {"odt", "application/vnd.oasis.opendocument.text"},
+    {"ods", "application/vnd.oasis.opendocument.spreadsheet"}, {"odp", "application/vnd.oasis.opendocument.presentation"}, {"rtf", "application/rtf"},
+    {"mp3", "audio/mpeg"}, {"ogg", "audio/ogg"}, {"opus", "audio/ogg"}, {"flac", "audio/flac"}, {"wav", "audio/wav"}, {"m4a", "audio/mp4"},
+    {"mp4", "video/mp4"}, {"webm", "video/webm"}, {"mkv", "video/x-matroska"}, {"mov", "video/quicktime"},
+    {"tif", "image/tiff"}, {"tiff", "image/tiff"}, {"avif", "image/avif"}, {"heif", "image/heif"}, {"jxl", "image/jxl"}, {"jp2", "image/jp2"},
+    {"psd", "image/vnd.adobe.photoshop"}, {"dng", "image/x-adobe-dng"}, {"cr2", "image/x-canon-cr2"}, {"cr3", "image/x-canon-cr3"}, {"nef", "image/x-nikon-nef"},
+    {"arw", "image/x-sony-arw"}, {"raf", "image/x-fuji-raf"}, {"orf", "image/x-olympus-orf"}, {"rw2", "image/x-panasonic-rw2"}, {"pef", "image/x-pentax-pef"},
+    {"3gp", "video/3gpp"}, {"m4v", "video/x-m4v"}, {"avi", "video/x-msvideo"}, {"mts", "video/mp2t"}, {"m2ts", "video/mp2t"},
+};
+static const char *ending_of(const char *type) { for (int i = 0; i < COUNT(types); i++) if (str_ieq(types[i][1], type)) return str_eq(types[i][0], "jpeg") ? "jpg" : types[i][0]; return "bin"; }
 const char *compose_type_of(const char *name) {
-    static const char *const types[][2] = {
-        {"pdf", "application/pdf"}, {"png", "image/png"}, {"jpg", "image/jpeg"}, {"jpeg", "image/jpeg"}, {"gif", "image/gif"}, {"webp", "image/webp"},
-        {"bmp", "image/bmp"}, {"svg", "image/svg+xml"}, {"heic", "image/heic"}, {"txt", "text/plain"}, {"md", "text/markdown"}, {"csv", "text/csv"},
-        {"html", "text/html"}, {"htm", "text/html"}, {"ics", "text/calendar"}, {"vcf", "text/vcard"}, {"eml", "message/rfc822"}, {"json", "application/json"},
-        {"xml", "application/xml"}, {"zip", "application/zip"}, {"gz", "application/gzip"}, {"xz", "application/x-xz"}, {"7z", "application/x-7z-compressed"},
-        {"tar", "application/x-tar"}, {"rar", "application/vnd.rar"}, {"doc", "application/msword"},
-        {"docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}, {"xls", "application/vnd.ms-excel"},
-        {"xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}, {"ppt", "application/vnd.ms-powerpoint"},
-        {"pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"}, {"odt", "application/vnd.oasis.opendocument.text"},
-        {"ods", "application/vnd.oasis.opendocument.spreadsheet"}, {"odp", "application/vnd.oasis.opendocument.presentation"}, {"rtf", "application/rtf"},
-        {"mp3", "audio/mpeg"}, {"ogg", "audio/ogg"}, {"opus", "audio/ogg"}, {"flac", "audio/flac"}, {"wav", "audio/wav"}, {"m4a", "audio/mp4"},
-        {"mp4", "video/mp4"}, {"webm", "video/webm"}, {"mkv", "video/x-matroska"}, {"mov", "video/quicktime"},
-    };
     const char *dot = name ? strrchr(name, '.') : NULL;
     if (dot) for (int i = 0; i < COUNT(types); i++) if (str_ieq(dot + 1, types[i][0])) return types[i][1];
     return "application/octet-stream";
@@ -66,7 +73,7 @@ u64 files_total(const Composer *c) {
 static bool uploading(const OutFile *f) { return !f->error && (f->progress < 0 || (!f->blob && f->progress < 1)); } // below 0: it is being fetched from where its blob lies
 bool files_waiting(const Composer *c) {
     if (parts_coming(c)) return true;
-    for (int i = 0; i < c->d.files.n; i++) if (uploading(&c->d.files.v[i])) return true;
+    for (int i = 0; i < c->d.files.n; i++) if (uploading(&c->d.files.v[i]) || c->d.files.v[i].spot > SPOT_BUSY) return true; // or it is being looked at for where it was taken, though the server has it
     for (int i = 0; i < c->pics.n; i++) if (c->pics.v[i].insert) return true; // the text does not name it yet, and what it does not name does not go along
     return false;
 }
@@ -76,7 +83,7 @@ typedef struct { int num, width; char *key, *path; Buf data; bool insert; Image 
 static struct { pthread_mutex_t lock; pthread_cond_t more; Vec(PicJob *) jobs; bool running; } w = {.lock = PTHREAD_MUTEX_INITIALIZER, .more = PTHREAD_COND_INITIALIZER};
 
 static void pic_job_free(PicJob *j) { free(j->key), free(j->path); buf_free(&j->data); free(j); }
-static const char *pic_key(const OutFile *f) { return f->cid && *f->cid ? f->cid : f->path ? f->path : f->blob ? f->blob : f->name; }
+static const char *pic_key(const OutFile *f) { return f->cid && *f->cid ? f->cid : f->path ? f->path : f->was ? f->was : f->blob ? f->blob : f->name; }
 static Pic *pic_find(Composer *c, const char *key) {
     for (int i = 0; i < c->pics.n; i++) if (str_eq(c->pics.v[i].key, key)) return &c->pics.v[i];
     return NULL;
@@ -180,11 +187,10 @@ static Pic *want_picture(Composer *c, const OutFile *f, bool insert) {
         if (!f->path) buf_add(&j->data, f->data.p, f->data.n);
         pic_push(j);
     } else if (f->blob) {
-        int email = c->d.draft_email ? c->d.draft_email : c->d.forward_email ? c->d.forward_email : c->d.reply_to_email;
-        if (email || f->blob_in) {
+        if (c->d.draft_email || c->d.forward_email || c->d.reply_to_email || f->blob_in) {
             BlobWait *b = xcalloc(1, sizeof *b);
             *b = (BlobWait){c->num, width, xstrdup(key)};
-            mail_blob_in(f->blob_in, email, f, blob_here, b);
+            mail_draft_blob(&c->d, (int)(f - c->d.files.v), blob_here, b);
         }
     }
     return pic_find(c, key); // mail_blob may have answered at once
@@ -193,8 +199,8 @@ void files_images(Composer *c) {
     for (int i = 0; i < c->d.files.n; i++) {
         OutFile *f = &c->d.files.v[i];
         if (!f->cid || !*f->cid) continue;
-        // The letter was closed before the picture stood in it: then it is a file like any other, that one can see
-        if (c->d.html && !strstr(c->d.html, f->cid) && !pic_find(c, pic_key(f))) { free(f->cid), f->cid = NULL; continue; }
+        // The letter was closed before the picture stood in it: then it is a file like any other, that one can see. In plain text no picture stands, and some programs give every file such a name (657)
+        if (!(c->d.html && strstr(c->d.html, f->cid)) && !pic_find(c, pic_key(f))) { free(f->cid), f->cid = NULL; continue; }
         const Pic *p = want_picture(c, f, false);
         if (p && p->im) show_picture(c, p->key, p->im);
     }
@@ -203,34 +209,58 @@ void files_images(Composer *c) {
 // A letter that will be encrypted keeps its files here; one that will not needs them on the server
 void files_upload(Composer *c) {
     for (int i = 0; i < c->d.files.n; i++) {
+        if (photo_waits(c, i)) continue; // it is looked at for where it was taken, and comes back here
         OutFile *f = &c->d.files.v[i];
-        if (f->blob || f->error || (!f->path && !f->data.n)) continue;
-        if (c->d.encrypt) { if (f->progress <= 0) f->progress = 1; }
+        if (f->blob || f->error || (!f->path && !f->data.n && (f->size || f->progress < 0))) continue; // one that is empty is all there without a byte (1006)
+        if (c->d.encrypt && f->path && !f->data.n && !f->sum && !app.demo) { if (f->progress <= 0 || f->progress >= 1) draft_attach(&c->d, i); } // what it is now: that is sent, and nothing else
+        else if (c->d.encrypt) { if (f->progress <= 0) f->progress = 1; }
         else if (f->progress <= 0 || f->progress >= 1) draft_attach(&c->d, i);
     }
 }
 
 // ── From one server to another, or to this computer ─────────────
-typedef struct { int num; char *name; u64 size; } Fetch;
+typedef struct { int num, no; bool whole, blind; } Fetch; // no: OutFile.no, below 0; whole: a letter that goes along; blind: it was not known then what the letter was saved as, so nobody could be asked for a name that is gone
 static Vec(Fetch *) coming_; // what is under way, and to which letter
 static bool coming(const Composer *c, const OutFile *f) {
-    for (int i = 0; i < coming_.n; i++) if (coming_.v[i]->num == c->num && coming_.v[i]->size == f->size && str_eq(coming_.v[i]->name, f->name)) return f->progress < 0;
+    for (int i = 0; i < coming_.n; i++) if (coming_.v[i]->num == c->num && coming_.v[i]->no == f->no) return f->progress < 0;
     return false;
 }
+static bool bring(Composer *c, OutFile *f);
+static void bring_again(void *user) {
+    Composer *c = compose_by_num((int)(intptr_t)user);
+    for (int i = 0; c && i < c->d.files.n; i++) { OutFile *f = &c->d.files.v[i]; if (f->progress < 0 && f->blob && !f->error && !coming(c, f)) bring(c, f); }
+}
+static bool taken_soon(const Composer *c) { for (int i = 0; i < c->taking.n; i++) if (!draft_taken(c->taking.v[i])) return true; return false; }
 static void fetched(const void *data, size_t n, const char *err, void *user) {
     Fetch *w_ = user;
     Composer *c = compose_by_num(w_->num);
     for (int i = 0; i < coming_.n; i++) if (coming_.v[i] == w_) { vec_del(&coming_, i); break; }
     for (int i = 0; c && i < c->d.files.n; i++) {
         OutFile *f = &c->d.files.v[i];
-        if (f->progress >= 0 || f->path || f->data.n || f->error || f->size != w_->size || !str_eq(f->name, w_->name)) continue;
+        if (f->progress >= 0 || f->path || f->data.n || f->error || f->no != w_->no) continue;
         f->progress = 0;
-        if ((!data || err) && f->blob && str_starts(f->blob, "#kept/back/")) err = tr("This file is no longer there."); // the copy from when the letter was sent (engine.h): no server ever had it
-        if (!data || err || !n) f->error = xstrdup(err ? err : tr("This file cannot be read")); // it keeps the name of its blob: files_again
+        const bool sealed = f->blob && str_starts(f->blob, "#kept/back/"), other = sealed && data && !draft_is(f, data, n); // a name of an earlier version of the program can have been given twice
+        if (other) data = NULL;
+        if (data && !err && !w_->whole && !sealed && f->size && n != f->size) data = NULL, err = tr("This file cannot be read"); // half of it is not the file, and something else is not either
+        if ((!data || err) && sealed && !other && (taken_soon(c) || mail_kept_there(f->blob) || mail_kept_comes(f->blob))) { f->progress = -1; loop_timer(.5, bring_again, (void *)(intptr_t)c->num); break; } // the open draft goes only when its bytes are here: they are on their way
+        const bool newer = c->held && beside_there(c) && !(f->kept && mail_kept_there(f->kept)); // it has the file perhaps, and may not be here yet. Not for ever: it can be gone as well, and our own copy is as good
+        if ((!data || err) && !sealed && w_->blind && (links_wait(c) || c->d.draft_email > 0 || newer)) { f->progress = -1; loop_timer(newer ? 1 : .2, bring_again, (void *)(intptr_t)c->num); break; } // it lies open again after a sudden end, and that is known in a moment, or by now
+        if ((!data || err) && f->kept) { // sent again when the disk was full: the copy from the time before has the same bytes. What the server has keeps its name: it may only be out of reach (636)
+            char *was = f->blob;
+            f->blob = f->kept, f->kept = sealed ? NULL : was;
+            if (sealed) free(was);
+            bring(c, f);
+            break;
+        }
+        if ((!data || err) && sealed) err = tr("This file is no longer there."); // the copy from when the letter was sent (engine.h): no server ever had it
+        if (!data || err || (!n && f->size)) f->error = xstrdup(err ? err : tr("This file cannot be read")); // it keeps the name of its blob: files_again
         else {
-            buf_add(&f->data, data, n);
-            f->size = n;
-            free(f->blob), f->blob = NULL, f->blob_in = 0;
+            if (sealed && !f->sum && f->spot != SPOT_STAYS) f->spot = f->spot == SPOT_OUT ? SPOT_WANTED : SPOT_LOOK; // nobody knows what that copy was made of: what was found out then may have been of other bytes
+            buf_add(&f->data, data, n), f->sum = 0;
+            if (w_->whole) mime_drop_bcc(&f->data); // an own letter knows who had it without the others knowing (654)
+            f->size = f->data.n;
+            if (sealed) free(f->kept), f->kept = f->blob; else free(f->blob);
+            f->blob = NULL, f->blob_in = 0;
         }
         files_upload(c);
         c->dirty = true;
@@ -238,11 +268,12 @@ static void fetched(const void *data, size_t n, const char *err, void *user) {
         compose_redraw(c);
         break;
     }
-    free(w_->name), free(w_);
+    free(w_);
 }
-static Fetch *fetch_of(const Composer *c, const OutFile *f) {
+static Fetch *fetch_of(const Composer *c, OutFile *f) {
+    static int last;
     Fetch *w_ = xcalloc(1, sizeof *w_);
-    *w_ = (Fetch){c->num, xstrdup(f->name), f->size};
+    *w_ = (Fetch){.num = c->num, .no = f->no = --last, .blind = c->d.draft_email <= 0};
     vec_push(&coming_, w_);
     return w_;
 }
@@ -253,8 +284,13 @@ static bool bring(Composer *c, OutFile *f) {
     if (!f->blob && !(whole && whole->size == f->size)) return false;
     f->progress = -1;
     Fetch *w_ = fetch_of(c, f);
-    if (f->blob) mail_blob_in(f->blob_in, d->draft_email ? d->draft_email : d->forward_email ? d->forward_email : d->reply_to_email, f, fetched, w_);
-    else mail_source(whole->id, fetched, w_);
+    if (f->blob) {
+        const int newer = !d->draft_email && c->beside ? draft_find(d->account, c->beside) : 0; // it came back older than that one, and the version whose file it names is gone from the server: the same file has another name there
+        Draft as = *d;
+        if (newer) as.draft_email = newer, w_->blind = false;
+        mail_draft_blob(&as, (int)(f - d->files.v), fetched, w_);
+    }
+    else w_->whole = true, mail_source(whole->id, fetched, w_);
     return true;
 }
 // The names of files on the server mean nothing on another one, or worse, something else. Those that are only there are fetched
@@ -263,25 +299,54 @@ void files_home(Composer *c) {
     for (int i = 0; i < d->files.n; i++) {
         OutFile *f = &d->files.v[i];
         if (f->blob && !f->blob_in) f->blob_in = d->account;
+        mail_file_back(d, i);
         if (f->path && !f->data.n && access(f->path, R_OK)) { // gone where it was: then the one on the server is all there is, or it is said now, while it can be attached again
             if (f->blob) free(f->path), f->path = NULL;
-            else if (!f->error) f->error = xstrdup(tr("This file cannot be read"));
+            else if (!f->error) { char why[256]; file_unread(f->path, why); f->error = xstrdup(why); }
         }
+        if (f->path && !f->data.n && f->blob && !f->sum) free(f->path), f->path = NULL; // of an earlier version of the program: nobody knows whether it is still what was attached
         if (f->path || f->data.n) { free(f->blob), f->blob = NULL, f->blob_in = 0, f->progress = 0; continue; }
         if (f->blob && !f->error && !coming(c, f)) bring(c, f);
     }
+}
+// Where it was taken from there is another one by now. What was attached is still to be had: from the server, or from the copy that was made before the open draft went
+bool file_as_it_was(Composer *c, int i) {
+    OutFile *f = &c->d.files.v[i];
+    if (!draft_from(f) || f->data.n || !(f->blob || (f->kept && (mail_kept_there(f->kept) || taken_soon(c))))) return false;
+    free(f->path), f->path = NULL, free(f->was), f->was = NULL;
+    if (!f->blob) f->blob = f->kept, f->kept = NULL;
+    if (!f->blob_in) f->blob_in = c->d.account;
+    return bring(c, f);
+}
+void files_for_seal(Composer *c) { // signed, the letter is built here: what lies on the server only, as the files of a letter that is passed on, is brought before it goes (1002)
+    for (int i = 0; c->d.sign && !c->d.encrypt && i < c->d.files.n; i++) {
+        OutFile *f = &c->d.files.v[i];
+        if (!f->blob || f->error || f->data.n || !f->size || coming(c, f) || (f->path && !access(f->path, R_OK))) continue;
+        free(f->path), f->path = NULL;
+        if (!f->blob_in) f->blob_in = c->d.account;
+        bring(c, f);
+    }
+}
+void files_bring(Composer *c, int i) {
+    OutFile *f = &c->d.files.v[i];
+    if (!f->blob_in) f->blob_in = c->d.account;
+    if (!f->data.n && !coming(c, f)) bring(c, f);
 }
 static bool can_again(const OutFile *f) { return f->path || f->data.n || f->blob; }
 static void file_again(Composer *c, int i) {
     OutFile *f = &c->d.files.v[i];
     char *why = f->error;
     f->error = NULL, f->progress = 0;
-    if (f->path || f->data.n) draft_attach(&c->d, i);
-    else if (!bring(c, f)) { f->error = why; return; }
+    if (!f->path && !f->data.n && (f->blob || !f->was)) { if (!bring(c, f)) { f->error = why; return; } } // first its bytes, and then the look at them
+    else if (!photo_waits(c, i)) draft_attach(&c->d, i);
     free(why);
 }
 void files_again(Composer *c) { // a connection is there again, or it is to be sent: what has failed may go now
-    for (int i = 0; i < c->d.files.n; i++) if (c->d.files.v[i].error) file_again(c, i);
+    for (int i = 0; i < c->d.files.n; i++) {
+        OutFile *f = &c->d.files.v[i];
+        if (mail_file_back(&c->d, i) || f->error) file_again(c, i);
+        else if (f->blob && f->spot == SPOT_UNSURE) f->spot = SPOT_NOT_LOOKED, photo_waits(c, i); // perhaps it only could not be fetched
+    }
 }
 bool file_failed(const Composer *c, int i) { // a picture that no longer stands in the text does not go along anyway
     const OutFile *f = &c->d.files.v[i];
@@ -303,8 +368,9 @@ void whole_home(Composer *c) { // the server attaches only what lies in the same
 }
 static void change_account(Composer *c, int account) {
     links_find(c, true);
+    for (int i = 0; i < c->d.files.n; i++) if (c->d.files.v[i].blob && !c->d.files.v[i].blob_in) c->d.files.v[i].blob_in = c->d.account;
+    open_take_back(c); // from the account it was in; it says the names of the files
     files_home(c);
-    open_take_back(c); // from the account it was in
     c->d.account = account;
     whole_home(c);
     files_upload(c);
@@ -320,12 +386,14 @@ void files_from_elsewhere(Composer *c) { // of a letter in a mailbox that somebo
     if (of && of->account != c->d.account) whole_home(c);
 }
 void compose_sender(Composer *c, int account, const char *identity) {
-    bool other = c->d.account != account;
-    char *who = xstrdup(identity ? identity : "");
-    free(c->d.identity);
+    const bool other = c->d.account != account, stays = !identity && c->d.from && *c->d.from;
+    char *who = stays ? c->d.identity : xstrdup(identity ? identity : "");
+    if (!stays) free(c->d.identity), free(c->d.from), c->d.from = NULL;
     c->d.identity = who;
     if (other) change_account(c, account);
-    letter_signature(c);
+    letter_writes(c);
+    if (letter_nobody(c)) c->show_from = true; // and send_check asks for another one (920)
+    else letter_signature(c), letter_answers_to(c);
     compose_touch(c);
     if (other) c->dirty = true, compose_save(c);
 }
@@ -361,20 +429,124 @@ void file_add_path(Composer *c, const char *path, bool in_letter) {
         complain(c, text);
         return;
     }
-    file_push(c, (OutFile){.name = xstrdup(name), .type = xstrdup(compose_type_of(name)), .path = xstrdup(path), .size = (u64)st.st_size}, in_letter);
+    file_push(c, (OutFile){.name = xstrdup(name), .type = xstrdup(compose_type_of(name)), .path = xstrdup(path), .size = (u64)st.st_size, .stamp = draft_stamp_of(&st)}, in_letter);
 }
 void file_add_data(Composer *c, const void *p, size_t n, const char *type, const char *name, bool in_letter) {
-    OutFile f = {.name = xstrdup(name), .type = xstrdup(type), .size = n};
+    OutFile f = {.name = xstrdup(name), .type = xstrdup(type), .size = n, .spot = SPOT_LOOK};
     buf_add(&f.data, p, n);
     file_push(c, f, in_letter);
 }
 void file_remove(Composer *c, int i) {
     if (i < 0 || i >= c->d.files.n) return;
-    OutFile *f = &c->d.files.v[i];
-    free(f->name), free(f->type), free(f->cid), free(f->path), free(f->blob), free(f->error);
-    buf_free(&f->data);
-    vec_del(&c->d.files, i);
+    keep_taken(c->num, c->d.files.v[i].mark);
+    draft_file_out(&c->d, i);
     compose_touch(c);
+}
+static void picture_out(const char *mime, const void *p, size_t n, char cid[64], void *user) {
+    Composer *c = user;
+    static int count;
+    if (!str_istarts(mime, "image/") && photo_bare(p, n, NULL) == PHOTO_NONE) return; // it stays where it is. What calls itself something else may still be a photo
+    u64 r;
+    random_bytes(&r, sizeof r);
+    snprintf(cid, 64, "%016llx@fosta", (unsigned long long)r);
+    char name[64];
+    snprintf(name, sizeof name, "%s %d.%s", tr("Picture"), ++count, ending_of(mime));
+    OutFile f = {.name = xstrdup(name), .type = xstrdup(mime), .cid = xstrdup(cid), .size = n, .spot = SPOT_LOOK};
+    buf_add(&f.data, p, n);
+    vec_push(&c->d.files, f);
+}
+void files_from_text(Composer *c) {
+    Editor *all[] = {c->ed, c->sig, c->quote};
+    const int had = c->d.files.n;
+    if (c->d.plain) return;
+    for (int i = 0; i < 3; i++) if (all[i] && !editor_late(all[i]) && !letter_as_it_came(c, all[i])) {
+        const int before = c->d.files.n;
+        editor_pictures_out(all[i], picture_out, c);
+        for (int k = before; all[i] == c->quote && k < c->d.files.n; k++) c->d.files.v[k].spot = SPOT_NOT_LOOKED; // somebody else's
+    }
+    for (int i = had; i < c->d.files.n; i++) { // not files_images: that goes by what was collected last, where these names do not stand yet
+        const Pic *p = want_picture(c, &c->d.files.v[i], false);
+        if (p && p->im) show_picture(c, p->key, p->im);
+    }
+    if (c->d.files.n > had) files_upload(c);
+}
+// The same for what goes out as it came: one's signature, a draft of another program. A logo would be seen by hardly anybody (927)
+static bool raw_pictures_out(Composer *c, char **html) {
+    Buf out = {0};
+    const char *from = *html;
+    for (const char *p = from; (p = strcasestr(p, "data:")); ) { // in whatever place it stands: an address may be another one, also in a style
+        const size_t n = data_url_end(p, strlen(p), p > *html ? p[-1] : 0);
+        char type[48], cid[64] = "";
+        Buf data = {0};
+        if (data_url(p, n, type, &data)) picture_out(type, data.p, data.n, cid, c);
+        buf_free(&data);
+        if (*cid) buf_add(&out, from, (size_t)(p - from)), buf_fmt(&out, "cid:%s", cid), from = p + n;
+        p += MAX(n, (size_t)5);
+    }
+    if (!out.n) return false;
+    buf_str(&out, from);
+    free(*html), *html = out.p;
+    return true;
+}
+void files_from_raw(Composer *c) {
+    if (c->d.plain || c->redirect) return;
+    const bool body = c->body_raw && letter_as_it_came(c, c->ed) && raw_pictures_out(c, &c->body_raw), sig = letter_as_it_came(c, c->sig) && raw_pictures_out(c, &c->sig_raw);
+    if (body || sig) files_upload(c);
+}
+// and back: a template lies in no letter, where the name of a picture would mean something (928). Those that lie only on the server, as in a draft that was
+// opened again, are fetched first (930)
+typedef struct { Buf html; int left; bool lost; void (*done)(Buf *html, bool whole, void *user); void *user; } Inside;
+typedef struct { Inside *in; char *name, *type; } InsideWait;
+static bool picture_into(Buf *html, const char *name, const char *type, const void *data, size_t n) {
+    const char *from = html->p, *at = strstr(from, name);
+    if (!at) return true;
+    if (!data || !n) return false;
+    if (!str_istarts(type, "image/")) return true; // nobody draws it: its name stays, as before
+    Buf b = {0}, out = {0};
+    base64_encode(data, n, false, &b);
+    for (; at; at = strstr(from, name)) buf_add(&out, from, (size_t)(at - from)), buf_fmt(&out, "src=\"data:%s;base64,", type), buf_add(&out, b.p, b.n), buf_ch(&out, '"'), from = at + strlen(name);
+    buf_str(&out, from);
+    buf_free(&b), buf_free(html);
+    *html = out;
+    return true;
+}
+static void inside_less(Inside *in) {
+    if (--in->left) return;
+    in->done(&in->html, !in->lost, in->user);
+    buf_free(&in->html), free(in);
+}
+static void inside_here(const void *data, size_t n, const char *err, void *user) {
+    InsideWait *w_ = user;
+    if (!picture_into(&w_->in->html, w_->name, w_->type, err ? NULL : data, n)) w_->in->lost = true;
+    inside_less(w_->in);
+    free(w_->name), free(w_->type), free(w_);
+}
+void files_into(const Composer *c, Buf *html, void (*done)(Buf *html, bool whole, void *user), void *user) {
+    Inside *in = xcalloc(1, sizeof *in);
+    *in = (Inside){.html = *html, .left = 1, .done = done, .user = user};
+    *html = (Buf){0};
+    for (int i = 0; i < c->d.files.n && in->html.n; i++) {
+        const OutFile *f = &c->d.files.v[i];
+        char name[300];
+        if (!f->cid || !*f->cid) continue;
+        snprintf(name, sizeof name, "src=\"cid:%.280s\"", f->cid);
+        if (!strstr(in->html.p, name)) continue;
+        Buf data = {0};
+        if (f->data.n) buf_add(&data, f->data.p, f->data.n);
+        else if ((f->path || f->was) && !draft_bytes(f, &data)) buf_free(&data);
+        Buf bare = {0};
+        if (data.n && cfg.photo_place && f->spot != SPOT_STAYS && photo_bare(data.p, data.n, &bare) > PHOTO_NONE && bare.n) { buf_free(&data), data = bare, bare = (Buf){0}; } // perhaps it has not been looked at yet, and a template goes to the server as well
+        buf_free(&bare);
+        if (data.n || !f->blob) { if (!picture_into(&in->html, name, f->type, data.p, data.n)) in->lost = true; }
+        else {
+            InsideWait *w_ = xcalloc(1, sizeof *w_);
+            *w_ = (InsideWait){in, xstrdup(name), xstrdup(f->type)};
+            in->left++;
+            mail_draft_blob(&c->d, i, inside_here, w_); // may answer at once
+        }
+        buf_free(&data);
+    }
+    inside_less(in);
 }
 static void picked(char **paths, int n, void *user) {
     intptr_t v = (intptr_t)user;
@@ -443,7 +615,7 @@ static bool heavy(const Composer *c) { bool stops; char s[768]; return files_too
 float files_height(Composer *c, float width) {
     int n = cards(c), rows = n ? (n + columns(width) - 1) / columns(width) : 0;
     float one = c->ui ? card_h(c->ui) + GAP : 52, h = rows > 2 ? 2.4f * one : (float)rows * one;
-    return h + (heavy(c) ? 26 : 0) + (rows ? 4 : 0);
+    return h + (heavy(c) ? 26 : 0) + (rows ? 4 : 0) + photos_height(c, width);
 }
 // Long names lose their middle, so that the end still says what they are
 static void name_fit(UI *ui, Rect r, Type t, Color col, const char *s) {
@@ -461,6 +633,8 @@ static void name_fit(UI *ui, Rect r, Type t, Color col, const char *s) {
 void files_view(Composer *c, UI *ui, Rect r) {
     const Theme *t = ui->t;
     int n = cards(c), cols = columns(r.w), rows = n ? (n + cols - 1) / cols : 0, gone = -1;
+    const float said = photos_height(c, r.w);
+    if (said > 0) photos_view(c, ui, cut_bottom(&r, said));
     if (heavy(c)) {
         Rect line = cut_bottom(&r, 26);
         bool stops;
@@ -536,7 +710,7 @@ void files_view(Composer *c, UI *ui, Rect r) {
             ui_tooltip(ui, id, b, can_again(f) ? tr("Click to try again") : f->error); // what never came cannot be sent up again
             if (h.clicked && can_again(f)) file_again(c, i);
         } else ui_tooltip(ui, id, b, f->name);
-        if (h.double_clicked && f->path) open_path(f->path);
+        if (h.double_clicked && (f->path || f->was)) open_path(f->path ? f->path : f->was);
         ui_access(ui, id, b, "file", f->name, f->error ? f->error : size);
     }
     ui_scroll_end(ui, &sc);
@@ -561,7 +735,7 @@ static void block(UI *ui, Rect r, bool on, Icon ic, const char *title, const cha
     ui_text(ui, (Rect){x, y - 2, r.x + r.w - x - 16, 24}, T_HEAD, ink, -1, title);
     ui_text(ui, (Rect){x, y + 20, r.x + r.w - x - 16, 20}, T_BODY, on ? ink : t->text2, -1, hint);
 }
-void files_drop(Composer *c, UI *ui, Rect r) {
+static void drop_into(Composer *c, UI *ui, Rect r) {
     bool files = ui_drag_over(ui, r, "text/uri-list"), picture = !files && ui_drag_over(ui, r, "image/*");
     Rect in = inset(r, 20, 20), top = in, low = in;
     if (!c->d.plain) {
@@ -582,4 +756,9 @@ void files_drop(Composer *c, UI *ui, Rect r) {
         add_picture(c, jpeg ? "image/jpeg" : gif ? "image/gif" : webp ? "image/webp" : "image/png", data, n, letter);
     }
     if (data) c->focus_next = 3;
+}
+void files_drop(Composer *c, UI *ui, Rect r) {
+    ui_drop_for(ui, 3ull << 60 | (u32)c->num);
+    drop_into(c, ui, r);
+    ui_drop_for(ui, 0);
 }

@@ -22,7 +22,7 @@ static int now_index(const Item *it, int n) {
 }
 static int agenda_layout(UI *ui, Item **items, DayPart **parts, float *height) {
     Item *it;
-    int n = items_between(g.from, g.from + DAYS_AHEAD, &it), k = 0;
+    int n = items_drawn(g.from, g.from + DAYS_AHEAD, &it), k = 0;
     DayPart *v = arena_alloc(&ui->frame, (DAYS_AHEAD * 2 + 4) * sizeof *v);
     Item *flat = arena_alloc(&ui->frame, (size_t)(n * 4 + 1) * sizeof *flat);
     int m = 0, room = n * 4;
@@ -59,12 +59,12 @@ static void agenda_row(UI *ui, Rect r, const Item *it, Day d, bool narrow) {
     const Theme *t = ui->t;
     const CalEvent *e = it->e;
     i64 now = time(NULL);
-    bool past = it->end <= now, struck = event_look(e) == LOOK_DECLINED, two = r.h > two_lines() - 4;
+    bool past = it->end <= now, struck = event_look(it) == LOOK_DECLINED, two = r.h > two_lines() - 4;
     Id id = ID("ag%d-%lld-%d", e->id, (long long)it->start, d);
     Hit h = ui_hit(ui, id, r);
     float ink = h.hover ? 1 : cal_is_chosen(it) ? 1.3f : 0;
     if (ink > 0) dl_rect(ui->d, r, cal_wash(e, ink), 8);
-    if (cal_is_chosen(it) && ui_focus_visible(ui, id)) ui_focus_ring(ui, r, 8); // one stop for Tab, the arrows go on from there
+    if (cal_is_chosen(it) && ui_focus_visible(ui, cal.chosen_id = id)) ui_focus_ring(ui, r, 8); // one stop for Tab, the arrows go on from there
     item_hit(it, &h, r);
     cal_drawn(it, r);
     // Time, then what and where in the pen of its calendar
@@ -75,7 +75,12 @@ static void agenda_row(UI *ui, Rect r, const Item *it, Day d, bool narrow) {
     else if (d > it->span.first) snprintf(when, sizeof when, tr("until %s"), b);
     else if (it->span.first == it->span.last && !narrow) range_text(when, sizeof when, it->span.from, it->span.to);
     else snprintf(when, sizeof when, "%s", a);
-    float tw = ui_line(ui, narrow ? cfg.clock24 ? 54 : 78 : cfg.clock24 ? 108 : 146), x = r.x + 10, lh = two ? ui_line(ui, 20) : r.h, y = two ? r.y + 3 : r.y;
+    const char *all = tr("All day");
+    TextStyle body = ui_type(ui, T_BODY);
+    float tw = ui_line(ui, narrow ? cfg.clock24 ? 54 : 78 : cfg.clock24 ? 108 : 146);
+    tw = MAX(tw, ceilf(text_width_l(ui->d, body, all, (int)strlen(all))) + 10); // the same in every row
+    tw = MAX(tw, ceilf(text_width_l(ui->d, body, when, (int)strlen(when))) + 10);
+    float x = r.x + 10, lh = two ? ui_line(ui, 20) : r.h, y = two ? r.y + 3 : r.y;
     ui_text(ui, rect(x, y, tw - 8, lh), T_BODY, past ? t->text3 : t->text2, -1, when);
     x += tw;
     Color pen = struck ? t->text2 : cal_pen(e, ink);
@@ -87,7 +92,7 @@ static void agenda_row(UI *ui, Rect r, const Item *it, Day d, bool narrow) {
         stamp_view(rect(right, r.y + r.h / 2 - 13, 22, 26), &who, 0, 0);
     }
     if (e->rrule && *e->rrule && !narrow) right -= 24, dl_icon(ui->d, IC_REPEAT, right, r.y + r.h / 2 - 7, 14, t->text3);
-    EventLook look = event_look(e);
+    EventLook look = event_look(it);
     if (look == LOOK_WAITING || look == LOOK_MAYBE) {
         const char *s = tr(look == LOOK_WAITING ? "Not answered" : "Maybe");
         TextStyle st = ui_type(ui, T_SMALL);
@@ -101,7 +106,9 @@ static void agenda_row(UI *ui, Rect r, const Item *it, Day d, bool narrow) {
         const char *line = place ? place : arena_printf(&ui->frame, tr("%d guests"), e->guests.n);
         ui_text(ui, rect(x, y + lh - 1, right - x - 12, ui_line(ui, 18)), T_SMALL, past ? t->text3 : t->text2, -1, line);
     }
-    ui_access(ui, id, r, "event", event_title(e), when);
+    char whole[160];
+    span_text(whole, sizeof whole, it->span); // with its day, which only stands above
+    ui_access(ui, id, r, "event", event_title(e), whole);
 }
 void agenda_view(Rect r) {
     UI *ui = app.ui;
@@ -148,6 +155,7 @@ void agenda_view(Rect r) {
         char full[96];
         day_text_long(full, sizeof full, p[i].day);
         ui_access(ui, id, dr, "button", full, NULL);
+        items_left_say(ui, ID("agleft%d", p[i].day), rect(x + 10, y + DAY_PAD + 46, dw - 20, ui_line(ui, 18)), p[i].day, -1);
         TextStyle big = ui_type(ui, narrow ? T_TITLE : T_HERO);
         big.weight = p[i].day == now ? 600 : 400;
         const char *num = arena_printf(&ui->frame, "%d", dom);
@@ -187,11 +195,12 @@ void agenda_day_view(Rect r, Day d) {
     UI *ui = app.ui;
     const Theme *t = ui->t;
     Item *it;
-    int n = items_between(d, d, &it), k = 0;
+    int n = items_drawn(d, d, &it), k = 0;
     const Item **v = arena_alloc(&ui->frame, (size_t)(n + 1) * sizeof *v);
     float height = 46;
     for (int pass = 0; pass < 2; pass++) // whole days first
         for (int i = 0; i < n; i++) if (cal_in_strip(&it[i]) == (pass == 0)) v[k++] = &it[i], height += row_height(&it[i]);
+    if (items_left(d)) height += 30;
     Scroll s = ui_scroll_begin(ui, ID("agenda-day%d", d), r, height + 12);
     float x = r.x + 10, w = r.w - 20, y = r.y - *s.offset;
     char name[96];
@@ -206,6 +215,7 @@ void agenda_day_view(Rect r, Day d) {
         agenda_row(ui, rect(x, y, w, h - 2), v[i], d, true);
         y += h;
     }
+    items_left_say(ui, ID("agenda-day-left"), rect(x + 10, y, w - 20, 28), d, -1);
     ui_scroll_end(ui, &s);
 }
 bool agenda_step(int dir) {

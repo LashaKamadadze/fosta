@@ -1,3 +1,4 @@
+#include "mail/draft_json.h"
 #include "mail/parts.h"
 
 // A head of its own: a build that does not know this takes it for a message that is not encrypted, and sends nothing
@@ -30,6 +31,13 @@ static bool part_next(const char **at, const char *end, Piece *p) {
     p->to_n = (int)(line - p->to);
     *at = line + 2 + n;
     return p->to_n > 0;
+}
+const char *sealed_name(const char *s, size_t *n) {
+    Piece p;
+    if (!s || !part_at(s, 0, &p)) return NULL;
+    const char *end = memmem(p.msg, p.n, "\r\n\r\n", 4), *own = memmem(p.msg, p.n, "\r\nMessage-ID: <", 15);
+    *n = own ? strcspn(own + 15, ">\r\n") : 0;
+    return *n && end && own < end ? own + 15 : NULL;
 }
 bool part_at(const char *s, int i, Piece *out) {
     *out = (Piece){0};

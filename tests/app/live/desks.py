@@ -46,7 +46,8 @@ ana, beka = Server("ana"), Server("beka")
 class Line(threading.Thread):
     """Between one computer and the server. how: on, cut (nobody there), held (nothing passes), seconds of delay, deaf (what the program says arrives, what the
     server answers is lost), a number of bytes of the answers that still pass before the connection breaks,
-    or (n, seconds): it breaks so long after the n-th thing that the program says, while the server is still at it"""
+    or (n, seconds): it breaks so long after the n-th thing that the program says, while the server is still at it;
+    (n, seconds, True): and nothing that the server answers to it arrives"""
     def __init__(self, name):
         super().__init__(daemon=True)
         self.path, self.how, self.pairs, self.bytes = f"{DIR}/line-{name}", "on", [], 0
@@ -71,9 +72,11 @@ class Line(threading.Thread):
                     if n < len(d): self.set("cut"); break
                     continue
                 if not answers and type(self.how) is tuple:
-                    n, after = self.how
+                    n, after, *lost = self.how
+                    if n > 1: self.how = (n - 1, after, *lost)
+                    elif lost: self.how = "deaf"
                     b.sendall(d)
-                    if n > 1: self.how = (n - 1, after); continue
+                    if n > 1: continue
                     time.sleep(after); self.set("cut"); break
                 while self.how == "held": time.sleep(.02)
                 if self.how == "cut": break

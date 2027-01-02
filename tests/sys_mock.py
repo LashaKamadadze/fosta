@@ -133,6 +133,21 @@ class Settings(ServiceInterface):
         self.SettingChanged('org.freedesktop.appearance', 'color-scheme', Variant('u', v))
 
 
+class ProxyResolver(ServiceInterface):
+    ways, asked, late, odd = ['direct://'], [], 0, None # odd: a signature and a body that are not what the portal promises
+
+    def __init__(self):
+        super().__init__('org.freedesktop.portal.ProxyResolver')
+
+    @method()
+    async def Lookup(self, uri: 's') -> 'as':
+        ProxyResolver.asked.append(uri)
+        await asyncio.sleep(ProxyResolver.late)
+        if ProxyResolver.ways is None:
+            raise DBusError('org.freedesktop.portal.Error.Failed', 'the script is broken')
+        return ProxyResolver.ways
+
+
 class Request(ServiceInterface):
     def __init__(self):
         super().__init__('org.freedesktop.portal.Request')
@@ -322,9 +337,20 @@ class SecretItem(ServiceInterface):
 
     @method()
     def Delete(self) -> 'o':
+        if getattr(self.service, 'stubborn', False):
+            raise DBusError('org.freedesktop.Secret.Error.IsLocked', 'it stays')
         del self.service.items[self.path]
         buses['secrets'].unexport(self.path)
         return '/'
+
+
+def twin(value):  # beside the first one: another with the same attributes, as a hand or another program may put it there
+    c = secrets.collection
+    c.n += 1
+    first = next(iter(secrets.items.values()))
+    path = '/org/freedesktop/secrets/collection/main/%d' % c.n
+    secrets.items[path] = SecretItem(secrets, path, dict(first.attrs), ['/', b'', value.encode(), 'text/plain'])
+    buses['secrets'].export(path, secrets.items[path])
 
 
 class Mock(ServiceInterface):
@@ -369,10 +395,12 @@ async def start_watcher():
     return await serve('watcher', 'org.kde.StatusNotifierWatcher', [('/StatusNotifierWatcher', watcher)])
 
 
-async def start_portal():
+async def start_portal(proxies=True):
     G['settings'] = Settings()
     p = '/org/freedesktop/portal/desktop'
-    return await serve('portal', 'org.freedesktop.portal.Desktop', [(p, settings), (p, FileChooser()), (p, OpenURI())])
+    name = await serve('portal', 'org.freedesktop.portal.Desktop', [(p, settings), (p, FileChooser()), (p, OpenURI())] + ([(p, ProxyResolver())] if proxies else []))
+    buses['portal'].add_message_handler(lambda m: Message.new_method_return(m, *ProxyResolver.odd) if m.member == 'Lookup' and ProxyResolver.odd else None)
+    return name
 
 
 async def start_secrets(again=False):
@@ -381,7 +409,7 @@ async def start_secrets(again=False):
     G['secrets'] = Secrets()
     p = '/org/freedesktop/secrets'
     c = Collection(secrets)
-    c.n = 1000 * len(old)
+    c.n, secrets.collection = 1000 * len(old), c
     name = await serve('secrets', 'org.freedesktop.secrets', [(p, secrets), (p + '/collection/main', c)])
     for path, i in old.items():
         secrets.items[path] = item = SecretItem(secrets, path, i.attrs, i.secret)

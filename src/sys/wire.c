@@ -95,6 +95,7 @@ static bool text_ok(const char *s, size_t n) {
 static Msg *msg_new(int type) {
     Msg *m = xcalloc(1, sizeof *m);
     m->type = type;
+    m->body.secret = true; // it may be
     return m;
 }
 static char *copy(const char *s) { return s ? xstrdup(s) : NULL; }
@@ -128,7 +129,6 @@ void msg_free(Msg *m) {
     free(m->path); free(m->iface); free(m->member); free(m->error); free(m->dest); free(m->sender);
     for (int i = 0; i < m->nfds; i++) if (m->fds[i] >= 0) close(m->fds[i]);
     free(m->fds);
-    if (m->body.p) explicit_bzero(m->body.p, m->body.cap); // may have held a secret
     buf_free(&m->body);
     free(m);
 }
@@ -163,7 +163,7 @@ static void put_text(Msg *m, char type, const char *s) {
         buf_add(&m->body, s, n + 1);
         return;
     }
-    Buf t = {0};
+    Buf t = {.secret = true};
     for (const char *p = s, *end = s + n; p < end;) buf_utf8(&t, utf8_next(&p, end));
     put_u32(m, (u32)t.n);
     buf_add(&m->body, t.p, t.n + 1);

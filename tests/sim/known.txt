@@ -1,2 +1,5 @@
 # What the program is known to do wrong, as the simulator says it. A * stands for anything. Such a run is counted and goes on; it does not
 # fail. SIM_STRICT=1 takes no notice of this file. When one of these is mended its line goes, or it could come back unseen.
+# 587: after "Let it be" and a power cut; the person had deleted the file, and the one copy lies in a draft whose name went with the power. Seed 204047985; only on what is
+# called POSIX, where a later write may be there and an earlier one not
+the person is told "*The attachment * is no longer there. Attach it again.", and it is [after a power cut, POSIX]

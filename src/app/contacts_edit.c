@@ -2,8 +2,10 @@
 #include "app/contacts.h"
 #include "app/calendar.h"
 #include "app/shell.h"
+#include "base/loop.h"
 #include "crypto/crypto.h"
 #include <math.h>
+#include <pthread.h>
 
 typedef Vec(Field) Fields;
 enum { K_EMAIL, K_PHONE, K_ADDRESS, K_LINK, KINDS };
@@ -22,6 +24,7 @@ static struct {
     int serial, focus;       // the line to put the cursor into
     bool more;               // title and nickname shown
     bool birthday_bad;
+    bool notes_done;         // Ctrl+Enter in the notes: the field has taken the key (791)
     Image *own_photo;        // the one shown: the contact may be replaced or deleted while it is open here
     bool photo_changed;      // chosen or taken away here
     bool waits, photo_came;  // Save was pressed while a photo was being read: it is done with that photo
@@ -31,9 +34,10 @@ static struct {
     Contact *raw;            // the contact as it was then; NULL: a new one
     char *photo_text;        // the new photo as it is kept
     int label_of;
-    Vec(int) groups;
+    Vec(int) groups, were;   // which it is in here; and which it was in when the form was opened
 } ed;
 
+static u32 opened; // how often: a photo that comes late is for the contact it was dropped on
 static struct { bool open, started; int group, with; Buf name; } gn; // naming a group
 
 static Fields *fields_of(Contact *c, int kind) {
@@ -63,13 +67,28 @@ static void clear(void) {
     ed.before = ed.first = ed.photo_text = NULL;
     contact_free(ed.raw);
     ed.raw = NULL;
-    ed.groups.n = 0;
+    ed.groups.n = ed.were.n = 0;
     ed.photo_changed = ed.waits = false;
     ed.gone = 0;
 }
 static void set_string(char **to, const Buf *b) {
     free(*to);
     *to = b->n ? xstrdup(b->p) : NULL;
+}
+static bool has_scheme(const char *s) { // "xmpp:nino@post.example", and not "post.example:8080"
+    size_t n = strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-");
+    return n > 1 && s[n] == ':' && (str_starts(s + n, "://") || (!memchr(s, '.', n) && !(s[n + 1] >= '0' && s[n + 1] <= '9')));
+}
+static bool was_there(int kind, const char *value) { // as somebody else has written it: it stays so
+    const Fields *f = ed.raw ? fields_of(ed.raw, kind) : NULL;
+    for (int i = 0; f && i < f->n; i++) if (str_eq(f->v[i].value, value)) return true;
+    return false;
+}
+static bool birthday_written(int *b) { // what stands there since the form was opened is right as it is: the 30th of February, a year of two digits. Read again it would say something else, or keep the form from being saved (861)
+    char t[64];
+    birthday_text(ed.c->birthday, t, sizeof t);
+    if (ed.c->birthday && str_eq(ed.birthday.p, t)) { *b = ed.c->birthday; return true; }
+    return birthday_parse(ed.birthday.p ? ed.birthday.p : "", b);
 }
 static void collect(Contact *c) {
     set_string(&c->name, &ed.name);
@@ -78,7 +97,7 @@ static void collect(Contact *c) {
     set_string(&c->nickname, &ed.nickname);
     set_string(&c->notes, &ed.notes);
     int b;
-    if (birthday_parse(ed.birthday.p, &b)) c->birthday = b;
+    if (birthday_written(&b)) c->birthday = b;
     for (int k = 0; k < KINDS; k++) {
         Fields *f = fields_of(c, k);
         for (int i = 0; i < f->n; i++) free(f->v[i].label), free(f->v[i].value);
@@ -86,7 +105,7 @@ static void collect(Contact *c) {
         for (int i = 0; i < ed.lines.n; i++) {
             const Line *l = &ed.lines.v[i];
             if (l->kind != k || !l->value.n) continue;
-            if (k == K_LINK && !strstr(l->value.p, "://")) {
+            if (k == K_LINK && !has_scheme(l->value.p) && !was_there(k, l->value.p)) {
                 Buf url = {0}; // without the arena of a frame: it is asked for without a window, too
                 buf_fmt(&url, "https://%s", l->value.p);
                 field_add(f, l->label, url.p);
@@ -144,20 +163,63 @@ static bool same_json(const Json *a, const Json *b) {
     buf_free(&x), buf_free(&y);
     return same;
 }
+static void line_out(int i) { free(ed.lines.v[i].label), buf_free(&ed.lines.v[i].value); vec_del(&ed.lines, i); }
+static bool same_line(const Json *a, const Json *b) { return str_eq(json_str(a, "label"), json_str(b, "label")) && str_eq(json_str(a, "value"), json_str(b, "value")); }
+static int line_at(int kind, const Json *j) { // where it stands in the form; -1: nowhere
+    for (int i = 0; i < ed.lines.n; i++) if (ed.lines.v[i].kind == kind && str_eq(ed.lines.v[i].label, json_str(j, "label")) && str_eq(ed.lines.v[i].value.n ? ed.lines.v[i].value.p : "", json_str(j, "value"))) return i;
+    return -1;
+}
+// The lines of one kind, one by one: what was changed, added or taken away here is done to those that stand there now, and the others stay
+static void lines_lay(int kind, const Json *now, const Json *was) {
+    if (!was) {
+        for (int i = ed.lines.n; i-- > 0;) if (ed.lines.v[i].kind == kind) line_out(i);
+        for (const Json *j = now->child; j; j = j->next) add_line(kind, json_str(j, "label"), json_str(j, "value"));
+        return;
+    }
+    const int n = now->len, m = was->len;
+    int *pair = xmalloc((size_t)(n + m + 1) * sizeof *pair), *back = pair + n; // of each line the one that it was, and the other way round
+    for (int i = 0; i < n + m; i++) pair[i] = -1;
+    for (int pass = 0; pass < 4; pass++) { // the same; the same words; the same label; and what is left, in its order
+        int i = 0;
+        for (const Json *j = now->child; j; j = j->next, i++) {
+            int k = 0;
+            for (const Json *w = was->child; w && pair[i] < 0; w = w->next, k++) {
+                const bool words = str_eq(json_str(j, "value"), json_str(w, "value")), label = str_eq(json_str(j, "label"), json_str(w, "label"));
+                if (back[k] < 0 && (pass == 0 ? words && label : pass == 1 ? words : pass == 2 ? label : n == m)) pair[i] = k, back[k] = i;
+            }
+        }
+    }
+    for (int k = 0; k < m; k++) { const int at = back[k] < 0 ? line_at(kind, json_at(was, k)) : -1; if (at >= 0) line_out(at); }
+    int i = 0;
+    for (const Json *j = now->child; j; j = j->next, i++) {
+        const Json *w = pair[i] < 0 ? NULL : json_at(was, pair[i]);
+        if (w && same_line(w, j)) continue;
+        const int at = w ? line_at(kind, w) : -1;
+        const char *value = json_str(j, "value");
+        if (at >= 0) { free(ed.lines.v[at].label), ed.lines.v[at].label = xstrdup(json_str(j, "label")); cal_set_text(&ed.lines.v[at].value, value); }
+        else if (line_at(kind, j) < 0) add_line(kind, json_str(j, "label"), value);
+    }
+    free(pair);
+}
+static bool names(const Json *list, const char *jid) { for (const Json *j = list && list->type == J_ARR ? list->child : NULL; j; j = j->next) if (j->type == J_STR && str_eq(j->str, jid)) return true; return false; }
 static void form_lay(const Json *now, const Json *was) { // was NULL: all of it
     #define MINE(key) (json_get(now, key) && (!was || !same_json(json_get(now, key), json_get(was, key))))
     for (int i = 0; i < COUNT(written); i++) if (MINE(written[i])) cal_set_text(written_in(i), json_str(now, written[i]));
     int b;
-    ed.birthday_bad = !birthday_parse(ed.birthday.p ? ed.birthday.p : "", &b);
+    ed.birthday_bad = !birthday_written(&b);
     for (int k = 0; k < KINDS; k++) {
         if (!MINE(kind_keys[k])) continue;
-        for (int i = ed.lines.n; i-- > 0;) if (ed.lines.v[i].kind == k) { free(ed.lines.v[i].label), buf_free(&ed.lines.v[i].value); vec_del(&ed.lines, i); }
-        for (const Json *j = json_get(now, kind_keys[k])->child; j; j = j->next) add_line(k, json_str(j, "label"), json_str(j, "value"));
+        lines_lay(k, json_get(now, kind_keys[k]), was ? json_get(was, kind_keys[k]) : NULL);
     }
-    if (MINE("groups")) {
-        ed.groups.n = 0;
-        for (const Json *j = json_get(now, "groups")->child; j; j = j->next)
-            for (int i = 0; i < contact_count(); i++) if (contact_at(i)->is_group && contact_at(i)->account == ed.c->account && j->type == J_STR && str_eq(contact_at(i)->jid, j->str)) vec_push(&ed.groups, contact_at(i)->id);
+    if (!was) ed.groups.n = 0;
+    for (int i = 0; i < contact_count() && json_get(now, "groups"); i++) { // as with the lines: only those into which or out of which it was taken here
+        const Contact *g = contact_at(i);
+        if (!g->is_group || g->account != ed.c->account) continue;
+        const bool in = names(json_get(now, "groups"), g->jid);
+        int at = 0;
+        while (at < ed.groups.n && ed.groups.v[at] != g->id) at++;
+        if (in == (was ? names(json_get(was, "groups"), g->jid) : false) || in == (at < ed.groups.n)) continue;
+        if (in) vec_push(&ed.groups, g->id); else vec_del(&ed.groups, at);
     }
     if (MINE("favorite")) ed.c->favorite = json_bool(now, "favorite", false);
     ed.more |= json_bool(now, "more", false);
@@ -196,13 +258,21 @@ char *contact_form_text(void) {
     free(now);
     return w.b.p;
 }
+static bool nowhere(void) { // said before anybody writes something that would be lost
+    if (contacts_kept()) return false;
+    if (app.ui) ui_toast(app.ui, tr("Your mail server keeps no contacts."), NULL, NULL, NULL);
+    return true;
+}
 void contact_editor_open(int contact, const char *email, const char *name) {
+    if (contact && !ed.open && contacts_only_read(&contact, 1)) return;
+    if (!contact && nowhere()) return;
     clear();
     const Contact *old = contact_get(contact);
+    opened++;
     ed.c = contact_copy(old);
     const Image *was = ed.c->photo;
     if (was) ed.c->photo = ed.own_photo = photo_cut(was, .5f, .5f, 1, was->w, was->h);
-    if (!old) ed.c->id = 0, ed.c->account = account_count() ? account_at(0)->id : 0;
+    if (!old) ed.c->id = 0, ed.c->account = contacts_account();
     const char *shown = old ? old->name : name && !str_ieq(name, email) ? name : "";
     cal_set_text(&ed.name, shown);
     cal_set_text(&ed.company, ed.c->company);
@@ -224,10 +294,10 @@ void contact_editor_open(int contact, const char *email, const char *name) {
     for (int i = 0; i < ed.lines.n; i++) any_mail |= ed.lines.v[i].kind == K_EMAIL, any_phone |= ed.lines.v[i].kind == K_PHONE;
     if (!any_mail) add_line(K_EMAIL, "home", "");
     if (!old && !any_phone) add_line(K_PHONE, "mobile", "");
-    for (int i = 0; i < contact_count(); i++) if (contact_at(i)->is_group && contact && contact_in_group(contact, contact_at(i)->id)) vec_push(&ed.groups, contact_at(i)->id);
+    for (int i = 0; i < contact_count(); i++) if (contact_at(i)->is_group && contact && contact_in_group(contact, contact_at(i)->id)) vec_push(&ed.groups, contact_at(i)->id), vec_push(&ed.were, contact_at(i)->id);
+    ed.raw = old ? contact_copy(contact_get(contact)) : NULL;
     ed.before = state_text();
     ed.first = form_text();
-    ed.raw = old ? contact_copy(contact_get(contact)) : NULL;
     ed.open = true;
     ed.started = ed.shut = false;
     ed.focus = 0;
@@ -243,9 +313,10 @@ static void save(void) {
         const Contact *g = contact_at(i);
         if (!g->is_group) continue;
         int gid = g->id;
-        bool want = false;
+        bool want = false, was = false;
         for (int k = 0; k < ed.groups.n; k++) want |= ed.groups.v[k] == gid;
-        if (want != contact_in_group(id, gid)) contact_set_group(id, gid, want);
+        for (int k = 0; k < ed.were.n && ed.c->id; k++) was |= ed.were.v[k] == gid;
+        if (want != was) contact_set_group(id, gid, want); // into another one it may have been put elsewhere, while the form was open (860)
     }
     bool fresh = !ed.c->id;
     const Contact *now = contact_get(id);
@@ -329,6 +400,7 @@ FormBack contact_form_back(const Json *o, bool late, const char **back) {
     const bool fresh = json_bool(o, "new", true), settled = !a || late || (a->state == ACC_OK && a->sync >= 1);
     const Contact *c = fresh || !a ? NULL : kept_one(o, a->id);
     if (!fresh && !c && !settled) return FORM_LATER;
+    if (c && contact_readonly(c)) c = NULL, a = NULL; // meanwhile: it goes among one's own
     if (!account_count()) return FORM_LATER; // it waits for one, on the disk
     contact_editor_open(c ? c->id : 0, NULL, NULL);
     if (!c && a) ed.c->account = a->id;
@@ -396,8 +468,10 @@ static float fields_view(UI *ui, float x, float y, float w) {
     ui_access(ui, pid, stamp, "button", tr("Choose a photo"), NULL);
     if (ph.clicked) photo_choose(got_photo, NULL);
     size_t dn;
+    ui_drop_for(ui, 6ull << 60 | opened);
     if (ui_drag_over(ui, stamp, "text/uri-list")) ui_frame(ui, stamp, 3, 2);
     const char *dropped = ui_drop(ui, stamp, "text/uri-list", &dn);
+    ui_drop_for(ui, 0);
     if (dropped) photo_drop(dropped, dn, got_photo, NULL);
     float nx = x + 90 + 20, nw = w - 110;
     Id nid = ID("ce-name");
@@ -406,13 +480,21 @@ static float fields_view(UI *ui, float x, float y, float w) {
     ui_access(ui, nid, rect(nx, y, nw, 42), "text", tr("Name"), ed.name.p);
     ui_field(ui, ID("ce-company"), rect(nx, y + 52, nw, ROW), &ed.company, (FieldOpt){.placeholder = tr("Company")});
     ui_access(ui, ID("ce-company"), rect(nx, y + 52, nw, ROW), "text", tr("Company"), ed.company.p);
-    if (ed.c->photo && ui_button(ui, ID("ce-nophoto"), rect(x - 6, y + 112, 104, 28), IC_NONE, tr("Remove photo"), BTN_QUIET | BTN_SMALL)) ed.c->photo = NULL, ed.photo_changed = true;
+    if (ed.c->photo) {
+        const Rect off = rect(x - 6, y + 112, 104, 28);
+        if (ui_button(ui, ID("ce-nophoto"), off, IC_NONE, tr("Remove|photo"), BTN_QUIET | BTN_SMALL)) ed.c->photo = NULL, ed.photo_changed = true;
+        ui_access(ui, ID("ce-nophoto"), off, "button", tr("Remove photo"), NULL); // whose word is too long to be shown there
+    }
     y += 98;
     if (ed.more) {
-        ui_field(ui, ID("ce-title"), rect(nx, y, (nw - 10) / 2, ROW), &ed.title, (FieldOpt){.placeholder = tr("Job")});
-        ui_field(ui, ID("ce-nick"), rect(nx + (nw + 10) / 2, y, (nw - 10) / 2, ROW), &ed.nickname, (FieldOpt){.placeholder = tr("Nickname")});
-        ui_access(ui, ID("ce-title"), rect(nx, y, (nw - 10) / 2, ROW), "text", tr("Job"), ed.title.p);
-        ui_access(ui, ID("ce-nick"), rect(nx + (nw + 10) / 2, y, (nw - 10) / 2, ROW), "text", tr("Nickname"), ed.nickname.p);
+        const float half = (nw - 10) / 2, hint = MAX(text_width_l(ui->d, ui_type(ui, T_BODY), tr("Job"), -1), text_width_l(ui->d, ui_type(ui, T_BODY), tr("Nickname"), -1)) + 28;
+        const bool apart = half < hint; // under each other where the hints would be cut
+        Rect job = rect(nx, y, apart ? nw : half, ROW), nick = apart ? rect(nx, y + ROW + GAP, nw, ROW) : rect(nx + half + 10, y, half, ROW);
+        ui_field(ui, ID("ce-title"), job, &ed.title, (FieldOpt){.placeholder = tr("Job")});
+        ui_field(ui, ID("ce-nick"), nick, &ed.nickname, (FieldOpt){.placeholder = tr("Nickname")});
+        ui_access(ui, ID("ce-title"), job, "text", tr("Job"), ed.title.p);
+        ui_access(ui, ID("ce-nick"), nick, "text", tr("Nickname"), ed.nickname.p);
+        if (apart) y += ROW + GAP;
         y += ROW + GAP;
     }
     const float more_w = ui_button_width(ui, IC_PLUS, tr("Job and nickname"), BTN_QUIET | BTN_SMALL);
@@ -426,21 +508,25 @@ static float fields_view(UI *ui, float x, float y, float w) {
 
     // Everything there can be several of
     int gone = -1;
+    float lw = 104; // the label is whole, and where that leaves too little for the value, that goes below it: a narrow window, large text
+    for (int i = 0; i < ed.lines.n; i++) lw = MAX(lw, ceilf(text_width_l(ui->d, ui_type(ui, T_BODY_MED), contact_label(ed.lines.v[i].label, "Label"), -1)) + 36);
+    lw = MIN(lw, fw - 36);
+    const bool under = fw - lw - 6 - 36 < ui_line(ui, 150);
     for (int i = 0; i < ed.lines.n; i++) {
         Line *l = &ed.lines.v[i];
         if (i == 0 || ed.lines.v[i - 1].kind != l->kind) kind_icon(ui, l->kind, x, y + 10, t->text3);
         const char *label = contact_label(l->label, "Label");
-        Rect lb = rect(fx, y, 104, ROW);
+        Rect lb = rect(fx, y, lw, ROW);
         if (ui_button(ui, ID("ce-label%d", l->serial), lb, IC_NONE, label, BTN_QUIET | BTN_LEFT_ALIGN)) ed.label_of = l->serial, ui_menu_open_rect(ui, ID("ce-labels"), lb);
         dl_icon(ui->d, IC_CHEVRON_DOWN, lb.x + lb.w - 20, y + 12, 12, t->text3);
         Id id = ID("ce-value%d", l->serial);
-        Rect fr = rect(fx + 110, y, fw - 110 - 36, ROW);
+        Rect fr = under ? rect(fx, y + ROW, fw, ROW) : rect(fx + lw + 6, y, fw - lw - 6 - 36, ROW);
         if (ed.focus == l->serial) ui_focus(ui, id), ed.focus = 0;
         ui_field(ui, id, fr, &l->value, (FieldOpt){.placeholder = tr(kinds[l->kind].hint)});
         ui_access(ui, id, fr, "text", tr(kinds[l->kind].add), l->value.p);
         if (l->kind == K_EMAIL && l->value.n && !addr_valid(l->value.p) && !ui_has_focus(ui, id)) dl_icon(ui->d, IC_WARNING, fr.x + fr.w - 26, y + 10, 16, t->warn), ui_tooltip(ui, ID("ce-warn%d", l->serial), fr, tr("This is not a complete address"));
         if (ui_icon_button(ui, ID("ce-out%d", l->serial), rect(fx + fw - 30, y + 3, 30, 30), IC_CLOSE, tr("Remove"), BTN_SMALL)) gone = i;
-        y += ROW + (i + 1 < ed.lines.n && ed.lines.v[i + 1].kind == l->kind ? 6 : GAP + 2);
+        y += (under ? 2 * ROW : ROW) + (i + 1 < ed.lines.n && ed.lines.v[i + 1].kind == l->kind ? 6 : GAP + 2);
     }
     if (gone >= 0) free(ed.lines.v[gone].label), buf_free(&ed.lines.v[gone].value), vec_del(&ed.lines, gone);
     if (ui_menu_is_open(ui, ID("ce-labels"))) {
@@ -471,7 +557,7 @@ static float fields_view(UI *ui, float x, float y, float w) {
     if (f & (FIELD_BLUR | FIELD_ENTER)) {
         int b;
         char text[64];
-        ed.birthday_bad = !birthday_parse(ed.birthday.p, &b);
+        ed.birthday_bad = !birthday_written(&b);
         if (!ed.birthday_bad) birthday_text(b, text, sizeof text), cal_set_text(&ed.birthday, text);
     }
     if (ed.birthday_bad) y += ROW + 2, ui_text(ui, rect(fx, y, fw, 20), T_SMALL, t->danger, -1, tr("Write a day and a month, the year if you know it")), y += 20 + GAP;
@@ -496,7 +582,7 @@ static float fields_view(UI *ui, float x, float y, float w) {
     }
     if (groups) y += 30 + GAP + 4;
     dl_icon(ui->d, IC_FILE_TEXT, x, y + 10, 16, t->text3);
-    ui_field(ui, ID("ce-notes"), rect(fx, y, fw, 84), &ed.notes, (FieldOpt){.placeholder = tr("Notes"), .multiline = true});
+    ed.notes_done = ui_field(ui, ID("ce-notes"), rect(fx, y, fw, 84), &ed.notes, (FieldOpt){.placeholder = tr("Notes"), .multiline = true}) & FIELD_ENTER;
     ui_access(ui, ID("ce-notes"), rect(fx, y, fw, 84), "text", tr("Notes"), ed.notes.p);
     y += 84 + GAP;
     return y - top;
@@ -531,6 +617,7 @@ void view_contact_editor(void) {
     bool keep = true;
     int end = 0;
     if (ui_modal_begin(ui, ID("contact-editor"), &keep, 560, h, &body)) {
+        ui_access(ui, ID("contact-editor"), body, "dialog", ed.c->id && ed.name.n ? ed.name.p : tr("New contact"), NULL);
         const bool asleep = form_asleep(ui, FORM_CONTACT, body);
         ed.started |= asleep; // no field gets the keyboard
         if (ui_key(ui, KEY_ESC, 0)) keep = false; // before the fields take it
@@ -553,13 +640,13 @@ void view_contact_editor(void) {
             ui_access(ui, ID("ce-waits"), wr, "status", why, NULL);
         }
         if (ed.c->id && ui_icon_button(ui, ID("ce-delete"), rect(foot.x + foot.w - 36, foot.y, 36, 36), IC_TRASH, tr("Delete"), 0)) end = 3;
-        if (ui_key(ui, KEY_ENTER, MOD_CTRL) && any && !ed.birthday_bad) end = 1;
+        if ((ui_key(ui, KEY_ENTER, MOD_CTRL) || ed.notes_done) && any && !ed.birthday_bad) end = 1;
         if (asleep) end = 0, keep = true;
         if (end == 1 && photo_pending()) end = 0, ed.waits = true, ed.photo_came = false;
         photo_view();
         if (ed.waits && !photo_pending()) { // it is in the stamp, or it could not be read or was not wanted after all: then the editor stays
             ed.waits = false;
-            if (ed.photo_came && any && !ed.birthday_bad) end = 1;
+            if (ed.photo_came && any && !ed.birthday_bad) follow(), end = 1; // what has come while the photo was looked at (868)
             ui_repaint(ui);
         }
         ui_modal_end(ui);
@@ -588,10 +675,10 @@ bool contact_in_group(int contact, int group) {
 }
 bool contact_fits_group(int contact, int group) {
     const Contact *c = contact_get(contact), *g = contact_get(group);
-    return c && g && c->account == g->account;
+    return c && g && c->account == g->account && !contact_readonly(g);
 }
 void contact_set_group(int contact, int group, bool in) {
-    if (contact_in_group(contact, group) == in || (in && !contact_fits_group(contact, group))) return;
+    if (contact_in_group(contact, group) == in || !contact_get(group) || contact_readonly(contact_get(group)) || (in && !contact_fits_group(contact, group))) return;
     Contact *g = contact_copy(contact_get(group));
     if (in) vec_push(&g->members, contact);
     else for (int i = 0; i < g->members.n; i++) if (g->members.v[i] == contact) { vec_del(&g->members, i); break; }
@@ -613,6 +700,7 @@ void contacts_group_menu(UI *ui, Id owner, int contact) {
     else if (got) contact_set_group(contact, got - 1, !contact_in_group(contact, got - 1));
 }
 void contacts_ask_name(int group) {
+    if (!group && nowhere()) return;
     const Contact *g = contact_get(group);
     gn.open = true;
     gn.started = false;
@@ -621,6 +709,7 @@ void contacts_ask_name(int group) {
     cal_set_text(&gn.name, g ? g->name : "");
 }
 void contacts_ask_name_with(int contact) {
+    if (contacts_only_read(&contact, 1)) return; // a group lies beside its people
     contacts_ask_name(0);
     gn.with = contact;
 }
@@ -631,8 +720,25 @@ static void finished(const char *what) {
     act_group_end(what);
     toast_undo();
 }
+bool contacts_only_read(const int *ids, int n) {
+    for (int i = 0; i < n; i++) {
+        const Contact *c = contact_get(ids[i]);
+        if (!contact_readonly(c)) continue;
+        ui_toast(app.ui, arena_printf(&app.ui->frame, tr("%s lets you only read these contacts."), sharer_name(account_get(c->account))), NULL, NULL, NULL);
+        return true;
+    }
+    return false;
+}
+static void many_gone(Action *a, int n, bool stopped) {
+    if (stopped) { if (app.ui) ui_toast(app.ui, tr("Stopped. Nothing was changed."), NULL, NULL, NULL); return; }
+    char what[256];
+    snprintf(what, sizeof what, tr("Deleted %d contacts"), n);
+    act_group_begin();
+    act_adopt(a);
+    finished(what);
+}
 void contacts_delete(const int *ids, int n) {
-    if (n < 1) return;
+    if (n < 1 || contacts_only_read(ids, n)) return;
     int *copy = arena_alloc(&app.ui->frame, (size_t)n * sizeof *copy); // ids may be the list we are about to change
     memcpy(copy, ids, (size_t)n * sizeof *copy);
     const Contact *c = contact_get(copy[0]);
@@ -640,16 +746,29 @@ void contacts_delete(const int *ids, int n) {
     char what[256];
     if (n == 1) snprintf(what, sizeof what, tr("Deleted %.160s"), c->name && *c->name ? c->name : tr("Contact"));
     else snprintf(what, sizeof what, tr("Deleted %d contacts"), n);
+    int photos = 0;
+    for (int i = 0; i < n; i++) { const Contact *x = contact_get(copy[i]); photos += x && x->photo; }
+    if (contacts_many(n, photos)) { contacts_gone_long(copy, n, many_gone); long_shown(); return; } // a little at a time
     act_group_begin();
-    for (int i = 0; i < n; i++) contact_delete(copy[i]);
+    if (n > 1) contacts_gone(copy, n); else contact_delete(copy[0]);
     finished(what);
 }
 void contacts_merge(const int *ids, int n) {
-    if (n < 2) return;
+    if (n < 2 || contacts_only_read(ids, n)) return;
     const Contact **c = arena_alloc(&app.ui->frame, (size_t)n * sizeof *c);
     int k = 0, *gone = arena_alloc(&app.ui->frame, (size_t)n * sizeof *gone);
     for (int i = 0; i < n; i++) if (contact_get(ids[i])) gone[k] = ids[i], c[k++] = contact_get(ids[i]);
     if (k < 2) return;
+    // A photo that is still on its way would go with its contact. Who says it twice has it merged without: it may be one that cannot be read
+    static int told;
+    bool photo = false;
+    int late = 0;
+    for (int i = 0; i < k && !photo; i++) if (c[i]->photo || (!i && c[i]->photo_there)) photo = true; else if (c[i]->photo_there) late = c[i]->id;
+    if (!photo && late && told != late) {
+        told = late;
+        ui_toast(app.ui, tr("A photo is still loading. Try again in a moment."), NULL, NULL, NULL);
+        return;
+    }
     Contact *m = contacts_merged(c, k);
     act_group_begin();
     // Groups of the others take the one that stays, unless they are of another account
@@ -663,8 +782,7 @@ void contacts_merge(const int *ids, int n) {
         if (in && !contact_fits_group(gone[0], gid)) lost = arena_printf(&app.ui->frame, "%s", g->name ? g->name : "");
         else if (in) contact_set_group(gone[0], gid, true);
     }
-    int id = contact_save(m);
-    for (int j = 1; j < k; j++) contact_delete(gone[j]);
+    int id = contact_merge(m, gone + 1, k - 1);
     contact_free(m);
     finished(arena_printf(&app.ui->frame, tr("Merged %d contacts into one"), k));
     if (lost) ui_toast(app.ui, arena_printf(&app.ui->frame, tr("Not added to “%s”. A group holds only contacts of its own account."), lost), NULL, NULL, NULL);
@@ -672,7 +790,48 @@ void contacts_merge(const int *ids, int n) {
 }
 
 // ── Twins ───────────────────────────────────────────────────────
-static struct { bool open; Vec(u64) apart; } tw; // apart: pairs that are not the same person
+static Contact *twin_copy(const Contact *c) { // what it is known by
+    Contact *n = xcalloc(1, sizeof *n);
+    n->id = c->id, n->birthday = c->birthday, n->name = xstrdup(c->name), n->company = xstrdup(c->company);
+    for (int i = 0; i < c->emails.n; i++) field_add(&n->emails, "", c->emails.v[i].value);
+    for (int i = 0; i < c->phones.n; i++) field_add(&n->phones, "", c->phones.v[i].value);
+    return n;
+}
+typedef struct { Contact **c; Twins *sets; int n, found; u64 stamp; Arena a; } TwinJob; // c: copies, as the contacts may change meanwhile
+static struct { bool open, looking, known; u64 stamp; Twins *sets; int n; Arena a; Vec(u64) apart; } tw; // sets: what was found last, of the contacts at that stamp. apart: pairs that are not the same person
+static void twin_job_free(TwinJob *j) {
+    for (int i = 0; i < j->n; i++) contact_free(j->c[i]);
+    free(j->c);
+    arena_free(&j->a);
+    free(j);
+}
+static void twins_done(void *user) {
+    TwinJob *j = user;
+    arena_free(&tw.a);
+    tw.a = j->a, tw.sets = j->sets, tw.n = j->found, tw.stamp = j->stamp;
+    tw.looking = false, tw.known = true;
+    j->a = (Arena){0};
+    twin_job_free(j);
+    if (app.ui) ui_repaint(app.ui);
+}
+static void *twins_run(void *user) {
+    TwinJob *j = user;
+    j->sets = arena_alloc(&j->a, (size_t)(j->n / 2 + 1) * sizeof *j->sets);
+    j->found = contacts_twins((const Contact *const *)j->c, j->n, j->sets, j->n / 2, &j->a);
+    loop_post(twins_done, j);
+    return NULL;
+}
+static void twins_look(void) { // beside the window: with tens of thousands it takes its time
+    const u64 stamp = contacts_stamp();
+    if (tw.looking || (tw.known && tw.stamp == stamp)) return;
+    TwinJob *j = xcalloc(1, sizeof *j);
+    j->stamp = stamp;
+    j->c = xmalloc((size_t)(contact_count() + 1) * sizeof *j->c);
+    for (int i = 0; i < contact_count(); i++) if (!contact_at(i)->is_group && !contact_readonly(contact_at(i))) j->c[j->n++] = twin_copy(contact_at(i));
+    pthread_t t;
+    tw.looking = true;
+    if (pthread_create(&t, NULL, twins_run, j)) twins_run(j); else pthread_detach(t);
+}
 void contacts_twins_open(void) { tw.open = true; }
 static u64 pair_key(const Twins *t) {
     u64 h = 7;
@@ -682,27 +841,17 @@ static u64 pair_key(const Twins *t) {
 static void twins_view(UI *ui) {
     if (!tw.open) return;
     const Theme *t = ui->t;
-    int total = contact_count(), n = 0, merge = -1;
-    const Contact **all = arena_alloc(&ui->frame, (size_t)(total + 1) * sizeof *all);
-    for (int i = 0; i < total; i++) all[i] = contact_at(i);
-    static Twins sets[64]; // kept with their arena between frames
-    static Arena keep;
-    static u64 seen;
-    static int found;
-    if (seen != mail_version() || !seen) {
-        seen = mail_version();
-        arena_reset(&keep);
-        found = contacts_twins(all, MIN(total, 5000), sets, COUNT(sets), &keep);
-    }
-    int show[64];
-    for (int i = 0; i < found; i++) {
+    int n = 0, merge = -1;
+    twins_look();
+    int *show = arena_alloc(&ui->frame, (size_t)(tw.n + 1) * sizeof *show);
+    for (int i = 0; i < tw.n; i++) {
         bool apart = false;
-        for (int k = 0; k < tw.apart.n; k++) apart |= tw.apart.v[k] == pair_key(&sets[i]);
+        for (int k = 0; k < tw.apart.n; k++) apart |= tw.apart.v[k] == pair_key(&tw.sets[i]);
         if (!apart) show[n++] = i;
     }
     Rect body;
     int stamps = 1;
-    for (int i = 0; i < n; i++) stamps = MAX(stamps, MIN(sets[show[i]].n, 3));
+    for (int i = 0; i < n; i++) stamps = MAX(stamps, MIN(tw.sets[show[i]].n, 3));
     const float bw = ui_button_width(ui, IC_NONE, tr("Merge"), BTN_PLAIN);
     const bool below = MIN(ui->w - 32, 560) - 48 - (float)stamps * 52 - 8 - bw - 50 < 160 * ui->text_scale; // else nobody could read who is merged
     const float line = 20 * MAX(ui->text_scale, 1), row = below ? 88 + 2 * line : MAX(84, 44 + 2 * line);
@@ -712,14 +861,15 @@ static void twins_view(UI *ui) {
     cut_top(&in, 12);
     if (!n) {
         Rect nr = cut_top(&in, 24);
-        const char *none = tr("No duplicates. Everyone is here only once.");
+        const char *none = !tw.known || tw.stamp != contacts_stamp() ? tr("Looking for duplicates") : tr("No duplicates. Everyone is here only once.");
         ui_text(ui, nr, T_BODY, t->text2, -1, none);
         ui_access(ui, ID("twins-none"), nr, "label", none, NULL);
     }
     Scroll s = ui_scroll_begin(ui, ID("twins-list"), in, (float)n * row);
     for (int i = 0; i < n; i++) {
-        const Twins *p = &sets[show[i]];
+        const Twins *p = &tw.sets[show[i]];
         float y = in.y - *s.offset + (float)i * row;
+        if (y > in.y + in.h || y + row < in.y) continue; // there may be thousands
         if (i) dl_rect(ui->d, rect(in.x, y, in.w, 1), t->line, 0);
         float x = in.x;
         for (int k = 0; k < p->n && k < 3; k++) {
@@ -734,7 +884,16 @@ static void twins_view(UI *ui) {
         const char *name = a && a->name ? a->name : "", *other = b && b->emails.n ? b->emails.v[0].value : b && b->phones.n ? b->phones.v[0].value : "";
         const float tw_ = in.x + in.w - x - (below ? 0 : bw + 8) - 42;
         ui_text(ui, rect(x, y + 22, tw_, line), T_BODY_MED, t->text, -1, name);
-        const char *also = p->n > 2 ? arena_printf(&ui->frame, tr("%d entries"), p->n) : arena_printf(&ui->frame, tr("also as %s"), b && b->name && !str_eq(b->name, name) ? b->name : other);
+        const char *also = NULL; // every other name: one has to see who becomes one
+        for (int k = 1; k < p->n; k++) {
+            const Contact *c = contact_get(p->v[k]);
+            bool said = !c || !c->name || !*c->name;
+            for (int j = 0; j < k && !said; j++) { const Contact *o = contact_get(p->v[j]); said = o && str_eq(o->name, c->name); }
+            if (!said) also = also ? arena_printf(&ui->frame, "%s, %s", also, c->name) : c->name;
+        }
+        if (also) also = arena_printf(&ui->frame, tr("also as %s"), also);
+        else if (p->n > 2) also = arena_printf(&ui->frame, tr("%d entries"), p->n);
+        else also = arena_printf(&ui->frame, tr("also as %s"), other);
         ui_text(ui, rect(x, y + 22 + line, tw_, line - 2), T_SMALL, t->text2, -1, also);
         ui_access(ui, ID("twin-name%d", i), rect(x, y + 22, tw_, 2 * line - 2), "label", name, also);
         if (ui_button(ui, ID("twin-merge%d", i), below ? rect(x, y + 36 + 2 * line, bw, 34) : rect(in.x + in.w - bw - 40, y + 25, bw, 34), IC_NONE, tr("Merge"), BTN_PLAIN)) merge = show[i];
@@ -742,7 +901,7 @@ static void twins_view(UI *ui) {
     }
     ui_scroll_end(ui, &s);
     ui_modal_end(ui);
-    if (merge >= 0) contacts_merge(sets[merge].v, sets[merge].n), seen = 0;
+    if (merge >= 0) contacts_merge(tw.sets[merge].v, tw.sets[merge].n);
 }
 void contacts_dialogs(void) {
     UI *ui = app.ui;
@@ -772,7 +931,7 @@ void contacts_dialogs(void) {
         Contact *g = contact_copy(contact_get(gn.group));
         g->is_group = true;
         const Contact *first = contact_get(gn.with);
-        if (!g->id) g->account = first ? first->account : account_count() ? account_at(0)->id : 0;
+        if (!g->id) g->account = first ? first->account : contacts_account();
         free(g->name);
         g->name = xstrdup(gn.name.p);
         if (gn.with) vec_push(&g->members, gn.with);

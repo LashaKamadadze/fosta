@@ -432,7 +432,7 @@ int ui_menu(UI *ui, Id owner, const MenuItem *items, int n, bool searchable) {
             draw_item(ui, it, ir, l->sel == v.v[i], lead);
             if (!it->label) continue;
             Id node = ui_id(ui, "item%d", v.v[i]);
-            ui_node(ui, node, ir, is_heading(it) ? "heading" : "menuitem", it->label, it->checked ? "checked" : it->disabled ? "disabled" : "");
+            ui_node(ui, node, ir, is_heading(it) ? "heading" : "menuitem", it->label, it->checked ? "checked" : it->disabled ? "disabled" : it->submenu_n ? "submenu" : "");
             if (it->shortcut && *it->shortcut && ui_access_wanted(ui)) ui_node_last(ui, node)->hint = ui_key_text(ui, it->shortcut);
             if (k == m->keys && l->sel == v.v[i]) m->sel_node = node;
             if (can_take(it) && ui_asked(ui, node, ASK_CLICK)) {

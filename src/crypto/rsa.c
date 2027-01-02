@@ -199,7 +199,7 @@ static bool blinding(const Key *k, u64 *f, u64 *f_inv) {
     wipe(g, sizeof g);
     return ok;
 }
-bool rsa_private(const u8 *n, size_t nn, const u8 *d, size_t dn, const u8 *in, size_t in_n, u8 *out) {
+CLEAN(bool, rsa_private, BELOW_64K, (const u8 *n, size_t nn, const u8 *d, size_t dn, const u8 *in, size_t in_n, u8 *out), (n, nn, d, dn, in, in_n, out)) {
     Key k;
     if (!key_load(&k, n, nn)) return false;
     const Mod *m = &k.m;
@@ -234,6 +234,5 @@ bool rsa_private(const u8 *n, size_t nn, const u8 *d, size_t dn, const u8 *in, s
     wipe(f_inv, sizeof f_inv);
     wipe(x, sizeof x);
     wipe(y, sizeof y);
-    wipe_stack();
     return ok;
 }

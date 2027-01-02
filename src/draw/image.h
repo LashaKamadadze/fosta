@@ -10,6 +10,10 @@ typedef struct {
     int frames;
     int *delay_ms;
     u64 id; // unique, for caches
+    int held; // by so many more: each lets go of it with image_free
+    u8 *file; size_t file_n; // of a photo: what it is as a file, once somebody has asked
+    char *kept; // and where the one is kept that it came from (engine_photo)
+    int of;     // the contact it came with
 } Image;
 
 // No file may hold a thread for long. Each decoder works within a budget that follows
@@ -22,6 +26,7 @@ void image_cancel(const bool *flag);
 
 Image *image_new(int w, int h);
 void image_free(Image *im);
+Image *image_hold(Image *im); // the same one again, for somebody else who will not paint into it. Any thread. NULL stays NULL
 Image *image_decode(const void *p, size_t n); // by content, NULL if unknown or broken
 bool image_size_of(const void *p, size_t n, int *w, int *h); // how large image_decode will make it, from the first bytes of the file alone. false: they do not tell
 void image_size_fit(int *w, int *h, int most_w, int most_h, i64 most_area); // smaller, in proportion, until it fits; 0: as it is

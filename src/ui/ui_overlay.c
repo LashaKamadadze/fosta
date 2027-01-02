@@ -142,6 +142,7 @@ void ui_overlay_free(UI *ui) {
     for (int i = 0; i < s->toasts.n; i++) { free(s->toasts.v[i].text); free(s->toasts.v[i].action); }
     vec_free(&s->toasts);
     vec_free(&s->toast_zones);
+    vec_free(&s->aims);
     buf_free(&s->menu.query);
 }
 
@@ -234,28 +235,49 @@ bool ui_popup_begin(UI *ui, Id id, float w, float h, Rect *body) {
 void ui_popup_end(UI *ui) { overlay_leave(ui); }
 
 // ── Dialogs ─────────────────────────────────────────────────────
-bool ui_modal_begin(UI *ui, Id id, bool *open, float w, float h, Rect *body) {
+static Overlay *modal_open(UI *ui, Id id, bool *open) { // NULL: it is shut
     UIState *s = ui->s;
     Overlay *o = ui_ov_find(ui, id);
     if (!*open) {
         if (o) { o->dead = true; ui_repaint(ui); }
-        return false;
+        return NULL;
     }
-    if (!o) {
-        o = ui_ov_push(ui, OV_MODAL, id, (Rect){0});
-        // A field focused in the frame that opens the dialog is meant to be one inside it
-        if (s->focus != s->focus_at_begin) { o->focus = s->focus_at_begin; o->focus_set = true; s->focus_layer = id; }
-        else { s->focus = 0; s->focus_vis = false; }
-    }
+    if (o) return o;
+    o = ui_ov_push(ui, OV_MODAL, id, (Rect){0});
+    // A field focused in the frame that opens the dialog is meant to be one inside it
+    if (s->focus != s->focus_at_begin) { o->focus = s->focus_at_begin; o->focus_set = true; s->focus_layer = id; }
+    else { s->focus = 0; s->focus_vis = false; }
+    return o;
+}
+static void modal_enter(UI *ui, Overlay *o, bool *open, Rect *body) {
+    o->open = open;
+    ui_node(ui, o->id, o->r, "dialog", "", "");
+    o->node = o->id;
+    *body = o->r;
+}
+bool ui_drawer_begin(UI *ui, Id id, bool *open, Rect over, float w, bool right, Rect *body) {
+    Overlay *o = modal_open(ui, id, open);
+    if (!o) return false;
+    o->focus_set = true; // no field is where one begins here
+    const float in = .1f + .9f * arrival(ui, o->since, .18f); // never quite out of the window: what has the focus there is told at once
+    o->r = rect(ui_snap(ui, right ? over.x + over.w - w * in : over.x - w * (1 - in)), over.y, w, over.h);
+    overlay_enter(ui, o, 1, 0, 0, 0);
+    ui_pop_clip(ui); // the shadow lies beside it
+    dl_shadow(ui->d, o->r, 0, 28, 0, ui->t->shadow);
+    dl_rect(ui->d, o->r, ui->t->raised, 0);
+    ui_push_clip(ui, o->r, 0);
+    modal_enter(ui, o, open, body);
+    return true;
+}
+bool ui_modal_begin(UI *ui, Id id, bool *open, float w, float h, Rect *body) {
+    Overlay *o = modal_open(ui, id, open);
+    if (!o) return false;
     bool whole = w >= ui->w && h >= ui->h;
     w = whole ? ui->w : MIN(w, ui->w - 32);
     h = whole ? ui->h : MIN(h, ui->h - 32);
     o->r = rect(ui_snap(ui, (ui->w - w) / 2), ui_snap(ui, (ui->h - h) * .44f), ui_snap(ui, w), ui_snap(ui, h));
     overlay_enter(ui, o, arrival(ui, o->since, .16f), ui->w / 2, o->r.y + h / 2, whole ? 0 : 14);
-    o->open = open;
-    ui_node(ui, id, o->r, "dialog", "", "");
-    o->node = id;
-    *body = o->r;
+    modal_enter(ui, o, open, body);
     return true;
 }
 void ui_modal_end(UI *ui) {
@@ -276,10 +298,18 @@ float ui_answers_width(UI *ui, const Choice *v, int n) {
     return w;
 }
 float ui_answers_height(UI *ui, const Choice *v, int n, float w, float h) { return ui_answers_width(ui, v, n) > w + .5f ? (float)n * h + (float)(n - 1) * 8 : h; }
+bool ui_enter_is(UI *ui, Id id) {
+    const UIState *s = ui->s;
+    const Overlay *o = s->ctx.n ? s->ctx.v[s->ctx.n - 1].ov : NULL;
+    if (!o || ui_typing(ui)) return false;
+    if (o->born == s->frame) { if (s->kbd && !s->focus) ui_set_focus(ui, id, true); return false; } // the key that opened it is not its answer
+    return !s->focus_vis && ui_key_raw(ui, KEY_ENTER, 0);
+}
 int ui_answers(UI *ui, const Choice *v, int n, Rect r, float h) {
     float all = ui_answers_width(ui, v, n), x = r.x + r.w - all, y = r.y;
     bool under = all > r.w + .5f;
     int got = -1;
+    for (int i = 0; i < n; i++) if ((v[i].flags & (BTN_PRIMARY | BTN_DANGER | BTN_DISABLED)) == BTN_PRIMARY) { if (ui_enter_is(ui, v[i].id)) got = i; break; }
     for (int i = 0; i < n; i++) {
         float w = under ? r.w : answer_w(ui, &v[i]);
         if (ui_button(ui, v[i].id, rect(under ? r.x : x, y, w, h), IC_NONE, v[i].label, v[i].flags)) got = i;
@@ -310,7 +340,7 @@ int ui_confirm_ex(UI *ui, Id id, bool *open, const char *title, const char *text
     if (!was && ui->s->kbd) ui_set_focus(ui, v[!danger].id, true);
     int said = ui_answers(ui, v, 2, rect(b.x + 20, b.y + b.h - 20 - ah, b.w - 40, ah), 32);
     if (said >= 0) res = said ? 1 : 2;
-    if (!res && was && !danger && !ui->s->focus_vis && ui_key_raw(ui, KEY_ENTER, 0)) res = 1;
+    if (!res && was && !ui->s->focus_vis && ui_key_raw(ui, KEY_ENTER, 0)) res = danger ? 2 : 1;
     ui_pop_id(ui);
     ui_modal_end(ui);
     if (!*open) return 2;
@@ -326,26 +356,72 @@ int ui_confirm_ex(UI *ui, Id id, bool *open, const char *title, const char *text
 #define TOAST_MAX 3
 #define TOAST_LINES 6
 
+float ui_reading(const char *text) {
+    int letters = 0;
+    for (const char *c = text; *c; c++) letters += (*c & 0xC0) != 0x80;
+    return MAX(TOAST_S, .07f * (float)letters);
+}
+static float toast_high(UI *ui, const Toast *o);
 static Toast *toast_add(UI *ui, Id key, const char *text, const char *action, void (*fn)(void *), void *user) {
     UIState *s = ui->s;
-    int live = 0;
-    for (int i = s->toasts.n - 1; i >= 0; i--) {
+    for (int i = 0; i < s->toasts.n && !key && !action && !fn; i++) { // the same once more says nothing new: "Imported" for each of five files would only cover the list
         Toast *t = &s->toasts.v[i];
-        if (!t->leaving && ++live >= TOAST_MAX && t->progress < 0 && !t->key) { t->leaving = true; t->leave_at = ui_clock(); }
+        if (t->leaving || t->key || t->action || t->fn || t->progress >= 0 || strcmp(t->text, text)) continue;
+        t->left = t->total = ui_reading(text);
+        ui_repaint(ui);
+        return t;
     }
-    vec_push(&s->toasts, ((Toast){.key = key, .text = xstrdup(text), .action = action ? xstrdup(action) : NULL, .fn = fn, .user = user,
-                                  .left = TOAST_S, .progress = -1, .serial = ++s->toast_serial, .leave_at = ui_clock()}));
+    for (int i = 0; i < s->toasts.n; i++) {
+        Toast *t = &s->toasts.v[i];
+        int live = 1;
+        for (int k = 0; k < s->toasts.n; k++) live += !s->toasts.v[k].leaving && s->toasts.v[k].serial > t->serial;
+        if (!t->leaving && live >= TOAST_MAX && t->progress < 0 && !t->key) { t->leaving = true; t->leave_at = ui_clock(); }
+    }
+    // What stands stays where it is, for somebody may be about to press it: a new one comes above the others, or into a gap that one has left
+    int at = 0, gaps = 0;
+    float room = 0;
+    bool free_ = true; // nothing there that anybody could mean
+    for (int i = 0; i < s->toasts.n; i++) gaps += s->toasts.v[i].gap, free_ &= s->toasts.v[i].leaving && !s->toasts.v[i].action;
+    for (int i = s->toasts.n - 1; i > 0 && !at; i--) {
+        const Toast *t = &s->toasts.v[i];
+        if (!t->gap || (gaps < 2 && ui_clock() - t->leave_at < .5) || toast_high(ui, &(Toast){.text = (char *)text, .action = (char *)action, .key = key, .progress = -1}) > t->room) continue; // not at once, for who means the one that has just gone is not to hit this one; but the stack does not climb up the window either
+        at = i, room = t->room;
+        vec_del(&s->toasts, i);
+    }
+    if (free_) at = s->toasts.n;
+    vec_push(&s->toasts, ((Toast){0}));
+    memmove(s->toasts.v + at + 1, s->toasts.v + at, (size_t)(s->toasts.n - 1 - at) * sizeof *s->toasts.v);
+    s->toasts.v[at] = ((Toast){.key = key, .text = xstrdup(text), .action = action ? xstrdup(action) : NULL, .fn = fn, .user = user,
+                                  .left = ui_reading(text), .progress = -1, .serial = ++s->toast_serial, .leave_at = ui_clock(), .room = room});
     ui_a11y_say(text);
     ui_repaint(ui);
-    return &s->toasts.v[s->toasts.n - 1];
+    return &s->toasts.v[at];
 }
 void ui_toast(UI *ui, const char *text, const char *action, void (*fn)(void *), void *user) {
     if (ui && text) toast_add(ui, 0, text, action, fn, user);
+}
+static void toast_stood(UI *ui, const Toast *t) { ui->s->toasts_stood[ui->s->n_stood++ % COUNT(ui->s->toasts_stood)] = t->serial; }
+u64 ui_toast_kept(UI *ui, const char *text) { return ui && text ? toast_add(ui, 0, text, NULL, NULL, NULL)->serial : 0; }
+ToastFate ui_toast_fate(UI *ui, u64 no) {
+    for (int i = 0; i < COUNT(ui->s->toasts_stood); i++) if (ui->s->toasts_stood[i] == no) return TOAST_STOOD;
+    for (int i = 0; i < ui->s->toasts.n; i++) if (ui->s->toasts.v[i].serial == no && !ui->s->toasts.v[i].leaving) return TOAST_WAITS;
+    return TOAST_LOST;
 }
 void ui_toast_for(UI *ui, const char *text, const char *action, double seconds, void (*fn)(void *), void *user) {
     if (!ui || !text) return;
     Toast *t = toast_add(ui, 0, text, action, fn, user);
     t->left = t->total = (float)CLAMP(seconds, .5, 3600);
+}
+bool ui_toast_reword(UI *ui, const char *text, double seconds, void (*fn)(void *), const void *user) {
+    for (int i = 0; ui && text && fn && i < ui->s->toasts.n; i++) {
+        Toast *t = &ui->s->toasts.v[i];
+        if (t->fn != fn || t->user != user || t->leaving || !t->action) continue;
+        if (strcmp(t->text, text)) free(t->text), t->text = xstrdup(text), ui_a11y_say(text);
+        t->left = seconds > 0 ? (float)CLAMP(seconds, .5, 3600) : ui_reading(text), t->total = seconds > 0 ? t->left : 0;
+        ui_repaint(ui);
+        return true;
+    }
+    return false;
 }
 static void toasts_drop(UI *ui, void (*fn)(void *), bool all, const void *user) {
     if (!ui || !fn) return;
@@ -386,6 +462,16 @@ void ui_toast_progress(UI *ui, Id key, const char *text, float v) {
     if (v >= 1) { ui_a11y_say(t->text); t->progress = 1; t->key = 0; t->left = 2; }
     else t->progress = v < 0 ? -2 : v; // -2: working, length unknown
     ui_repaint(ui);
+}
+void ui_toast_progress_stop(UI *ui, Id key, const char *text, float v, const char *action, void (*fn)(void *)) {
+    if (!ui) return;
+    ui_toast_progress(ui, key, text, v);
+    for (int i = 0; i < ui->s->toasts.n; i++) {
+        Toast *t = &ui->s->toasts.v[i];
+        if (t->key != key || t->leaving || str_eq(t->action, action)) continue;
+        free(t->action);
+        t->action = action ? xstrdup(action) : NULL, t->fn = fn;
+    }
 }
 typedef struct { bool lead; float bw, tw, th, w, h, lh, foot; } ToastSize; // foot: the button stands below the words
 void ui_toast_area(UI *ui, Rect r) {
@@ -471,7 +557,7 @@ static Rect off_buttons(UI *ui, Rect home) {
     // Undo does not slip away from under it
     const Rect was = {s->toast_at.x + (s->toast_at.w - home.w) / 2, s->toast_at.y + s->toast_at.h - home.h, home.w, home.h};
     const bool can = s->toast_at.w > 0 && was.x >= 0 && was.x + was.w <= ui->w && was.y >= 8 && was.y + was.h <= ui->h;
-    if (can && (s->hot_layer == LAYER_TOAST || ((least > 0 || scrolls) && covered(was, &v) <= 0))) best = was;
+    if (can && (s->hot_layer == LAYER_TOAST || s->toast_pressed || ((least > 0 || scrolls) && covered(was, &v) <= 0))) best = was;
     else for (int i = 0; i < 2 * v.n && covered(home, &v) > 0; i++) {
         Rect at = home;
         at.y = i % 2 ? v.v[i / 2].y + v.v[i / 2].h : v.v[i / 2].y - home.h;
@@ -500,6 +586,31 @@ static Rect toast_place(UI *ui, float w, float h) {
     }
     return off_buttons(ui, at);
 }
+// The stack goes to another place when what lies under it can be pressed again. Nobody sees that coming, and a finger that is on its way to a button comes down where that
+// stood: for a moment such a press still means that button, unless another one stands there by then
+bool ui_toast_aimed(UI *ui, float *x, float *y, bool down) {
+    enum { MOMENT = 400 }; // milliseconds: longer than it takes to see it and to stop
+    UIState *s = ui->s;
+    u64 serial = down ? 0 : s->toast_pressed;
+    const double now = ui_clock();
+    for (int i = s->aims.n; i-- > 0 && down && !serial;) if (now - s->aims.v[i].since < MOMENT / 1000. && inside(s->aims.v[i].from, *x, *y)) {
+        bool other = false;
+        for (int k = 0; k < s->toasts.n; k++) other |= !s->toasts.v[k].leaving && inside(s->toasts.v[k].button, *x, *y);
+        if (!other) serial = s->aims.v[i].serial;
+    }
+    for (int k = 0; k < s->toasts.n && down && !serial; k++) if (!s->toasts.v[k].leaving && inside(s->toasts.v[k].button, *x, *y)) { s->toast_pressed = s->toasts.v[k].serial; return false; } // right on it: it may move before he lets go, for it says something else by then
+    s->toast_pressed = down ? serial : 0;
+    for (int k = 0; serial && k < s->toasts.n; k++) if (s->toasts.v[k].serial == serial && !s->toasts.v[k].leaving && s->toasts.v[k].button.w > 0) {
+        if (!down && s->moved) return false; // drawn away from it: not meant after all
+        *x = s->toasts.v[k].button.x + s->toasts.v[k].button.w / 2, *y = s->toasts.v[k].button.y + s->toasts.v[k].button.h / 2;
+        return true;
+    }
+    s->toast_pressed = 0;
+    return false;
+}
+static float toast_high(UI *ui, const Toast *o) { return toast_size(ui, o).h; }
+static float tall(UI *ui, const Toast *o) { return o->gap ? o->room : MAX(toast_size(ui, o).h, o->room); } // with the room that it took over
+static bool has_gone(const UI *ui, const Toast *o) { return o->leaving && (ui->reduce_motion || (ui->now - o->leave_at) / .15 >= 1); }
 static Then draw_toasts(UI *ui) { // what was pressed on one: to be called when the frame is composed
     UIState *s = ui->s;
     const Theme *t = ui->t;
@@ -510,34 +621,37 @@ static Then draw_toasts(UI *ui) { // what was pressed on one: to be called when 
     s->layer = LAYER_TOAST;
     // A stack shares one width; one that leaves has no say, else the buttons would jump once it is gone
     float wide = 0, high = 0;
-    for (int i = 0; i < s->toasts.n; i++) {
-        if (s->toasts.v[i].leaving) continue;
-        ToastSize z = toast_size(ui, &s->toasts.v[i]);
-        wide = MAX(wide, z.w);
-        high += z.h + (high > 0 ? 8 : 0);
+    for (int i = s->toasts.n; i-- > 0;) { // one that has gone leaves a gap while others stand above it: they would have to move else
+        Toast *o = &s->toasts.v[i];
+        if (!o->gap && has_gone(ui, o)) o->room = tall(ui, o), o->gap = true, o->button = (Rect){0}, free(o->text), free(o->action), o->text = o->action = NULL, ui_moving(ui);
     }
-    const Rect stand = high > 0 ? toast_place(ui, wide, high) : s->toast_at;
-    s->toast_at = high > 0 ? stand : (Rect){0};
+    bool buttons = false, gaps = false; // without any they may close up, and when nobody is on the way to one: the pointer has come to rest somewhere else
+    for (int i = 0; i < s->toasts.n; i++) buttons |= !s->toasts.v[i].leaving && s->toasts.v[i].action, gaps |= s->toasts.v[i].gap;
+    const double rest = s->pointed + .5 - ui_clock();
+    if (!over && !s->toast_pressed && rest <= 0) buttons = false; else if (gaps && rest > 0) ui_repaint_in(ui, rest + .01);
+    for (int i = 0; i < s->toasts.n;) if (s->toasts.v[i].gap && (!i || !buttons)) vec_del(&s->toasts, i); else i++;
+    for (int i = 0; i < s->toasts.n; i++) {
+        if (!s->toasts.v[i].leaving) wide = MAX(wide, toast_size(ui, &s->toasts.v[i]).w);
+        if (!s->toasts.v[i].leaving || s->toasts.v[i].gap) high += tall(ui, &s->toasts.v[i]) + (high > 0 ? 8 : 0);
+    }
+    Rect stand = high > 0 ? toast_place(ui, wide, high) : s->toast_at;
     float y = stand.y + stand.h;
+    y = stand.y + stand.h;
+    s->toast_at = high > 0 ? stand : (Rect){0};
+    while (s->aims.n && ui->now - s->aims.v[0].since > 1) vec_del(&s->aims, 0);
     for (int i = s->toasts.n - 1; i >= 0; i--) {
         Toast *o = &s->toasts.v[i];
+        if (o->gap) { y -= o->room + 8; continue; }
         bool working = o->key != 0;
         if (!o->placed) { o->placed = true; o->leave_at = ui->now; } // leave_at: when it arrived, until it leaves
         else if (!o->leaving && !working && (!over || o->total > 0)) o->left -= (float)(ui->now - s->swept_toasts);
-        if (!o->leaving && !working && o->left <= 0) { o->leaving = true; o->leave_at = ui->now; }
+        if (!o->leaving && !working && o->left <= 0) { o->leaving = true; o->leave_at = ui->now; toast_stood(ui, o); }
         float out = o->leaving ? (float)((ui->now - o->leave_at) / .15) : 0;
-        if (o->leaving && (out >= 1 || ui->reduce_motion)) {
-            free(o->text);
-            free(o->action);
-            vec_del(&s->toasts, i);
-            ui_moving(ui);
-            continue;
-        }
         Id id = ui_sub(o->serial, 'T');
         TextStyle st = ui_type(ui, T_BODY);
         ToastSize z = toast_size(ui, o);
         float tw = z.tw, th = z.th, lh = z.lh, h = z.h, bw = z.bw, w = o->leaving ? MAX(wide, z.w) : wide;
-        y -= h;
+        y -= tall(ui, o);
         float in = arrival(ui, o->leaving ? 0 : o->leave_at, .18f), at = stand.y + stand.h + ui_spring(ui, id, y - stand.y - stand.h); // they glide past each other; a new place they do not fly to
         // Only the picture glides: for the pointer it is where it will come to rest, so that no press slips off its button
         Rect r = rect(ui_snap(ui, stand.x + (stand.w - w) / 2), ui_snap(ui, y), w, h);
@@ -569,9 +683,14 @@ static Then draw_toasts(UI *ui) { // what was pressed on one: to be called when 
         if (!o->leaving) {
             vec_push(&s->toast_zones, ((Zone){id, LAYER_TOAST, r, false, false}));
             Hit hit = ui_hit_ex(ui, id, r, true);
-            bool go = o->action && ui_button(ui, ui_sub(id, 'b'), rect(r.x + w - bw - 6, z.foot > 0 ? r.y + h - 34 : r.y + (h - 28) / 2, bw, 28), IC_NONE, o->action, BTN_SMALL | BTN_QUIET);
+            const Rect button = o->action ? rect(r.x + w - bw - 6, z.foot > 0 ? r.y + h - 34 : r.y + (h - 28) / 2, bw, 28) : (Rect){0};
+            if (o->at.w > 0 && (fabsf(button.x - o->button.x) > 1 || fabsf(button.y - o->button.y) > 1)) {
+                if (o->button.w > 0) vec_push(&s->aims, ((Aim){o->button, o->serial, ui_clock()}));
+            }
+            o->at = r, o->button = button;
+            bool go = o->action && ui_button(ui, ui_sub(id, 'b'), button, IC_NONE, o->action, BTN_SMALL | BTN_QUIET);
             if (go) { call = o->fn; call_with = o->user; }
-            if (go || (hit.clicked && !working)) { o->leaving = true; o->leave_at = ui->now; ui_moving(ui); }
+            if (go || (hit.clicked && !working)) { o->leaving = true; o->leave_at = ui->now; toast_stood(ui, o); ui_moving(ui); }
             else if (!working && (!over || o->total > 0)) ui_repaint_in(ui, MAX(o->left, .01));
         }
         ui_node(ui, id, r, "alert", o->text, "");
@@ -675,7 +794,13 @@ static Rect drag_tile(UI *ui, float x, float y, bool draw) { // from its top lef
 }
 static bool drag_shows(const UIState *s) { return s->drag.active && !s->drag.outside && (s->drag.label[0] || s->drag.count > 1); }
 static void draw_drag(UI *ui) {
-    if (drag_shows(ui->s)) drag_tile(ui, ui->mx + 12, ui->my + 8, true);
+    const bool drawn = ui->s->drag.drawn;
+    ui->s->drag.drawn = false;
+    ui->s->drag.label_at = (Rect){0};
+    if (drawn || !drag_shows(ui->s)) return;
+    const Rect r = drag_tile(ui, 0, 0, false); // at the right of the pointer and below it, or else on the other side
+    const float x = ui->mx + 12 + r.w <= ui->w ? ui->mx + 12 : MAX(0, ui->mx - 8 - r.w), y = ui->my + 8 + r.h <= ui->h ? ui->my + 8 : MAX(0, ui->my - 8 - r.h);
+    ui->s->drag.label_at = drag_tile(ui, x, y, true);
 }
 Image *ui_drag_picture(UI *ui) {
     if (!drag_shows(ui->s)) return NULL;

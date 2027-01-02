@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>ge.fosta.Mail</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>MIT</project_license>
+  <project_license>MIT AND BSD-3-Clause AND Unicode-3.0</project_license>
   <name>Fosta</name>
   <summary>Read and write mail, with calendar and contacts</summary>
   <summary xml:lang="ka">წერილები, კალენდარი და კონტაქტები</summary>
@@ -17,14 +17,16 @@
     <ul>
       <li>Conversations, search as you type, snooze, labels and rules</li>
       <li xml:lang="ka">მიმოწერები, ძებნა აკრეფისთანავე, გადადება, ჭდეები და წესები</li>
-      <li>A letter can run nothing, and loads nothing from outside without your permission</li>
-      <li xml:lang="ka">წერილი ვერაფერს გაუშვებს და თქვენი ნებართვის გარეშე გარედან ვერაფერს ჩატვირთავს</li>
+      <li>A letter can run nothing, and its pictures are not fetched from outside without your permission</li>
+      <li xml:lang="ka">წერილი ვერაფერს გაუშვებს და მისი სურათები თქვენი ნებართვის გარეშე გარედან არ ჩაიტვირთება</li>
       <li>Calendar with invitations, and contacts</li>
       <li xml:lang="ka">კალენდარი მოსაწვევებით და კონტაქტები</li>
       <li>Everything reachable from the keyboard</li>
       <li xml:lang="ka">ყველაფერი კლავიატურითაც კეთდება</li>
     </ul>
   </description>
+  <url type="homepage">https://github.com/LashaKamadadze/fosta</url>
+  <url type="bugtracker">https://github.com/LashaKamadadze/fosta/issues</url>
   <launchable type="desktop-id">ge.fosta.Mail.desktop</launchable>
   <icon type="stock">ge.fosta.Mail</icon>
   <categories>
@@ -35,6 +37,7 @@
     <binary>fosta</binary>
     <mediatype>x-scheme-handler/mailto</mediatype>
     <mediatype>message/rfc822</mediatype>
+    <mediatype>application/vnd.ms-outlook</mediatype>
     <mediatype>text/calendar</mediatype>
     <mediatype>text/vcard</mediatype>
   </provides>
@@ -54,6 +57,7 @@
     <content_attribute id="social-chat">intense</content_attribute>
   </content_rating>
   <releases>
+    <release version="0.2" date="2026-12-31"/>
     <release version="0.1" date="2026-12-24"/>
   </releases>
 </component>

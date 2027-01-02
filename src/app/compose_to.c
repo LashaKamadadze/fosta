@@ -62,48 +62,13 @@ bool addr_better(const char *email, char *out, int n) {
     return true;
 }
 
-// Takes apart anything people paste: "Ana <a@x.ge>, b@y.ge", one to a line, or just words with @ in them
+// Takes apart anything people paste or type: "Ana <a@x.ge>, b@y.ge", one to a line, or just words with @ in them
 bool field_paste(Composer *c, int field, const char *s) {
-    Addrs *to = field_addrs(c, field);
-    int before = to->n;
-    Buf name = {0};
-    buf_str(&name, "");
-    size_t word = 0;                // where its last word begins, so that a long text is not looked through again at every blank
-    bool at = false, some = false;  // that word has an @; there is anything but blanks
-    #define PUT(c_) do { char ch = (c_); buf_ch(&name, ch); if (ch == ' ') word = name.n, at = false; else some = true, at |= ch == '@'; } while (0)
-    #define EMPTY() (name.n = 0, name.p[0] = 0, word = 0, at = some = false)
-    while (*s) {
-        if (*s == '"') { // a quoted name may hold commas
-            for (s++; *s && *s != '"'; s++) { if (*s == '\\' && s[1]) s++; PUT(*s); }
-            if (*s) s++;
-        } else if (*s == '<') {
-            const char *end = strchr(s, '>');
-            size_t n = end ? (size_t)(end - s - 1) : strlen(s + 1);
-            char *email = xstrndup(s + 1, n);
-            while (name.n && name.p[name.n - 1] == ' ') name.p[--name.n] = 0;
-            char *nm = name.p;
-            while (*nm == ' ') nm++;
-            if (*email) addr_add(to, nm, str_istarts(email, "mailto:") ? email + 7 : email);
-            free(email);
-            EMPTY();
-            s = end ? end + 1 : s + strlen(s);
-        } else if (*s == ',' || *s == ';' || *s == '\n' || *s == '\r' || *s == '\t' || *s == ' ') {
-            // A word with @ ends here; other words are the beginning of a name, unless a separator says they were all
-            if (at) addr_add(to, NULL, name.p + word);
-            if (at || *s == ';' || (*s == ',' && !word) || *s == '\n') {
-                if (!at && some) addr_add(to, NULL, name.p + strspn(name.p, " "));
-                EMPTY();
-            } else if (name.n) PUT(*s == ',' ? ',' : ' ');
-            s++;
-        } else { PUT(*s); s++; }
-    }
-    while (name.n && name.p[name.n - 1] == ' ') name.p[--name.n] = 0;
-    const char *w = strrchr(name.p, ' ');
-    if (w && strchr(w, '@')) addr_add(to, NULL, w + 1);
-    else if (name.p[strspn(name.p, " ")]) addr_add(to, NULL, name.p + strspn(name.p, " "));
-    #undef PUT
-    #undef EMPTY
-    buf_free(&name);
+    Addrs *to = field_addrs(c, field), read = {0};
+    const int before = to->n;
+    addrs_read(s, &read);
+    for (int i = 0; i < read.n; i++) addr_add(to, read.v[i].name, read.v[i].email);
+    addrs_free(&read);
     if (to->n == before) return false;
     compose_touch(c);
     return true;
@@ -121,7 +86,7 @@ void field_commit(Composer *c, int f) {
 typedef struct { Addr a; const Contact *group; } Hint;
 static int suggestions(Composer *c, const char *prefix, Hint *out, int max) {
     Addr found[24];
-    int n = 0, k = contact_complete(prefix, found, COUNT(found)), groups = 0;
+    int n = 0, k = contact_complete_to(prefix, found, COUNT(found)), groups = 0;
     const Contact *in_groups[2];
     for (int i = 0; i < contact_count() && groups < COUNT(in_groups); i++) {
         const Contact *g = contact_at(i);
@@ -154,10 +119,16 @@ static int suggestions(Composer *c, const char *prefix, Hint *out, int max) {
 static void take(Composer *c, int f, const Hint *h) {
     Addrs *to = field_addrs(c, f);
     if (h->group) {
+        int without = 0;
+        char who[200] = "", said[300];
         for (int i = 0; i < h->group->members.n; i++) {
             const Contact *m = contact_get(h->group->members.v[i]);
             if (m && m->emails.n) addr_add(to, m->name, m->emails.v[0].value);
+            else if (m && !without++) snprintf(who, sizeof who, "%.150s", m->name ? m->name : "");
         }
+        if (without == 1 && *who) snprintf(said, sizeof said, tr("%s has no address, and does not get this letter."), who);
+        else snprintf(said, sizeof said, tr("%d people of this group have no address, and do not get this letter."), without);
+        if (without && c->ui) ui_toast(c->ui, said, NULL, NULL, NULL);
     } else addr_add(to, h->a.name, h->a.email);
     c->f[f].in.n = 0;
     if (c->f[f].in.p) c->f[f].in.p[0] = 0;
@@ -165,19 +136,10 @@ static void take(Composer *c, int f, const Hint *h) {
 }
 // Is there a whole address in it? "a@b.ge", "Ana <a@b.ge", "Ana a@b.ge", "mailto:a@b.ge"
 static bool whole_address(const char *typed) {
-    const char *from = strrchr(typed, '<');
-    size_t n;
-    if (from) n = strcspn(++from, ">");
-    else {
-        const char *end = typed + strlen(typed);
-        while (end > typed && strchr(" \t,;", end[-1])) end--;
-        for (from = end; from > typed && !strchr(" \t,;", from[-1]);) from--;
-        n = (size_t)(end - from);
-    }
-    if (n > 7 && str_istarts(from, "mailto:")) from += 7, n -= 7;
-    char *s = xstrndup(from, n);
-    bool ok = addr_valid(s);
-    free(s);
+    Addrs a = {0};
+    addrs_read(typed, &a);
+    const bool ok = a.n && addr_valid(a.v[a.n - 1].email);
+    addrs_free(&a);
     return ok;
 }
 // A letter must never go to somebody else than was written: a whole address stands as it is, and a
@@ -239,7 +201,7 @@ static void edit_token(Composer *c, UI *ui, int f, int i) {
     if (i < 0 || i >= a->n) return;
     field_commit(c, f);
     ToField *t = &c->f[f];
-    if (a->v[i].name && *a->v[i].name && !str_eq(a->v[i].name, a->v[i].email)) buf_fmt(&t->in, "%s <%s>", a->v[i].name, a->v[i].email);
+    if (addr_valid(a->v[i].email)) addrs_format(&(Addrs){&a->v[i], 1, 1}, false, &t->in); // read again it is the same one (656)
     else buf_str(&t->in, a->v[i].email);
     addr_remove(a, i);
     select_none(t);
@@ -506,10 +468,11 @@ float field_view(Composer *c, UI *ui, int f, Rect r, bool draw) {
         select_none(t);
         // A comma, a second address or a space after a whole one: it is finished
         int ats = 0;
-        bool quoted = false, sep = false;
+        bool quoted = false, sep = false, named = false; // named: what stands before the < is a name, whatever it looks like
         for (const char *p = t->in.p; *p; p++) {
-            if (*p == '"') quoted = !quoted;
-            ats += *p == '@';
+            if (*p == '"' && (p == t->in.p || p[-1] != '\\')) quoted = !quoted;
+            if (*p == '<') named = true;
+            ats += *p == '@' && !quoted;
             sep |= !quoted && (*p == ',' || *p == ';' || *p == '\n') && (ats || p[1] == 0 || strchr(p, '@') || *p != ',');
         }
         size_t len = t->in.n;
@@ -519,7 +482,7 @@ float field_view(Composer *c, UI *ui, int f, Rect r, bool draw) {
             done = addr_valid(s);
             free(s);
         }
-        if (sep || ats > 1 || done) field_commit(c, f);
+        if (sep || (ats > 1 && !named) || done) field_commit(c, f);
         c->touched = true;
     }
     bool here = ui_has_focus(ui, in);
@@ -540,7 +503,9 @@ float from_view(Composer *c, UI *ui, Rect r) {
     Identity *me = letter_identity(c);
     Id pop = comp_id(c, "from-list"), id = comp_id(c, "from");
     ui_text(ui, (Rect){r.x, r.y, label_w, LINE}, T_BODY, t->text2, -1, tr("From"));
-    const char *name = me && me->name ? me->name : "", *mail = me && me->email ? me->email : tr("No account yet");
+    const bool nobody = letter_nobody(c);
+    const char *name = me && me->name && !nobody ? me->name : "", *mail = nobody ? c->d.from ? c->d.from : tr("Choose a sender") : me && me->email ? me->email : tr("No account yet");
+    if (nobody) me = NULL;
     TextStyle st = ui_type(ui, T_BODY);
     float nw = *name ? text_width_l(ui->d, st, name, -1) + 8 : 0;
     float w = MIN(nw + text_width_l(ui->d, st, mail, -1) + 36, r.w - label_w + 8);
@@ -549,7 +514,7 @@ float from_view(Composer *c, UI *ui, Rect r) {
     if (h.hover || ui_popup_is_open(ui, pop)) dl_rect(ui->d, b, t->hover, 6);
     if (ui_focus_visible(ui, id)) ui_focus_ring(ui, b, 6);
     ui_text(ui, (Rect){b.x + 8, b.y, MIN(nw, b.w - 32), b.h}, T_BODY, t->text, -1, name);
-    if (b.w - 32 - nw > 20) ui_text(ui, (Rect){b.x + 8 + nw, b.y, b.w - 32 - nw, b.h}, T_BODY, t->text2, -1, mail);
+    if (b.w - 32 - nw > 20) ui_text(ui, (Rect){b.x + 8 + nw, b.y, b.w - 32 - nw, b.h}, T_BODY, nobody ? t->danger : t->text2, -1, mail);
     dl_icon(ui->d, IC_CHEVRON_DOWN, b.x + b.w - 22, b.y + 6, 16, t->text2);
     ui_access(ui, id, b, "button", tr("From"), mail);
     if (h.clicked) ui_popup_open(ui, pop, b);
@@ -584,7 +549,7 @@ float from_view(Composer *c, UI *ui, Rect r) {
             if (who == me) dl_icon(ui->d, IC_CHECK, row.x + row.w - 28, row.y + each / 2 - 9, 18, t->text);
             ui_access(ui, rid, row, "option", who->email, named ? who->name : NULL);
             if (rh.clicked) {
-                compose_sender(c, acc->id, who->id);
+                compose_sender(c, acc->id, who->id ? who->id : "");
                 ui_popup_close(ui, pop);
                 c->focus_next = 3;
             }
@@ -615,10 +580,11 @@ float from_view(Composer *c, UI *ui, Rect r) {
             Identity made = {.name = me->name, .email = email, .signature_html = me->signature_html};
             account_save_identity(acc->id, &made);
             for (int i = 0; i < acc->identities.n; i++) if (str_ieq(acc->identities.v[i].email, email)) {
-                free(c->d.identity);
-                c->d.identity = xstrdup(acc->identities.v[i].id ? acc->identities.v[i].id : "");
+                free(c->d.identity), free(c->d.from);
+                c->d.identity = xstrdup(acc->identities.v[i].id ? acc->identities.v[i].id : ""), c->d.from = xstrdup(email);
             }
             letter_signature(c);
+            letter_answers_to(c);
             c->plus.n = 0, c->plus.p[0] = 0;
             compose_touch(c);
             ui_popup_close(ui, pop);
@@ -672,6 +638,16 @@ bool has_key(const char *email) {
     KeyInfo k;
     return (pgp_find(email, &k) && k.encrypts && !k.expired) || smime_has(email, false);
 }
+// There would be a certificate for him, but its issuer has withdrawn it: then "has no key" would send one to ask for the wrong thing. NULL: that is not so
+const char *key_withdrawn(const char *email) {
+    static char text[768];
+    char name[256], day[60];
+    i64 when;
+    if (!smime_withdrawn(email, name, &when)) return NULL;
+    cert_show_day(day, when);
+    snprintf(text, sizeof text, tr("Its issuer withdrew it on %s. Someone else may have its key and could read the letter. Ask for a new certificate, or turn Encrypt off."), day);
+    return text;
+}
 bool can_encrypt(const Composer *c, const Addr **missing) {
     // One kind for all: a letter is either OpenPGP or S/MIME
     bool pgp = true, smime = true;
@@ -686,6 +662,7 @@ bool can_encrypt(const Composer *c, const Addr **missing) {
     if (missing) *missing = none;
     return pgp || smime;
 }
+static void to_keys(void *user UNUSED) { settings_open_at(PAGE_PRIVACY, "Add a key you have"); }
 void keys_view(Composer *c, UI *ui) {
     Id pop = comp_id(c, "keys");
     if (!ui_popup_is_open(ui, pop)) { c->keys_said = 0; return; }
@@ -700,13 +677,20 @@ void keys_view(Composer *c, UI *ui) {
     Rect b;
     // Said here, before the switch is touched: afterwards it comes too late for this letter. Once open it is there or not:
     // the switch must not move away from under the pointer
+    if (!c->keys_said) { // their key came with a letter, and it is one's own that is lacking: "someone has no key" would send one to ask the wrong person
+        AutocryptPeer p;
+        c->keys_mine = !mine && missing && pgp_autocrypt_peer(missing->email, &p);
+        if (mine && missing && c->advice == AC_NONE) c->advice_for = 0, advice_ask(c); // one's own key may have been made since it was asked
+    }
     if (!c->keys_said) c->keys_said = !c->d.encrypt && (all || theirs) && was_out(c) ? 2 : 1;
     const char *before = c->keys_said == 2 ? tr("What is saved already was not encrypted, and may stay with your mail provider for a while. A secret is safer in a new letter, with Encrypt on from the start.") : NULL;
-    const char *hints[2] = {mine ? tr("They can see that it comes from you") : tr("You need a key first; see the settings"),
-                            all || !n ? tr("The subject is not encrypted") : theirs ? tr("Their keys came by mail and were not checked")
-                            : missing ? tr("Not possible yet: someone has no key") : tr("Not possible: some use OpenPGP, others S/MIME")};
+    const char *hints[2] = {mine ? tr("They can see that it comes from you") : tr("You need a key first"),
+                            all || !n ? tr("The subject is not encrypted") : c->keys_mine ? tr("You need a key first") : theirs ? tr("Their keys came by mail and were not checked")
+                            : missing ? key_withdrawn(missing->email) ? tr("Not possible: a certificate was withdrawn") : tr("Not possible yet: someone has no key") : tr("Not possible: some use OpenPGP, others S/MIME")};
+    const char *make = mine || c->d.sign ? NULL : tr("Create a key"); // where the switch could do nothing
+    const float beside[2] = {make ? ui_button_width(ui, IC_NONE, make, BTN_SMALL) + 12 : 52, 52};
     float pw = 320; // more where the words are longer
-    for (int i = 0; i < 2; i++) pw = CLAMP(ceilf(text_width_l(ui->d, ui_type(ui, T_SMALL), hints[i], -1)) + 32 + 56, pw, 420);
+    for (int i = 0; i < 2; i++) pw = CLAMP(ceilf(text_width_l(ui->d, ui_type(ui, T_SMALL), hints[i], -1)) + 32 + beside[i] + 4, pw, MIN(420 * MAX(1, ui->text_scale), ui->w - 32));
     float bh = before ? dl_paragraph(NULL, ui_type(ui, T_SMALL), rect(0, 0, pw - 32 - 24, 0), 18, 6, 0, before, -1) + 12 : 0;
     const float l1 = ui_line(ui, 20), l2 = ui_line(ui, 18), rh = 8 + l1 + l2, both = 10 + 2 * (rh + 4) + 6;
     if (!ui_popup_begin(ui, pop, pw, both + bh + (n ? 13 + (float)shown * 32 + (n > shown ? 24 : 0) + 6 : 0), &b)) return;
@@ -714,15 +698,22 @@ void keys_view(Composer *c, UI *ui) {
         Rect r = {b.x + 16, b.y + 10 + (float)i * (rh + 4), b.w - 32, rh};
         bool *on = i ? &c->d.encrypt : &c->d.sign;
         const char *title = i ? tr("Encrypt") : tr("Sign");
-        ui_text(ui, (Rect){r.x, r.y + 3, r.w - 52, l1}, T_BODY_MED, t->text, -1, title);
-        ui_text(ui, (Rect){r.x, r.y + 3 + l1, r.w - 52, l2}, T_SMALL, t->text2, -1, hints[i]);
+        ui_text(ui, (Rect){r.x, r.y + 3, r.w - beside[i], l1}, T_BODY_MED, t->text, -1, title);
+        ui_text(ui, (Rect){r.x, r.y + 3 + l1, r.w - beside[i], l2}, T_SMALL, t->text2, -1, hints[i]);
+        ui_access(ui, ui_id(ui, i ? "encrypt-hint" : "sign-hint"), (Rect){r.x, r.y + 3 + l1, r.w - beside[i], l2}, "label", hints[i], NULL);
+        if (!i && make) {
+            if (ui_button(ui, comp_id(c, "make-key"), (Rect){r.x + r.w - beside[0] + 12, r.y + 9, beside[0] - 12, 28}, IC_NONE, make, BTN_SMALL)) settings_open_at(PAGE_PRIVACY, "Create a key");
+            continue;
+        }
         bool v = *on;
         if (ui_toggle(ui, ui_id(ui, i ? "encrypt" : "sign"), (Rect){r.x + r.w - 40, r.y + 11, 40, 24}, &v)) {
             if (i && v && theirs) advice_take(c);
             else if (i && !v) { encrypt_off(c); if (c->off_ask) ui_popup_close(ui, pop); }
             else if (i && all) encrypt_set(c, true);
             else if (!i && (mine || !v)) *on = v;
-            else if (!i) settings_open(PAGE_ACCOUNTS);
+            else if (!i || (v && c->keys_mine)) settings_open_at(PAGE_PRIVACY, "Create a key");
+            else if (v && missing && key_withdrawn(missing->email)) ui_toast(ui, arena_printf(&ui->frame, tr("%s: the certificate was withdrawn"), person_name(missing->email, missing->name)), NULL, NULL, NULL);
+            else if (v && missing) ui_toast(ui, tr("With OpenPGP only the two of you can read a letter. You need the public key of the other person, and they need yours."), tr("Settings"), to_keys, NULL); // a switch that only springs back says nothing
             if (i && before) c->said_before = false; // just read here
             compose_touch(c);
         }
@@ -742,10 +733,12 @@ void keys_view(Composer *c, UI *ui) {
         int k_ = 0;
         for (int f = 0; f < 3; f++) for (int i = 0; i < lists[f]->n && k_ < shown; i++, k_++) {
             const Addr *who = &lists[f]->v[i];
-            bool has = has_key(who->email);
+            bool has = theirs || has_key(who->email) || (c->keys_mine && missing && str_ieq(who->email, missing->email));
             small_stamp(ui, (Rect){b.x + 16, y + 7, 15, 18}, who);
-            ui_text(ui, (Rect){b.x + 40, y, b.w - 140, 32}, T_BODY, t->text, -1, token_name(who));
-            ui_text(ui, (Rect){b.x + b.w - 116, y, 100, 32}, T_SMALL, has ? t->text2 : t->warn, 1, has ? tr("Has a key") : tr("No key"));
+            const char *state = has ? tr("Has a key") : key_withdrawn(who->email) ? tr("Certificate withdrawn") : tr("No key");
+            const float kw = ceilf(text_width_l(ui->d, ui_type(ui, T_SMALL), state, -1)) + 2;
+            ui_text(ui, (Rect){b.x + 40, y, b.w - 56 - kw, 32}, T_BODY, t->text, -1, token_name(who));
+            ui_text(ui, (Rect){b.x + b.w - 16 - kw, y, kw, 32}, T_SMALL, has ? t->text2 : t->warn, 1, state);
             y += 32;
         }
         if (n > shown) ui_textf(ui, (Rect){b.x + 16, y, b.w - 32, 20}, T_SMALL, t->text2, -1, tr("and %d more"), n - shown);

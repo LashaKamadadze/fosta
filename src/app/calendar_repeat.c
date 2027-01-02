@@ -132,6 +132,7 @@ static void days_list(u32 days, bool every, Buf *b) {
     int n = __builtin_popcount(days), k = 0;
     for (int i = 0; i < 7; i++) {
         if (!(days & 1u << i)) continue;
+        if (k && k == n - 1 && every && n <= 3 && lang_is_ka()) buf_str(b, "ა"); // სამშაბათსა და პარასკევს
         if (k) buf_str(b, k == n - 1 ? tr(" and ") : ", ");
         day_name(i, n > 3, every, b);
         k++;
@@ -141,8 +142,8 @@ static void days_text(u32 days, Buf *b) {
     if (days == 0x1f) { buf_str(b, tr("on weekdays")); return; }
     if (days == 0x60) { buf_str(b, tr("at weekends")); return; }
     if (days == 0x7f) { buf_str(b, tr("on every day")); return; }
-    buf_str(b, tr("on "));
-    days_list(days, false, b);
+    if (!lang_is_ka()) buf_str(b, "on "); // Georgian says it with the ending of the day
+    days_list(days, true, b);
 }
 void repeat_text(const Repeat *r, Day start, char *out, int n) {
     static const char *const one[] = {"", "Every day", "Every week", "Every month", "Every year"};

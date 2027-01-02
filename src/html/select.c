@@ -206,6 +206,10 @@ static void text_between(Page *d, Spot a, Spot b, Buf *out) {
     sight_mark(d);
     for (int i = a.leaf; i <= b.leaf && i < d->leafs.n; i++) {
         const Box *x = d->leafs.v[i];
+        if (x->unseen && x->kind == BX_TEXT && last && one_run(last, x) && x->node && x->node->st && x->node->st->ws != WS_NORMAL && x->t.n == (int)strspn(x->t.text, " \n") && memchr(x->t.text, '\n', (size_t)x->t.n)) { // the end of a line between two links: nothing to be seen, but it is there
+            for (const char *c = x->t.text; (c = memchr(c, '\n', (size_t)(x->t.text + x->t.n - c))); c++) buf_ch(out, '\n');
+            continue;
+        }
         if (x->unseen) continue;
         int from = i == a.leaf ? a.at : 0, to = i == b.leaf ? b.at : leaf_len(x);
         if (last) {

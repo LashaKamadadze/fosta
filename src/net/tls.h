@@ -10,6 +10,7 @@ typedef struct {
 typedef struct Tls Tls;
 
 Tls *tls_new(const char *host, int port, TlsIo io); // host in ASCII
+void tls_apart(Tls *t); // before the handshake: no ticket from an earlier connection, and none for a later one. By a ticket the other side knows who comes back
 bool tls_handshake(Tls *t);
 // 1: application data is waiting, 0: the other side ended properly, -1: error or
 // timeout. After a timeout (tls_dead is false) reading may go on later.

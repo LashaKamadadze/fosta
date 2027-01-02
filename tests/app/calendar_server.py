@@ -36,7 +36,7 @@ def share():
     a.do("type beka@example.org", "wait 100", 'expect "beka@example.org will see every event in this calendar with its place, guests and notes, but cannot change anything."')
     check(may(ana, beka) is None, "nothing has happened yet")
     a.shot("share-before")
-    a.do('click "Share" button')
+    a.do('click "Share" button', 'expect "Is this who you mean?"', 'click "Share" button')
     settled(beka, "read", "beka may read")
     becomes(lambda: not has(a, "Nobody but you."), "the list has somebody")
     a.shot("share-one")
@@ -47,8 +47,8 @@ def share():
     check(set((calendar(ana).get("shareWith") or {})) == {beka.id}, "and nobody else sees it")
     # A second one, who may change it
     a.do('click "Who should see it" text', "key ctrl+a", "type dato@example.org", "wait 100")
-    a.do('click "What they may do"', "wait 200", 'click "Sees and changes events"', "wait 200")
-    a.do('expect "dato@example.org will see every event in this calendar with its place, guests and notes, and can add, change and delete events."', 'click "Share" button')
+    a.do('click "What they may do"', "wait 200", 'click "Can read and change"', "wait 200")
+    a.do('expect "dato@example.org will see every event in this calendar with its place, guests and notes, and can add, change and delete events."', 'click "Share" button', 'expect "Is this who you mean?"', 'click "Share" button')
     settled(dato, "write", "dato may change it")
     a.do("wait 500")
     a.shot("share-two")
@@ -62,7 +62,7 @@ def share():
     # A right that is changed is asked about, too
     a.do('click "What Dato Test may do"', "wait 300")
     a.shot("share-menu")
-    a.do('click "Sees when you are busy"', "wait 300", 'expect "Change what they may do?"')
+    a.do('click "Can see when you are busy"', "wait 300", 'expect "Change what they may do?"')
     a.shot("share-change")
     a.do('click "Change" button')
     settled(dato, "busy", "dato sees only when she is busy")
@@ -98,7 +98,7 @@ def both_ends():
         t = time.time()
         if becomes(fn, what, seconds):
             note(f"{what}: after {time.time() - t:.0f} s")
-    share(["type beka@example.org", 'click "Share" button'])
+    share(["type beka@example.org", 'click "Share" button', 'expect "Is this who you mean?"', 'click "Share" button'])
     timed(lambda: name in names() and "Choir" in titles(b), "her calendar reaches his program with its events")
     b.do("key t", "key a", "wait 300", 'expect "Shared by ana"')
     b.shot("ends-read")
@@ -112,7 +112,7 @@ def both_ends():
     same(lambda: cal()["visible"], False, "hidden after a restart, too")
     b.do(f'click "{name}" checkbox', "wait 500")
     # Now he may change it: something of his goes into her calendar
-    share([f'click "What Beka Test may do"', "wait 300", 'click "Sees and changes events"', "wait 300", 'click "Change" button'])
+    share([f'click "What Beka Test may do"', "wait 300", 'click "Can read and change"', "wait 300", 'click "Change" button'])
     timed(lambda: not cal()["readonly"], "he learns that he may change it")
     b.do("key c", "wait 200", "type Solo of Beka 21 march 2031 18:00", "wait 200", 'click "Calendar" button', "wait 300", f'click "{name}" menuitem', "wait 200", "key enter", "wait 500")
     b.shot("ends-write")

@@ -6,6 +6,7 @@
 #include "app/shell.h"
 #include "base/loop.h"
 #include "crypto/crypto.h"
+#include "pim/mime_code.h"
 #include "net/net.h"
 #include <dirent.h>
 #include <errno.h>
@@ -25,7 +26,7 @@ extern char **environ;
 void dumps_as_before(pid_t child); // sys/nodump.c
 
 // ── Workers ─────────────────────────────────────────────────────
-typedef struct Work { struct Work *next; WorkFn run, done; void *user; } Work;
+typedef struct Work { struct Work *next; WorkFn run, done; void *user; const void *dirs; } Work; // dirs: see dirs_stay
 static pthread_mutex_t work_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t work_there = PTHREAD_COND_INITIALIZER;
 static Work *work_first, *work_last;
@@ -48,6 +49,7 @@ static void *work_loop(void *unused) {
         work_first = w->next;
         if (!work_first) work_last = NULL;
         pthread_mutex_unlock(&work_lock);
+        dirs_stay(w->dirs);
         w->run(w->user);
         loop_post(work_finish, w);
         pthread_mutex_lock(&work_lock);
@@ -64,7 +66,7 @@ static bool thread_start(void *(*fn)(void *), void *arg) {
 
 void work_post(WorkFn run, WorkFn done, void *user) {
     Work *w = xcalloc(1, sizeof *w);
-    *w = (Work){.run = run, .done = done, .user = user};
+    *w = (Work){.run = run, .done = done, .user = user, .dirs = dirs_here()};
     pthread_mutex_lock(&work_lock);
     if (work_last) work_last->next = w; else work_first = w;
     work_last = w;
@@ -107,6 +109,7 @@ static void handed_begin(void);
 Letter *letter_new(int email) {
     handed_begin();
     Letter *l = xcalloc(1, sizeof *l);
+    l->pass.secret = l->code.secret = true;
     l->serial = ++next_serial;
     l->email = email;
     l->body_scale = 1;
@@ -150,9 +153,7 @@ void letter_free(Letter *l) {
     vec_free(&l->thumbs); vec_free(&l->thumb_state);
     security_free(l);
     buf_free(&l->source); buf_free(&l->answer);
-    if (l->pass.p) wipe(l->pass.p, l->pass.n);
     buf_free(&l->pass);
-    if (l->code.p) wipe(l->code.p, l->code.n);
     buf_free(&l->code);
     free(l);
 }
@@ -223,6 +224,9 @@ void letter_allow_pictures(Letter *l, bool always) {
 }
 
 bool letter_forged(const Email *e) { return e->dmarc == 2 || (e->spf == 2 && e->dkim == 2); }
+// Nobody vouches for the sender although the server has looked: anybody could have written this name. A server that writes no results at all
+// says nothing about it, and the person has decided
+static bool unproven(const Email *e) { return e->judged && e->spf != 1 && e->dkim != 1 && e->dmarc != 1; }
 static bool pictures_allowed(const Letter *l) {
     // Never in an encrypted letter, not even when asked for once: whoever changed it on its way could have the text sent to him (EFAIL)
     if (letter_sealed(l)) return false;
@@ -230,7 +234,13 @@ static bool pictures_allowed(const Letter *l) {
     const Email *e = email_get(l->email);
     if (!e || (e->flags & F_JUNK) || !e->from.n) return false;
     if (cfg.images == 1) return true;
-    return !letter_forged(e) && sender_allowed(e->from.v[0].email); // the name of a friend is easily borrowed
+    return !letter_forged(e) && !unproven(e) && sender_allowed(e->from.v[0].email); // the name of a friend is easily borrowed
+}
+// To be saved it is fetched once more: that is for one that is here already, or may be fetched
+bool letter_picture_may(const Letter *l, const char *url) {
+    if (!str_istarts(url, "http")) return true; // came with the letter
+    for (const LetterPic *p = l->pics; p; p = p->next) if (p->im && str_eq(p->url, url)) return true;
+    return pictures_allowed(l);
 }
 
 // ── Pictures in the text ────────────────────────────────────────
@@ -529,12 +539,14 @@ static bool one_edit(const char *a, const char *b) {
     return n == m ? i < n && !strcmp(a + i + 1, b + i + 1) : !strcmp(a + i, b + i + 1);
 }
 
+static bool passes_for(const char *site, const char *look, const char *real, const char *real_look) { // look: their skeletons
+    return *real && !str_ieq(site, real) && (str_eq(look, real_look) || one_edit(site, real));
+}
 static bool imitates(const char *site, const char *real) {
-    if (!*real || str_ieq(site, real)) return false;
     char a[256], b[256];
     skeleton(site, a, sizeof a);
     skeleton(real, b, sizeof b);
-    return str_eq(a, b) || one_edit(site, real);
+    return passes_for(site, a, real, b);
 }
 
 // "paypal.com.evil.net": a good name in front of the one that counts
@@ -616,6 +628,77 @@ static const char *brief_address(char out[BRIEF], const char *email) {
     return out;
 }
 
+// A receipt goes where the letter asks for it (receipt_send in mail/draft.c), and that need not be its sender. NULL: it is, or the head is not here
+const char *letter_receipt_to(const Letter *l) { // valid until the next call
+    static char who[BRIEF];
+    const Email *e = email_get(l->email);
+    char *want = e && e->headers ? mime_header(e->headers, "Disposition-Notification-To", true) : NULL;
+    Addrs to = {0};
+    addrs_parse(want, &to);
+    const bool other = to.n && !(e->from.n && str_ieq(to.v[0].email, e->from.v[0].email));
+    if (other) brief_address(who, to.v[0].email);
+    addrs_free(&to);
+    free(want);
+    return other ? who : NULL;
+}
+
+// The sites and the names of the contacts, each of them once: a letter from a stranger is held against all of them. at: whose it is, the first one in the list
+typedef struct { u64 key; int at; } Name;
+typedef struct { char *site, *look; int at; } Site;
+static struct { u64 stamp; Vec(Site) sites; Vec(Name) names; } familiar;
+static u64 name_key(const char *s) { u64 h = 1; for (; *s; s++) h = (h ^ (u8)(*s >= 'A' && *s <= 'Z' ? *s + 32 : *s)) * 0x100000001b3u; return h; }
+static int by_name_key(const void *a, const void *b) { const Name *x = a, *y = b; return x->key != y->key ? x->key < y->key ? -1 : 1 : x->at - y->at; }
+static int by_site(const void *a, const void *b) { const Site *x = a, *y = b; const int d = strcmp(x->site, y->site); return d ? d : x->at - y->at; }
+static void familiar_update(void) {
+    if (familiar.stamp == contacts_stamp() && familiar.stamp) return;
+    familiar.stamp = contacts_stamp();
+    for (int i = 0; i < familiar.sites.n; i++) free(familiar.sites.v[i].site), free(familiar.sites.v[i].look);
+    familiar.sites.n = familiar.names.n = 0;
+    Vec(Site) all = {0};
+    for (int i = 0, n = contact_count(); i < n; i++) {
+        const Contact *c = contact_at(i);
+        char site[256];
+        if (!c->emails.n) continue;
+        site_of(domain_of(c->emails.v[0].value), site, sizeof site);
+        if (!all.n || !str_eq(all.v[all.n - 1].site, site)) vec_push(&all, ((Site){.site = xstrdup(site), .at = i})); // many have the one of those before them
+        if (c->name && *c->name) vec_push(&familiar.names, ((Name){name_key(c->name), i}));
+    }
+    if (all.n) qsort(all.v, (size_t)all.n, sizeof *all.v, by_site);
+    if (familiar.names.n) qsort(familiar.names.v, (size_t)familiar.names.n, sizeof *familiar.names.v, by_name_key);
+    for (int i = 0; i < all.n; i++) {
+        if (i && str_eq(all.v[i].site, familiar.sites.v[familiar.sites.n - 1].site)) { free(all.v[i].site); continue; }
+        char look[256];
+        skeleton(all.v[i].site, look, sizeof look);
+        all.v[i].look = xstrdup(look);
+        vec_push(&familiar.sites, all.v[i]);
+    }
+    vec_free(&all);
+}
+// Whom among the contacts this sender could be taken for, though he is not there: the first one, or NULL. by_name: he has his very name
+static const Contact *taken_for(const Addr *from, const char *site, bool *by_name) {
+    char look[256], other[256];
+    int first = -1;
+    familiar_update();
+    skeleton(site, look, sizeof look);
+    for (int i = 0; i < familiar.sites.n; i++) {
+        const Site *s = &familiar.sites.v[i];
+        if ((first < 0 || s->at < first) && (passes_for(site, look, s->site, s->look) || in_front(domain_of(from->email), s->site))) first = s->at;
+    }
+    const u64 key = from->name && *from->name ? name_key(from->name) : 0;
+    int lo = 0, hi = key ? familiar.names.n : 0;
+    while (lo < hi) { const int mid = (lo + hi) / 2; if (familiar.names.v[mid].key < key) lo = mid + 1; else hi = mid; }
+    for (; key && lo < familiar.names.n && familiar.names.v[lo].key == key; lo++) {
+        const int at = familiar.names.v[lo].at;
+        const Contact *c = contact_at(at);
+        site_of(domain_of(c->emails.v[0].value), other, sizeof other);
+        if (!str_ieq(c->name, from->name) || str_ieq(other, site)) continue;
+        *by_name = first < 0 || at <= first;
+        return *by_name ? c : contact_at(first);
+    }
+    *by_name = false;
+    return first < 0 ? NULL : contact_at(first);
+}
+
 static void warn(Letter *l, Warning w, const char *fmt, ...) PRINTF(3, 4);
 static void warn(Letter *l, Warning w, const char *fmt, ...) {
     if (w <= l->warning) return;
@@ -660,14 +743,12 @@ void letter_check(Letter *l) {
         warn(l, WARN_AUTH, tr("This letter may be forged. It says it is from %s, but the checks that prove where a letter comes from have failed. Do not open links or files in it unless you expected it."), both);
     if (other_address(from->name, site)) warn(l, WARN_NAME, tr("The sender calls itself “%s”, but the letter comes from %s."), name, address);
     const Contact *known = contact_by_email(from->email);
-    for (int i = 0; !known && i < contact_count() && i < 20000; i++) {
-        const Contact *c = contact_at(i);
-        if (!c->emails.n) continue;
-        site_of(domain_of(c->emails.v[0].value), other, sizeof other);
-        if (from->name && *from->name && str_ieq(c->name, from->name) && !str_ieq(other, site))
-            warn(l, WARN_LOOKALIKE, tr("Not the %s in your contacts, who writes from %s. This letter comes from %s."), name, brief_address(second, c->emails.v[0].value), address);
-        else if (imitates(site, other) || in_front(domain_of(from->email), other))
-            warn(l, WARN_LOOKALIKE, tr("%s looks like %s, but is another address."), site, other);
+    bool by_name = false;
+    const Contact *like = known ? NULL : taken_for(from, site, &by_name);
+    if (like) {
+        site_of(domain_of(like->emails.v[0].value), other, sizeof other);
+        if (by_name) warn(l, WARN_LOOKALIKE, tr("This may not be the %s in your contacts, who writes from %s. This letter comes from %s."), name, brief_address(second, like->emails.v[0].value), address);
+        else warn(l, WARN_LOOKALIKE, tr("%s looks like %s, but is another address."), site, other);
     }
     for (int i = 0; !known && i < COUNT(often); i++)
         if (imitates(site, often[i]) || in_front(domain_of(from->email), often[i])) warn(l, WARN_LOOKALIKE, tr("%s looks like %s, but is another address."), site, often[i]);
@@ -688,7 +769,8 @@ bool letter_sealed(const Letter *l) {
     return (l->sec && l->sec->encrypted) || (e && e->flags & F_ENCRYPTED);
 }
 // The calendar only knows what the server sees. Beside an opened letter that would be something from outside of what was protected
-bool letter_card(const Letter *l) { return l->invite && !str_ieq(l->invite_method, "REPLY") && (!l->inner || l->outside || !(l->wrapped || l->sec->encrypted)); }
+bool letter_said(const Letter *l) { return l->invite && str_ieq(l->invite_method, "REPLY"); }
+bool letter_card(const Letter *l) { return l->invite && (!letter_said(l) || event_said(l->invite, &(GuestSaid){0})) && (!l->inner || l->outside || !(l->wrapped || l->sec->encrypted)); }
 bool letter_opened(int email) {
     const Letter *l = letter_of_email(email);
     return l && l->inner && !l->outside && l->sec->encrypted;
@@ -700,10 +782,18 @@ bool seal_wants_pass(const CryptoResult *s) {
     return s->encrypted && !s->decrypted && (s->why == WHY_PASS_NEEDED || s->why == WHY_PASS_WRONG);
 }
 
+// The signature fits, and the certificate leads to a root. Is it still good? Only what lists_mean calls clear is; with OpenPGP the owner says it himself in his key.
+// One that was withdrawn and counts all the same (smime_list_judge) is as good as what is known of those above it. In the demo nobody looks
+static Seal seal_good(const CryptoResult *s) {
+    if (!s->by_certificate || app.demo) return SEAL_GOOD;
+    if (s->list.coming) return SEAL_CHECKING;
+    const ListsMean m = lists_mean(&s->list);
+    return m == LISTS_CLEAR || (m == LISTS_GONE && !s->list.unsure) ? SEAL_GOOD : m == LISTS_WAIT ? SEAL_CHECKING : SEAL_UNCHECKED;
+}
 Seal seal_of(const CryptoResult *s) {
     switch (s->sig) {
     case SIG_NONE: return SEAL_NONE;
-    case SIG_GOOD: return SEAL_GOOD;
+    case SIG_GOOD: return seal_good(s);
     case SIG_BAD: return SEAL_BROKEN;
     case SIG_UNKNOWN_KEY: case SIG_EXPIRED: return SEAL_UNCHECKED;
     case SIG_UNTRUSTED: break;
@@ -712,7 +802,10 @@ Seal seal_of(const CryptoResult *s) {
     return s->why == WHY_UNCONFIRMED ? SEAL_UNCHECKED : SEAL_DOUBTFUL; // a key that came with the letters is no alarm
 }
 
-typedef struct { u32 serial; int email; Buf source, pass; char *headers; CryptoResult *sec; Mime *mime; Email *inner; bool smime, wrapped, lost; u32 flags; } SealJob; // flags: of the letter; lost: a box died on it
+// An issuer's list has come, or has not
+void letters_look_again(void) { for (int i = 0; i < letters.n; i++) if (letters.v[i]->sec) smime_look_again(letters.v[i]->sec); }
+
+typedef struct { u32 serial; int email; Buf source, pass; char *headers; CryptoResult *sec; Mime *mime; Email *inner; bool smime, wrapped, lost; u32 flags; char winmail_mark[40]; } SealJob; // flags: of the letter; lost: a box died on it
 
 static bool is_smime(const Mime *m) {
     return (m->type && str_ifind(m->type, "pkcs7")) || (m->protocol && str_ifind(m->protocol, "pkcs7"));
@@ -772,6 +865,7 @@ static bool seal_open_inside(const Mime *top, const char *pass, CryptoResult *r,
         s.sig = r->sig;
         memcpy(s.signer, r->signer, sizeof s.signer);
         memcpy(s.fingerprint, r->fingerprint, sizeof s.fingerprint);
+        s.list = r->list, s.by_certificate = r->by_certificate, s.signed_at = r->signed_at;
         if (!s.error[0]) { memcpy(s.error, r->error, sizeof s.error); s.why = r->why; }
     }
     seal_clear(r);
@@ -791,6 +885,97 @@ static void seal_lost(SealJob *j) {
     j->lost = true;
 }
 
+// ── What only Outlook reads: winmail.dat ────────────────────────
+static bool is_winmail(const char *type, const char *name) { return mail_held(type, name, NULL, 0) == HOLDS_TNEF; }
+static bool has_winmail(const Email *e) { // or may have: then its letter is fetched, and the bytes say it
+    for (int i = 0; i < e->files.n; i++) { const MailHeld is = mail_held(e->files.v[i].type, e->files.v[i].name, NULL, 0); if (is == HOLDS_TNEF || is == HOLDS_MAYBE) return true; }
+    return false;
+}
+static const Mime *winmail_part(const Mime *m, const Mime **words) { // the first one, and the text that stands before it
+    const Mime *before = NULL;
+    for (; m; before = m, m = m->next) {
+        if (!m->child && m->body.n && mail_held(m->type, m->name, m->body.p, m->body.n) == HOLDS_TNEF) { *words = before && !before->child && str_istarts(before->type, "text/") ? before : NULL; return m; }
+        const Mime *in = is_part(m, "message/rfc822") ? NULL : winmail_part(m->child, words);
+        if (in) return in;
+    }
+    return NULL;
+}
+// What is in it takes its place in the letter, beside the words that were there for everybody else; and that letter is read like any other. The file itself goes only when there is
+// nothing in it that the letter now lacks
+static void winmail_open(const char *headers, const Mime *top, Mime **m, Email **mail, char mark[40]) { // mark: of the part that holds what was in it. By that it is found again, so it is one that stands nowhere in the letter
+    const Mime *words = NULL, *part = winmail_part(top, &words);
+    size_t n;
+    const char *all = mime_own(top, &n);
+    Buf in = {0}, whole = {0};
+    if (!part || !all || part->raw < all || part->raw + part->raw_n > all + n) return;
+    if (words && (words->raw < all || words->raw > part->raw)) words = NULL;
+    Buf beside = {0};
+    if (words && is_part(words, "text/plain") && words->body.n) charset_to_utf8(words->charset ? words->charset : "utf-8", words->body.p, words->body.n, &beside); // of any other kind they are not compared: then what is in winmail.dat is kept as well
+    const OutlookRead read = outlook_foreign(part->body.p, part->body.n, headers ? headers : "", words ? beside.p ? beside.p : "" : NULL, &in);
+    buf_free(&beside);
+    if (read != OUTLOOK_NOT) {
+        do {
+            u64 chance[2];
+            random_bytes(chance, sizeof chance);
+            snprintf(mark, 40, "=_w%016llx%016llx", (unsigned long long)chance[0], (unsigned long long)chance[1]);
+        } while (memmem(all, n, mark, strlen(mark)) || memmem(in.p, in.n, mark, strlen(mark)));
+        const char *from = words ? words->raw : part->raw;
+        if (part != top) buf_add(&whole, all, (size_t)(from - all));
+        buf_fmt(&whole, "Content-Type: multipart/mixed; boundary=\"%s\"\r\n\r\n--%s\r\n", mark, mark);
+        if (words) {
+            buf_fmt(&whole, "Content-Type: multipart/alternative; boundary=\"%sa\"\r\n\r\n--%sa\r\n", mark, mark);
+            buf_add(&whole, words->raw, words->raw_n);
+            buf_fmt(&whole, "\r\n--%sa\r\n", mark);
+        }
+        buf_add(&whole, in.p, in.n);
+        if (words) buf_fmt(&whole, "\r\n--%sa--\r\n", mark);
+        if (read == OUTLOOK_SOME) buf_fmt(&whole, "\r\n--%s\r\n", mark), buf_add(&whole, part->raw, part->raw_n);
+        buf_fmt(&whole, "\r\n--%s--\r\n", mark);
+        if (part != top) buf_add(&whole, part->raw + part->raw_n, (size_t)(all + n - part->raw) - part->raw_n);
+        Email *e = NULL;
+        Mime *is = mime_foreign(whole.p, whole.n, &e);
+        if (is && e) { Mime *old = *m; Email *was = *mail; *m = is, *mail = e; mime_free(old), email_free(was); }
+        else mime_free(is), email_free(e);
+    }
+    buf_free(&in), buf_free(&whole);
+}
+static bool holds(const Mime *m, const Mime *part) { for (; m; m = m->next) if (m == part || holds(m->child, part)) return true; return false; }
+static const Mime *unpacked(const Mime *m, const char *mark) { // what winmail_open has put in
+    for (; m && *mark; m = m->next) {
+        if (m->boundary && !strcmp(m->boundary, mark)) return m;
+        const Mime *in = unpacked(m->child, mark);
+        if (in) return in;
+    }
+    return NULL;
+}
+static bool out_of_winmail(const Letter *l, const Attachment *a) { // one of the files of the opened letter
+    const Mime *from = l->winmail && l->inner ? unpacked(l->inner_mime, l->winmail_mark) : NULL, *m = from && a->blob ? mime_part(l->inner_mime, atoi(a->blob + 5)) : NULL;
+    return m && holds(from->child, m);
+}
+
+void letter_unpacked_along(int email, Draft *d) { // whoever gets it need not have Outlook: what was in winmail.dat goes along instead of it, or beside it if there is more in it
+    const Letter *l = letter_of_email(email);
+    const Mime *from = l && l->winmail && l->inner ? unpacked(l->inner_mime, l->winmail_mark) : NULL;
+    if (!from) return;
+    int left = 0; // one that could not be read, or not all of it, is still among the files
+    for (int i = 0; i < l->inner->files.n; i++) left += is_winmail(l->inner->files.v[i].type, l->inner->files.v[i].name);
+    for (int i = 0; i < d->files.n && !left; i++) {
+        OutFile *f = &d->files.v[i];
+        if (!is_winmail(f->type, f->name)) continue;
+        free(f->name), free(f->type), free(f->cid), free(f->blob);
+        vec_del(&d->files, i);
+        break;
+    }
+    for (int i = 0; i < l->inner->files.n; i++) { // what stood beside it is on the server and goes along from there, whatever it is called
+        const Attachment *a = &l->inner->files.v[i];
+        if (!out_of_winmail(l, a) || is_winmail(a->type, a->name)) continue;
+        const Mime *m = mime_part(l->inner_mime, atoi(a->blob + 5));
+        OutFile f = {.name = xstrdup(a->name ? a->name : ""), .type = a->type ? xstrdup(a->type) : NULL, .size = m->body.n};
+        buf_add(&f.data, m->body.p ? m->body.p : "", m->body.n);
+        vec_push(&d->files, f);
+    }
+}
+
 static void seal_run(void *user) { // on a worker: a passphrase alone costs a third of a second
     SealJob *j = user;
     CryptoResult *r = j->sec = xcalloc(1, sizeof *j->sec);
@@ -801,14 +986,15 @@ static void seal_run(void *user) { // on a worker: a passphrase alone costs a th
     const Mime *part = wrapped_part(m, &j->wrapped);
     seal_open(part ? part : m, m->headers, pass, r, &j->smime);
     bool whole = seal_open_inside(m, pass, r, &j->smime, &j->wrapped);
-    mime_free(m);
-    if (!whole) { seal_lost(j); return; }
+    if (!whole) { mime_free(m); seal_lost(j); return; }
     j->wrapped &= r->encrypted || r->sig != SIG_NONE;
     // The server took the letter apart in its own way. What was checked is `plain`, so only that is shown under a signature
     if (r->plain.n && (r->decrypted || (!r->encrypted && r->sig != SIG_NONE))) { // always a MIME part
         j->mime = mime_foreign(r->plain.p, r->plain.n, &j->inner);
-        if (!j->mime) { seal_lost(j); return; }
+        if (!j->mime) { mime_free(m); seal_lost(j); return; }
     }
+    if (j->mime || (!r->encrypted && r->sig == SIG_NONE)) winmail_open(m->headers, j->mime ? j->mime : m, &j->mime, &j->inner, j->winmail_mark); // top may be what it replaces
+    mime_free(m);
     if (!j->mime && (!(r->encrypted && !r->decrypted) || j->wrapped)) return; // of a wrapped one that stays closed the rest is shown
     if (!j->inner) j->inner = xcalloc(1, sizeof *j->inner);
     j->inner->id = j->email;
@@ -833,12 +1019,21 @@ static void seal_done(void *user) {
     if (l) {
         security_free(l);
         l->sec = j->sec; l->inner_mime = j->mime; l->inner = j->inner;
+        memcpy(l->winmail_mark, j->winmail_mark, sizeof l->winmail_mark);
+        smime_look_again(l->sec); // the list may have come since
         l->sec_smime = j->smime;
         l->wrapped = j->wrapped;
         l->sec_lost = j->lost;
         l->outside = false;
         l->crypto = 2;
         l->unlocking = false;
+        for (int i = 0, at = 0; l->inner && !l->sec->encrypted && i < l->inner->files.n; i++) { // a meeting that was in winmail.dat: the card and the answers are those of any other letter
+            const Attachment *a = &l->inner->files.v[i];
+            if (!event_dates_in(a) || !out_of_winmail(l, a)) continue;
+            const Mime *dates = mime_part(l->inner_mime, atoi(a->blob + 5));
+            if (dates->body.n && !strcmp(a->name ? a->name : "", WINMAIL_DATES)) { event_letter_brings(l->email, at, dates->body.p, dates->body.n); break; } // the first one, which the converter has made
+            at++;
+        }
         bool deeper = l->inner && email_seal(l->inner) == SEALED_YES; // what was opened holds something encrypted again
         if (l->sec->encrypted || l->sec->plain.n || l->sec->sig != SIG_NONE) email_seal_found(l->email, l->sec->encrypted || deeper); // else nobody could look into it
         const Email *e = email_get(l->email);
@@ -849,13 +1044,12 @@ static void seal_done(void *user) {
         l->checked = false;
         l->invite_version = 0;
         thumbs_drop(l);
-        if (l->sec->decrypted && l->pass.p) { wipe(l->pass.p, l->pass.n); buf_free(&l->pass); }
+        if (l->sec->decrypted) buf_free(&l->pass);
     } else {
         email_free(j->inner);
         mime_free(j->mime);
         sec_free(j->sec);
     }
-    if (j->pass.p) wipe(j->pass.p, j->pass.n);
     buf_free(&j->pass);
     buf_free(&j->source);
     free(j->headers);
@@ -870,6 +1064,7 @@ static void seal_start(Letter *l, const char *pass) {
     const Email *e = email_get(l->email);
     j->flags = e ? e->flags : 0;
     buf_add(&j->source, l->source.p, l->source.n);
+    j->pass.secret = true;
     if (pass) buf_str(&j->pass, pass);
     j->headers = key_brought(l);
     if (l->sec) l->unlocking = true; else l->crypto = 1;
@@ -912,6 +1107,7 @@ static bool has_seal(const Email *e) {
 
 // ── Keys that travel in letters (Autocrypt) ─────────────────────
 static void key_told_run(void *user) { pgp_autocrypt_seen(user); }
+static void key_told(void *user) { free(user); ui_repaint(app.ui); } // the bar may have to say that it could not be written down
 
 // The headers, once, when they hold a key that may be taken
 static char *key_brought(Letter *l) {
@@ -939,7 +1135,7 @@ static void setup_done(void *user) {
         l->setup = *j->code ? j->ok ? 4 : 2 : j->ok ? 2 : 5;
         if (!*j->code) memcpy(l->setup_begin, j->begin, sizeof l->setup_begin);
         snprintf(l->setup_error, sizeof l->setup_error, "%s", j->error);
-        if (l->setup == 4 && l->code.p) { wipe(l->code.p, l->code.n); buf_free(&l->code); }
+        if (l->setup == 4) buf_free(&l->code);
     }
     wipe(j->code, sizeof j->code);
     buf_free(&j->source);
@@ -1091,12 +1287,12 @@ void letter_prepare(UI *ui, Letter *l) {
     if (e->body == BODY_NONE) mail_want_body(l->email);
     if (e->body == BODY_READY) {
         char *key = has_seal(e) ? NULL : key_brought(l);
-        if (key) work_post(key_told_run, free, key);
+        if (key) work_post(key_told_run, key_told, key);
         if (!l->setup) {
             if (e->headers && strcasestr(e->headers, "\nautocrypt-setup-message:")) setup_ask(l, 1);
             else l->setup = 5;
         }
-        if (!l->crypto && has_seal(e)) {
+        if (!l->crypto && (has_seal(e) || (l->winmail = has_winmail(e)))) {
             l->crypto = 1;
             mail_source(l->email, seal_source, (void *)(uintptr_t)l->serial);
         }
@@ -1166,7 +1362,10 @@ bool file_shown(const Email *e, int i) {
     if (a->type && (str_ieq(a->type, "application/pkcs7-mime") || str_ieq(a->type, "application/x-pkcs7-mime")) && e == email_get(e->id)) return false;
     if (e->flags & F_INVITE && a->type && str_istarts(a->type, "text/calendar")) { // the card above shows it, if there is one
         const Letter *l = e == email_get(e->id) ? NULL : letter_of_email(e->id); // it was taken out of the letter
-        if (l ? letter_card(l) : e == email_get(e->id) && !event_unread(e->id)) return false;
+        const bool within = l && out_of_winmail(l, a);
+        int at = 0;
+        for (int k = 0; k < i; k++) at += event_dates_in(&e->files.v[k]) && (l && out_of_winmail(l, &e->files.v[k])) == within;
+        if ((l ? letter_card(l) : e == email_get(e->id) && !event_unread(e->id)) && event_letter_file(e->id, at, within)) return false;
     }
     if (a->type && str_istarts(a->type, "text/x-amp-html") && (!a->name || !strchr(a->name, '.'))) return false; // the letter once more, for another program
     if (!a->cid || !*a->cid || !e->html) return true;
@@ -1386,13 +1585,16 @@ void files_dialogs(UI *ui) {
 
 typedef struct { Buf data; char *name; } SaveJob;
 
+static void saved_there(void *user, int why) {
+    char *path = user;
+    const char *base = strrchr(path, '/');
+    if (!why) toastf(tr("Saved %s"), base ? base + 1 : path);
+    else errno = why, toastf(tr("%s could not be saved: %s"), base ? base + 1 : path, disk_says());
+    free(path);
+}
 static void save_path(const char *path, void *user) {
     SaveJob *j = user;
-    if (path) {
-        const char *base = strrchr(path, '/');
-        if (write_chosen(path, j->data.p ? j->data.p : "", j->data.n, 0644)) toastf(tr("Saved %s"), base ? base + 1 : path);
-        else toastf(tr("%s could not be saved: %s"), base ? base + 1 : path, disk_says());
-    }
+    if (path) loop_save(path, &j->data, 0644, saved_there, xstrdup(path)), saving_watch();
     buf_free(&j->data);
     free(j->name);
     free(j);
@@ -1420,7 +1622,7 @@ void file_save(int email, int i) {
 }
 
 typedef struct { int saved, failed, refs; char *dir, name[256], why[256]; } SaveAll; // name: the last that failed
-typedef struct { SaveAll *all; char *name; } SaveOne;
+typedef struct { SaveAll *all; char *name, *dir, err[256]; Buf data; bool lost; int why; } SaveOne; // lost: it could not be fetched, err says why
 
 static void all_release(SaveAll *s) {
     if (--s->refs) return;
@@ -1444,19 +1646,35 @@ static bool free_path(const char *dir, const char *name, char *out, int max) {
     return false;
 }
 
-static void all_data(const void *data, size_t n, const char *err, void *user) {
+static void one_run(void *user) { // beside the loop
     SaveOne *o = user;
     char safe[256], path[2048];
     file_safe_name(safe, sizeof safe, o->name);
-    if (!err && data && free_path(o->all->dir, safe, path, sizeof path) && write_chosen(path, data, n, 0644)) o->all->saved++;
+    errno = 0;
+    if (!o->lost) o->why = free_path(o->dir, safe, path, sizeof path) && write_chosen(path, o->data.p ? o->data.p : "", o->data.n, 0644) ? 0 : errno ? errno : EIO;
+}
+static void one_ran(void *user) {
+    SaveOne *o = user;
+    char safe[256];
+    file_safe_name(safe, sizeof safe, o->name);
+    if (!o->lost && !o->why) o->all->saved++;
     else {
         o->all->failed++;
-        snprintf(o->all->why, sizeof o->all->why, "%s", err ? err : disk_says());
+        errno = o->why;
+        snprintf(o->all->why, sizeof o->all->why, "%s", *o->err ? o->err : disk_says());
         snprintf(o->all->name, sizeof o->all->name, "%s", safe);
     }
     all_release(o->all);
-    free(o->name);
+    free(o->name), free(o->dir), buf_free(&o->data);
     free(o);
+}
+static void all_data(const void *data, size_t n, const char *err, void *user) {
+    SaveOne *o = user;
+    o->lost = err || !data;
+    if (err) snprintf(o->err, sizeof o->err, "%s", err);
+    if (!o->lost) buf_add(&o->data, data, n);
+    o->dir = xstrdup(o->all->dir);
+    loop_aside(one_run, one_ran, o), saving_watch();
 }
 
 static void all_folder(const char *path, void *user) {

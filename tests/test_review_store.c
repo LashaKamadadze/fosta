@@ -1,4 +1,4 @@
-// uses: base/base.c crypto/aead.c crypto/hash.c crypto/base64.c crypto/curve.c
+// uses: base/base.c base/loop.c crypto/aead.c crypto/hash.c crypto/base64.c crypto/curve.c
 // The encrypted files of the engine, when the key is not to be had, or someone changed them.
 #include "../src/mail/store.c"
 #include "review.h"

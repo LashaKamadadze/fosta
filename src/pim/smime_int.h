@@ -50,8 +50,9 @@ bool smime_priv_parse(Der pkcs8, PrivKey *k); // PrivateKeyInfo
 bool smime_priv_fits(const PrivKey *k, const Cert *c);
 // What the owner said in signed mail that his program can read; and that the user brought the certificate in himself
 enum { CAP_GCM = 1, CAP_OAEP = 2, CAP_TRUSTED = 4 };
-typedef struct { Buf der; Cert c; Buf key; char id[65]; int marks; } StoredCert; // key: sealed, empty when it is somebody else's
+typedef struct { Buf der; Cert c; Buf key; char id[65]; int marks, reason; i64 withdrawn; } StoredCert; // key: sealed, empty when it is somebody else's; withdrawn: when, and why, as its issuer has said
 typedef Vec(StoredCert) StoredCerts;
+typedef Vec(Der) Ders;
 void smime_store_load(StoredCerts *out);
 void smime_store_free(StoredCerts *s);
 const StoredCert *smime_store_by_id(const StoredCerts *s, Der cert);
@@ -60,3 +61,43 @@ bool smime_store_add(Der cert, const Buf *pkcs8, int marks, char err[CRYPT_ERR])
 bool smime_cert_has_address(const Cert *c, const char *email);
 void smime_cert_id(Der cert, char out[65]); // SHA-256 in hex
 const StoredCert *smime_store_find(const StoredCerts *s, const char *email, bool secret, bool encrypt);
+// What is known to be withdrawn, kept beside the certificate, or without it. All of it in one step, whoever else is at it: what was for good stays so
+typedef struct { // one record for each certificate. It only grows
+    char id[65], asked[33];                // asked: for this chain she was asked and said yes, although nobody offers a way to check it
+    unsigned turn;
+    bool lost;                             // only in memory: what lies on the disk cannot be read, and this is what was said since
+    i64 when, of; int reason;              // withdrawn for good, when, and the day of the list that said so; 0: not
+    struct { i64 of, held; u64 number; u32 scope; } on[8]; // for each reason (ReasonFlags 1 to 8) the day of the newest list that knows of it, and since when it is on hold there; 0: it is not.
+                                           // number: of that list, or of the delta that was the last word about it; 0: none, or too long. Comparable only within one scope
+} Memo;
+void memo_gone(Memo *m, i64 when, int reason, i64 of);
+void memo_word(Memo *m, i64 of, u64 number, u32 scope, int reasons, i64 held);
+i64 memo_held(const Memo *m, i64 *of);
+Withdrawn smime_store_settle(const char *id, const Memo *said, Withdrawn w); // said: what the lists have said now; w: how far they can say that it was not. Gives back what holds
+bool smime_store_asked(const char *id, const char *chain, bool now);
+void smime_store_hold(void);               // nobody else writes a record until smime_store_let
+void smime_store_let(void);
+i64 smime_store_withdrawn_when(const char *id, int *reason, i64 *of); // or 0; of: the day of the list that said so
+void smime_store_notes(void); // tries once more to write what a full disk did not take
+int smime_gravity(int reason); // 0 removeFromCRL, 1 the key is in the right hands, 2 on hold, 3 anything else
+bool smime_worse(int reason, i64 when, int than, i64 then);
+
+// ── What issuers have withdrawn (smime_crl.c) ───────────────────
+void smime_chain(Der leaf, const Der *certs, int n, const StoredCerts *store, Ders *out); // it, and whoever may stand above it: for cert_check_path
+enum { LISTS_NO_NOTE = 9 }; // why, see smime_list_why
+enum { HOLD = 6 }; // the one reason (certificateHold) that may be lifted again
+// path: as cert_check_path gives it. Reads the disk, never waits for the web: a list that is not here is LIST_COMING, or why not
+// certs, lists: what came along with a letter, or lies here, and may be needed: certificates of whoever has signed a list, and lists
+Withdrawn smime_list_look(const Der *path, int steps, const Der *certs, int n_certs, const Der *lists, int n_lists);
+// Only what these lists say, into the records: of a certificate that came along and that nobody asks about now. Nothing is fetched
+void smime_list_hear(const Der *path, int steps, const Der *certs, int n_certs, const Der *lists, int n_lists);
+typedef struct { Der path[CERT_PATH]; int steps; } Looked; // the way up that was checked. It points into the store
+Withdrawn smime_list_look_stored(const StoredCerts *all, const StoredCert *s, Looked *at); // at may be NULL
+// The same question once more, with all that the answer hangs on: every certificate, whoever has signed the lists, and every end. Nothing is fetched. Between smime_store_hold and _let
+Withdrawn smime_list_again(const StoredCert *s, const Looked *at);
+void smime_list_stale(const char *id);     // what is withdrawn has changed for this one: whatever was answered by it is asked anew
+bool smime_list_judge(CryptoResult *r);  // a signature that is good but for what r->list says: does it still count? Says why
+bool smime_may_seal(const StoredCert *x, const Withdrawn *w); // may be encrypted for it, by what is known
+Withdrawn smime_list_without(const Cert *c); // there is no way up to a root: what can be said all the same
+Withdrawn smime_list_wonder(const char *id); // quick: what is known of it. A thread looks after it, unless one has a short while ago; meanwhile LIST_COMING
+void smime_list_words(const Withdrawn *w, char *out, size_t max); // "The certificate was withdrawn by its issuer on 3 December 2026."

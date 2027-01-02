@@ -1,0 +1,21 @@
+# Ctrl+A chooses everybody who is shown, the favourites at the top as well
+size 1280 800 1
+wait 300
+cmd go-contacts
+wait 300
+key ctrl+a
+expect "15 selected"
+key esc
+click "Favourites" treeitem
+wait 200
+key ctrl+a
+expect "3 selected"
+key esc
+click "All contacts" treeitem
+click "Search contacts" text
+type nino
+wait 200
+key down
+click "Nino Beridze" listitem
+wait 200
+expect "nino.beridze@post.example"

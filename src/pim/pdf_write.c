@@ -94,9 +94,8 @@ static void paper(const Image *im, double *w, double *h) { // the size whose sha
     *w = ratio < 1 ? 841.89 : 595.276;
     *h = *w * ratio;
 }
-bool pdf_write_pages(Image *const *pages, int n, Buf *out) {
+bool pdf_write_pages(PagePicture page, void *user, int n, Buf *out) {
     if (n < 1) return false;
-    for (int i = 0; i < n; i++) if (!pages[i] || pages[i]->w < 1 || pages[i]->h < 1) return false;
     size_t base = out->n, *at = xcalloc((size_t)n * 3 + 4, sizeof *at);
     buf_str(out, "%PDF-1.5\n%\xE2\xE3\xCF\xD3\n");
     #define OBJ(k) (at[k] = out->n - base, buf_fmt(out, "%d 0 obj\n", (k)))
@@ -107,7 +106,8 @@ bool pdf_write_pages(Image *const *pages, int n, Buf *out) {
     for (int i = 0; i < n; i++) buf_fmt(out, "%d 0 R ", 3 + 3 * i);
     buf_str(out, "]>>\nendobj\n");
     for (int i = 0; i < n; i++) {
-        const Image *im = pages[i];
+        Image *im = page(user, i);
+        if (!im || im->w < 1 || im->h < 1) { if (im) image_free(im); free(at); out->n = base; return false; }
         double w, h;
         char draw[96];
         Packed p = {0};
@@ -127,6 +127,7 @@ bool pdf_write_pages(Image *const *pages, int n, Buf *out) {
         buf_add(out, p.data.p, p.data.n);
         buf_str(out, "\nendstream\nendobj\n");
         buf_free(&p.data);
+        image_free(im);
     }
     #undef OBJ
     size_t table = out->n - base;

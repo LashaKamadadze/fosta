@@ -293,6 +293,32 @@ static void test_secret_calls(void) {
     SECRET("a@b.c", "password", "changed");
     free(big);
 }
+// The demo has a place of its own: nothing of it reaches the keyring or the person's file, and a thread that began there ends there
+static void *of_the_demo(void *here) { dirs_stay(here); return (void *)(intptr_t)secret_set("late", "k", "of the demo"); }
+static void test_apart(void) {
+    OK(secret_set("mine", "k", "real"));
+    char own[1024], *where = xstrdup(dir_data());
+    dirs_apart(in_tmp("apart"));
+    dir_own(own, DIR_DATA);
+    OK(str_eq(own, where) && !str_eq(dir_data(), where) && str_starts(dir_data(), tmp) && str_starts(dir_config(), tmp) && str_starts(dir_cache(), tmp));
+    SECRET("mine", "k", NULL);
+    OK(secret_store() == SECRET_FILE && secret_set("mine", "k", "made up") && !secret_can_migrate());
+    SECRET("mine", "k", "made up");
+    secret_del("mine", "k");
+    SECRET("mine", "k", NULL);
+    autostart_set(true, false);
+    OK(autostart_get());
+    const void *here = dirs_here();
+    dirs_apart(NULL);
+    OK(!autostart_get() && !dirs_here() && str_eq(dir_data(), where));
+    pthread_t t;
+    void *ok = NULL;
+    OK(!pthread_create(&t, NULL, of_the_demo, (void *)here) && !pthread_join(t, &ok) && ok);
+    SECRET("late", "k", NULL);
+    SECRET("mine", "k", "real");
+    secret_del("mine", "k");
+    free(where);
+}
 static void *many(void *user) {
     char name[32], v[32];
     for (int i = 0; i < 10; i++) {
@@ -353,6 +379,83 @@ int fsync(int fd) {
     }
     return (int)syscall(SYS_fsync, fd);
 }
+// Somebody else in the same folder at the same moment, and file systems that cannot do everything
+static bool no_locks;
+static const char *stays; // a file that nobody can delete
+int unlink(const char *path) { if (stays && !strcmp(path, stays)) { errno = EPERM; return -1; } return (int)syscall(SYS_unlinkat, AT_FDCWD, path, 0); }
+static enum { LINKS, LINK_TAKEN, NO_LINKS, NO_LINKS_TAKEN } links; // taken: another process gets the name first, once
+static const char rival[] = "what another process has put there";
+int flock(int fd, int how) { if (no_locks) { errno = ENOLCK; return -1; } return (int)syscall(SYS_flock, fd, how); }
+int link(const char *from, const char *to) {
+    const bool taken = links == LINK_TAKEN || links == NO_LINKS_TAKEN, none = links == NO_LINKS || links == NO_LINKS_TAKEN;
+    if (taken) write_file(to, rival, sizeof rival, 0600), links = links == LINK_TAKEN ? LINKS : NO_LINKS;
+    if (none) { errno = EPERM; return -1; }
+    return (int)syscall(SYS_linkat, AT_FDCWD, from, AT_FDCWD, to, 0);
+}
+static bool holds(const char *path, const char *what, size_t n) { Buf b = {0}; bool is = read_file(path, &b) && b.n == n && !memcmp(b.p, what, n); buf_free(&b); return is; }
+static void test_beside_others(const char *store) { // two processes, and what is there already
+    char name[60];
+    // Nobody writes without the lock, and says so
+    Buf was = {0};
+    read_file(store, &was);
+    no_locks = true;
+    OK(!secret_set("unlocked", "k", "v") && strstr(secret_why(), "could not be written"));
+    OK(!secret_migrate() && *secret_why());
+    no_locks = false;
+    char lock[300];
+    snprintf(lock, sizeof lock, "%s", in_tmp("data/fosta/secrets/lock"));
+    OK(!unlink(lock) && !mkdir(lock, 0700)); // one that cannot be opened
+    OK(!secret_set("unlocked", "k", "v") && strstr(secret_why(), "could not be written"));
+    OK(holds(store, was.p, was.n));
+    OK(!rmdir(lock));
+    buf_free(&was);
+    // With it, both have what they have saved
+    fflush(stdout);
+    pid_t p[2];
+    for (int i = 0; i < 2; i++) if (!(p[i] = fork())) {
+        bool ok = true;
+        for (int k = 0; k < 15; k++) snprintf(name, sizeof name, "both-%d-%d", i, k), ok &= secret_set(name, "k", name);
+        _exit(!ok);
+    }
+    for (int i = 0; i < 2; i++) { int st = 1; OK(p[i] > 0 && waitpid(p[i], &st, 0) == p[i] && !st); }
+    for (int i = 0; i < 2; i++) for (int k = 0; k < 15; k++) snprintf(name, sizeof name, "both-%d-%d", i, k), SECRET(name, "k", name);
+    // A key that both make at the same moment is one key for both, and it is the one that stands there
+    for (int round = 0; round < 10; round++) {
+        int go[2], back[2];
+        char name_[20], got[2][20] = {"", ""};
+        snprintf(name_, sizeof name_, "made-%d", round);
+        OK(!pipe(go) && !pipe(back));
+        for (int i = 0; i < 2; i++) if (!(p[i] = fork())) {
+            char mine[20] = "", *stands = NULL;
+            snprintf(mine, sizeof mine, "key %d of %d", round, i);
+            close(go[1]);
+            if (read(go[0], mine + 19, 1)) {} // both at once
+            char say[20] = "none";
+            if (secret_make(name_, "key", mine, &stands)) snprintf(say, sizeof say, "%s", stands);
+            _exit(write(back[1], say, 20) != 20);
+        }
+        close(go[0]), close(go[1]), close(back[1]);
+        for (int i = 0; i < 2; i++) OK(read(back[0], got[i], 20) == 20 && waitpid(p[i], NULL, 0) == p[i]);
+        close(back[0]);
+        OK(!strcmp(got[0], got[1]) && strcmp(got[0], "none"));
+        SECRET(name_, "key", got[0]);
+    }
+    // A name for a copy that is taken in the same moment stays with whoever has taken it
+    read_file(store, &was);
+    int next = 121;
+    for (int how = LINK_TAKEN; how <= NO_LINKS_TAKEN; how++) {
+        char lost[80];
+        snprintf(lost, sizeof lost, "FOSTASEC that nobody can read, number %d", how);
+        write_file(store, lost, strlen(lost), 0600);
+        links = how;
+        OK(secret_begin_anew() == ANEW_DONE && secret_set("other", "k", "v"));
+        links = LINKS;
+        if (how != NO_LINKS) snprintf(name, sizeof name, "data/fosta/secrets/store.unreadable.%d", next++), OK(holds(in_tmp(name), rival, sizeof rival));
+        snprintf(name, sizeof name, "data/fosta/secrets/store.unreadable.%d", next++), OK(holds(in_tmp(name), lost, strlen(lost)));
+    }
+    write_file(store, was.p, was.n, 0600);
+    buf_free(&was);
+}
 static void test_file(void) {
     const char *store = strdup(in_tmp("data/fosta/secrets/store"));
     struct stat st;
@@ -364,7 +467,7 @@ static void test_file(void) {
     watch = true; // the file, then its name, then the folder it is in: whatever is sealed with this key comes after (565)
     OK(secret_set("cache", "key", "one") && !secret_full());
     watch = false;
-    IS(order, "/store- /secrets+ /fosta+ ");
+    IS(order, "/store- /secrets+ /fosta+ /latest+ /secrets+ "); // and after that the note of where the newest one is
     folder_no = EIO; // its name is not certain: that counts as not kept
     OK(!secret_set("cache", "key", "two") && !secret_full() && *secret_why());
     folder_no = EINVAL; // a file system that cannot do this with folders
@@ -391,21 +494,56 @@ static void test_file(void) {
         if (i == 9 && f.p[i] == 'T') bad++;
         f.p[i] ^= 1;
     }
-    for (size_t n = 1; n < f.n; n += 7) {
+    Buf torn = {0};
+    for (size_t n = 0; n < f.n; n += 7) { // empty as well: that is not "none"
         write_file(store, f.p, n, 0600);
         SECRET("a@b.c", "password", NULL);
     }
-    STATUS("a@b.c", "password", SECRET_LOST, "damaged");
+    // What does not open stays where it is, and nothing is saved, until the person says so
+    read_file(store, &torn);
+    STATUS("a@b.c", "password", SECRET_LATER, "damaged");
+    OK(!secret_set("new", "k", "v") && strstr(secret_why(), "damaged") && secret_file_shut() && secret_file_stuck() && holds(store, torn.p, torn.n));
+    OK(secret_begin_anew() == ANEW_DONE && !secret_file_stuck() && secret_begin_anew() == ANEW_NO_NEED);
+    STATUS("a@b.c", "password", SECRET_ABSENT, "");
     OK(secret_set("new", "k", "v"));
     SECRET("new", "k", "v");
-    OK(!access(in_tmp("data/fosta/secrets/store.unreadable"), F_OK));
+    OK(holds(in_tmp("data/fosta/secrets/store.unreadable"), torn.p, torn.n));
+    buf_free(&torn);
     write_file(store, "FOSTASEC broken", 15, 0600); // a second one does not take the first one's place
-    OK(secret_set("new", "k", "v"));
+    OK(secret_begin_anew() == ANEW_DONE && secret_set("new", "k", "v"));
     OK(!access(in_tmp("data/fosta/secrets/store.unreadable.1"), F_OK));
+    // However many there are, and also when the new one then cannot be written: what cannot be read is there to the byte, and that it was not saved is said
+    char name[60];
+    for (int i = 2; i < 120; i++) { snprintf(name, sizeof name, "data/fosta/secrets/store.unreadable.%d", i); write_file(in_tmp(name), name, strlen(name), 0600); }
+    static const char lost[] = "FOSTASEC and all that somebody else had in it, a little longer than the others";
+    write_file(store, lost, sizeof lost, 0600);
+    for (int i = 0; i < 3; i++) { // it cannot be kept, or it is not certain that it has gone: then all is as it was
+        folder_no = EIO;
+        OK(secret_begin_anew() == ANEW_FAILED && *secret_why());
+        folder_no = 0;
+        OK(holds(store, lost, sizeof lost));
+    }
+    OK(secret_begin_anew() == ANEW_DONE && secret_set("other", "k", "v"));
+    SECRET("other", "k", "v");
+    Buf aside = {0};
+    OK(read_file(in_tmp("data/fosta/secrets/store.unreadable.120"), &aside) && aside.n == sizeof lost && !memcmp(aside.p, lost, aside.n));
+    OK(access(in_tmp("data/fosta/secrets/store.unreadable.121"), F_OK)); // once, not at every try
+    buf_free(&aside);
+    // More than would be read again is not written, and what was there stays
+    char *large = xmalloc(2300000);
+    memset(large, 'x', 2299999), large[2299999] = 0;
+    OK(secret_set("large", "k", large));
+    OK(!secret_set("larger", "k", large) && strstr(secret_why(), "could not be written"));
+    SECRET("other", "k", "v");
+    SECRET("large", "k", large);
+    SECRET("larger", "k", NULL);
+    free(large);
+    secret_del("large", "k");
+    test_beside_others(store);
     chmod(store, 0);
-    if (getuid()) STATUS("new", "k", SECRET_LATER, "cannot be read");
+    if (getuid()) STATUS("other", "k", SECRET_LATER, "cannot be read");
     chmod(store, 0600);
-    write_file(store, f.p, f.n, 0644);
+    write_file(store, f.p, f.n, 0644), unlink(in_tmp("data/fosta/secrets/latest")); // the folder as it was before the new beginnings: after them what is in this file counts as given up
     SECRET("a@b.c", "password", "changed");
     OK(!stat(store, &st) && (st.st_mode & 0777) == 0600);
     buf_free(&f);
@@ -432,6 +570,24 @@ static void test_file(void) {
         stop_tpm(&p);
         OK(secret_guard() == GUARD_CHIP);
         OK(second("--read-secret", "chip", NULL) == 11); // without it, no
+        // Nor is anything begun anew in silence, for it may be back tomorrow: only after a question, and then the old one is kept
+        Buf sealed = {0};
+        read_file(store, &sealed);
+        OK(second("--no-chip", "", NULL) == 0);
+        OK(holds(store, sealed.p, sealed.n));
+        p = start_tpm();
+        OK(second("--read-secret", "chip", NULL) == 12);
+        OK(second("--anew", "", NULL) == (int)ANEW_NO_NEED && holds(store, sealed.p, sealed.n)); // the chip is there: nothing is begun anew
+        stop_tpm(&p);
+        OK(second("--anew", "", NULL) == 0 && access(store, F_OK));
+        bool kept = false;
+        for (int i = 0; i < 200 && !kept; i++) { char at_[60]; snprintf(at_, sizeof at_, i ? "data/fosta/secrets/store.unreadable.%d" : "data/fosta/secrets/store.unreadable", i); kept = holds(in_tmp(at_), sealed.p, sealed.n); }
+        OK(kept);
+        OK(second("--write-secret", "other", NULL) == 12);
+        write_file(store, sealed.p, sealed.n, 0600);
+        OK(second("--status", "chip", NULL) == 30 + SECRET_ABSENT); // given up, whether the old file is there again or not
+        unlink(in_tmp("data/fosta/secrets/latest"));
+        buf_free(&sealed);
         OK(second("--status", "chip", NULL) == 30 + SECRET_LATER);
         // A chip that hangs up without an answer: the file is left as it is
         int fd = socket(AF_UNIX, SOCK_STREAM, 0), status;
@@ -473,6 +629,18 @@ static void test_keyring(void) { // the real gnome-keyring, checked with libsecr
     OK(secret_set("moved@b.c", "token", "t2") && secret_where("moved@b.c", "token") == SECRET_SERVICE);
     SECRET("moved@b.c", "token", "t2");
     OK(secret_where("moved@b.c", "password") == SECRET_FILE && secret_can_migrate());
+    // They have moved when the file is gone for certain, and not before: as long as it is there it hides what the keyring has
+    stays = in_tmp("data/fosta/secrets/store"), stays = strdup(stays);
+    OK(!secret_migrate() && strstr(secret_why(), "could not be written") && !access(stays, F_OK) && secret_can_migrate());
+    free((char *)stays), stays = NULL;
+    SECRET("moved@b.c", "password", "from the file");
+    Buf whole = {0};
+    read_file(in_tmp("data/fosta/secrets/store"), &whole);
+    folder_no = EIO; // it may be there again after a power cut
+    OK(!secret_migrate() && *secret_why());
+    folder_no = 0;
+    write_file(in_tmp("data/fosta/secrets/store"), whole.p, whole.n, 0600);
+    buf_free(&whole);
     OK(secret_migrate());
     OK(access(in_tmp("data/fosta/secrets/store"), F_OK));
     OK(secret_store() == SECRET_SERVICE && !secret_can_migrate());
@@ -503,6 +671,8 @@ static void test_locked(void) { // the mock: speaks plain only, keeps its collec
     ask("setattr(secrets, 'dismiss', False)");
     OK(secret_set("l", "k", "väl"));
     IS(ask("(secrets.prompts, [i.secret[2].decode() for i in secrets.items.values()])"), "(2, ['väl'])");
+    test_apart();
+    IS(ask("(secrets.prompts, [i.secret[2].decode() for i in secrets.items.values()])"), "(2, ['väl'])"); // it has seen none of the demo's
     ask("setattr(secrets, 'locked', True)");
     ask("setattr(secrets, 'dismiss', True)");
     STATUS("l", "k", SECRET_LATER, "was not unlocked"); // there, but not to be had: not the same as absent
@@ -520,6 +690,20 @@ static void test_locked(void) { // the mock: speaks plain only, keeps its collec
     OK(*secret_why());
     OK(secret_store() == SECRET_SERVICE && access(in_tmp("data/fosta/secrets/store"), F_OK));
     ask("setattr(secrets, 'broken', False)");
+    secret_del("l", "k");
+    IS(ask("len(secrets.items)"), "0");
+    // Two of the same name with different values: nobody knows which one counts, until the person types it again. Then there is one
+    OK(secret_set("l", "k", "one"));
+    IS(ask("(twin('two'), len(secrets.items))"), "(None, 2)");
+    STATUS("l", "k", SECRET_LATER, "makes no sense");
+    OK(secret_set("l", "k", "typed"));
+    SECRET("l", "k", "typed");
+    IS(ask("[i.secret[2].decode() for i in secrets.items.values()]"), "['typed']");
+    ask("(twin('two'), setattr(secrets, 'stubborn', True))"); // the other one cannot be taken away: that is said
+    OK(!secret_set("l", "k", "again") && strstr(secret_why(), "it stays"));
+    ask("setattr(secrets, 'stubborn', False)");
+    OK(secret_set("l", "k", "again"));
+    SECRET("l", "k", "again");
     secret_del("l", "k");
     IS(ask("len(secrets.items)"), "0");
     ask("stop('secrets')");
@@ -567,6 +751,15 @@ static void test_late(void) { // a keyring that starts after us and that the bus
     OK(!secret_set("new@post.example", "password", "x"));
     secret_del("nina@post.example", "token");
     OK(strstr(secret_why(), "not running"));
+    // The notes are there and cannot be read just now: that is not "never had one" (649)
+    if (geteuid()) {
+        OK(!chmod(where, 0));
+        STATUS("nina@post.example", "password", SECRET_LATER, "cannot be read just now");
+        OK(secret_store() == SECRET_UNKNOWN && !secret_unlocked() && !secret_set("new@post.example", "password", "x") && secret_where("nina@post.example", "password") == SECRET_UNKNOWN);
+        secret_del("nina@post.example", "token");
+        OK(strstr(secret_why(), "cannot be read just now") && !chmod(where, 0600));
+        REMEMBERS(2);
+    }
     SECRET("f", "k", "in the file"); // what lies in the file is still at hand, and may change there
     read_file(file, &after);
     OK(before.n == after.n && !memcmp(before.p, after.p, before.n));
@@ -596,20 +789,53 @@ static void test_late(void) { // a keyring that starts after us and that the bus
     // One taken out by hand is absent, and may be made again
     ask("[secrets.items.pop(p) for p, i in list(secrets.items.items()) if i.attrs['kind'] == 'token']");
     STATUS("nina@post.example", "token", SECRET_ABSENT, "");
+    REMEMBERS(2); // to read changes nothing
+    secret_del("nina@post.example", "token");
     REMEMBERS(1);
+    if (geteuid()) { // with the keyring there: nothing is written over them, and nothing is put where it may lie twice
+        OK(!chmod(where, 0) && !secret_set("late@post.example", "password", "x") && strstr(secret_why(), "cannot be read just now"));
+        STATUS("late@post.example", "password", SECRET_LATER, "cannot be read just now");
+        STATUS("nina@post.example", "password", SECRET_LATER, "cannot be read just now"); // there is one, but without them nobody knows whether it is the newest: an older one may lie in another collection
+        OK(!chmod(where, 0600));
+        SECRET("nina@post.example", "password", "pärl");
+        REMEMBERS(1);
+    }
     secret_del("nina@post.example", "password");
     REMEMBERS(0);
     OK(!*secret_why() && !secret_get("nina@post.example", "password"));
     // Given up: the file again, but only when told so
     OK(secret_set("g", "k", "v"));
+    OK(!secret_keyring_gone() && secret_without_keyring() == ANEW_NO_NEED); // it is running
+    SECRET("g", "k", "v");
     ask("stop('secrets')");
-    OK(!secret_set("h", "k", "v"));
-    secret_without_keyring();
+    OK(!secret_set("h", "k", "v") && secret_keyring_gone());
+    Buf list = {0};
+    read_file(where, &list);
+    folder_no = EIO;
+    OK(secret_without_keyring() == ANEW_FAILED && *secret_why());
+    folder_no = 0;
+    OK(holds(where, list.p, list.n) && secret_keyring_gone()); // then all is as it was
+    buf_free(&list);
+    STATUS("g", "k", SECRET_LATER, "not running");
+    OK(secret_without_keyring() == ANEW_DONE && !secret_keyring_gone() && secret_without_keyring() == ANEW_NO_NEED);
     OK(secret_store() == SECRET_FILE && secret_set("h", "k", "v") && secret_where("h", "k") == SECRET_FILE);
     STATUS("g", "k", SECRET_ABSENT, "");
-    // Rubbish in the notes is no obstacle
+    // It was not gone for good: what was typed meanwhile counts, and what was deleted stays so
+    OK(secret_set("g", "k", "typed"));
+    ask("start_secrets(True)");
+    ask("secrets.lock(False)");
+    SECRET("g", "k", "typed");
+    ask("stop('secrets')");
+    secret_del("g", "k");
+    ask("start_secrets(True)");
+    ask("secrets.lock(False)");
+    STATUS("g", "k", SECRET_ABSENT, "");
+    ask("stop('secrets')");
+    // Rubbish in the notes is not "no notes": nobody knows what they said. The person can give them up
     write_text(where, "nonsense\n\n", 0600);
-    OK(secret_store() == SECRET_FILE);
+    OK(secret_store() == SECRET_UNKNOWN && secret_file_stuck());
+    OK(secret_begin_anew() == ANEW_DONE && secret_store() == SECRET_FILE && holds(in_tmp("data/fosta/secrets/where.unreadable"), "nonsense\n\n", 10));
+    SECRET("h", "k", "v");
     unlink(where);
     unlink(file);
     buf_free(&before);
@@ -660,17 +886,25 @@ static void test_keepassxc(void) { // the real one, started late, locked and ope
 }
 
 // ── Notifications ───────────────────────────────────────────────
+static int taken;
+static void on_taken(void *user) { (void)user; taken++; }
 static void test_notes(void) {
     IS(ask("start_notes()"), "org.freedesktop.Notifications");
     static const char *const actions[] = {"archive", "Archive", "reply", "Reply", NULL};
     Image *im = image_new(300, 100);
     for (int i = 0; i < 300 * 100; i++) im->px[i] = 0x80400000; // half red, premultiplied
     int user;
+    int first = notify(&(Note){.title = "Taken", .taken = on_taken}, NULL, NULL);
+    OK(!taken); // not yet
+    UNTIL(taken == 1);
+    notify_close(first);
+    UNTIL(!strcmp(ask("len(notes.closed)"), "1"));
+    ask("notes.closed.clear()"), ask("notes.got.clear()");
     int id = notify(&(Note){.title = "Nino\nBeridze", .body = "<b>1 & 2</b>\n\"x\"\x01\xff", .icon = im, .actions = actions, .sound = "message-new-email", .resident = true}, on_note, &user);
-    int again = notify(&(Note){.title = "Second", .body = "b", .replaces = id}, on_note, &user); // before anything was sent
+    int again = notify(&(Note){.title = "Second", .body = "b", .replaces = id}, on_note, &user); // mostly before anything was sent: then only this one goes
     OK(id > 0 && again == id);
-    UNTIL(strcmp(ask("len(notes.got)"), "0"));
-    IS(ask("notes.got[-1]['title']"), "Second");
+    UNTIL(!strcmp(ask("notes.got[-1]['title'] if notes.got else ''"), "Second"));
+    IS(ask("len(notes.got) == 1 or (len(notes.got) == 2 and notes.got[1]['replaces'] == notes.got[0]['id'])"), "True"); // or it stands in the place of the first
     id = notify(&(Note){.title = "Nino\nBeridze", .body = "<b>1 & 2</b>\n\"x\"\x01\xff", .icon = im, .actions = actions, .sound = "message-new-email", .resident = true, .replaces = id}, on_note, &user);
     OK(id == again);
     UNTIL(!strcmp(ask("notes.got[-1]['title']"), "Nino Beridze"));
@@ -718,8 +952,9 @@ static void test_notes(void) {
     IS(ask("(notes.got[0]['body'], notes.got[0]['actions'], notes.got[0]['replaces'])"), "('a < b', [], 0)");
     ask("notes.NotificationClosed(notes.got[-1]['id'], 2)");
     ask("stop('notes')");
-    notify(&(Note){.title = "Nobody"}, on_note, NULL); // no daemon at all
+    notify(&(Note){.title = "Nobody", .taken = on_taken}, on_note, NULL); // no daemon at all
     ask("1");
+    OK(taken == 1); // what nobody can read has not been said
 }
 
 // ── Tray ────────────────────────────────────────────────────────
@@ -807,8 +1042,101 @@ static void test_tray(void) {
 }
 
 // ── Portals ─────────────────────────────────────────────────────
+typedef struct { char *says; double took; pthread_t t; const char *url; } Lookup;
+static void *lookup_run(void *p) { Lookup *l = p; const double begun = now_s(); l->says = portal_proxies(l->url); l->took = now_s() - begun; return NULL; }
+static bool answers(const char *want) { // want NULL: there is no answer. "": there is none
+    char *w = portal_proxies("https://mail.example.org:443/");
+    const bool ok = want ? w && !strcmp(w, want) : !w;
+    if (!ok) printf("answer: %s, wanted: %s\n", w ? w : "none", want ? want : "none");
+    free(w);
+    return ok;
+}
+static int told_sure, told_maybe;
+static void ways_news(bool sure) { if (sure) told_sure++; else told_maybe++; }
+static void nobody_there(void) { // before any portal has answered: then there is no proxy, and that is known at once
+    char *bus = xstrdup(getenv("DBUS_SESSION_BUS_ADDRESS"));
+    const double begun = now_s();
+    OK(answers("?"));
+    setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus", 1);
+    OK(answers("?"));
+    setenv("DBUS_SESSION_BUS_ADDRESS", bus, 1);
+    OK(now_s() - begun < 5);
+    free(bus);
+}
+static void the_way_out(void) { // which proxy the desktop has set; the network asks this from its threads
+    ask("stop('portal')");
+    ask("start_portal(False)"); // an older one, that has no word for it
+    OK(answers("?"));
+    ask("stop('portal')");
+    told_maybe = 0;
+    portal_on_proxies(ways_news);
+    ask("start_portal()");
+    UNTIL(told_maybe == 1 && !told_sure); // another one is there: it may say something else
+    ask("settings.SettingChanged('org.gnome.system.proxy', 'mode', Variant('s', 'manual'))");
+    UNTIL(told_sure == 1);
+    ask("settings.SettingChanged('org.gnome.desktop.interface', 'font-name', Variant('s', 'x'))");
+    ask("settings.SettingChanged('org.gnome.system.proxy.http', 'host', Variant('s', 'x'))");
+    UNTIL(told_sure == 2 && told_maybe == 1);
+    portal_on_proxies(NULL);
+    Lookup silent = {.url = "https://silent.example:443/"};
+    ask("setattr(ProxyResolver, 'late', 60)");
+    pthread_create(&silent.t, NULL, lookup_run, &silent);
+    UNTIL(!strcmp(ask("len(ProxyResolver.asked)"), "1"));
+    ask("ProxyResolver.asked.clear() or setattr(ProxyResolver, 'late', 0)");
+    static const struct { const char *says, *want; } CASES[] = {
+        {"['direct://']", "direct://\n"}, {"['http://10.0.0.1:3128', 'direct://']", "http://10.0.0.1:3128\ndirect://\n"},
+        {"['socks5://10.0.0.1:1080', 'http://u:p@proxy.example:8080']", "socks5://10.0.0.1:1080\nhttp://u:p@proxy.example:8080\n"},
+        {"['http://a\\nhttp://b', 'http://c']", "http://c\n"}, {"[]", ""}, {"['http://a\\nhttp://b']", NULL}, {"['']", NULL}, {"['', 'http://c']", "http://c\n"}, {"None", NULL}}; // None: the script is broken
+    for (int i = 0; i < COUNT(CASES); i++) {
+        ask("setattr(ProxyResolver, 'ways', %s)", CASES[i].says);
+        OK(answers(CASES[i].want));
+    }
+    IS(ask("(set(ProxyResolver.asked), len(ProxyResolver.asked))"), "({'https://mail.example.org:443/'}, 9)");
+    static const char *const ODD[][2] = {{"au", "[]"}, {"au", "[1, 2]"}, {"a{sv}", "{}"}, {"aas", "[]"}, {"s", "'direct://'"}, {"(as)", "[['direct://']]"}, {"ao", "['/direct']"}, {"asas", "[], []"}}; // not words in a list: no answer, also where it is empty
+    for (int i = 0; i < COUNT(ODD); i++) {
+        ask("setattr(ProxyResolver, 'odd', ('%s', [%s]))", ODD[i][0], ODD[i][1]);
+        if (!answers(NULL)) printf("signature %s\n", ODD[i][0]), OK(false);
+    }
+    ask("setattr(ProxyResolver, 'odd', None)");
+    ask("setattr(ProxyResolver, 'late', 1)"); // it runs a script, and that takes its time
+    ask("setattr(ProxyResolver, 'ways', ['http://d:1'])");
+    OK(answers("http://d:1\n"));
+    // It never answers: how long that lasts is said in docs/architecture.md
+    pthread_join(silent.t, NULL);
+    OK(!silent.says && silent.took > 24 && silent.took < 27);
+    // It dies over the question
+    Lookup dies = {.url = "https://dies.example:443/"};
+    ask("setattr(ProxyResolver, 'late', 60)");
+    pthread_create(&dies.t, NULL, lookup_run, &dies);
+    UNTIL(!strcmp(ask("ProxyResolver.asked[-1]"), "https://dies.example:443/"));
+    ask("stop('portal')");
+    pthread_join(dies.t, NULL);
+    OK(!dies.says && dies.took < 20);
+    ask("setattr(ProxyResolver, 'late', 0)");
+    // Somebody was there: that he is away now, or has no word for it just after he started, is no answer. That is known at once
+    double begun = now_s();
+    OK(answers(NULL) && now_s() - begun < 5);
+    ask("start_portal(False)");
+    begun = now_s();
+    OK(answers(NULL) && now_s() - begun < 5);
+    // No bus, and one that takes the call and says nothing
+    char *bus = xstrdup(getenv("DBUS_SESSION_BUS_ADDRESS")), dead[200];
+    struct sockaddr_un at = {.sun_family = AF_UNIX};
+    snprintf(at.sun_path, sizeof at.sun_path, "%s", in_tmp("run/deaf"));
+    snprintf(dead, sizeof dead, "unix:path=%s", at.sun_path);
+    setenv("DBUS_SESSION_BUS_ADDRESS", dead, 1);
+    OK(answers(NULL));
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    OK(!bind(fd, (struct sockaddr *)&at, sizeof at) && !listen(fd, 4));
+    begun = now_s();
+    OK(answers(NULL) && now_s() - begun > 4 && now_s() - begun < 7);
+    close(fd);
+    setenv("DBUS_SESSION_BUS_ADDRESS", bus, 1);
+    free(bus);
+}
 static void test_portals(void) {
     char want[300];
+    nobody_there();
     OK(portal_color_scheme() == 0);
     portal_on_color_scheme(on_scheme, NULL);
     saw.n = 0;
@@ -869,6 +1197,7 @@ static void test_portals(void) {
     portal_open_files(false, on_files, NULL);
     UNTIL(saw.n == 1);
     OK(saw.number == -1);
+    the_way_out();
     ask("stop('portal')");
 }
 
@@ -1028,6 +1357,8 @@ int main(int argc, char **argv) {
             free(secret_read(argv[3], "k", &is));
             return 30 + (int)is;
         }
+        if (argc > 2 && !strcmp(argv[2], "--no-chip")) return secret_tpm_path = getenv("TEST_TPM"), !(secret_file_stuck() && !secret_set("other", "k", "v") && strstr(secret_why(), "security chip") && secret_guard() == GUARD_CHIP);
+        if (argc > 2 && !strcmp(argv[2], "--anew")) return secret_tpm_path = getenv("TEST_TPM"), (int)secret_begin_anew();
         if (argc > 2 && !strcmp(argv[2], "--write-secret")) {
             signal(SIGPIPE, SIG_IGN);
             secret_tpm_path = getenv("TEST_TPM");
@@ -1062,6 +1393,7 @@ int main(int argc, char **argv) {
     test_dialogs_alone(); lap("test_dialogs_alone()");
     test_instance(false); lap("test_instance(false)");
     test_file(); lap("test_file()");
+    test_apart(); lap("test_apart()");
     sys_stop();
     test_liar(); lap("test_liar()");
 

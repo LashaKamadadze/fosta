@@ -2,7 +2,10 @@
 // address goes where an address goes, and in the corner the stamp of that
 // address is engraved while it is being typed. When the account works, the
 // stamp is cancelled.
+#include "app/compose.h"
 #include "app/prefs.h"
+#include "app/shell.h"
+#include "net/net.h"
 #include "base/loop.h"
 #include "crypto/crypto.h"
 #include <math.h>
@@ -22,6 +25,7 @@ static struct {
     int ways, way;          // WAY_*, what the server offers, 0: not known; the one that is being tried
     Doing doing, asked;     // asked: what the answer about a foreign server lets go on
     char found[256];        // the server, when it was found from the address
+    bool at_secret;         // the keyboard is in the field for the password: it must not go from under hands that begin to type
     char looked[256];       // the server typed by hand that was looked at last
     bool renew;             // an account that signs in on the page has to do so again: go straight there
     bool named;             // the name was typed, not guessed: letters go out under it
@@ -36,11 +40,11 @@ static struct {
     char seed[256], before[256]; // the stamp now, and the one it is fading from
     double seed_at;
     float height;
-} su;
+} su = {.secret.secret = true};
 
 static const char *text(const Buf *b) { return b->p ? b->p : ""; }
 static void set(Buf *b, const char *s) {
-    if (b->p) wipe(b->p, b->n);
+    if (b->p) wipe(b->p, b->cap);
     b->n = 0;
     if (b->p) b->p[0] = 0;
     if (s) buf_str(b, s);
@@ -89,19 +93,29 @@ static void start(Doing what, int way) {
 static void look(void) {
     su.ways = 0;
     su.how = HOW_PASSWORD;
-    su.chosen = false;
+    su.chosen = su.at_secret = false;
     su.found[0] = 0;
     start(DO_LOOK, 0);
 }
 static bool looked; // the made-up mailbox is there because someone wanted to look around
+static Vec(Draft) before; // letters that were begun before that, by an address that was clicked: they come back as they were, without anything of the demo
+static void demo_forgotten(void *unused) { (void)unused; windows_close(), reader_forget(); }
 static void leave_demo(void) { // it never goes online, so it goes when a real account is tried
     if (!looked) return;
     looked = false;
+    compose_let_go(); // and what was written in it: to made-up people, from a made-up address
+    event_form_shut();
+    contact_form_shut();
     mail_shutdown();
+    demo_home_end();
     app.demo = false;
     app.thread = 0;
     app.selected.n = 0;
+    loop_post(demo_forgotten, NULL);
     mail_init(false);
+    sent_check(), closed_check();
+    for (int i = 0; i < before.n; i++) compose_open(&before.v[i]);
+    vec_free(&before);
     app.query.account = 0;
     app.query.box = SMART_ALL_INBOXES;
     su.dialog = account_count() > 0;
@@ -114,7 +128,7 @@ static void host_of(const char *url, char *out, size_t n) {
 static void take_ways(const SetupState *r) {
     su.ways = r->ways;
     if (!su.by_hand) host_of(r->url, su.found, sizeof su.found);
-    if (!su.chosen && !su.secret.n && page_way()) su.how = HOW_PAGE;
+    if (!su.chosen && !su.secret.n && !su.at_secret && page_way()) su.how = HOW_PAGE;
     if (su.how == HOW_PAGE && !page_way()) su.how = HOW_PASSWORD;
 }
 static void probe_finish(void) {
@@ -157,7 +171,7 @@ static void probe_finish(void) {
 static void fresh(bool dialog) {
     probe_drop();
     set(&su.email, NULL); set(&su.secret, NULL); set(&su.server, NULL); set(&su.user, NULL);
-    su.by_hand = su.named = su.chosen = su.renew = false;
+    su.by_hand = su.named = su.chosen = su.renew = su.at_secret = false;
     su.how = HOW_PASSWORD;
     su.ways = 0;
     su.said[0] = su.seed[0] = su.before[0] = su.found[0] = su.looked[0] = 0;
@@ -196,7 +210,17 @@ static void open_inbox(void) {
 }
 static void look_around(void) {
     leave();
+    for (int i = 0; i < app.composers.n; i++) {
+        Draft d;
+        if (app.composers.v[i]->dead) continue;
+        letter_collect(app.composers.v[i]);
+        draft_copy(&d, &app.composers.v[i]->d);
+        vec_push(&before, d);
+    }
     mail_shutdown();
+    settings_flush();
+    demo_home_begin();
+    settings_anew();
     app.demo = looked = true;
     mail_init(true);
     app.thread = 0;
@@ -351,6 +375,16 @@ static void by_hand(void) {
     set(&su.server, NULL);
     go(ST_SECRET);
 }
+static bool go_alone(float x, float w, bool say, float *y) { // nothing else helps while the desktop is silent
+    UI *ui = app.ui;
+    if (!proxy_unsure()) return false;
+    if (say) *y += para(x, *y, w, T_SMALL, ui->t->text, tr("Your desktop does not say whether there is a proxy. Fosta waits, so that nothing goes past one.")) + 12;
+    const char *alone = tr("Connect without one");
+    const bool yes = ui_button(ui, ID("setup-alone"), rect(x, *y, ui_button_width(ui, IC_NONE, alone, 0), 36), IC_NONE, alone, 0);
+    *y += 48;
+    if (yes) http_without_proxy();
+    return yes;
+}
 static float stage_address(float x, float y, float w) {
     UI *ui = app.ui;
     address_line(x, w, &y, true);
@@ -365,6 +399,7 @@ static float stage_address(float x, float y, float w) {
     } else if (su.said[0]) { y += 4; trouble(su.said, x, w, &y); }
     else y += para(x, y, w, T_SMALL, su.error ? ui->t->danger : ui->t->text2, su.error ? tr(su.error) : tr("The address you write mail with.")) + 20;
     float bw = 0;
+    if (go_alone(x, w, busy, &y) && !busy) look();
     if (!busy && primary("setup-next", su.said[0] ? tr("Try again") : tr("Continue"), x, y, &bw)) {
         if (addr_valid(text(&su.email))) look();
         else { su.error = "An address looks like this: name@example.com."; su.tidy = true; }
@@ -380,7 +415,7 @@ static float stage_address(float x, float y, float w) {
         if (busy) { probe_drop(); su.tidy = true; }
         else leave();
     }
-    if (busy && now_s() - su.step_since > 6) go(ST_SECRET); // slow: nobody has to wait for it, it goes on behind
+    if (busy && !proxy_unsure() && now_s() - su.step_since > 6) go(ST_SECRET); // slow: nobody has to wait for it, it goes on behind
     return y + 36;
 }
 static float stage_secret(float x, float y, float w) {
@@ -389,6 +424,7 @@ static float stage_secret(float x, float y, float w) {
     address_line(x, w, &y, false);
     y += 4;
     if (su.said[0]) trouble(su.said, x, w, &y);
+    go_alone(x, w, !su.said[0], &y);
     bool enter = false;
     int way = page_way();
     if (su.tidy) {
@@ -403,9 +439,7 @@ static float stage_secret(float x, float y, float w) {
         else ui_focus(ui, su.by_hand ? ID("setup-server") : su.how == HOW_PAGE ? ID("setup-sign-in") : ID("setup-secret"));
     }
     if (su.by_hand) {
-        bool side = w > 420;
-        float half = side ? floorf((w - 12) / 2) : w, y2 = y;
-        int sf = labelled("setup-server", "Server", &su.server, (FieldOpt){.placeholder = "mail.example.com"}, x, half, &y);
+        int sf = labelled("setup-server", "Server", &su.server, (FieldOpt){.placeholder = "mail.example.com"}, x, w, &y);
         if (sf & FIELD_ENTER) {
             if (su.secret.n) enter = true;
             else ui_focus(ui, su.how == HOW_PAGE ? ID("setup-sign-in") : ID("setup-secret"));
@@ -417,7 +451,6 @@ static float stage_secret(float x, float y, float w) {
             start(DO_LOOK, 0);
             memcpy(su.said, said, sizeof said);
         }
-        enter |= labelled("setup-user", "User name, if another", &su.user, (FieldOpt){.placeholder = text(&su.email)}, side ? x + half + 12 : x, half, side ? &y2 : &y) & FIELD_ENTER;
     }
     // The server's own page comes first where there is one: then no password ever comes near this program
     const char *kinds[3];
@@ -439,7 +472,8 @@ static float stage_secret(float x, float y, float w) {
         y += para(x, y, w, T_BODY, ui->t->text, way == WAY_BROWSER ? tr("The sign-in page of your mail server opens in your browser. Fosta never sees your password.")
                                               : tr("You sign in on the page of your mail server and confirm a code there. Fosta never sees your password.")) + 12;
     } else {
-        int f = field(ID("setup-secret"), rect(x, y, w, 36), &su.secret, (FieldOpt){.placeholder = su.how == HOW_TOKEN ? tr("Paste the token") : tr("Password or app password"), .password = true, .type = T_BODY});
+        int f = field(ID("setup-secret"), rect(x, y, w, 36), &su.secret, (FieldOpt){.placeholder = su.how == HOW_TOKEN ? tr("Paste the token") : tr("Password or app password"), .password = true, .select_all_on_focus = true, .type = T_BODY});
+        su.at_secret = ui_has_focus(ui, ID("setup-secret"));
         pref_name(ID("setup-secret"), rect(x, y, w, 36), su.how == HOW_TOKEN ? tr("Access token") : tr("Password"), su.how == HOW_TOKEN ? tr("Paste the token") : tr("Password or app password"));
         enter |= f & FIELD_ENTER;
         if (f & FIELD_CHANGED) su.error = NULL;
@@ -448,6 +482,7 @@ static float stage_secret(float x, float y, float w) {
         else y += para(x, y, w, T_SMALL, ui->t->text2, su.how == HOW_TOKEN ? tr("Your mail provider gives out tokens in the security settings of your account.")
                        : tr("If you sign in with a second step, make an app password in the settings of your account and use it here.")) + 4;
         y += 8;
+        if (su.by_hand) enter |= labelled("setup-user", "User name, if another", &su.user, (FieldOpt){.placeholder = text(&su.email)}, x, w, &y) & FIELD_ENTER; // behind the password: where few need it nobody types that into it by mistake, for all to read
     }
     // Where it will be kept, plainly
     const char *kept = !k->known ? " " : page ? arena_printf(&ui->frame, "%s %s", tr("Fosta gets a permission instead, which you can take back at your mail server."), keeping_text())
@@ -468,7 +503,7 @@ static float stage_secret(float x, float y, float w) {
 }
 // A server that takes the call and says nothing: the wait can be long, and nobody should have to wonder
 static void silence(float x, float w, float *y) {
-    if (!su.probe || su.probe->done || now_s() - su.step_since < 10) return;
+    if (!su.probe || su.probe->done || now_s() - su.step_since < 10 || proxy_unsure()) return; // then it is not the server
     UI *ui = app.ui;
     const char *at = strrchr(text(&su.email), '@'), *where = server() ? server() : su.found[0] ? su.found : at ? at + 1 : "";
     const char *line = arena_printf(&ui->frame, tr("%s does not answer yet."), where);
@@ -498,6 +533,7 @@ static float stage_work(float x, float y, float w) {
         if (now) silence(x + 30, w - 30, &y);
     }
     y += 20;
+    go_alone(x, w, true, &y);
     const char *stop = tr("Cancel");
     if (ui_button(ui, ID("setup-stop"), rect(x, y, ui_button_width(ui, IC_NONE, stop, 0), 36), IC_NONE, stop, 0) || ui_key(ui, KEY_ESC, 0)) { probe_drop(); go(ST_SECRET); return y + 36; }
     ui_repaint_in(ui, .1);
@@ -522,6 +558,7 @@ static float stage_page(float x, float y, float w) {
     if (!p || !p->visit[0]) {
         waiting(x, w, &y, p && p->step >= 2 ? tr("Signing in") : tr("Asking the server for its sign-in page"));
         silence(x + 24, w - 24, &y);
+        go_alone(x, w, true, &y);
     }
     else if (!p->code[0]) {
         y += para(x, y, w, T_BODY, ui->t->text, tr("The sign-in page is open in your browser. When you have signed in there, Fosta goes on by itself.")) + 16;
@@ -540,7 +577,7 @@ static float stage_page(float x, float y, float w) {
         ui_text(ui, rect(x + 20, y, box.w - 68, ch), T_HERO, ui->t->text, -1, p->code);
         ui_access(ui, ID("setup-code"), rect(x + 20, y, box.w - 68, ch), "label", p->code, NULL);
         if (ui_icon_button(ui, ID("setup-copy"), rect(x + box.w - 44, y + (ch - 32) / 2, 32, 32), IC_COPY, tr("Copy the code"), BTN_QUIET)) {
-            clip_set(&(ClipItem){"text/plain;charset=utf-8", p->code, strlen(p->code)}, 1);
+            clip_set((ClipItem[]){{"text/plain;charset=utf-8", p->code, strlen(p->code)}, CLIP_SECRET}, 2);
             ui_toast(ui, tr("Copied"), NULL, NULL, NULL);
         }
         y += ch + 12;

@@ -96,12 +96,13 @@ static void emit(Glyphs *out, const Shape *sh, Face *f, TextStyle st, float *pen
         vec_push(out, g);
     }
 }
+static Vec(Ch) chars; // what shape_piece works with, kept from one time to the next
+static Vec(u32) cps;
+static Vec(int) at;
+static Shape sh;
+static Glyphs made;
 // One stretch of one direction. The characters around it decide how its ends join.
 static void shape_piece(TextStyle st, const char *s, int n, int from, int to, int origin, bool rtl, Glyphs *out, float *pen) {
-    static Vec(Ch) c;
-    static Vec(u32) cps;
-    static Vec(int) at;
-    static Shape sh;
     if (rough) {
         for (int i = from, next; i < to; i = next) {
             next = text_next_cluster(s, to, i);
@@ -111,7 +112,7 @@ static void shape_piece(TextStyle st, const char *s, int n, int from, int to, in
         }
         return;
     }
-    c.n = 0;
+    chars.n = 0;
     int cluster = from, han = 0;
     for (const char *p = s + from, *end = s + to; p < end;) {
         int byte = (int)(p - s);
@@ -119,34 +120,34 @@ static void shape_piece(TextStyle st, const char *s, int n, int from, int to, in
         bool first = byte >= cluster;
         if (first) cluster = text_next_cluster(s, to, byte);
         if ((cp < 32 && cp != '\t') || (cp >= 0x7F && cp < 0xA0) || cp == 0x2028 || cp == 0x2029) cp = 0x2060; // has a place, but no width
-        vec_push(&c, ((Ch){.cp = cp, .byte = byte, .first = first, .script = uni(cp)->script}));
+        vec_push(&chars, ((Ch){.cp = cp, .byte = byte, .first = first, .script = uni(cp)->script}));
     }
     Face *main = style_face(st), *last = NULL;
-    for (int i = 0, j; i < c.n; i = j) {
-        for (j = i + 1; j < c.n && !c.v[j].first; j++) {}
-        Face *f = pick_face(c.v + i, j - i, st, main, last, s, n, &han);
-        for (int k = i; k < j; k++) { c.v[k].face = f; if (k > i) c.v[k].byte = c.v[i].byte; }
+    for (int i = 0, j; i < chars.n; i = j) {
+        for (j = i + 1; j < chars.n && !chars.v[j].first; j++) {}
+        Face *f = pick_face(chars.v + i, j - i, st, main, last, s, n, &han);
+        for (int k = i; k < j; k++) { chars.v[k].face = f; if (k > i) chars.v[k].byte = chars.v[i].byte; }
         last = f;
     }
     int script = SC_COMMON; // what has no script of its own goes with what is before it, or else after it
-    for (int i = c.n - 1; i >= 0; i--) if (c.v[i].script > SC_INHERITED) script = c.v[i].script;
-    for (int i = 0; i < c.n; i++) { if (c.v[i].script > SC_INHERITED) script = c.v[i].script; else c.v[i].script = (u8)script; }
-    int k = rtl ? c.n : 0;
-    while (rtl ? k > 0 : k < c.n) {
+    for (int i = chars.n - 1; i >= 0; i--) if (chars.v[i].script > SC_INHERITED) script = chars.v[i].script;
+    for (int i = 0; i < chars.n; i++) { if (chars.v[i].script > SC_INHERITED) script = chars.v[i].script; else chars.v[i].script = (u8)script; }
+    int k = rtl ? chars.n : 0;
+    while (rtl ? k > 0 : k < chars.n) {
         int a = k, b = k; // the next item, from the left
-#define SAME(x, y) (c.v[x].face == c.v[y].face && (c.v[x].script == c.v[y].script || (c.v[x].face && c.v[x].face->cbdt.n))) // no face: no font at all was found
-        if (rtl) { a--; while (a > 0 && (!c.v[a].first || (SAME(a - 1, b - 1) && b - a < MAX_ITEM)) && b - a < 2 * MAX_ITEM) a--; k = a; }
-        else { b++; while (b < c.n && (!c.v[b].first || (SAME(b, a) && b - a < MAX_ITEM)) && b - a < 2 * MAX_ITEM) b++; k = b; }
+#define SAME(x, y) (chars.v[x].face == chars.v[y].face && (chars.v[x].script == chars.v[y].script || (chars.v[x].face && chars.v[x].face->cbdt.n))) // no face: no font at all was found
+        if (rtl) { a--; while (a > 0 && (!chars.v[a].first || (SAME(a - 1, b - 1) && b - a < MAX_ITEM)) && b - a < 2 * MAX_ITEM) a--; k = a; }
+        else { b++; while (b < chars.n && (!chars.v[b].first || (SAME(b, a) && b - a < MAX_ITEM)) && b - a < 2 * MAX_ITEM) b++; k = b; }
 #undef SAME
-        Face *f = c.v[a].face;
+        Face *f = chars.v[a].face;
         if (!f) continue;
         cps.n = at.n = 0;
-        for (int i = a; i < b; i++) { vec_push(&cps, c.v[i].cp); vec_push(&at, c.v[i].byte - origin); }
-        int end = b < c.n ? c.v[b].byte : to;
-        shape_run(f, st, f->cbdt.n ? SC_COMMON : c.v[a].script, rtl, cps.v, at.v, b - a, neighbour_join(s, n, c.v[a].byte, -1), neighbour_join(s, n, end, 1), &sh);
+        for (int i = a; i < b; i++) { vec_push(&cps, chars.v[i].cp); vec_push(&at, chars.v[i].byte - origin); }
+        int end = b < chars.n ? chars.v[b].byte : to;
+        shape_run(f, st, f->cbdt.n ? SC_COMMON : chars.v[a].script, rtl, cps.v, at.v, b - a, neighbour_join(s, n, chars.v[a].byte, -1), neighbour_join(s, n, end, 1), &sh);
         emit(out, &sh, f, st, pen);
     }
-    if (sh.it.cap > 8192) { vec_free(&sh.it); vec_free(&c); vec_free(&cps); vec_free(&at); }
+    if (sh.it.cap > 8192) { vec_free(&sh.it); vec_free(&chars); vec_free(&cps); vec_free(&at); }
 }
 
 // ── The cache of runs ───────────────────────────────────────────
@@ -156,6 +157,10 @@ static int cap, count;
 static size_t bytes;
 static u32 frame;
 
+static void slot_drop(RunSlot *r) {
+    explicit_bzero(r, sizeof *r + (size_t)r->run.n * sizeof(Glyph));
+    free(r);
+}
 static void slots_resize(int size, u32 oldest) {
     RunSlot **t = xcalloc((size_t)size, sizeof *t);
     count = 0;
@@ -163,7 +168,7 @@ static void slots_resize(int size, u32 oldest) {
     for (int i = 0; i < cap; i++) {
         RunSlot *r = slots[i];
         if (!r) continue;
-        if (r->used < oldest) { free(r); continue; }
+        if (r->used < oldest) { slot_drop(r); continue; }
         u32 h = (u32)(r->key >> 9) & (u32)(size - 1);
         while (t[h]) h = (h + 1) & (u32)(size - 1);
         t[h] = r;
@@ -175,7 +180,6 @@ static void slots_resize(int size, u32 oldest) {
     cap = size;
 }
 static const Run *run_of(TextStyle st, const char *s, int n, int from, int to, int dir) { // dir -1: a paragraph of its own
-    static Glyphs g;
     struct { float size, track; u32 bits, ctx; } k = {st.size, st.track, (u32)st.weight | (u32)st.family << 16 | (u32)st.italic << 24 | (u32)st.tabular << 25 | (u32)rough << 26, 3};
     if (dir >= 0) {
         k.ctx = 4 | (u32)dir;
@@ -187,10 +191,10 @@ static const Run *run_of(TextStyle st, const char *s, int n, int from, int to, i
     u32 h = (u32)(key >> 9) & (u32)(cap - 1);
     for (; slots[h]; h = (h + 1) & (u32)(cap - 1)) if (slots[h]->key == key) { slots[h]->used = frame; return &slots[h]->run; }
     float pen = 0;
-    g.n = 0;
+    made.n = 0;
     if (st.size > 0 && st.size < 4096 && to > from) {
-        if (dir >= 0) shape_piece(st, s, n, from, to, from, dir, &g, &pen);
-        else if (!text_may_be_rtl(s, n)) shape_piece(st, s, n, 0, n, 0, false, &g, &pen);
+        if (dir >= 0) shape_piece(st, s, n, from, to, from, dir, &made, &pen);
+        else if (!text_may_be_rtl(s, n)) shape_piece(st, s, n, 0, n, 0, false, &made, &pen);
         else {
             u8 *lv = xmalloc((size_t)n);
             int base = text_base_dir(s, n), max = 1;
@@ -198,20 +202,20 @@ static const Run *run_of(TextStyle st, const char *s, int n, int from, int to, i
             for (int i = 1; i < n; i++) max += lv[i] != lv[i - 1];
             TextPiece *pc = xmalloc((size_t)(max + 1) * sizeof *pc);
             int np = text_visual(s, lv, 0, n, base, pc, max + 1);
-            for (int i = 0; i < np; i++) shape_piece(st, s, n, pc[i].from, pc[i].to, 0, pc[i].rtl, &g, &pen);
+            for (int i = 0; i < np; i++) shape_piece(st, s, n, pc[i].from, pc[i].to, 0, pc[i].rtl, &made, &pen);
             free(pc);
             free(lv);
         }
     }
-    RunSlot *r = xmalloc(sizeof *r + (size_t)g.n * sizeof(Glyph));
-    if (g.n) memcpy(r->g, g.v, (size_t)g.n * sizeof(Glyph));
-    r->run = (Run){r->g, g.n, pen, to - from};
+    RunSlot *r = xmalloc(sizeof *r + (size_t)made.n * sizeof(Glyph));
+    if (made.n) memcpy(r->g, made.v, (size_t)made.n * sizeof(Glyph));
+    r->run = (Run){r->g, made.n, pen, to - from};
     r->key = key;
     r->used = frame;
     slots[h] = r;
     count++;
-    bytes += sizeof *r + (size_t)g.n * sizeof(Glyph);
-    if (g.cap > 16384) vec_free(&g);
+    bytes += sizeof *r + (size_t)made.n * sizeof(Glyph);
+    if (made.cap > 16384) vec_free(&made);
     return &r->run;
 }
 static int len_of(const char *s, int n) { return n >= 0 ? s ? n : 0 : s ? (int)strlen(s) : 0; }
@@ -234,6 +238,14 @@ void text_gc(void) {
     int want = 1024;
     while (want < count * 3) want *= 2;
     if (want < cap) slots_resize(want, 0);
+}
+
+void text_wipe(void) {
+    for (int i = 0; i < cap; i++) if (slots[i]) slot_drop(slots[i]), slots[i] = NULL;
+    count = 0, bytes = 0;
+#define WIPE(v_) do { if ((v_).v) explicit_bzero((v_).v, (size_t)(v_).cap * sizeof *(v_).v); vec_free(&(v_)); } while (0)
+    WIPE(chars); WIPE(cps); WIPE(at); WIPE(sh.it); WIPE(made);
+#undef WIPE
 }
 
 // ── Carets ──────────────────────────────────────────────────────

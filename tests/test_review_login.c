@@ -1,4 +1,4 @@
-// uses: base/base.c base/json.c crypto/x509.c crypto/hash.c crypto/curve.c crypto/rsa.c crypto/base64.c crypto/aead.c net/url.c mail/jmap_net.c
+// uses: base/base.c base/json.c crypto/x509.c crypto/hash.c crypto/curve.c crypto/rsa.c crypto/base64.c crypto/aead.c net/url.c mail/jmap_net.c mail/principal.c
 // Where the password goes while a server is being looked for. DNS and HTTP are played
 // by this test, so it sees every request and whether it carried the password.
 #include "mail/jmap.h"
@@ -8,13 +8,18 @@
 
 void jmap_strs_add(Strs *s, const char *x) { vec_push(s, xstrdup(x)); }
 void jmap_strs_free(Strs *s) { for (int i = 0; i < s->n; i++) free(s->v[i]); vec_free(s); }
+// For what a server answers (jmap_net.c): nobody asks it for anything here but where it is
+bool jmap_set_add(Set *s, const char *x) { (void)s; (void)x; return true; }
+bool jmap_set_has(const Set *s, const char *x) { (void)s; (void)x; return true; }
+void jmap_set_free(Set *s) { (void)s; }
 
 typedef struct { const char *host; int open, authed; const char *to, *to_authed, *session; } Site; // the answers without and with a password; to: a redirect
 static const Site *sites;
 static const char *srv_target;
 static char told[512]; // the hosts that got the password, in order
 
-int dns_srv(const char *name, Srv *out, int max) {
+int dns_srv(HttpClient *c, const char *name, Srv *out, int max) {
+    (void)c;
     (void)name; (void)max;
     if (!srv_target) return 0;
     *out = (Srv){.port = 443};
@@ -28,6 +33,7 @@ HttpClient *http_new(void) { return NULL; }
 void http_free(HttpClient *c) { (void)c; }
 void http_abort(HttpClient *c) { (void)c; }
 bool http_stopped(HttpClient *c) { (void)c; return false; }
+bool http_open(HttpClient *c, u64 over) { (void)c; (void)over; return true; }
 static atomic_int meet, there; // so many guesses have to be under way at one time: none of them is answered before
 static atomic_bool apart;
 bool http_do(HttpClient *c, const HttpReq *q, HttpRes *r) {
