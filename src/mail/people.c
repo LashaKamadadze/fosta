@@ -875,7 +875,15 @@ static void here_add(Here *h, int id, const u64 *keys) {
 static void here_look(Here *h, int id) { u64 *keys = here_keys(contact[id]); here_add(h, id, keys); free(keys); }
 // Whom the file means, of those who are here; NULL: somebody new. An address alone does not say who it is: a family has one, an office has one
 // for everybody. So the names have to agree too, and when in doubt they stay two. In this account before any other, or in no other (only)
-static Contact *here_find(const Here *h, const Contact *c, const u64 *keys, int account, bool only) { // keys: his here_keys
+static bool photo_known(const Contact *x, const Contact *c) { // to see whether that one is the same it has to be here
+    if (!c->photo) return true;
+    Image *is = x->photo ? image_hold(x->photo) : NULL;
+    const bool same = is && photo_like(is, c->photo);
+    if (is) image_free(is);
+    return same;
+}
+static Contact *here_find(const Here *h, const Contact *c, const ContactMade *made, int account, bool only) {
+    const u64 *keys = made->keys;
     const int first = dict_get(&h->names, keys[0]), least = only; // groups among groups
     #define EACH(from, x) (int i = from, at; i && (at = h->same.v[i - 1].id, true); i = h->same.v[i - 1].next) if ((x = contact[at]))
     Contact *x;
@@ -896,6 +904,8 @@ static Contact *here_find(const Here *h, const Contact *c, const u64 *keys, int 
     for (int own = 1; own >= least; own--) for EACH(first, x) {
         if ((x->account == account) != own) continue;
         if (c->is_group) { if (*called(c)) return x; continue; }
+        // No name, no address, no number: there is only the rest. Whoever says all of that already is the one; one word more, or another picture, and they are two
+        if (!*called(c) && !c->emails.n && !c->phones.n) { if (!x->emails.n && !x->phones.n && nothing_new(x, c) && photo_known(x, c) && !says_more(x, made->more)) return x; continue; }
         // Without an address: the name, and the number, for an office has one number for many. Who has no number either: the name and the company
         if (!contacts_agree(x, c)) continue;
         if (c->phones.n ? fields_share(&x->phones, &c->phones, true) : !c->emails.n && *called(c) && text_same(x->company, c->company)) return x;
@@ -952,8 +962,21 @@ static void cards_read(ContactFile *f) {
         Arena a = {0};
         const Json *j = card ? json_parse(&a, card, strlen(card)) : NULL;
         c->card = NULL;
+        if (j && str_eq(json_str(j, "@type"), VCARD_BESIDE)) { // of a card without more only what he is called where his links lead: the rest stands in its fields
+            Contact *bare = contact_copy(c);
+            const Json *in = json_get(j, "onlineServices");
+            for (int k = bare->links.n; k-- > 0;) for (const Json *e = in && in->type == J_OBJ ? in->child : NULL; e; e = e->next) if (str_eq(json_str(e, "uri"), bare->links.v[k].value)) { free(bare->links.v[k].label), free(bare->links.v[k].value), vec_del(&bare->links, k); break; }
+            Buf b = {0}, all = {0};
+            json_write(in, &b);
+            buf_fmt(&all, "{\"onlineServices\":%s}", b.n ? b.p : "null");
+            char *made = contact_to_json(bare, NULL);
+            free(card), card = object_patched_json(made, all.p);
+            free(made), buf_free(&b), buf_free(&all), contact_free(bare);
+            j = json_parse(&a, card, strlen(card));
+        }
         if (!j || j->type != J_OBJ) free(card);
         else {
+            f->made[i].was = json_str(j, "uid") ? xstrdup(json_str(j, "uid")) : NULL, f->made[i].as_of = json_str(j, "updated") ? time_parse_iso(json_str(j, "updated")) : 0;
             card_shown(c, card_ours(card));
             f->made[i].uid = uid_new();
             if (json_str(j, "uid")) dict_set(&who, uid_hash(json_str(j, "uid")), i + 1);
@@ -1046,7 +1069,7 @@ static void *file_free(void *user) { // on any thread
     for (int i = 0; i < f->n; i++) {
         contact_free(f->v[i]);
         if (f->made && f->made[i].is) contact_free(f->made[i].is), contact_free(f->made[i].after), free(f->made[i].json);
-        if (f->made) free(f->made[i].keys), free(f->made[i].uid), free(f->made[i].more);
+        if (f->made) free(f->made[i].keys), free(f->made[i].uid), free(f->made[i].more), free(f->made[i].was);
     }
     free(f->v); free(f->made);
     if (f->in) import_free(f->in);
@@ -1143,7 +1166,7 @@ static bool group_elsewhere(Import *x, int i, bool *whole) {
     for (int k = 0; k < c->members.n && all; k++) {
         const int at = -1 - c->members.v[k];
         const Contact *o = at >= 0 && at < f->n ? contact_get(x->out[at]) : NULL;
-        if (o && !g && (g = here_find(&x->here, c, f->made[i].keys, o->account, true))) for (int j = 0; j < g->members.n; j++) dict_set(&in, (u64)g->members.v[j], 1);
+        if (o && !g && (g = here_find(&x->here, c, &f->made[i], o->account, true))) for (int j = 0; j < g->members.n; j++) dict_set(&in, (u64)g->members.v[j], 1);
         all = o && g && dict_get(&in, (u64)o->id);
     }
     dict_free(&in);
@@ -1158,6 +1181,25 @@ static bool group_elsewhere(Import *x, int i, bool *whole) {
     }
     if (missing) *whole = false;
     return missing;
+}
+// Whoever writes out an account and reads that into another one: somebody was changed in the first one since. What the file says of him and his card there does not is old then, and no reason to have him twice.
+// It has to be this very card, by its uid, and both have to say when they were as they are
+static Contact *since_changed(const ContactMade *made, const Contact *c, int account) {
+    if (!made->was || !made->as_of) return NULL;
+    Contact *is = by_uid(account, made->was);
+    if (!is && !str_istarts(made->was, "urn:uuid:")) { // 3.0 is written without it
+        Buf urn = {0};
+        buf_fmt(&urn, "urn:uuid:%s", made->was);
+        is = by_uid(account, urn.p), buf_free(&urn);
+    }
+    if (!is || is->is_group || !(contacts_agree(is, c) || fields_share(&is->emails, &c->emails, false) || fields_share(&is->phones, &c->phones, true))) return NULL;
+    char *card = card_of(is);
+    Arena a = {0};
+    const char *at = json_str(json_parse(&a, card, strlen(card)), "updated");
+    const i64 now = at ? time_parse_iso(at) : 0;
+    const bool later = now > made->as_of || (now == made->as_of && is->card); // the second: by the person just now, and the server has not said so yet
+    arena_free(&a), free(card);
+    return later ? is : NULL;
 }
 static void import_one(Import *x, int i) {
     ContactFile *f = x->f;
@@ -1176,15 +1218,21 @@ static void import_one(Import *x, int i) {
         c->members.n = 0;
         for (int k = 0; k < who.n; k++) if (contact[who.v[k]]->account == home) vec_push(&c->members, who.v[k]); else who.v[left++] = who.v[k];
         who.n = left;
-        Contact *old = here_find(&x->here, c, f->made[i].keys, home, x->only);
+        Contact *old = here_find(&x->here, c, &f->made[i], home, x->only);
         if (x->only && !x->strict && !c->is_group) {
             Contact *o = NULL;
-            for (int a = 0; a < m.accounts.n && !o; a++) if (m.accounts.v[a]->id != x->account) o = here_find(&x->here, c, f->made[i].keys, m.accounts.v[a]->id, true);
+            for (int a = 0; a < m.accounts.n && !o; a++) if (m.accounts.v[a]->id != x->account) o = here_find(&x->here, c, &f->made[i], m.accounts.v[a]->id, true);
             x->out[i] = o ? o->id : 0;
             if (!old && o) { // does it say anything that does not stand there?
                 Contact *b = nothing_new(o, c) ? NULL : contact_with(o, c);
                 if ((!b || !gained(o, b)) && !says_more(o, f->made[i].more)) old = o;
                 if (b) contact_free(b);
+            }
+            Contact *is = NULL;
+            for (int a = 0; a < m.accounts.n && !old && !is; a++) if (m.accounts.v[a]->id != x->account) is = since_changed(&f->made[i], c, m.accounts.v[a]->id);
+            if (is) { // nothing of the file is brought to him, here or there
+                x->out[i] = x->ids[i] = is->id, *import_seen(x, is->id) |= CAME;
+                break;
             }
         }
         if (old && c->members.n && old->account != home) old = NULL;

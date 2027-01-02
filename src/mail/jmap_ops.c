@@ -61,7 +61,7 @@ void jmap_rec_write(const Rec *r, Buf *out) {
     if (r->known) jw_key(&w, "known"), jw_raw(&w, r->known);
     if (o->fresh) jw_kbool(&w, "fresh", true);
     write_some(&w, "refusal", r->refusal);
-    if (o->from) { jw_kint(&w, "from", o->from); write_some(&w, "fromJid", o->from_jid); }
+    if (o->from || o->from_jid) { jw_kint(&w, "from", o->from); write_some(&w, "fromJid", o->from_jid); } // 0: it was taken back, and its mark is made of the other one
     if (o->quiet) jw_kbool(&w, "quiet", true);
     if (o->apart) jw_kbool(&w, "apart", true);
     if (o->type == OP_ANSWER) for (int i = 0; i < COUNT(o->seen); i++) { char key[8]; snprintf(key, sizeof key, "seen%d", i); jw_kint(&w, key, o->seen[i]); }
@@ -530,7 +530,7 @@ static void nameless(Acc *a, Rec *r, const char *ref) {
     char name[24];
     snprintf(name, sizeof name, "%.*s", (int)MIN(strcspn(ref, "/"), sizeof name - 1), ref);
     if (jmap_set_has(&a->nothing, name)) { drop_op(a, r); return; }
-    jmap_rec_failed(a, r, tr("Something you changed just before Fosta closed did not reach the server. Look at it, and change it again."));
+    jmap_rec_failed(a, r, r->late ? tr("Something you changed just before Fosta closed did not reach the server. Look at it, and change it again.") : tr("Something you changed did not reach the server. Look at it, and change it again."));
 }
 static void refusal_put(Acc *a, Rec *r) { // before it is written: what jmap_run_unlocked finds on the disk is known here
     pthread_mutex_lock(&a->mu);
@@ -885,6 +885,32 @@ bool jmap_calls_off(const Rec *r, const Rec *made) {
     const Op *o = r->op, *m = made->op;
     return o->type == OP_DEL && o->back && m->type == OP_PUT && m->temp > 0 && m->temp == o->temp && str_eq(m->kind, o->kind); // one of an earlier version has no number: it gets it at the start (adopt)
 }
+// It was refused, for certain nothing of it is there, and the person takes it back before he has heard so: then nobody has to hear it, and no order is left. Both records go in one step, or the next run
+// would tell it, or ask for what never was
+static bool never_heard(Acc *a, Rec *r) {
+    const Op *o = r->op;
+    Rec *made = NULL;
+    if (!o->back || o->temp <= 0 || o->n != 1) return false;
+    pthread_mutex_lock(&a->mu);
+    for (int i = 0; i < a->refused.n && !made; i++) {
+        Rec *x = a->refused.v[i];
+        if (x->tried || !(jmap_calls_off(r, x) || (o->type == OP_DESTROY && x->op->type == OP_BRING && x->op->temp == o->temp))) continue;
+        made = x;
+        vec_del(&a->refused, i);
+    }
+    pthread_mutex_unlock(&a->mu);
+    if (!made) return false;
+    char make[60], back[60];
+    key_of(a, made, make), key_of(a, r, back);
+    jmap_db_together(jmap_ops_db(), true);
+    jmap_db_del(jmap_ops_db(), make);
+    jmap_db_del(jmap_ops_db(), back);
+    jmap_db_together(jmap_ops_db(), false);
+    jmap_rec_forget(a, made), jmap_rec_forget(a, r);
+    jmap_post_done(a, made->uid), jmap_post_done(a, r->uid);
+    jmap_rec_free(made), jmap_rec_free(r);
+    return true;
+}
 static bool taken_home(const Acc *a, const Rec *made) { for (int i = 0; i < a->ops.n; i++) if (jmap_calls_off(a->ops.v[i], made)) return true; return false; }
 void jmap_ops_take(Acc *a, Rec *r) {
     Op *o = r->op;
@@ -977,6 +1003,7 @@ void jmap_ops_take(Acc *a, Rec *r) {
         snprintf(ref, sizeof ref, "#%d", o->temp);
         if (jmap_set_has(&a->nothing, ref)) nothing_behind(a, o->temp), jmap_set_del(&a->nothing, ref);
     }
+    if (never_heard(a, r)) return;
     for (int i = 0; o->back && i < a->ops.n; i++) { // a move is called off: what was to be made here first
         Rec *made = a->ops.v[i];
         if (!jmap_calls_off(r, made)) continue;
@@ -1533,7 +1560,19 @@ static void unheard(Acc *a, Rec *r) {
     else if (r->unheard > 1) jmap_step_aside(r, (double)((i64)jmap_answer_in << MIN(r->unheard, 7)));
     log_msg("ops: never answered, %d times", r->unheard);
 }
-bool jmap_ops_unheard(const Acc *a) { for (int i = 0; i < a->ops.n; i++) if (a->ops.v[i]->unheard > 1 && !a->ops.v[i]->over) return true; return false; }
+bool jmap_ops_unheard(const Acc *a) { for (int i = 0; i < a->ops.n; i++) if ((a->ops.v[i]->unheard > 1 || (a->ops.v[i]->unsaid && a->trouble_at && now_s() - a->trouble_at >= 10)) && !a->ops.v[i]->over) return true; return false; } // not a word about a hiccup
+// As long as nobody can say whether it is still the same server (Acc.blind) an order waits that names something by the word of the one before, or that may have reached that one: "Archive" is a mailbox
+// of every server, and asked about a letter that went another one would say that it did not. What goes on: a mark on a letter, for each of those is looked at by itself; what was ordered since the
+// mailboxes of the one that answers are shown; and a letter that was written here, and names nothing there
+bool jmap_blind_holds(const Acc *a, const Rec *r) {
+    const Op *o = r->op;
+    if (!a->blind || r->refusal || r->over || o->type == OP_KEYWORDS) return false;
+    if (o->type == OP_ANSWER || ((o->type == OP_PUT || o->type == OP_DEL) && !str_eq(o->kind, "Identity"))) return true; // events, contacts, and what they lie in: of those nobody can say anything, and a new one would be put into a calendar of this name
+    if (!a->blind_from) return true;
+    if (r->key > a->blind_from) return false;
+    if (!is_letter(o->type) && o->type != OP_DRAFT) return true;
+    return r->tried || r->some || r->email_jid || r->submission || r->main_jid || r->answers || r->forwards || r->replaces.n || o->n;
+}
 static bool on_letters(Acc *a, int i) { return a->ops.v[i]->op->type <= OP_DESTROY && !jmap_behind_bring(a, a->ops.v[i]) && !steps_aside(a->ops.v[i]) && !barred(a, a->ops.v[i]); } // and all of them are here
 static Net run_looked(Acc *a, int *at_op) { // the op at this place, and what fits into the same question
     const int first = *at_op;
@@ -1982,6 +2021,7 @@ static Net conclude(Acc *a, Rec *r, Net n, const char *why, bool passing, Type t
     if (n == NET_OK) { merge_note(a, r, true); object_done(a, r); a->want |= 1u << t; a->served = now_s(); return NET_OK; }
     if (n != NET_REFUSED) return n;
     if (passing && jmap_once_more(a, r)) return NET_LATER;
+    if (!passing && r->op->type == OP_PUT && !r->op->n) r->tried = false; // by its own word nothing of it is there
     jmap_rec_failed(a, r, why);
     jmap_state_forget(a, t); // everything of this kind again: the interface shows something that did not happen
     a->want |= 1u << t;
@@ -2128,7 +2168,7 @@ static const char TELLS_ALL[] = "Nothing was sent: your mail server would tell g
 static const char ALL_THE_TIME[] = "Somebody else is changing this event at the same time. Look at it, and do it again.";
 // On the disk for certain before the request leaves: what a power cut takes from there would be said to the guests a second time, or would stay away
 // What goes along with it is marked in the same step: all of them were sent, or none
-static bool noted(Acc *a, const Rec *r, bool sent) {
+static bool noted(Acc *a, Rec *r, bool sent) {
     char key[60];
     Buf there = {0}, want = {0};
     jmap_db_together(jmap_ops_db(), true);
@@ -2146,7 +2186,7 @@ static bool noted(Acc *a, const Rec *r, bool sent) {
     jmap_rec_write(r, &want);
     const bool is = jmap_db_get(jmap_ops_db(), key, &there) && there.n == want.n && !memcmp(there.p, want.p, want.n) && jmap_db_commit(jmap_ops_db(), true); // the store may have refused it
     buf_free(&there); buf_free(&want);
-    if (!is) log_msg("ops: the order is not on the disk for certain, so it waits");
+    if (!is) { log_msg("ops: the order is not on the disk for certain, so it waits"); a->no_room = true, jmap_step_aside(r, 5); } // it alone, and not the whole account with it
     return is;
 }
 // They end in one step: an order that was left over would be sent once more
@@ -2274,6 +2314,7 @@ static char *prepare(Acc *a, Arena *arena, Type t, const char *id, const char *j
             if (!uid && jmap_set_has(&a->known[t], x->key)) uid = json_str(jmap_stored(a, arena, T_CONTACT, x->key), "uid"); // what is no id of the server's is a uid already
             if (uid) x->key = arena_strndup(arena, uid, strlen(uid));
         }
+    if (make && t == T_EVENT) j = jmap_event_new_style(arena, j);
     if (t == T_EVENT && a->old_calendar) {
         JW w = {0};
         jmap_event_old_style(arena, j, &w);
@@ -2421,23 +2462,73 @@ static Net all_asked(Acc *a, Arena *arena, Type t, const char *uid, const Json *
 static char *event_files_inside(Acc *a, char *json);
 static void files_keep(Acc *a, Type t, const char *id);
 static char *event_numbered(Acc *a, Rec *r, char *json);
-static bool says_all(const Json *there, const Json *card) { // is nothing lost when that one stands for this card? Of a picture nobody can tell by its name, and those in a group are no news to jmap_card_news
-    if (!there || !card || json_get(card, "media") || !str_eq(json_str(there, "kind"), json_str(card, "kind")) || jmap_card_news(there, card)) return false;
+static Net files_kept(Acc *a, Rec *r, int t, const char *made, bool *all, bool *given);
+static bool any_file(const char *json) { return strstr(json, "\"links\"") || strstr(json, "\"media\""); }
+// A card that moves bears a mark of this very order, in the property that says which program has made the card: no other card can have it, whatever the server makes of the rest
+static void move_mark(const Rec *r, char out[48]) {
+    char of[700];
+    u8 sum[32];
+    snprintf(of, sizeof of, "%llu %s %.600s", (unsigned long long)r->key, r->from_whose, r->op->from_jid ? r->op->from_jid : "");
+    sha256(of, strlen(of), sum);
+    const int n = snprintf(out, 48, "%s/", APP_NAME);
+    for (int i = 0; i < 12; i++) snprintf(out + n + 2 * i, 3, "%02x", sum[i]);
+}
+static char *card_marked(Arena *arena, const Rec *r, char *json) { // takes it
+    char mark[48];
+    JW w = {0};
+    move_mark(r, mark);
+    jw_obj(&w); jw_kstr(&w, "prodId", mark); jw_end_obj(&w);
+    Buf b = {0};
+    json_write(jmap_json_patched(arena, json_parse(arena, json, strlen(json)), json_parse(arena, w.b.p, w.b.n)), &b);
+    free(json), buf_free(&w.b);
+    return b.p;
+}
+static const char *kind_of(const Json *card) { const char *k = json_str(card, "kind"); return k ? k : "individual"; } // RFC 9553, 2.1.4: some servers write it down
+static bool says_all(const Json *there, const Json *card) { // is nothing lost when that one stands for this card? Its pictures are compared by themselves (files_kept), and those in a group are no news to jmap_card_news
+    if (!there || !card || !str_eq(kind_of(there), kind_of(card)) || jmap_card_news(there, card)) return false;
     const Json *in = json_get(card, "members");
     for (const Json *x = in ? in->child : NULL; x; x = x->next) if (!json_get(json_get(there, "members"), x->key)) return false;
     return true;
+}
+// The answer was lost, and the server throws away our mark and a part of the card: then nobody can say whether one that lies there is the one that we have made, and a second one was made. Now it can be
+// seen what this server makes of it. One that is the same to the letter takes its place, whoever has made it: nothing is lost with the second
+static char *card_bare(Arena *arena, const Json *card) {
+    static const char none[] = "{\"id\":null,\"blobId\":null,\"created\":null,\"updated\":null,\"prodId\":null}";
+    Buf b = {0};
+    json_write(jmap_json_patched(arena, card, json_parse(arena, none, sizeof none - 1)), &b);
+    return b.p;
+}
+static void card_once(Acc *a, const Rec *r, const Strs *like, char **made) {
+    Arena arena = {0};
+    const Json *is = NULL, *x = NULL;
+    char mark[48], why[ERR_TEXT] = "";
+    bool passing;
+    move_mark(r, mark);
+    if (object_now(a, &arena, T_CONTACT, *made, NULL, &is) == NET_OK && is && !str_eq(json_str(is, "prodId"), mark)) {
+        char *own = card_bare(&arena, is);
+        for (int i = 0; i < like->n; i++) {
+            if (str_eq(like->v[i], *made) || object_now(a, &arena, T_CONTACT, like->v[i], NULL, &x) != NET_OK || !x) continue;
+            char *its = card_bare(&arena, x);
+            const bool same = str_eq(own, its) && set_one(a, CAP_CONTACTS, r->op->kind, "destroy", *made, NULL, NULL, NULL, why, &passing, NULL) == NET_OK;
+            free(its);
+            if (same) { free(*made), *made = xstrdup(like->v[i]); break; }
+        }
+        free(own);
+    }
+    arena_free(&arena);
 }
 // One object made (made: its id) or changed
 static Net put_object(Acc *a, Rec *r, int t, const char *src, bool make, char **made_, char why[ERR_TEXT], bool *passing_) {
     Op *o = r->op;
     char bad[128], *made = NULL;
+    Strs like = {0}; // of this uid, and nobody can say whose
     bool passing = false;
     int looked = 0;
     Net n = NET_REFUSED;
     bool before = a->old_calendar;
     // Of an earlier run, and nothing says that it was tried: the power may have taken that note. Its uid is asked for first, or an event would be made twice, and its guests
     // invited twice. What has that uid is ours where it was invented here for this one. An event from a file or an invitation has brought its own, and somebody else may have it: taken
-    // for ours the original would be changed, or deleted, with the copy (674). An event that moves here has kept its uid (run_move), and that it was tried is certain on the disk before it goes (noted); of a contact it is not
+    // for ours the original would be changed, or deleted, with the copy (674). An event that moves here has kept its uid (run_move), and that it was tried is certain on the disk before it goes (noted). So it is with a contact, but one that an earlier version has begun is looked for all the same
     const bool unsure = make && r->late && !r->tried && (!o->from || t == T_CONTACT), invented = o->fresh || t != T_EVENT;
     int other = 0; // so often something else had changed there meanwhile
     for (int pass = 0; pass < 2; pass++) {
@@ -2457,6 +2548,7 @@ static Net put_object(Acc *a, Rec *r, int t, const char *src, bool make, char **
         }
         if (!json && a->names_all) { arena_free(&arena); n = NET_REFUSED, passing = a->soft, snprintf(why, ERR_TEXT, "%s", tr(TELLS_ALL)); break; }
         if (!json) { arena_free(&arena); if (told != NET_OK) n = told, passing = told == NET_REFUSED; snprintf(why, ERR_TEXT, "%s", told != NET_OK ? tr("The server gave no answer to this.") : tr("This cannot be read.")); break; }
+        if (make && o->from && t == T_CONTACT) json = card_marked(&arena, r, json);
         bool nameless_kind = t == T_CALENDAR || t == T_IDENTITY;
         if (make && r->tried && nameless_kind) {
             n = made_before(a, r, t, json_parse(&arena, json, strlen(json)), &made, why, &passing);
@@ -2515,17 +2607,26 @@ static Net put_object(Acc *a, Rec *r, int t, const char *src, bool make, char **
                     n = NET_REFUSED, passing = true;
                     break;
                 }
-                const bool moved = unsure && o->from;
+                const bool home = !o->from && o->from_jid, moved = t == T_CONTACT && (o->from || home); // home: it was taken back, and what is ours is deleted: then only the mark counts, for another computer may have moved the very same one, and it is nowhere else
                 bool silence = false;
                 for (const Json *id = ids ? ids->child : NULL; id && !made && n == NET_OK; id = id->next) {
                     Since is = SINCE;
                     if (id->type != J_STR || (binds(t) && jmap_strs_has(&r->before, id->str))) continue; // others_noted
                     if (!unsure && jmap_set_has(&a->known[t], id->str)) n = made_since(a, o->kind, JMAP_TYPES[t].cap, r->since, id->str, &is);
-                    if (moved && n == NET_OK) { // the note of our try may be lost, or there was none, and another computer has put this one here meanwhile: with the one that moves what only that one says would be deleted. So it is ours only when it says all of it
+                    if (moved && n == NET_OK) { // another computer may have put this one here meanwhile: with the one that moves what only that one says would be deleted. So it is ours when it bears our mark. A server may
+                        // have thrown that away: then only when it says all of it, and has the same pictures
                         const Json *now = NULL;
+                        char mark[48];
+                        move_mark(r, mark);
                         n = object_now(a, &arena, (Type)t, id->str, NULL, &now);
                         if (n == NET_REFUSED) { silence = true; break; }
-                        if (n != NET_OK || !says_all(now, json_parse(&arena, json, strlen(json)))) continue;
+                        if (n == NET_OK && str_eq(json_str(now, "prodId"), mark)) { made = xstrdup(id->str); break; }
+                        if (n == NET_OK && !home && !says_all(now, json_parse(&arena, json, strlen(json)))) { jmap_strs_add(&like, id->str); continue; }
+                        if (n != NET_OK || (home && !says_all(now, json_parse(&arena, json, strlen(json))))) continue;
+                        if (home) { a->like_it = true; continue; }
+                        bool all = true, given = true;
+                        if (any_file(o->json) && (n = files_kept(a, r, t, id->str, &all, &given)) == NET_REFUSED) { silence = true; break; }
+                        if (n != NET_OK || !all) continue;
                     }
                     if (n == NET_OK && is != NOT_SINCE && (invented || same_place(in, id->str, uid->str, json_parse(&arena, json, strlen(json))))) made = xstrdup(id->str); // one that has come since into another calendar is somebody else's as well (674)
                 }
@@ -2548,8 +2649,9 @@ static Net put_object(Acc *a, Rec *r, int t, const char *src, bool make, char **
             const Set *k = &a->known[t];
             for (u32 i = 0; nameless_kind && i < k->cap; i++) if (jmap_set_at(k, i)) jmap_strs_add(&r->before, jmap_set_at(k, i));
             r->tried_at = time(NULL);
-            if (t == T_EVENT && !noted(a, r, true)) { r->tried = false; jmap_rec_save(a, r); free(json); arena_free(&arena); n = NET_LATER; break; }
-            if (t != T_EVENT) jmap_rec_save(a, r);
+            const bool sure = t == T_EVENT || o->from; // of what moves the original goes afterwards: the next run has to know that this one may be there
+            if (sure && !noted(a, r, true)) { r->tried = false; jmap_rec_save(a, r); free(json); arena_free(&arena); n = NET_LATER; break; }
+            if (!sure) jmap_rec_save(a, r);
             if (nameless_kind) mail_to_disk(); // it has no uid by which it could be found again: without this note it would be made twice after a power cut. Calendars and addresses are made one at a time
         }
         if (!make && t == T_EVENT && strstr(json, "\"excluded\":true")) files_keep(a, T_EVENT, o->jids[0]); // a day that is deleted takes its files with it
@@ -2574,6 +2676,8 @@ static Net put_object(Acc *a, Rec *r, int t, const char *src, bool make, char **
     }
     if (n != NET_OK) a->old_calendar = before;
     free(a->only_in), a->only_in = NULL, a->base = NULL;
+    if (made && like.n && n == NET_OK && !a->found) card_once(a, r, &like, &made);
+    jmap_strs_free(&like);
     if (made && make && o->from && !str_eq(r->ours, made)) free(r->ours), r->ours = xstrdup(made), jmap_rec_save(a, r); // files_kept looks at it next, perhaps more than once
     *made_ = made;
     *passing_ = passing;
@@ -2733,7 +2837,6 @@ static Net files_kept(Acc *a, Rec *r, int t, const char *made, bool *all, bool *
     arena_free(&arena);
     return n;
 }
-static bool any_file(const char *json) { return strstr(json, "\"links\"") || strstr(json, "\"media\""); }
 // Made here, looked at, and only then the old one may go
 static Net run_move(Acc *a, Rec *r, int t) {
     Op *o = r->op;
@@ -3324,7 +3427,7 @@ static Net run_put(Acc *a, Rec *r) {
     a->with = with, a->n_with = along, a->found = false, a->overruled = false;
     a->asks = o->apart;
     const bool home = make && r->tried && taken_home(a, r); // it was to move here, and lies where it was: it is only looked whether an earlier try got through. Made anew its guests would be invited, and where the server takes no second one of this uid that which was here before would stand for it, and be deleted
-    a->ends = (off && make) || home;
+    a->ends = (off && make) || home, a->like_it = false;
     char *shown = xstrdup(all ? all : o->json);
     Net n = NET_OK;
     for (int again = 0; again < 4 && !done; again++) { // somebody may be asked to a single day at another computer in this very moment: then it is split after all
@@ -3355,6 +3458,7 @@ static Net run_put(Acc *a, Rec *r) {
         if (r->tried_at > time(NULL)) r->tried_at = time(NULL), jmap_rec_save(a, r); // the clock was ahead then: from now on, or it would wait until that day
         const i64 settled = r->tried_at + jmap_settle;
         if (r->tried && settled > time(NULL)) { if (home) r->again = settled; return home ? NET_OK : NET_LATER; } // nobody knows whether the server is still at it
+        if (a->like_it) { Arena arena = {0}; const char *name = json_str(json_get(json_parse(&arena, o->json, strlen(o->json)), "name"), "full"); jmap_maybe_twice(a, name && *name ? name : tr("Contact")); arena_free(&arena); }
         never_was(a, o); drop_op(a, r);
         return NET_OK;
     }
@@ -3610,7 +3714,7 @@ static bool waits(Acc *a, Rec *r, bool leaving) { // a letter that can still be 
     if (barred(a, r)) return true;
     if (r->op->type == OP_WITHDRAW || r->op->type == OP_PUT || r->op->type == OP_DRAFT || r->op->type == OP_FILED || r->op->type == OP_UNSEND) if (r->again > time(NULL)) return true;
     for (int i = 0; r->op->n && *r->op->jids[0] == '#' && r->op->type >= OP_PUT && i < a->ops.n && a->ops.v[i] != r; i++) // what is to be done with something that waits for its files
-        if (a->ops.v[i]->op->type == OP_PUT && !a->ops.v[i]->op->n && a->ops.v[i]->op->temp == atoi(r->op->jids[0] + 1)) return true;
+        if (!a->ops.v[i]->over && a->ops.v[i]->op->type == OP_PUT && !a->ops.v[i]->op->n && a->ops.v[i]->op->temp == atoi(r->op->jids[0] + 1)) return true; // over: it is done, and stays only for a full disk. Waiting for that the older change would go after the newer one
     for (int i = 0; str_eq(r->op->kind, "ContactCard") && i < a->ops.n; i++) { // what Undo makes again may not come before the deleting that waits
         if (behind_first(a->ops.v[i]->op) == FIRST_WAITS) return true;
         if (a->ops.v[i] == r) break;
@@ -3618,7 +3722,7 @@ static bool waits(Acc *a, Rec *r, bool leaving) { // a letter that can still be 
     for (int i = 0; r->op->type == OP_SEND && r->op->draft && *r->op->draft->letter == ANSWER_NAME && a->ops.v[i] != r && i < a->ops.n; i++) // an earlier answer to the same: who says yes and then no is not to be heard the other way round
         if (a->ops.v[i]->op->type == OP_SEND && a->ops.v[i]->op->draft && str_eq(a->ops.v[i]->op->draft->letter, r->op->draft->letter)) return true;
     if (r->op->type == OP_BRING || jmap_behind_bring(a, r)) return true; // see jmap_bring_run
-    if (steps_aside(r)) return true;
+    if (steps_aside(r) || jmap_blind_holds(a, r)) return true;
     if ((r->held = !(leaving && now_s() >= a->leave_by) && letter_gap(a, r) > 0)) return true;
     if (r->op->type == OP_WITHDRAW) return false;
     if (lacking(a, r)) return true;
@@ -3682,7 +3786,7 @@ Net jmap_days_heal(Acc *a) { // guests whom the server has lost on some day are 
 }
 Net jmap_ops_run(Acc *a, bool leaving) {
     bool goes = false; // anything at all, or do all of them wait?
-    for (int i = 0; i < a->ops.n && !goes; i++) goes = a->ops.v[i]->op->type == OP_BRING ? a->ops.v[i]->again <= time(NULL) : !waits(a, a->ops.v[i], leaving);
+    for (int i = 0; i < a->ops.n && !goes; i++) goes = a->blind && jmap_blind_holds(a, a->ops.v[i]) ? a->ops.v[i]->aside <= now_s() : a->ops.v[i]->op->type == OP_BRING ? a->ops.v[i]->again <= time(NULL) : !waits(a, a->ops.v[i], leaving); // held: it is looked once more
     Net n = goes ? jmap_sure(a) : jmap_whose(a);
     if (n != NET_OK) return n;
     a->once_more = false;
@@ -3747,13 +3851,13 @@ Net jmap_ops_run(Acc *a, bool leaving) {
     if (n == NET_OK && !leaving) n = jmap_bring_run(a), letters_done(a, NULL, 0, NULL);
     for (int i = 0; a->bar && i < a->ops.n; i++) if (a->ops.v[i]->op->type == OP_BRING) a->ops.v[i]->bar = a->bar, a->ops.v[i]->bar_until = now_s() + 60, a->ops.v[i]->again = MAX(a->ops.v[i]->again, time(NULL) + 60);
     if (a->bar) a->bar = BAR_NONE, n = n == NET_OFFLINE ? NET_OK : n;
-    if (n == NET_OK && !leaving && (a->twins.n || a->twins_late.n)) n = jmap_twins_look(a);
+    if (n == NET_OK && !leaving && !a->blind && (a->twins.n || a->twins_late.n)) n = jmap_twins_look(a);
     queue_weigh(a);
     for (int i = 0; a->ops.n < had && i < a->ops.n && !a->once_more; i++) a->once_more = a->ops.v[i]->op->type != OP_BRING && !waits(a, a->ops.v[i], leaving); // it has waited for a letter that is here now
     // Once for all of them: else a power cut brings the orders back, and carried out once more they put things back to what they were before the person's last change.
     // By the files, not under the lock of the log: the interface may want that
     if (a->carried && mail_to_disk()) a->carried = false;
-    if (n == NET_OK && !leaving) n = jmap_bring_unmark(a);
+    if (n == NET_OK && !leaving && !a->blind) n = jmap_bring_unmark(a);
     jmap_submitting(a, false); // whatever has come between two parts of a letter
     if (n == NET_OK && a->reread.n && (n = jmap_sync_fetch_known(a, (const char *const *)a->reread.v, a->reread.n)) == NET_OK) jmap_strs_free(&a->reread);
     return n;

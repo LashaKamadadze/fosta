@@ -24,6 +24,7 @@ it to the byte. After the example of TigerBeetle. C, libc only; nothing in src/ 
     SIM_SLOW=1                          in every run the disk is slow for 16 to 39 s, and in three of four the program is killed or the power goes just then
     SIM_BUSY=1                          the server says to everything, for half a minute to five, that it is busy: no order may be lost by that
     SIM_MOVES=1                         every run is about letters that go from one account into another
+    SIM_CARDS=1, SIM_EVENTS=1           every run is about contacts, or about events, in two accounts, and another computer writes into the same ones (see "Contacts and events")
     SIM_AT=sent, back or gone           once in every run the power goes in the very moment in which "Sent to" is said, a letter opens again after Undo, or the person deletes his file; with SIM_FULL=1 the disk has room for the letter's words and none for its file. off: the power goes as soon as the program has ended by itself. still: the window stands still for two and a half seconds just after Send
     SIM_CHOICES=1                       every run is about the settings, the lock, the learned words and the list of accounts; also with SIM_SLOW=1 or SIM_FULL=1
     SIM_ROT=1                           in every run the file with the letters (mail-N.log) cannot be read after each end of the program
@@ -103,6 +104,15 @@ was asked about, and a slow line: 98 s was the longest in 6,700 seeds, "Let it b
 **The person** writes one or two letters (somebody in Bcc in a quarter of them, a file in a third, which may be deleted from the disk once the letter is on its
 way), presses Undo within its time or takes the letter back in Sent, decides about one that failed or is in doubt (Try again, Send again, Take back, Let
 it be, nothing), and what comes back is left, sent as it is, or changed and sent as "Letter abc 2". Everything is done by the names on the screen.
+
+**Contacts and events** (cards.h, a part of person.c; things.h, a part of jmap.c). Some lie in two accounts of two servers. The person makes, changes, moves and deletes them, presses Undo and Redo, puts events off,
+changes or deletes one day of a series, answers invitations, and ends the program. Another computer writes into the same ones at the server, also in the middle of a request of ours, deletes them, takes them into the other
+account, or puts one of its own there under the same uid. Each bears a name that nobody changes. The person writes the notes; the other computer the telephone number (the place) and a property that Fosta does not show:
+so it is known whose word went under. The server is made as the real ones are, by the seed: it writes down what kind a card is, drops which program has made it, writes down when it was changed, refuses a second one of the
+same uid, cannot look for a uid, forgets after some seconds what has changed, does not look at `ifInState` for these (0.15), and speaks one or the other edition of JSCalendar. The rules: at no moment is one in neither
+account that nobody has deleted; no word of the other computer goes with what the program deletes, or is written over by it; nothing of somebody else is deleted; at rest each is where he wants it, once, with his last
+words, and the program shows what the servers have; what he did is there after a start; a refusal is said, and excuses only the one that it is about; what is said is true (things_untrue); no order waits for ever; the organiser
+hears each answer once, and the last one last. Left out: photos and files, groups, an account that is shared within one session, meetings that we ask others to (who hears of a change), several address books or calendars.
 
 **Left out, and what that costs**
 - TLS. The account is at http://localhost, which the program allows. Faults of tls.c and x509.c, and how they end a connection, are not

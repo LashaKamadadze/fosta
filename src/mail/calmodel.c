@@ -1128,7 +1128,7 @@ static void kev_put(int id, const void *from, const void *to) {
         const Whole w = whole_of(p, a, false);
         recurrence_id(a, old->recurrence, rid_was);
         const bool there = w.is && !w.is->recurrence && account_of_event(w.is) == account_of_event(a); // else it went with its series
-        if (!t && last && there) { char *all = engine_object(account_of_event(a), "CalendarEvent", event[w.id]->jid); free(last->raw), last->raw = event_day_there_json(all, rid_was); free(all); }
+        if (!t && last && there) { char *all = engine_object_goes(account_of_event(a), "CalendarEvent", event[w.id]->jid); free(last->raw), last->raw = event_day_there_json(all, rid_was); free(all); }
         stays = there && is_day && b == w.is && str_eq(rid, rid_was);
         if (there && !stays && !day_taken(p, w.is, rid_was)) {
             char path[64];
@@ -1140,7 +1140,7 @@ static void kev_put(int id, const void *from, const void *to) {
             day_order(account_of_event(w.is), event[w.id]->jid, j.b.p, hush_left, false, false);
         }
     } else if (!t) {
-        if (last) free(last->raw), last->raw = engine_object(account_of_event(old), "CalendarEvent", old->jid);
+        if (last) free(last->raw), last->raw = engine_object_goes(account_of_event(old), "CalendarEvent", old->jid); // of one that is only on its way there its order has all of it: what is not shown here would be lost with Undo
         Op *o = op_new(OP_DEL, account_of_event(old));
         o->kind = xstrdup("CalendarEvent");
         o->quiet = hush;
@@ -1887,7 +1887,14 @@ static int said_there(const CalEvent *e, i64 day, const char *s) { // by this li
         if (s && exception_at(e, day)) return -1;
         if (said_find(s, day, &x) && (!x.mark || x.mark == day_mark(e, day))) return x.said; // a longer one is another question. 0: noted by a Fosta that did not write down from when to when it was
     }
-    return said_find(s, e->recurrence, &x) && x.mark == said_mark(e) ? x.said : -1;
+    if (said_find(s, e->recurrence, &x) && x.mark == said_mark(e)) return x.said;
+    // The organiser has given that day an entry of its own since, for another room perhaps: it is still the day that was answered as long as it is when it was. What the entry says of us it has from the
+    // series, or it says nothing; something else is the newer word. What was said of that day alone goes before what was said of all
+    const CalEvent *whole = s && e->recurrence ? master_of(e) : NULL;
+    const Guest *me = whole ? event_me(e) : NULL, *there = me ? guest_of(whole, me->email) : NULL;
+    if (!there || e->cancelled || (me->status && me->status != there->status) || e->start != e->recurrence || e->end - e->start != whole->end - whole->start) return -1;
+    if (said_find(s, e->recurrence, &x)) return !x.mark || x.mark == day_mark(whole, e->recurrence) ? x.said : -1;
+    return said_find(s, 0, &x) && x.mark == said_mark(whole) ? x.said : -1;
 }
 int event_day_said(const CalEvent *e, i64 day) {
     if (!shut(e)) return -1;
@@ -2652,7 +2659,13 @@ static Vec(int) imported_series; // those of them that are now as the file has t
 static int came_new, came_newer; // of them; the others were there as they are
 int cal_imported(const int **ids) { *ids = imported.v; return imported.n; }
 void cal_brought(int *fresh, int *newer, int *known) { *fresh += came_new; *newer += came_newer; *known += imported.n - came_new - came_newer; }
-double import_seconds(size_t n) { return 2 + (double)n / 4e6; } // a file that somebody chose is waited for, but not for ever
+double import_seconds(size_t n) { // a file that somebody chose is waited for, but not for ever
+    #ifdef __SANITIZE_ADDRESS__
+    return 10 * (2 + (double)n / 4e6); // where the same work takes ten times as long
+    #else
+    return 2 + (double)n / 4e6;
+    #endif
+}
 extern __typeof(ics_cut) ics_cut __attribute__((weak)); // tests without pim
 typedef struct { CalEvent **v; int n; char err[256]; } CalRead; // n -1: err says why
 void *cal_read_text(const char *p, size_t n) {

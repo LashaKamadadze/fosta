@@ -1398,6 +1398,30 @@ void jmap_event_old_style(Arena *a, const Json *j, JW *w) {
     }
     jw_end_obj(w);
 }
+// The other way: one that comes from a server with the older edition goes to another one. There the list of rules is no word that anybody knows, and the series would be refused, or be a single day
+const Json *jmap_event_new_style(Arena *a, const Json *j) {
+    const Json *rules = json_get(j, "recurrenceRules"), *to = json_get(j, "replyTo"), *who = json_get(j, "participants");
+    if (rules) {
+        if (first(rules) && is_null(json_get(j, "recurrenceRule"))) j = patched(a, j, "recurrenceRule", first(rules)); // the only one that either of them keeps
+        j = patched(a, j, "recurrenceRules", NULL);
+    }
+    if (to) {
+        if (json_str(to, "imip") && !json_str(j, "organizerCalendarAddress")) j = patched(a, j, "organizerCalendarAddress", json_get(to, "imip"));
+        j = patched(a, j, "replyTo", NULL);
+    }
+    for (const Json *g = who && who->type == J_OBJ ? who->child : NULL; g; g = g->next) {
+        const Json *at = json_get(json_get(g, "sendTo"), "imip");
+        if (!at || at->type != J_STR) continue;
+        Json *new_ = patched(a, g, "sendTo", NULL);
+        if (!json_str(g, "calendarAddress")) new_ = patched(a, new_, "calendarAddress", at);
+        j = patched(a, j, path_of(a, "participants", g->key), new_);
+    }
+    for (const Json *d = first(json_get(j, "recurrenceOverrides")); d; d = d->next) { // a day may have guests of its own
+        const Json *new_ = d->type == J_OBJ && json_get(d, "participants") ? jmap_event_new_style(a, d) : d;
+        if (new_ != d) j = patched(a, j, path_of(a, "recurrenceOverrides", d->key), new_);
+    }
+    return j;
+}
 
 // ── Calendars ───────────────────────────────────────────────────
 static u32 color_from(const char *s) { // "#RRGGBB"

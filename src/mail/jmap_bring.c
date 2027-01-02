@@ -386,6 +386,7 @@ double jmap_bring_next(const Acc *a) {
     for (int i = 0; i < a->ops.n; i++) {
         const Rec *r = a->ops.v[i];
         if (r->op->type != OP_BRING) continue;
+        if ((a->blind && jmap_blind_holds(a, r)) || (r->unsaid && r->aside > now_s())) { next = MIN(next, MAX(r->aside, now_s() + 2)); continue; }
         if (any && held_back(a, r)) continue;
         if (!ready(r) && idle(r)) { if (!asked) asked = room(a, size_of(r)) ? 1 : -1; if (asked < 0) continue; }
         next = MIN(next, now_s() + (double)MAX(r->again - time(NULL), 0));
@@ -403,6 +404,7 @@ static Net later(Acc *a, Rec *r, Net n, const char *why) { // the server says no
 static void failed(Acc *a, Rec *r, const char *why) { char text[ERR_TEXT]; snprintf(text, sizeof text, "%s", why); jmap_rec_failed(a, r, text); a->want |= 1u << T_BOX, a->boxes_hash = 0; } // why may lie in r. The numbers are told also when they are as before: here the letter was counted already
 // What an order of ours has made bears a mark until the order is over, one that nobody else can know: so it is found when the answer was lost, and nothing else is ever taken for it, were it
 // the same to the byte. sure: this server keeps such marks, and so "none" means that there is none
+void jmap_came_mark(const Rec *r, char out[48]) { snprintf(out, 48, CAME_KEYWORD "%llx", (unsigned long long)r->key); }
 static void mark_name(const Rec *r, char out[48]) { snprintf(out, 48, CAME_KEYWORD "%llx", (unsigned long long)r->key); }
 // Which of the letters here is this very one? In box, NULL: anywhere. With its bytes they are compared; else its name, its size and its subject have to do. others: those that only look like it
 static Net look(Acc *a, const char *box, const char *mid, i64 size, const Buf *data, const Strs *no, char **id, Strs *others, const Rec *by, bool *ours, char why[ERR_TEXT]) { // ours: it bears the mark of this order, which was carried out just after it had been asked for (marked)
@@ -767,10 +769,10 @@ static Net import(Acc *a, Rec *r, const char *box, Came *c, char why[ERR_TEXT]) 
     arena_free(&arena);
     return n;
 }
-static void maybe_twice(Acc *a, const Json *meant) { // the move was taken back, and nobody can say any more whether it got through
+static void maybe_twice(Acc *a, const Json *meant) { const char *subject = json_str(meant, "subject"); jmap_maybe_twice(a, subject && *subject ? subject : tr("(no subject)")); }
+void jmap_maybe_twice(Acc *a, const char *called) { // the move was taken back, and nobody can say any more whether it got through
     char text[ERR_TEXT];
-    const char *subject = json_str(meant, "subject");
-    snprintf(text, sizeof text, tr("“%.200s” is back where it was. The server cannot say whether a copy of it was left here, so nothing was deleted here."), CLIP(subject && *subject ? subject : tr("(no subject)"), 200));
+    snprintf(text, sizeof text, tr("“%.200s” is back where it was. The server cannot say whether a copy of it was left here, so nothing was deleted here."), CLIP(called, 200));
     Post *p = jmap_post_new(a, jmap_run_said);
     p->a = arena_strndup(&p->arena, text, strlen(text));
     jmap_post_send(p);
@@ -967,7 +969,7 @@ Net jmap_bring_run(Acc *a) {
         int k = 0;
         for (int i = 0; i < a->ops.n; i++) {
             Rec *r = a->ops.v[i];
-            if (r->op->type != OP_BRING || r->again > t || (any && held_back(a, r))) continue;
+            if (r->op->type != OP_BRING || r->again > t || (any && held_back(a, r)) || (a->blind && jmap_blind_holds(a, r)) || (r->unsaid && r->aside > now_s())) continue; // the last: nobody says just now what its mailbox is
             of(a, r);
             if (!ready(r) && r->come->at == ASKED) r->come->at = ASK; // no answer came
             r->come->bytes |= r->op->back;

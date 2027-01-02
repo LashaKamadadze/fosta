@@ -67,6 +67,7 @@ int zone_list(const char ***out);
 void rrule_text(const char *rrule, char *out, int n); // "Every week on Tuesday"
 
 // ── vCard ───────────────────────────────────────────────────────
+#define VCARD_BESIDE "Beside" // the "@type" of a Contact.card that is none: only what the fields have no room for (users_text in vcard.c)
 enum { VCARD_MOST = 200000, ICS_MOST = 100000 }; // of one file; what stands behind them is not read, and VcardSet.cut and ics_cut say so
 bool *ics_cut(void); // of this thread's last file
 int vcard_parse(const char *p, size_t n, Contact ***out);

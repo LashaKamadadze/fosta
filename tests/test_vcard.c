@@ -68,6 +68,31 @@ static void test_apple(void) {
     }
     drop_all(v, 2);
 }
+// What somebody is called where his link leads, in a card of a program that knows nothing of RFC 9555
+static void test_users(void) {
+    static const char s[] = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Nino\r\nX-SOCIALPROFILE;type=twitter;x-user=nini:https://twitter.com/42 \r\nIMPP;X-SERVICE-TYPE=Skype;X-USER=nino.s:skype:77\r\n"
+        "X-SOCIALPROFILE;type=facebook:https://fb.example/x\r\nX-SOCIALPROFILE;type=flickr;x-user=kiln:\r\nEND:VCARD\r\n";
+    Contact **v;
+    CHECK(vcard_parse(s, strlen(s), &v) == 1 && v[0]->links.n == 3);
+    CHECK(v[0]->card && strstr(v[0]->card, "\"@type\":\"" VCARD_BESIDE "\"") && strstr(v[0]->card, "\"user\":\"nini\",\"uri\":\"https://twitter.com/42\"") && strstr(v[0]->card, "\"service\":\"Skype\",\"user\":\"nino.s\"") && !strstr(v[0]->card, "fb.example"));
+    SAME(v[0]->notes, "flickr: kiln");
+    Buf b = {0};
+    vcard_write((const Contact *const *)v, 1, &b); // it is no card, and the fields are written
+    CHECK(strstr(b.p, "FN:Nino") && !strstr(b.p, "PROP-ID"));
+    buf_free(&b);
+    drop_all(v, 1);
+    // Of a card of RFC 9555 that another program has written the categories are groups, as of any other card, and stay words of it as well. As we write it, they are words
+    static const char t[] = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Nino\r\nEMAIL;PROP-ID=e1:n@x.ge\r\nCATEGORIES:Kiln,Choir\r\nEND:VCARD\r\n";
+    CHECK(vcard_parse(t, strlen(t), &v) == 3 && v[1]->is_group && v[2]->is_group && v[1]->members.n == 1 && v[0]->card && strstr(v[0]->card, "\"Choir\":true"));
+    for (int version = 30; version <= 40; version += 10) {
+        Contact **w;
+        vcard_write_version((const Contact *const *)v, 1, version, &b);
+        CHECK(strstr(b.p, "CATEGORIES:Kiln,Choir") && vcard_parse(b.p, b.n, &w) == 1 && strstr(w[0]->card, "\"keywords\":{\"Kiln\":true,\"Choir\":true}"));
+        drop_all(w, 1);
+        buf_free(&b);
+    }
+    drop_all(v, 3);
+}
 // Nothing is dropped without a word: what has no field here goes to the notes under its name (745)
 static void test_everything(void) {
     static const char s[] =
@@ -484,6 +509,7 @@ int main(void) {
     test_photo_file();
     test_categories();
     test_lines(); test_preferred();
+    test_users();
     test_apple(); test_everything(); test_old(); test_sets(); test_noise(); test_photos();
     printf("vcard: %d checks, %d bad\n", checks, bad);
     return bad != 0;

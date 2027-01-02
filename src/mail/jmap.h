@@ -59,6 +59,7 @@ void jmap_book_from_json(const Json *j, AddressBook *b);
 int jmap_event_exceptions(Arena *a, const Json *j, Json ***out, const char ***ids); // the changed occurrences, each as a whole event
 i64 jmap_event_occurrence(const Json *j, const char *id);
 void jmap_event_old_style(Arena *a, const Json *j, JW *w); // as RFC 8984 had it
+const Json *jmap_event_new_style(Arena *a, const Json *j); // and as it is now, of one that says it so
 Json *jmap_json_patched(Arena *a, const Json *o, const Json *patch);
 enum { JMAP_SRC = 200 };
 bool jmap_card_news(const Json *was, const Json *now); // does it say something that it did not say then?
@@ -302,6 +303,7 @@ typedef struct {
     bool behind;               // this run only: an order that waits comes first, for it is about the same thing (queue_weigh)
     bool over;                 // this run only: the server has done it, and it is forgotten as soon as our own copy is on the disk for certain (letters_done)
     bool over_said;            // and the interface has heard so, though the disk has not taken it
+    bool unsaid;               // this run only: it stands aside because the server is in trouble with what it names, or nobody knows whose server it is (things_aside)
     double busy, aside;        // this run only: since when the server says that it is busy, and until when this order lets the others go first (jmap_once_more)
     bool drafted, tried, late; // drafted, tried: the letter, or its sending, may have reached the server; late: it waited long
     char *since;               // the server's state before the first try: what it has made after that may be ours
@@ -410,6 +412,8 @@ struct Acc {
     bool sent, there;          // the order at hand was sent before, and what became of it is not known; and it is seen now that it got through
     bool soft;                 // why it was refused passes by itself
     bool overtaken;            // that has just happened
+    char *seen_state;          // see seen_at
+    bool like_it;              // a move was taken back, and there is one that says the same and does not bear its mark (put_object)
     char *event_state, *only_in; // of the events, as they were last looked at; and a change that is taken only while they are still so (prepare)
     bool asks;                 // the order at hand asks somebody to one day only (Op.apart)
     bool joined;               // the order at hand is several that have waited (put_together)
@@ -449,6 +453,10 @@ struct Acc {
     int off_deaf;              // so often in a row an error was the answer when a letter for later was to be called off
     int deaf;                  // so often in a row the next question got an answer that says nothing: an error, or a refusal
     double trouble_at;         // the same where it says that it is in trouble, and the order names a mailbox or an event
+    double trouble_last;       // and when it was last seen so
+    // Nothing can say just now whether this is still the same server, and the mail comes all the same. What came meanwhile does not say it either. Nothing is done there that was ordered for the one before
+    // (jmap_blind_holds). blind_from: since then the mailboxes and the senders that are shown are those of the one that answers; 0: not yet. blind_over: that was over this connection
+    bool blind; u64 blind_from, blind_over;
     double silent_at;          // since then it answers, and of the letters that an order names it says nothing; 0: it does not
     bool unproved;               // of something that was to be changed the server does not say whether it is the same: asked again before every other change
     bool look;                 // a new connection: are the names that we know still those of the same letters? Asked before anything is done (jmap_whose)
@@ -774,6 +782,9 @@ Net jmap_twins_look(Acc *a);
 void jmap_no_list(Acc *a, bool none); // the server cannot say what was sent, and what waits
 bool jmap_identity_here(Acc *a, const char *id, const char *json); // the sender's name, signature and the like, where the server keeps none of it; false: there is something else in it, too
 bool jmap_ops_unheard(const Acc *a);
+bool jmap_blind_holds(const Acc *a, const Rec *r);
+void jmap_came_mark(const Rec *r, char out[48]);
+void jmap_maybe_twice(Acc *a, const char *called);
 extern atomic_int jmap_answer_in, jmap_trouble;
 Net jmap_held_look(Acc *a, int *waiting); // -1: nobody knows
 void jmap_held_known(Acc *a);                  // the letters that the server holds for us, and under which number of the outbox, from the file of the ops: that outlasts the store

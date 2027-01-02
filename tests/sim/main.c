@@ -25,9 +25,9 @@ extern char **environ;
 
 static char *known_text;
 static int only_fs;
-static bool all_rot, all_files, all_encrypt, all_photos, all_slow, all_moves, all_full, all_busy, all_choices, all_closes;
+static bool all_rot, all_files, all_encrypt, all_photos, all_slow, all_moves, all_full, all_busy, all_choices, all_closes, all_cards, all_events;
 static int all_at;
-static const char *given[14]; // SIM_FS and so on, see elsewhere
+static const char *given[16]; // SIM_FS and so on, see elsewhere
 static const char *tests_dir(void) { const char *d = getenv("SIM_DIR"); return d ? d : SIM_DIR; }
 static u8 *kept;      // the world as it was prepared
 static size_t kept_n;
@@ -120,7 +120,7 @@ static u64 sweep_seed(Fault f, int arg, int at, u64 base) { return SWEEP | (u64)
 static void run(u64 seed, bool loud) {
     memcpy(W, kept, kept_n);
     memset(W->met, 0, sizeof W->met);
-    W->only_fs = only_fs, W->all_rot = all_rot, W->all_files = all_files || all_photos, W->all_photos = all_photos, W->all_encrypt = all_encrypt, W->all_choices = all_choices, W->at = all_at, W->all_slow = all_slow, W->all_full = all_full, W->all_moves = all_moves, W->all_busy = all_busy, W->all_closes = all_closes;
+    W->only_fs = only_fs, W->all_rot = all_rot, W->all_files = all_files || all_photos, W->all_photos = all_photos, W->all_encrypt = all_encrypt, W->all_choices = all_choices, W->at = all_at, W->all_slow = all_slow, W->all_full = all_full, W->all_moves = all_moves, W->all_busy = all_busy, W->all_closes = all_closes, W->all_cards = all_cards, W->all_events = all_events;
     const bool sweep = seed & SWEEP;
     streams(sweep ? seed & 0xFFFFFFF : seed);
     W->seed = seed, W->loud = loud, W->hash = 0, W->steps = 0, W->armed_at = -1;
@@ -151,6 +151,7 @@ static void plainly(char *s) { // so that the same mistake has the same words
         const char ch = *p, was = last;
         last = ch;
         if (ch == '"' && !strncmp(p, "\"Letter ", 8)) { p += 11; w = stpcpy(w, "A letter"); continue; }
+        if (ch == '"' && (!strncmp(p, "\"Nino ", 6) || !strncmp(p, "\"Meet ", 6)) && p[6] && p[7] == '"') { w = stpcpy(w, p[1] == 'N' ? "a card" : "a date"), p += 7; continue; }
         if (ch < '0' || ch > '9' || was == 't') { *w++ = ch; continue; } // ext4
         if (w == s || w[-1] != 'N') *w++ = 'N';
     }
@@ -204,7 +205,7 @@ static int many(const u64 *seeds, u64 from, long n, int jobs, double seconds, lo
     return sh->bads ? 1 : 0;
 }
 static int list(const char *path, int jobs) { // seeds.txt: first those as they are, then those of each kind
-    static const char *const KIND[] = {"", "files", "moves", "moves+encrypt", "moves+busy", "busy", "encrypt", "full", "full+files", "slow+files", "slow+encrypt", "busy+encrypt", "closes+encrypt"};
+    static const char *const KIND[] = {"", "files", "moves", "moves+encrypt", "moves+busy", "busy", "encrypt", "full", "full+files", "slow+files", "slow+encrypt", "busy+encrypt", "closes+encrypt", "cards", "events", "cards+busy", "events+busy", "cards+slow", "events+slow", "cards+full", "events+full"};
     Buf t = {0};
     static u64 v[COUNT(KIND)][1000];
     int n[COUNT(KIND)] = {0}, bad = 0;
@@ -219,8 +220,9 @@ static int list(const char *path, int jobs) { // seeds.txt: first those as they 
         if (n[k] < COUNT(v[0])) v[k][n[k]++] = seed;
     }
     for (int i = 0; i < COUNT(KIND); i++) {
+        if (!n[i] && i > 12) continue;
         #define HAS(x) (strstr(KIND[i], x) != NULL)
-        all_files = HAS("files"), all_moves = HAS("moves"), all_encrypt = HAS("encrypt"), all_busy = HAS("busy"), all_full = HAS("full"), all_slow = HAS("slow"), all_closes = HAS("closes");
+        all_files = HAS("files"), all_moves = HAS("moves"), all_encrypt = HAS("encrypt"), all_busy = HAS("busy"), all_full = HAS("full"), all_slow = HAS("slow"), all_closes = HAS("closes"), all_cards = HAS("cards"), all_events = HAS("events");
         #undef HAS
         printf("%d seeds that are always run%s%s\n", n[i], i ? ": " : "", KIND[i]);
         bad |= many(v[i], 0, n[i], jobs, 0, 0);
@@ -247,7 +249,7 @@ static void elsewhere(u64 seed) { // as on another machine, and by another start
     char number[24], *argv[] = {(char *)"/proc/self/exe", number, NULL}, junk[3000];
     snprintf(number, sizeof number, "%llu", (unsigned long long)seed);
     memset(junk, 'x', sizeof junk - 1), junk[sizeof junk - 1] = 0;
-    static const char *const names[] = {"SIM_FS", "SIM_ROT", "SIM_FILES", "SIM_ENCRYPT", "SIM_STRICT", "SIM_DIR", "SIM_PHOTOS", "SIM_SLOW", "SIM_MOVES", "SIM_FULL", "SIM_BUSY", "SIM_CHOICES", "SIM_AT", "SIM_CLOSES"}; // these belong to the story
+    static const char *const names[] = {"SIM_FS", "SIM_ROT", "SIM_FILES", "SIM_ENCRYPT", "SIM_STRICT", "SIM_DIR", "SIM_PHOTOS", "SIM_SLOW", "SIM_MOVES", "SIM_FULL", "SIM_BUSY", "SIM_CHOICES", "SIM_AT", "SIM_CLOSES", "SIM_CARDS", "SIM_EVENTS"}; // these belong to the story
     char *env[COUNT(names) + 12], pair[COUNT(names)][400];
     int n = 0;
     for (int i = 0; i < COUNT(names); i++) if (given[i]) snprintf(pair[i], sizeof pair[i], "%s=%s", names[i], given[i]), env[n++] = pair[i];
@@ -315,6 +317,7 @@ int main(int argc, char **argv) {
     given[0] = fs, given[1] = getenv("SIM_ROT"), given[2] = getenv("SIM_FILES"), given[3] = getenv("SIM_ENCRYPT"), given[4] = getenv("SIM_STRICT"), given[5] = getenv("SIM_DIR"), given[6] = getenv("SIM_PHOTOS"), given[7] = getenv("SIM_SLOW"), given[8] = getenv("SIM_MOVES"), given[9] = getenv("SIM_FULL"), given[10] = getenv("SIM_BUSY");
     given[11] = getenv("SIM_CHOICES"), given[12] = getenv("SIM_AT"), all_at = !given[12] ? 0 : str_eq(given[12], "sent") ? 1 : str_eq(given[12], "back") ? 2 : str_eq(given[12], "gone") ? 3 : str_eq(given[12], "still") ? 4 : str_eq(given[12], "off") ? 5 : 0, all_choices = given[11];
     given[13] = getenv("SIM_CLOSES"), all_closes = given[13];
+    given[14] = getenv("SIM_CARDS"), all_cards = given[14], given[15] = getenv("SIM_EVENTS"), all_events = given[15];
     if (fs && !only_fs) return fputs("SIM_FS: ext4, btrfs or POSIX\n", stderr), 2;
     static char *env[] = {(char *)"HOME=/home/sim", (char *)"XDG_CONFIG_HOME=/home/sim/config", (char *)"XDG_DATA_HOME=/home/sim/data", (char *)"XDG_CACHE_HOME=/home/sim/cache", (char *)"XDG_RUNTIME_DIR=/home/sim/run",
                           (char *)"FOSTA_HOME_OK=1", (char *)"LANG=C.UTF-8", (char *)"TZ=UTC0", (char *)"PATH=/none", NULL, NULL, NULL};

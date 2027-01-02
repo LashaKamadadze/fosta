@@ -1,6 +1,6 @@
 // Threads and time. The threads are real ones, but only one holds the baton; whoever gives it away chooses the next by the seed.
 // When all of them wait, the clock jumps to whatever is due first.
-#include "sim.h"
+#include "jmap.h"
 #include "real.h"
 #include <limits.h>
 #include <linux/futex.h>
@@ -51,7 +51,7 @@ void due_run(void) {
     for (int i; (i = first_due()) >= 0 && W->due.v[i].at <= W->now;) {
         Ev e = W->due.v[i];
         W->due.v[i] = W->due.v[--W->due.n];
-        if (e.kind == EV_WORK || e.kind == EV_PUSH) server_ev(&e); else wire_ev(&e);
+        if (e.kind == EV_WORK || e.kind == EV_PUSH) server_ev(&e); else if (e.kind == EV_OTHER) things_other(false); else wire_ev(&e);
     }
 }
 

@@ -863,6 +863,7 @@ static void identity_get(Call *c, const J *a) {
     get_end(c->b, NULL);
 }
 
+#include "things.h"
 static const J *resolved(const J *a, const J *done, const J **ids_) { // "#ids": out of an answer before this one. false: there is none
     const J *r = js_get(a, "#ids"), *plain = js_get(a, "ids");
     *ids_ = plain;
@@ -914,11 +915,12 @@ static void api(Buf *out, const J *req, bool half) {
         else if (str_eq(m, "EmailSubmission/get")) sub_get(&k, a, want);
         else if (str_eq(m, "EmailSubmission/query")) sub_query(&k, a);
         else if (str_eq(m, "EmailSubmission/set")) sub_set(&k, a);
+        else if (things_call(&k, m, a, want)) { things_other(true); if (strstr(m, "/set")) { Buf x_ = {0}; js_put(&x_, a); say("server%s: is asked for %s %.900s", S == W->far ? " far" : " ana", m, x_.p); buf_free(&x_); } }
         else error(&k, "unknownMethod");
         for (char *p = b.p; at_ != whose && p && (p = strstr(p, "{\"accountId\":\"" ACCOUNT "\""));) p += strlen("{\"accountId\":\""), *p = *SHARED; // it answers for the account that was asked
         at_ = whose;
         if (str_eq(m, "Email/set") || str_eq(m, "Email/import") || str_eq(m, "Email/copy")) { Buf x_ = {0}; js_put(&x_, a); say("server: is asked for %s %.400s", m, x_.p); buf_free(&x_); } // only what it does: what it refuses for a state that is over is not done
-        say("server: %s %s -> %.300s", m, id->s, b.p ? b.p : "");
+        say("server%s: %s %s -> %.300s", S->keeps ? S == W->far ? " far" : " ana" : "", m, id->s, b.p ? b.p : "");
         if (k.stop) { buf_free(&b); break; }
         for (char *p = b.p, *next; p; p = next) {
             next = strchr(p, '\1');
@@ -975,6 +977,15 @@ static void session(Wire *w, bool dato) {
         s = at;
     }
     buf_str(&b, s);
+    if (S->keeps) { // behind the word for each of the three places in which the session says what it can do
+        static const struct { const char *behind, *more; } IN[] = {{"\"urn:ietf:params:jmap:submission\":{}", ",\"urn:ietf:params:jmap:contacts\":{},\"urn:ietf:params:jmap:calendars\":{}"},
+            {"\"accountCapabilities\":{", "\"urn:ietf:params:jmap:contacts\":{\"maxAddressBooksPerCard\":1,\"mayCreateAddressBook\":true},\"urn:ietf:params:jmap:calendars\":{\"maxCalendarsPerEvent\":1,\"mayCreateCalendar\":true},"},
+            {"\"primaryAccounts\":{", "\"urn:ietf:params:jmap:contacts\":\"" ACCOUNT "\",\"urn:ietf:params:jmap:calendars\":\"" ACCOUNT "\","}};
+        Buf all = {0};
+        s = b.p;
+        for (int i = 0; i < 3; i++) { const char *at = strstr(s, IN[i].behind) + strlen(IN[i].behind); buf_add(&all, s, (size_t)(at - s)), buf_str(&all, IN[i].more), s = at; }
+        buf_str(&all, s), buf_free(&b), b = all;
+    }
     answer(w, 200, "application/json", b.p, b.n);
     buf_free(&b);
 }
@@ -1071,13 +1082,13 @@ void server_ev(const Ev *e) {
         if (w && w->up.n) server_bytes(w);
     } else if (e->kind == EV_PUSH && w && !w->told && w->stream) {
         Buf b = {0}, out = {0};
-        static const char *const types[] = {"Mailbox", "Email", "Thread", "EmailSubmission"};
+        static const char *const types[] = {"Mailbox", "Email", "Thread", "EmailSubmission", "Calendar", "CalendarEvent", "AddressBook", "ContactCard"};
         js_reset();
         if (e->n) { buf_str(&b, "event: ping\ndata: {\"interval\": 30000}\n\n"); due_add(W->now + 30 * SECOND, EV_PUSH, w->id, 1, NULL); }
         else {
             int n = 0;
             buf_str(&b, "event: state\ndata: {\"@type\":\"StateChange\",\"changed\":{\"" ACCOUNT "\":{");
-            for (int i = 0; i < 4; i++) if (w->owed & 1u << i) buf_fmt(&b, "%s\"%s\":\"%s\"", n++ ? "," : "", types[i], state(i));
+            for (int i = 0; i < COUNT(types); i++) if (w->owed & 1u << i) buf_fmt(&b, "%s\"%s\":\"%s\"", n++ ? "," : "", types[i], state(i));
             buf_str(&b, "}}}\n\n");
             w->owed = 0, w->pushing = false;
         }

@@ -1301,14 +1301,19 @@ static bool store_read(Acc *a) {
     pthread_mutex_unlock(&a->mu);
     return read || !jmap_key_known();
 }
+static bool back_ordered(const Acc *a, const Op *made) { // is its Undo on the way? See engine_move_back
+    const int by = made->type == OP_BRING ? OP_DESTROY : made->type == OP_PUT ? OP_DEL : -1;
+    for (int i = 0; i < a->shadows.n && made->temp > 0; i++) if (a->shadows.v[i].type == by && a->shadows.v[i].temp == made->temp && str_eq(a->shadows.v[i].kind, made->kind)) return true;
+    return false;
+}
 void jmap_run_op_failed(Acc *a, Post *p) {
     jmap_run_op_done(a, p);
     if (!a) return;
     Rec *r = NULL;
     pthread_mutex_lock(&a->mu);
-    for (int i = 0; i < a->refused.n && !r; i++) if (a->refused.v[i]->uid == p->uid) { r = a->refused.v[i]; vec_del(&a->refused, i); }
+    for (int i = 0; i < a->refused.n && !r; i++) if (a->refused.v[i]->uid == p->uid) { r = a->refused.v[i]; if (!r->tried && back_ordered(a, r->op)) r = NULL; else vec_del(&a->refused, i); break; }
     pthread_mutex_unlock(&a->mu);
-    if (!r) return; // told already
+    if (!r) return; // told already, or he has taken it back meanwhile: the worker ends both (never_heard)
     const Op *o = r->op;
     Acc *old = o->from ? acc_of(o->from) : NULL;
     if (old && o->type == OP_BRING && r->late && !store_read(old)) { // it is asked below what lies there, and nobody knows yet
@@ -3914,7 +3919,7 @@ static void acc_end(Acc *a, bool tell) { // tell: the program goes on
     for (int i = 0; i < a->principals.n; i++) principal_drop(a->principals.v[i]);
     vec_free(&a->principals);
     jmap_strs_free(&a->hosts); jmap_strs_free(&a->older); jmap_strs_free(&a->fill.todo); jmap_strs_free(&a->fill.recheck); jmap_strs_free(&a->prefetch); jmap_strs_free(&a->exceptions); jmap_strs_free(&a->healed); jmap_strs_free(&a->healed_was);
-    free(a->event_state); free(a->only_in);
+    free(a->event_state); free(a->only_in); free(a->seen_state);
     jmap_set_free(&a->fill.seen);
     pthread_cond_destroy(&a->wake); pthread_cond_destroy(&a->slot); pthread_cond_destroy(&a->job);
     pthread_mutex_destroy(&a->mu);
