@@ -820,20 +820,23 @@ static Strs uid_ids(Acc *a, const char *key) { // all that have been seen under 
 }
 // Who has the uid already of somebody who is to be made: he is another one, whatever becomes of the order. Somebody who was deleted comes back beside the second one who bears his uid, and an
 // answer that was lost does not make the two one. Not so an event: there the same uid in the same calendar, or one that was invented here, is the same event (674), and that is looked at where it
-// is made (same_place)
+// is made (same_place). But one that moves here is made anew: both may have been invited to the same meeting, and that which was here is not the one that moves
 static void others_noted(Acc *a, Rec *r) {
     const Op *o = r->op;
-    const char *uid = o->type == OP_PUT && !o->n && o->json && str_eq(o->kind, "ContactCard") ? strstr(o->json, "\"uid\":\"") : NULL;
+    const bool person = str_eq(o->kind, "ContactCard");
+    char *uid = o->type == OP_PUT && !o->n && o->json && (person || (o->from && str_eq(o->kind, "CalendarEvent"))) ? jmap_uid_in(o->json) : NULL;
     if (!uid) return;
-    char *key = xstrndup(uid + 7, strcspn(uid + 7, "\""));
-    Strs all = uid_ids(a, key);
+    Buf key = {0};
+    buf_fmt(&key, "%s%s", person ? "" : "\1", uid);
+    Strs all = uid_ids(a, key.p);
     for (int i = 0; i < all.n; i++) {
         char *is = engine_object(a->id, o->kind, all.v[i]);
         if (is) jmap_strs_add(&r->before, all.v[i]);
         free(is);
     }
-    jmap_strs_free(&all), free(key);
+    jmap_strs_free(&all), buf_free(&key), free(uid);
 }
+static void event_drop(Acc *a, const char *jid, const char *const *keep, int n);
 static void twins_back(Acc *a) { // orders that came to an account which is shown already
     for (int i = 0; i < a->shadows.n; i++) {
         Shadow *s = &a->shadows.v[i];
@@ -849,7 +852,7 @@ static void twins_back(Acc *a) { // orders that came to an account which is show
             const Json *o = is ? json_parse(&arena, is, strlen(is)) : NULL;
             if (o && (person || s->fresh || same_calendar(&arena, o, s->json))) {
                 set_text(&s->hid, id);
-                if (person) model_contact_gone(a->id, id); else model_event_gone(a->id, id);
+                if (person) model_contact_gone(a->id, id); else event_drop(a, id, NULL, 0), model_event_gone(a->id, id); // its changed days too: no one else takes them out when the order is called off
             }
             arena_free(&arena), free(is);
         }
@@ -1682,6 +1685,19 @@ static void note_mail(Rec *r, const Draft *d) {
     r->draft_id = d->id;
     r->send_at = d->send_at;
 }
+char *jmap_uid_in(const char *json) { // it stands once in them, near the beginning: to read all of each would take long with an address book on its way
+    const char *at = strstr(json, "\"uid\":\"");
+    if (!at) return NULL;
+    size_t n = 0;
+    bool plain = true;
+    for (at += 7; at[n] && at[n] != '"'; n++) if (at[n] == '\\') plain = false, n += at[n + 1] != 0;
+    if (plain) return xstrndup(at, n);
+    Arena arena = {0};
+    const Json *is = json_parse(&arena, at - 1, n + 2);
+    char *out = is && is->type == J_STR ? xstrdup(is->str) : NULL;
+    arena_free(&arena);
+    return out;
+}
 static void shadow_add(Acc *a, const Rec *r) {
     const Op *o = r->op;
     Shadow s = {.uid = r->uid, .key = r->key, .type = o->type, .kind = o->kind ? xstrdup(o->kind) : NULL};
@@ -1716,9 +1732,8 @@ static void shadow_add(Acc *a, const Rec *r) {
     s.counts &= !s.looked;
     if (r->late && o->type == OP_DRAFT) { Buf b = {0}; jmap_rec_write(r, &b); s.json = b.p; } // to show it
     if (o->json && (o->type == OP_BOX_SET || o->type == OP_PUT || o->type == OP_ANSWER)) s.json = xstrdup(o->json);
-    const char *uid = s.json && o->type == OP_PUT && !o->n && (str_eq(o->kind, "ContactCard") || str_eq(o->kind, "CalendarEvent")) ? strstr(s.json, "\"uid\":\"") : NULL; // it stands once in them, near the beginning
-    if (uid) s.uid_made = xstrndup(uid + 7, strcspn(uid + 7, "\"")), s.fresh = o->fresh;
-    for (int i = 0; uid && i < r->before.n; i++) jmap_strs_add(&s.before, r->before.v[i]);
+    if (s.json && o->type == OP_PUT && !o->n && (str_eq(o->kind, "ContactCard") || str_eq(o->kind, "CalendarEvent"))) s.uid_made = jmap_uid_in(s.json), s.fresh = o->fresh;
+    for (int i = 0; s.uid_made && i < r->before.n; i++) jmap_strs_add(&s.before, r->before.v[i]);
     for (int i = 0; i < o->n; i++) {
         const char *slash = str_eq(o->kind, "CalendarEvent") || o->type == OP_ANSWER ? strchr(o->jids[i], '/') : NULL;
         if (!slash) { jmap_set_add(&s.ids, o->jids[i]); continue; }
@@ -1781,19 +1796,19 @@ static void mark_ours(const Acc *a, Rec *r) {
 // Which letters these are stands with the order, in one record: our own store may be behind it after a sudden end or on a full disk, and then nobody could say any more that the server still means
 // the same ones. The order would not be carried out, though nobody has changed anything
 static void letters_known(Acc *a, Rec *r) {
-    enum { MOST = 200 }; // the record has to stay small
+    enum { MOST = 200, NEW = 1000 }; // the record has to stay small. NEW: of those that an import has just made, for nothing else on the disk says what they are
     JW w = {0};
-    int n = 0;
-    for (int i = 0; r->op->type <= OP_DESTROY && i < r->op->n && n < MOST; i++) {
+    int n = 0, fresh = 0;
+    for (int i = 0; r->op->type <= OP_DESTROY && i < r->op->n; i++) {
         const Email *e = *r->op->jids[i] == '#' ? NULL : model_find(a->id, r->op->jids[i]);
         if (!e && *r->op->jids[i] != '#') { // an import has made it a moment ago, and it is not fetched yet
             pthread_mutex_lock(&a->mu);
-            const char *its = jmap_map_get(&a->came_in, r->op->jids[i]);
-            if (its) { if (!n++) jw_arr(&w); jw_raw(&w, its); }
+            const char *its = fresh < NEW ? jmap_map_get(&a->came_in, r->op->jids[i]) : NULL;
+            if (its) { if (!n++) jw_arr(&w); jw_raw(&w, its); fresh++; }
             pthread_mutex_unlock(&a->mu);
         }
         const size_t mark = e && e->written ? strcspn(e->written, "-") : 0; // without the line that it goes on with
-        if (!e || (e->written ? mark < 16 : (!e->message_id || !*e->message_id) && (!e->size || !e->date))) continue;
+        if (!e || n - fresh >= MOST || (e->written ? mark < 16 : (!e->message_id || !*e->message_id) && (!e->size || !e->date))) continue;
         if (!n++) jw_arr(&w);
         jw_obj(&w); jw_kstr(&w, "id", r->op->jids[i]);
         if (e->written) { char own[80]; snprintf(own, sizeof own, "%.*s", (int)MIN(mark, sizeof own - 1), e->written); jw_kstr(&w, "mark", own); jw_end_obj(&w); continue; } // its length, its time and its name are ours so far, and the server has others: compared with those it would be another letter, and its mailbox another one
@@ -1922,6 +1937,8 @@ static void hand_on(Acc *a) { // the new account has made it: the old one is tol
             pthread_cond_signal(&old->wake);
             pthread_mutex_unlock(&old->mu);
         }
+        // Nor is a contact or an event on its way any more. That its order is over comes later as well: taken back in between it would be called off here, and deleted there all the same
+        for (int k = 0; !all.v[i].brought && k < a->shadows.n; k++) if (a->shadows.v[k].type == OP_PUT && a->shadows.v[k].from && a->shadows.v[k].temp == all.v[i].temp) a->shadows.v[k].from = 0, shadows_now++;
         // From this moment on the old one is hidden because it is to be deleted, and not for going there: its account may find at once that it lies elsewhere now and stays, and says so only once.
         // That the order is over is told by another worker, and may come after that
         int at = 0;
@@ -2057,7 +2074,7 @@ char *engine_move_back(int account, const char *kind, const char *jid, int to) {
     if (at < 0) return NULL;
     Op *o = op_new(letter ? OP_DESTROY : OP_DEL, account);
     o->kind = letter ? NULL : xstrdup(kind);
-    if (letter) o->temp = atoi(jid + 1);
+    o->temp = atoi(jid + 1); // jids get the server's name as soon as there is one; this says for good what is called off
     for (int i = 0; letter && i < a->shadows.n; i++) { // where it may lie here, should it have got through: it goes out of all of these
         const Shadow *s = &a->shadows.v[i];
         for (int k = 0; (i == at || (s->type == OP_BOXES && jmap_set_has(&s->ids, jid))) && k < s->add.n; k++) op_id(o, &o->remove, &o->n_remove, account, s->add.v[k]);
@@ -3424,7 +3441,22 @@ static void adopt(Acc *a) { // what the last run did not get done
     if (found.n) qsort(found.v, (size_t)found.n, sizeof *found.v, found_by_key);
     for (int i = 0; i < found.n; i++) any |= found.v[i].account == a->id && !strange(a, found.v[i].rec);
     names_adopt(a, !any);
+    for (int i = 0; i < found.n; i++) { // the version before this one did not say with a number what is called off: it is known by the name that we gave it, or by what came of that
+        Op *o = found.v[i].rec->op;
+        if (found.v[i].account != a->id || o->type != OP_DEL || !o->back || !o->n || o->temp) continue;
+        for (int k = 0; k < i && !o->temp; k++) {
+            const Rec *made = found.v[k].rec;
+            char ref[16];
+            if (found.v[k].account != a->id || made->op->type != OP_PUT || made->op->temp <= 0 || !str_eq(made->op->kind, o->kind)) continue;
+            snprintf(ref, sizeof ref, "#%d", made->op->temp);
+            char *is = jmap_ref_find(a, ref);
+            if (str_eq(o->jids[0], ref) || str_eq(o->jids[0], is) || str_eq(o->jids[0], made->ours)) o->temp = made->op->temp;
+            free(is);
+        }
+    }
     for (int i = 0; i < found.n; i++) if (found.v[i].account == a->id && !strange(a, found.v[i].rec)) jmap_refs_in(a, found.v[i].rec); // before anybody sees them
+    // A contact or an event was moved here, and back at once: it lies where it was, and is shown there from the first moment. jmap_ops_take writes it down
+    for (int i = 0; i < found.n; i++) for (int k = 0; k < i && found.v[i].account == a->id && found.v[i].rec->op->back; k++) if (found.v[k].account == a->id && jmap_calls_off(found.v[i].rec, found.v[k].rec)) found.v[k].rec->op->from = 0;
     pthread_mutex_lock(&a->mu);
     int rest = 0;
     for (int i = 0; i < found.n; i++) {
@@ -3444,6 +3476,7 @@ static void adopt(Acc *a) { // what the last run did not get done
         if (accs.n == 1 && next_id == 2) r->own = true;
         if (!r->own) jmap_strs_free(&r->replaces);
         if (!r->refusal) shadow_add(a, r); // else things are as the server has them
+        for (int k = 0; !r->refusal && r->op->back && k < a->incoming.n; k++) if (jmap_calls_off(r, a->incoming.v[k])) { char ref[16]; snprintf(ref, sizeof ref, "#%d", a->incoming.v[k]->op->temp); jmap_set_add(&a->shadows.v[a->shadows.n - 1].ids, ref); } // nor is it shown here, where the order may have the server's name for it by now
         if (r->op->type == OP_SEND && !r->refusal && (r->tried || r->submission || r->some || jmap_begun(r))) vec_push(&a->wired, ((Wired){r->op->temp, 0}));
         else if (r->op->type == OP_SEND && model_undone(r->op->temp)) vec_push(&a->taken, r->op->temp); // the run ended between the word and the order: that comes from model_outgoing
         vec_push(&a->incoming, r);
@@ -3543,6 +3576,15 @@ static void notes_over(void *run) {
         jmap_strs_free(&old_notes);
     }
 }
+static bool taken_home(const Found *made) { // is that move called off? Then nothing gives its deletion again, and what is to be deleted where it was is meant so: by the person, or by a later move. Without a number: of the version before (adopt)
+    char ref[16];
+    snprintf(ref, sizeof ref, "#%d", made->rec->op->temp);
+    for (int i = 0; i < found.n; i++) {
+        const Op *o = found.v[i].rec->op;
+        if (found.v[i].account == made->account && (jmap_calls_off(found.v[i].rec, made->rec) || (o->type == OP_DEL && o->back && o->n && !o->temp && str_eq(o->kind, made->rec->op->kind) && (str_eq(o->jids[0], ref) || str_eq(o->jids[0], made->rec->ours))))) return true;
+    }
+    return false;
+}
 // The key came late: what lay on the disk all the time joins in
 void jmap_run_unlocked(Acc *none, Post *p) {
     (void)none;
@@ -3620,6 +3662,23 @@ void jmap_run_unlocked(Acc *none, Post *p) {
         jmap_rec_free(r);
         vec_del(&found, i);
     }
+    Set leaves = {0}; // an address book that moves is 20,000 of each
+    for (int i = 0; i < found.n; i++) if (found.v[i].rec->op->type == OP_PUT && found.v[i].rec->op->from && found.v[i].rec->op->from_jid) jmap_set_add(&leaves, found.v[i].rec->op->from_jid);
+    for (int i = 0; i < found.n;) { // what has moved into another account is deleted in its old one in one record with the end of the move. The version before this one wrote two: where the move is there still it
+        const Op *o = found.v[i].rec->op; // is asked once more, and gives that order again. Taken back before that, the order would go all the same
+        bool again = false;
+        for (int k = 0; k < found.n && o->type == OP_DEL && o->quiet && !o->back && o->n == 1 && !again && jmap_set_has(&leaves, o->jids[0]); k++) {
+            const Rec *m = found.v[k].rec;
+            again = m->op->type == OP_PUT && !m->refusal && m->op->from == found.v[i].account && found.v[k].key < found.v[i].key && str_eq(m->op->kind, o->kind) && str_eq(m->op->from_jid, o->jids[0]) && !taken_home(&found.v[k]);
+        }
+        if (!again) { i++; continue; }
+        char key[60];
+        snprintf(key, sizeof key, "op/%d/%llu", found.v[i].account, (unsigned long long)found.v[i].key);
+        jmap_db_del(local, key);
+        jmap_rec_free(found.v[i].rec);
+        vec_del(&found, i);
+    }
+    jmap_set_free(&leaves);
     for (int i = 0; i < found.n; i++) next_id = MAX(next_id, found.v[i].account < 1 << 30 ? found.v[i].account + 1 : next_id);
     if (found.n) qsort(found.v, (size_t)found.n, sizeof *found.v, by_key);
     for (int i = 0; i < found.n; i++) { // every number that still means something, before a new one is given out

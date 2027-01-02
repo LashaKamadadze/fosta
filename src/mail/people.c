@@ -925,6 +925,22 @@ static char *uid_new(void) {
     arena_free(&arena), free(bare);
     return uid;
 }
+static char *card_ours(char *card) { // takes card. Of what a stranger has written: without what its server alone says, and without files that lie there
+    static const char *const THEIRS[] = {"id", "blobId", "addressBookIds", "myRights", "updated", "members"};
+    Arena a = {0};
+    Json *j = json_parse(&a, card, strlen(card)), *media = json_get(j, "media");
+    bool any = false;
+    if (!j || j->type != J_OBJ) { arena_free(&a); free(card); return xstrdup("{}"); } // the box reads what a stranger wrote, and nobody knows what it says by then
+    for (Json **x = &j->child; *x;) { bool drop = false; for (int i = 0; i < COUNT(THEIRS); i++) drop |= str_eq((*x)->key, THEIRS[i]); if (drop) *x = (*x)->next, any = true; else x = &(*x)->next; }
+    for (Json **f = media && media->type == J_OBJ ? &media->child : NULL; f && *f;) {
+        bool there = false;
+        for (Json **x = (*f)->type == J_OBJ ? &(*f)->child : NULL; x && *x;) if (str_eq((*x)->key, "blobId")) *x = (*x)->next, there = any = true; else x = &(*x)->next;
+        if (there && !json_str(*f, "uri")) *f = (*f)->next; else f = &(*f)->next;
+    }
+    if (any) { if (media && media->type == J_OBJ && !media->child) media->type = J_NULL; Buf b = {0}; json_write(j, &b); free(card), card = b.p; }
+    arena_free(&a);
+    return card;
+}
 static u64 uid_hash(const char *uid) { return hash_str(str_istarts(uid, "urn:uuid:") ? uid + 9 : uid); }
 // Of cards that say more than is shown here (vcard.c), and that shows as much as a server's would. Each gets a uid of its own, for the one in the file may be that of somebody who is here; who is named in another one as her
 // husband is still that
@@ -938,7 +954,7 @@ static void cards_read(ContactFile *f) {
         c->card = NULL;
         if (!j || j->type != J_OBJ) free(card);
         else {
-            card_shown(c, card);
+            card_shown(c, card_ours(card));
             f->made[i].uid = uid_new();
             if (json_str(j, "uid")) dict_set(&who, uid_hash(json_str(j, "uid")), i + 1);
         }
@@ -1098,19 +1114,21 @@ static char *uid_turn(const char *uid, int turn) { // a group whose people lie i
     return s;
 }
 static void group_named(Contact *c, const char *uid, int turn, int account) { // the card it is to get, under this uid
-    Buf b = {0};
+    JW w = {0};
     char *is = uid_turn(uid, turn), *bare;
     members_of = account;
     bare = contact_to_json(c, member_uid);
-    buf_fmt(&b, "{\"uid\":\"%s\"", is);
+    jw_obj(&w), jw_kstr(&w, "uid", is);
     if (c->card) { // what the file says of it, with those who are in it here
         Arena a = {0};
-        buf_str(&b, ",\"members\":"), json_write(json_get(json_parse(&a, bare, strlen(bare)), "members"), &b);
-        arena_free(&a), free(bare), bare = xstrdup(c->card);
+        Buf who = {0};
+        json_write(json_get(json_parse(&a, bare, strlen(bare)), "members"), &who);
+        jw_key(&w, "members"), jw_raw(&w, who.p);
+        buf_free(&who), arena_free(&a), free(bare), bare = xstrdup(c->card);
     }
-    buf_ch(&b, '}');
-    free(c->card), c->card = object_patched_json(bare, b.p);
-    free(is), free(bare), buf_free(&b);
+    jw_end_obj(&w);
+    free(c->card), c->card = object_patched_json(bare, w.b.p);
+    free(is), free(bare), buf_free(&w.b);
 }
 static u8 *import_seen(Import *x, int id) { while (x->seen.n <= id) vec_push(&x->seen, 0); return &x->seen.v[id]; }
 static void import_one(Import *x, int i);
@@ -1470,7 +1488,7 @@ static char *card_without(char *card, bool photo, int *late) { // takes card. Wi
 }
 static bool book_cards(BookOut *x, double until) { // what is not shown of them, as their servers have it: from the disk, so a few at a time. True: all of them
     for (int n = 0; x->at < x->n; x->at++) {
-        if (n++ % 32 == 31 && now_s() >= until) return false;
+        if (n++ && now_s() >= until) return false; // one with photos in it takes a millisecond
         Contact *c = x->v[x->at];
         if (!c->card) c->card = engine_object(c->account, "ContactCard", c->jid);
         if (c->card && strstr(c->card, "\"media\"")) c->card = card_without(c->card, c->photo, &x->late); else x->late += c->photo_there && !c->photo; // a photo that has not come from the server yet

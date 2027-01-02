@@ -70,3 +70,4 @@ clang-analyzer-core\.NullDereference	src/pim/pgp_(auto|ring)\.c	just added; or a
 nullPointerRedundantCheck	src/mail/calmodel\.c	"stays" is only true with an old one (read)
 ctunullpointer	src/mail/calmodel\.c	head_of gives back what it was given, and it is asked only where there is an event (every call read, 31 December)
 funcArgOrderDifferent	src/mail/jmap_map\.c.*event_patch_json	the same order, only other names
+autoVariables	src/pim/vcard\.c	put_whole gives the writer a buffer of its own, and the one before back at its end

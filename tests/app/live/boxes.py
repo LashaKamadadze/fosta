@@ -456,7 +456,7 @@ def pictures_and_sent_at_once(how):
     for n, (picture, late, ms_) in enumerate(((False, False, 30), (True, False, 30), (True, True, 30), (True, True, 1000), (True, True, 2500), (True, True, 5000))):
         t = f"Killed {n}"; begin(t); b = broken("stop") if late else None
         if b: b.__enter__()
-        app[0].do(*([f"clip image/png {DIR}/big.png", "key ctrl+v"] if picture else []), "key ctrl+enter"); app[0].tell(f"wait {ms_}"); app[0].kill()
+        app[0].do(*([f"clip image/png {DIR}/big.png", "key ctrl+v"] if picture else []), "key ctrl+enter"); picture or app[0].tell("saved"); app[0].tell(f"wait {ms_}"); app[0].kill()
         if b: b.__exit__()
         app[0] = App("one"); app[0].tell("wait 5000"); app[0].quiet(30); time.sleep(1)
         e, d, w, out = beka.emails(t, full=True), there(t), [w["subject"] for w in writing()], [o["subject"] for o in app[0].model("none")["outbox"]]

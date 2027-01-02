@@ -258,9 +258,10 @@ static u64 draft_says(const Draft *d) { // all that somebody would miss of it. A
     for (int l = 0; l < COUNT(to); l++) for (int i = 0; i < to[l]->n; i++) buf_fmt(&b, "%d %s\n", l, to[l]->v[i].email ? to[l]->v[i].email : "");
     buf_fmt(&b, "%s\n%d %d %d\n", d->subject ? d->subject : "", d->plain, d->sign, d->ask_receipt);
     const char *words = d->plain || !d->html ? d->text : d->html;
-    for (const char *c = words ? words : ""; *c;) { // the blanks are written anew when a letter opens, as &nbsp; or as a space
-        const int blank = str_starts(c, "&nbsp;") ? 6 : str_starts(c, "\xC2\xA0") ? 2 : (u8)*c <= ' ';
-        if (!blank) buf_ch(&b, *c); else if (b.p[b.n - 1] != ' ') buf_ch(&b, ' ');
+    const bool html = words && words != d->text;
+    for (const char *c = words ? words : ""; *c;) { // the blanks are written anew when a letter opens, as &nbsp; or as a space. In plain text the end of a line is one of its words, and so many blanks are so many
+        const int blank = html && str_starts(c, "&nbsp;") ? 6 : str_starts(c, "\xC2\xA0") ? 2 : html ? (u8)*c <= ' ' : *c == ' ';
+        if (!blank) buf_ch(&b, *c); else if (!html || b.p[b.n - 1] != ' ') buf_ch(&b, ' ');
         c += blank ? blank : 1;
     }
     for (int i = 0; i < d->files.n; i++) buf_fmt(&b, "\n%s %llu", d->files.v[i].name ? d->files.v[i].name : "", (unsigned long long)d->files.v[i].size);
@@ -787,8 +788,39 @@ static void finished_gone(Out *o) {
     if (o->finished && !m.demo) { vec_push(&finished_over, ((Finished){o->d.account, o->finished})); keep(KEEP_OUTBOX); }
     o->finished = 0;
 }
+// What the engine has kept of a letter that is over goes when the disk has it for certain that the outbox does not name it any more, and not before: a file is deleted at once, and what was written down just
+// before it may still lie in memory. With the power gone in between the letter stands in the outbox again, in doubt, and its file is nowhere (seed 813052041)
+typedef struct { Finished finished; char letter[17]; int rev, files; u64 when; } OverSoon; // letter: the sealed copies of its files; "": the finished message
+static Vec(OverSoon) over_soon;
+static int over_timer;
+static void over_look(void *user) {
+    if (user) over_timer = 0;
+    bool full = false;
+    for (int i = 0; i < over_soon.n; i++) {
+        OverSoon *o = &over_soon.v[i];
+        if (!o->when) o->when = mail_certain_when();
+        const int is = mail_certain(o->when);
+        full |= is < 0;
+        if (is <= 0) continue;
+        if (!*o->letter) engine_finished_gone(o->finished.account, o->finished.temp);
+        else {
+            bool needed = false; // it was sent once more, or as a letter of its own, and they go with that one
+            for (int k = 0; k < outbox.n; k++) needed |= draft_has_copies(&outbox.v[k]->d, o->letter);
+            if (!needed) engine_back_gone(o->letter, o->rev, o->files);
+        }
+        vec_del(&over_soon, i), i--;
+    }
+    if (!over_soon.n) vec_free(&over_soon); else if (!over_timer) over_timer = loop_timer(full ? 2 : .05, over_look, &over_timer);
+}
+static void over_add(OverSoon o) { // what is done with the outbox now is written down by the next turn of the loop
+    vec_push(&over_soon, o);
+    if (!over_timer) over_timer = loop_timer(0, over_look, &over_timer);
+}
+void outbox_over_end(void) { // the program ends: a second for that. What is left the next start clears away, or the days do (notes_over)
+    for (const double until = now_s() + 1; over_soon.n && now_s() < until; nanosleep(&(struct timespec){.tv_nsec = 2000000}, NULL)) over_look(NULL);
+}
 void outbox_written(void) {
-    for (int i = 0; i < finished_over.n; i++) engine_finished_gone(finished_over.v[i].account, finished_over.v[i].temp);
+    for (int i = 0; i < finished_over.n; i++) over_add((OverSoon){.finished = finished_over.v[i]});
     vec_free(&finished_over);
 }
 bool outbox_knows(int temp) {
@@ -1018,7 +1050,12 @@ void mail_posted_whole(const char *letter) {
     p.files = 0;
     posted_put(letter, p);
 }
-static void back_gone(const Out *o) { if (*o->d.letter && !m.demo) engine_back_gone(o->d.letter, o->d.rev, o->d.files.n); }
+static void back_gone(const Out *o) {
+    if (!*o->d.letter || m.demo) return;
+    OverSoon x = {.rev = o->d.rev, .files = o->d.files.n};
+    snprintf(x.letter, sizeof x.letter, "%s", o->d.letter);
+    over_add(x);
+}
 bool draft_has_copies(const Draft *d, const char *letter) {
     char own[40];
     const int n = snprintf(own, sizeof own, "#kept/back/%.16s/", letter);
@@ -1729,7 +1766,9 @@ void drafts_reset(void) {
     import_free_all();
     while (opened.n) open_drop(opened.v[0]);
     while (outbox.n) out_drop(outbox.v[0]);
-    vec_free(&leaving); vec_free(&known_own); vec_free(&finished_over);
+    vec_free(&leaving); vec_free(&known_own); vec_free(&finished_over); vec_free(&over_soon);
+    if (over_timer) loop_cancel(over_timer);
+    over_timer = 0;
     if (leave_timer) loop_cancel(leave_timer);
     leave_timer = 0;
     vec_free(&opened); vec_free(&outbox);
@@ -3016,7 +3055,7 @@ void exports_stop(void) { // the program ends: what is not whole goes, and answe
     while (exports.n) {
         Export *x = exports.v[0];
         vec_del(&exports, 0);
-        if (!through && x->busy) continue; // that thread has it
+        if (!through && (x->busy || x->f)) continue; // that thread has it, or its file may lie where nothing answers
         x->broken |= !x->busy || x->step != EXPORT_CLOSES;
         part_close(x);
         if (!x->busy) export_free(x); // else export_ran does, should it still be called
@@ -3108,10 +3147,13 @@ bool mail_export(const int *emails, int n, const char *path, bool mbox, char err
     if (n < 1) { snprintf(err, 256, "%s", tr("Choose a letter first.")); return false; }
     Export *x = xcalloc(1, sizeof *x);
     x->mbox = mbox, x->num = ++export_last;
-    for (int i = 0; i < n && !x->account; i++) if (email_live(emails[i])) x->account = m.em[emails[i]]->account;
+    for (int i = 0; i < n && !x->account; i++) if (email_known(emails[i])) x->account = m.em[emails[i]]->account;
     x->single = !mbox && n == 1;
     x->path = xstrdup(path);
-    for (int i = 0; i < n; i++) if (email_live(emails[i])) vec_push(&x->ids, emails[i]);
+    bool any = false;
+    for (int i = 0; i < n && !any; i++) any = email_live(emails[i]);
+    if (!any) { snprintf(err, 256, "%s", n == 1 ? tr("This letter is gone.") : tr("Not every letter could be exported. Try again when the server can be reached.")); export_free(x); return false; } // what lies there stays as it is
+    for (int i = 0; i < n; i++) vec_push(&x->ids, emails[i]); // also one that has gone since it was chosen: it is said that it is missing (export_next)
     vec_push(&exports, x);
     export_go(x, EXPORT_OPENS);
     return true;

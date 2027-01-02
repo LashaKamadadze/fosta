@@ -1373,9 +1373,10 @@ static Net older(Acc *a, const char *box) { // letters come, or the word that th
         jmap_req_close(&q);
         r = jmap_call(a, &q);
         const Json *ids = json_get(jmap_req_result(&q, c, "Email/query"), "ids");
-        int n = ids && ids->type == J_ARR ? ids->len : 0;
-        for (const Json *i = n ? ids->child : NULL; i; i = i->next)
-            if (i->type == J_STR && good_id(i->str) && want.n < 200 && !jmap_set_has(&a->known[T_EMAIL], i->str)) jmap_strs_add(&want, i->str);
+        if (r == NET_OK && (!ids || ids->type != J_ARR)) r = NET_LATER; // no answer to this is no word that there are none
+        int n = 0; // as many as were looked at: the next turn begins behind those
+        for (const Json *i = r == NET_OK ? ids->child : NULL; i && want.n < 200; i = i->next, n++)
+            if (i->type == J_STR && good_id(i->str) && !jmap_set_has(&a->known[T_EMAIL], i->str)) jmap_strs_add(&want, i->str);
         if (r == NET_OK) r = jmap_sync_fetch_full(a, (const char *const *)want.v, want.n, false);
         for (int i = 0; i < want.n; i++) found += jmap_set_has(&a->known[T_EMAIL], want.v[i]); // one that it lists and does not give is none that comes: asked for again it would be the same
         at += n;
@@ -1913,6 +1914,12 @@ static void letter_look(Acc *a, const Json *e, Found *f) {
     else {
         const Json *k = json_at(f->kept, 0), *mid = json_at(json_get(e, "messageId"), 0);
         while (k && !str_eq(json_str(k, "id"), id)) k = k->next;
+        if (!k && id) { // an import of this run has made it, however many there are
+            pthread_mutex_lock(&a->mu);
+            const char *its = jmap_map_get(&a->came_in, id);
+            if (its) k = json_parse(&arena, its, strlen(its));
+            pthread_mutex_unlock(&a->mu);
+        }
         for (int i = 0; !k && id && i < a->ops.n; i++) { // or the order says so itself
             const char *own = a->ops.v[i]->known;
             if (!own || !strstr(own, id)) continue;
@@ -2244,18 +2251,24 @@ static void things_given_up(Acc *a, Strs doubt[DOUBTS], bool silence) {
     bool any[THINGS] = {0};
     for (int i = 0; i < a->ops.n;) { // the first ones first, as they were given
         Strs v[THINGS] = {0};
+        Strs these = {0};
         bool named = false;
         const bool dies = a->ops.v[i]->op->type == OP_BOX_DEL;
         if (!a->ops.v[i]->refusal) things_of(a->ops.v[i]->op, v);
         things_named(a, v);
         const Op *o = a->ops.v[i]->op;
-        for (int x = a->ops.v[i]->done; o->type <= OP_DESTROY && !a->ops.v[i]->refusal && x < o->n; x++) named |= jmap_strs_has(&doubt[LETTERS], o->jids[x]);
+        for (int x = a->ops.v[i]->done; o->type <= OP_DESTROY && !a->ops.v[i]->refusal && x < o->n; x++) if (jmap_strs_has(&doubt[LETTERS], o->jids[x])) jmap_strs_add(&these, o->jids[x]);
         for (int k = 0; k < THINGS; k++) {
             for (int x = 0; x < v[k].n; x++) if (jmap_strs_has(&doubt[k], v[k].v[x]) || (dies && jmap_strs_has(&doubt[DOOMED], v[k].v[x]))) named = any[k] = true;
             jmap_strs_free(&v[k]);
         }
+        const char *why = silence ? tr("The server gave no answer to this.") : tr("This was changed on the server meanwhile, and Fosta cannot tell whether it is still the same. It was not done. Look at it, and do it again.");
+        const bool part = !named && these.n && these.n < o->n - a->ops.v[i]->done; // the others of the same order are what they were, and it goes on with those
+        if (part) jmap_part_failed(a, a->ops.v[i], &these, why);
+        named |= these.n && !part;
+        jmap_strs_free(&these);
         if (!named) { i++; continue; }
-        jmap_rec_failed(a, a->ops.v[i], silence ? tr("The server gave no answer to this.") : tr("This was changed on the server meanwhile, and Fosta cannot tell whether it is still the same. It was not done. Look at it, and do it again."));
+        jmap_rec_failed(a, a->ops.v[i], why);
         i = 0; // it may have taken others with it
     }
     for (int k = 0; k < THINGS; k++) if (any[k]) jmap_state_forget(a, THING[k].t), a->want |= 1u << THING[k].t; // what is shown did not happen

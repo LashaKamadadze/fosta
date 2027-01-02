@@ -47,6 +47,7 @@ void jmap_post_sent(Acc *a, int temp, Sent how, const char *why);
 void jmap_post_unsent(Acc *a, Rec *r, Sent how, const char *why); // and the order is over
 void jmap_post_partly(Acc *a, int temp, Sent how, const char *why, bool partly, const char *jid); // partly: To and Cc have it for certain; jid: that one, in Sent, or NULL if it is known already
 void jmap_post_begun(Acc *a, int temp);                 // tells the model so
+void jmap_part_failed(Acc *a, Rec *of, const Strs *jids, const char *why); // these letters of it are refused, and told; it goes on without them, and has others left
 void jmap_op_without(Acc *a, Rec *of, const char *jid, const char *why); // this letter is taken out of an order that has not come to it: why, for the person, or NULL. The order may be over with that
 void jmap_submitting(Acc *a, bool on);                  // a letter is on the wire: a program that ends waits for that
 bool jmap_begun(const Rec *r);                          // one of its parts has gone, or may have: there is no way back

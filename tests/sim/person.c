@@ -36,6 +36,12 @@ static void word_new(Word *w) {
     }
 }
 static bool holds(const void *p, size_t n, const Word *w) { for (int s = 0; s < SHAPES; s++) if (memmem(p, n, w->shapes[s], strlen(w->shapes[s]))) return true; return false; }
+static bool cut_since(i64 at);
+static bool noted_not(const Letter *l) { // the power went before the disk had noted that Encrypt is on, and that had been said, or there had not been the time to say it: no later run can know of it
+    bool at_the_switch = false;
+    for (int i = W->life - 1; i > 0 && i < COUNT(W->ends); i--) if (W->ends[i] >= l->on_at && W->ends[i] - l->on_at < SECOND) at_the_switch = true;
+    return (l->told_open || at_the_switch) && cut_since(l->on_at);
+}
 void watch_bytes(const char *where, const void *p, size_t n) {
     if (setting_up || !n || !P) return;
     const bool disk = where[4] == 'd';
@@ -46,7 +52,7 @@ void watch_bytes(const char *where, const void *p, size_t n) {
     }
     for (int i = 0; i < P->letters; i++) {
         const File *f = &P->l[i].file;
-        if (f->data.n && (disk || f->secret) && holds(p, n, &f->w)) wrong(disk ? "the file of \"%s\" lies on the disk a second time, as it is" : "\"%s\" is to be encrypted, and its file goes to the server as it is", P->l[i].subject);
+        if (f->data.n && (disk || (f->secret && !(f->open && noted_not(&P->l[i])))) && holds(p, n, &f->w)) /* open: the very same file had hung at this letter with Encrypt off, so the order for it was from before the switch, and no later run could know better. What came only after it never goes as it is */ wrong(disk ? "the file of \"%s\" lies on the disk a second time, as it is" : "\"%s\" is to be encrypted, and its file goes to the server as it is", P->l[i].subject);
         for (int k = 0; k < f->n_old; k++) if ((disk || f->old[k].secret) && holds(p, n, &f->old[k].w)) wrong(disk ? "the file of the letter before \"%s\" lies on the disk a second time, as it is" : "the letter before \"%s\" was to be encrypted, and its file goes to the server as it is", P->l[i].subject);
     }
 }
@@ -336,7 +342,9 @@ static void stands_still(void *user) {
         usleep(2500000);
     }
 }
+static void fronts_look(void);
 static void note_kept(void) { // what the program calls kept it has to bring back; and what it tells is heard
+    fronts_look();
     if (!ready_at && account_count() && account_at(0)->identities.n) ready_at = W->now;
     if (!account_count() || account_at(0)->state == ACC_CONNECTING || account_at(0)->state == ACC_ERROR) line_at = 0; // ERROR: the server has a problem (624)
     else if (!line_at) line_at = W->now;
@@ -451,7 +459,7 @@ static const char *untrue(const char *text, Letter *l) { // NULL: it is so. l: w
     if (SAYS("is not saved on the disk yet")) return W->met[F_FULL] || W->met[F_SLOW] || W->mood.hiccups || W->mood.slowness > 1 ? NULL : "the disk was well";
     if (SAYS("The disk is slow")) return W->met[F_SLOW] || W->mood.hiccups ? NULL : "it was not";
     if (SAYS("The disk is full")) return W->met[F_FULL] ? NULL : "it never was";
-    if (SAYS("cannot tell whether it is still the same")) return (W->met[F_FULL] || (W->met[F_SLOW] && W->n_cuts)) && W->life > 1 ? NULL : "the disk had taken everything"; // the order was on it, and what is known of the letter was not
+    if (SAYS("cannot tell whether it is still the same")) return (W->met[F_FULL] || W->n_cuts) && W->life > 1 ? NULL : "the disk had taken everything"; // the order was on it, and what is known of the letter was not
     if (SAYS("does not answer one of your changes")) return W->met[F_REQ_SILENT] + W->met[F_REQ_LATE] + W->met[F_DOWN] > 1 ? NULL : "it had answered"; // (1130)
     if (SAYS("waiting letters cannot be opened") || SAYS("holds only until Fosta closes")) return W->met[F_FULL] ? NULL : "the disk had never failed"; // (638, 647)
     if (SAYS("is not on this computer")) return any_here ? "it is" : NULL;
@@ -490,6 +498,8 @@ static void hears(Letter *l, const char *text) {
     for (int i = 0; i < P->letters; i++) if (strstr(text, "the disk is full and cannot note it") && strstr(text, P->l[i].subject)) P->l[i].told_unsure |= 1u << (version_in(&P->l[i], strstr(text, P->l[i].subject)) - 1); // of that version, and no other
     for (int i = 0; i < P->letters; i++) P->l[i].told_open |= strstr(text, "has not noted yet that Encrypt is on") && strstr(text, P->l[i].subject) && P->l[i].state == L_WRITING && P->l[i].on;
     for (int i = 0; i < P->letters; i++) if (strstr(text, "The connection broke while this letter was being sent") && strstr(text, P->l[i].subject)) P->l[i].told_doubt = W->now;
+    OutItem old;
+    if (l && !l->newer && strstr(text, "A newer version of this letter is in Drafts") && in_outbox(l, &old)) l->newer = version_in(l, old.subject);
     const char *why = untrue(text, l);
     if (why) wrong("the person is told \"%s\", and %s", text, why);
 }
@@ -617,6 +627,7 @@ static void nudge(void) { // a letter that stays open says why ("There is no con
         say("person: \"%s\" is still open, Send once more%s%s", l->subject, c->d.files.n && c->d.files.v[0].error ? ". Its file: " : "", c->d.files.n && c->d.files.v[0].error ? c->d.files.v[0].error : "");
         l->pressed_last = W->now, l->life = W->life, l->told_sent = l->told_unsaved = false;
         if (c->subject.p) l->ver = version_in(l, c->subject.p); // it may have come back later than the outbox was read
+        if (l->words < go_of(l)->words) l->words = l->typed = go_of(l)->words; // and with the words that it had in that version
         if (W->n_cuts && words_open(l) >= l->promised) go_of(l)->words = MIN(go_of(l)->words, words_open(l)); // and without what the power took: he sends what he sees
         for (int k = 0; k < 2; k++) if (go_of(l)->allowed[k] <= go_of(l)->arrived[k]) go_of(l)->allowed[k] = go_of(l)->arrived[k] + 1;
         go_of(l)->back = false;
@@ -643,6 +654,31 @@ static void lives(double seconds) { // goes on, and looks
 }
 
 // ── Writing ─────────────────────────────────────────────────────
+static struct { int num; bool asks; i64 at; } fronts[16]; // the letters that stand in front, and since when; asks: with the question before Send over all
+static void fronts_look(void) {
+    for (int i = 0; i < COUNT(fronts); i++) {
+        bool is = false;
+        for (int k = 0; k < app.composers.n && fronts[i].num; k++) { const Composer *c = app.composers.v[k]; is |= c->num == fronts[i].num && !c->dead && c->place != PLACE_TAB && !c->win; }
+        if (!is) fronts[i].num = 0;
+        for (int k = 0; k < app.composers.n && is; k++) { const Composer *c = app.composers.v[k]; if (c->num == fronts[i].num && c->checking != fronts[i].asks) fronts[i].asks = c->checking, fronts[i].at = W->now; }
+    }
+    for (int k = 0; k < app.composers.n; k++) {
+        const Composer *c = app.composers.v[k];
+        int at = -1;
+        for (int i = 0; i < COUNT(fronts); i++) if (fronts[i].num == c->num) { at = -2; break; } else if (!fronts[i].num) at = i;
+        if (at >= 0 && !c->dead && c->place != PLACE_TAB && !c->win) fronts[at].num = c->num, fronts[at].asks = c->checking, fronts[at].at = W->now;
+    }
+}
+static bool just_in_front(const Letter *l) { // another one has come this very moment: whoever begins to type then has not seen it yet, and nobody could have known that he would
+    bool any = false, old = false;
+    for (int k = 0; k < app.composers.n; k++) {
+        const Composer *c = app.composers.v[k];
+        if (c->dead || its(l, c->subject.p) || c->place == PLACE_TAB || c->win) continue;
+        any = true; // not seen there yet: even newer
+        for (int i = 0; i < COUNT(fronts); i++) if (fronts[i].num == c->num) old |= fronts[i].asks == c->checking && W->now - fronts[i].at > SECOND / 2;
+    }
+    return any && !old;
+}
 static const char *other_in_front(const Letter *l) { // which could not go, and says so: the person had put it aside
     for (int i = 0; i < app.composers.n; i++) { const Composer *c = app.composers.v[i]; if (!c->dead && !its(l, c->subject.p) && c->place != PLACE_TAB && !c->win) return ", for another letter had come in front by itself"; }
     return "";
@@ -721,9 +757,10 @@ static void attaches(Letter *l) {
     File *f = &l->file;
     Composer *c = open_letter(l);
     char line[160];
+    if (c && *other_in_front(l) && just_in_front(l)) say("person: another letter has come in front at that moment: to \"%s\" again", l->subject), to_front(l), c = open_letter(l);
     if (!c || !(c->body.w > 0)) return;
     if (f->away) say("person: fetches the file again from elsewhere"), file_put(l), f->away = false;
-    f->secret = l->on, f->w.typed = W->now;
+    f->open |= !l->on, f->secret = l->on, f->w.typed = W->now;
     if (W->at == 3 && W->all_full && f->data.n > 50000 && !W->met[F_FULL]) { // the disk has room for words, and none for this file
         say("person: from now on the disk has room for %zu bytes", f->data.n / 2);
         W->disk.full_until = W->now + 300 * SECOND, W->disk.room = f->data.n / 2, W->met[F_FULL]++;
@@ -754,7 +791,8 @@ static void goes_on_writing(Letter *l) {
             if (!i) {
                 bool else_ = false;
                 for (int k = 0; k < app.composers.n; k++) { Buf b = {0}; editor_text(app.composers.v[k]->ed, &b); buf_ch(&b, 0); else_ |= strstr(b.p, w->text) != NULL; buf_free(&b); }
-                if (else_ || *other_in_front(l)) wrong(else_ ? "a word typed for \"%s\" stands in another letter, which had come in front by itself" : "a word typed for \"%s\" is lost, for another letter had come in front by itself", l->subject);
+                if (!else_ && *other_in_front(l) && just_in_front(l)) say("person: another letter has come in front at that moment: to \"%s\" again", l->subject), to_front(l);
+                else if (else_ || *other_in_front(l)) wrong(else_ ? "a word typed for \"%s\" stands in another letter, which had come in front by itself" : "a word typed for \"%s\" is lost, for another letter had come in front by itself", l->subject);
                 word_new(w); // it is not looked for any more
             }
             to_front(l);
@@ -1109,7 +1147,9 @@ static void judge(Letter *l) {
         for (int k = 0; k < l->typed; k++) if (holds(m->raw.p, m->raw.n, &l->w[k])) { wrong("\"%s\" is encrypted, and an open version of it is still on the server, letter m%d", l->subject, m->id); break; }
     }
     // One copy in Sent of each version, and no more. Of a version he has read that the full disk could not note that he took it back, and that it may still be sent: when that one went after all, the draft of what he wrote instead stays
-    int in[GOS] = {0}, drafts = 0;
+    int in[GOS] = {0}, drafts = 0, n_lines = 0;
+    bool later = false; // he had changed it after he took it back, and then the old one went out of the outbox all the same: what he wrote last stays in Drafts, and he knows of it
+    char lines[20][25] = {0};
     int late = 0; // jmap_send.c: if the answer to that is lost, at worst a draft is there twice
     for (int i = 0; i < W->server->mails.n; i++) {
         const Mail *m = &W->server->mails.v[i];
@@ -1117,13 +1157,21 @@ static void judge(Letter *l) {
         if (m->gone) { late += m->late && s && its(l, s); free(s); continue; }
         bool part = false; // of a letter in several parts, one for Bcc: never shown (jmap_sync.c)
         for (int k = 0; s && k < m->n_kw; k++) part |= str_starts(m->kw[k], "fosta-part-");
-        char *name = l->stays && mail_has(m, "$draft") ? mail_header(&m->raw, "Message-ID") : NULL;
-        const bool mine = s && its(l, s) && !(name && strstr(name, l->thrown));
+        char *name = mail_has(m, "$draft") ? mail_header(&m->raw, "Message-ID") : NULL;
+        bool mine = s && its(l, s) && !(name && l->stays && strstr(name, l->thrown)), seen = false;
+        if (mine && name && !part) { // by the mark that all versions of one draft have
+            const char *mark = name + (*name == '<');
+            for (int k = 0; k < n_lines; k++) seen |= !strncmp(lines[k], mark, 24);
+            if (!seen && n_lines < COUNT(lines)) snprintf(lines[n_lines++], 25, "%.24s", mark);
+            if (l->newer && version_in(l, s) > l->newer && (!later || seen)) { later = true; free(name), free(s); continue; }
+            if (seen && l->beside && W->n_cuts && W->server->kept_one) { free(name), free(s); continue; } // the newer draft beside which it opened: the server had refused to delete the versions before that one, and the power took the note of it. Whoever writes on in it takes them away
+        }
         free(name);
         if (mine && part && !m->late && !said) wrong("the copy of \"%s\" for Bcc stays on the server", l->subject);
         if (mine && !part) { late += m->late; if (mail_has(m, "$draft")) drafts++; else in[version_in(l, s) - 1] += !m->late; }
         free(s);
     }
+    if (l->newer && l->ver <= l->newer && !later && !said && l->pressed) wrong("a version of \"%s\" after %d was in Drafts when the outbox had the older one, and it is there no more", l->subject, l->newer);
     for (int i = 0; i < GOS; i++) if (in[i] > MAX(MAX(l->go[i].allowed[0], l->go[i].arrived[0]), 1) + l->go[i].filed) wrong("\"%s\" lies in Sent %d times", l->subject, in[i]);
     if (l->be && !out && !in[l->ver - 1] && !late) wrong("\"%s\" was in doubt, the person let it be, and it does not lie in Sent%s", l->subject, W->server->kept_one ? ", for the server had once refused to move it" : "");
     if (l->pressed && has_gone(l) && !said && !(open >= 0 && l->told_doubt && l->told_doubt > l->pressed_last) && drafts > late + unsure_went(l) + l->beside + (l->beside && W->n_cuts)) wrong("\"%s\" has arrived, and a draft of it is still there%s", l->subject, l->decided || l->undos ? ", after it had been taken back or sent again" : l->doubted ? ", after it had been in doubt" : W->server->kept_one ? ", for the server had once not deleted when it was asked to" : "");
@@ -1195,12 +1243,12 @@ static bool in_drafts(const Letter *l, int n) { // on the server, with the first
 static void anew(Letter *l) {
     say("person: writes it anew");
     l->anew = true;
-    if (l->file.data.n && l->file.n_old < (int)(sizeof l->file.old / sizeof *l->file.old)) l->file.old[l->file.n_old].w = l->file.w, l->file.old[l->file.n_old++].secret = l->file.secret && !l->told_open; // told_open: that it may come back without Encrypt has been said
-    l->beside = l->beside_life = 0, l->told_copy = false;
+    if (l->file.data.n && l->file.n_old < (int)(sizeof l->file.old / sizeof *l->file.old)) l->file.old[l->file.n_old].w = l->file.w, l->file.old[l->file.n_old++].secret = l->file.secret && !l->told_open && !(l->file.open && noted_not(l)); // told_open: that it may come back without Encrypt has been said
+    l->beside = l->beside_life = l->newer = 0, l->told_copy = false;
     l->state = L_NEW, l->pressed = l->asked_at = 0, l->typed = 0, l->out_at = 0, l->told_unsure = 0, l->unsaved_ver = 0, l->told_open = l->on = l->doubted = l->taking = l->copied = l->taken = l->ever = l->undo_tried = l->rests = l->be = false, l->kept = l->old = l->was_old = l->decided = l->undos = 0, l->subject[7] = l->subject[7] == 'z' ? 'a' : (char)(l->subject[7] + 1);
     memset(l->go, 0, sizeof l->go), l->ver = 1;
     l->air[0] = l->air[1] = l->air_life[0] = l->air_life[1] = 0, l->dark = 0, l->hurt = false;
-    l->file.on = l->file.secret = l->file.kept = l->file.promised = l->file.leaves = false;
+    l->file.on = l->file.secret = l->file.kept = l->file.promised = l->file.leaves = l->file.open = false;
     if (l->file.away) l->file.data.n = 0;
     else if (l->file.data.n) file_new(l, (int)(l - P->l)); // another one: what he had written before lies in Drafts, perhaps open, and its file with it
     l->words = MIN(l->words, FIRST);
@@ -1249,10 +1297,19 @@ static void looks(Letter *l) {
     for (const double from = now_s(); now_s() < from + (W->met[F_SLOW] ? 60 : 25) && !open_letter(l) && !(in_outbox(l, &first) && !(first.state == 2 && l->state == L_WRITING)) && !(l->pressed && has_it(l)) && !app_run.quitting;) settle(.05);
     beside_is(l);
     if (open_letter(l) || l->state == L_PRESSED || l->ever) lives(2 + 3 * W->mood.secret_slow); // the outbox may be read a little later than the letters that were open
+    // It was on its way when he looked, and has been called off since, for only the copy has its file: it opens when the disk has noted that, and he is told so
+    bool soon = false;
+    for (const double from = now_s(); now_s() < from + (soon ? 60 : 4) && l->state == L_PRESSED && !open_letter(l) && !in_outbox(l, NULL) && !has_it(l) && !app_run.quitting; settle(.05)) soon |= there("The disk is slow. The letter opens in a moment.", "alert", 0);
     if (app_run.quitting || l->both) return;
     twice_open(l);
     OutItem o = {0};
     const bool out = in_outbox(l, &o), was_back = l->state == L_WRITING && l->ever && (l->ver > 1 || go_of(l)->back); // taken back in the life before, and that was seen
+    for (int i = 0; out && o.state == 2 && !l->newer && i < W->server->mails.n; i++) { // whether the program says so or not: he had changed it, and that version lies in Drafts
+        const Mail *m = &W->server->mails.v[i];
+        char *s = m->gone || !mail_has(m, "$draft") ? NULL : mail_header(&m->raw, "Subject");
+        if (s && its(l, s) && version_in(l, s) > version_in(l, o.subject)) l->newer = version_in(l, o.subject), say("person: a later version of \"%s\" than that in the outbox lies in Drafts", l->subject);
+        free(s);
+    }
     const bool at_once = l->told_unsure >> (l->ver - 1) & 1; // he has read "the disk is full and cannot note it" at this very version. Else it opens only when that is certain
     const int open = words_open(l), kept = l->promised;
     say("person: \"%s\" after the start: open with %d words, %d were kept, outbox %d %s", l->subject, open, kept, out ? o.state : -1, out && o.error ? o.error : "");
@@ -1323,9 +1380,7 @@ static void looks(Letter *l) {
     for (int i = 0; i < W->life && i < (int)COUNT(W->ends); i++) had_time += MAX(W->ends[i] - MAX(W->starts[i], l->on_at), 0);
     if (l->on && !c->d.encrypt && (cut_after(l->on_at) || (W->n_cuts && W->cuts[(W->n_cuts - 1) % COUNT(W->cuts)] >= l->on_at && had_time < TIME_ENOUGH))) say("person: Encrypt had been switched on just before the power went"), l->on = false;
     // The program was killed within a second of the switch: until then it does not say that the disk takes long, and what only memory had of it the power took later
-    bool at_the_switch = false;
-    for (int i = W->life - 1; i > 0 && i < COUNT(W->ends); i--) if (W->ends[i] >= l->on_at && W->ends[i] - l->on_at < SECOND) at_the_switch = true;
-    if (l->on && !c->d.encrypt && (l->told_open || at_the_switch) && cut_since(l->on_at)) { say("person: Encrypt is off, as the program had said it might be"); anew(l); return; }
+    if (l->on && !c->d.encrypt && noted_not(l)) { say("person: Encrypt is off, as the program had said it might be"); anew(l); return; }
     if (l->on && !c->d.encrypt) { wrong("\"%s\" comes back, and Encrypt is off", l->subject); return; }
     if (c->d.encrypt) l->on = true; // the switch had been pressed, and the end came before we saw it
     if (!c->d.files.n && l->file.promised) { wrong("\"%s\" was called kept with its file, and comes back without it", l->subject); return; }

@@ -1890,6 +1890,7 @@ void mail_shutdown(void) {
     outbox_flush();
     rules_flush();
     keep_now();
+    outbox_over_end();
     if (keep_timer) loop_cancel(keep_timer);
     keep_timer = 0;
     if (!m.demo) engine_stop();

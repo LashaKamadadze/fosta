@@ -238,6 +238,26 @@ static void letter_read(char **paths, int n, void *user) {
     if (now > before) open_thread(email_get(now)->thread); // it may lie far down by its date
     else if (there) open_thread(there->thread);
 }
+typedef struct { char *given, *path; struct stat st; } Opening; // path: NULL: it is no file, or not there
+static void opening_look(void *user) { // on a worker: it may lie in a network folder that does not answer
+    Opening *o = user;
+    o->path = realpath(o->given, NULL);
+    if (o->path && (stat(o->path, &o->st) || !S_ISREG(o->st.st_mode))) free(o->path), o->path = NULL;
+}
+static void opening_over(void *user) {
+    Opening *o = user;
+    if (o->path) { // anything else: a letter with the file attached
+        Draft d = {0};
+        OutFile f = {.path = o->path, .name = xstrdup(strrchr(o->path, '/') + 1), .size = (u64)o->st.st_size, .stamp = draft_stamp_of(&o->st)};
+        vec_push(&d.files, f);
+        compose_open(&d);
+    } else {
+        char text[768];
+        snprintf(text, sizeof text, tr("“%.200s” could not be opened. Check that the file is still there."), o->given);
+        shell_error(text);
+    }
+    free(o->given), free(o);
+}
 static void open_argument(const char *a) {
     if (str_istarts(a, "mailto:")) {
         Draft d = {0};
@@ -258,19 +278,9 @@ static void open_argument(const char *a) {
     if (str_ends(a, ".ics") || contacts_file(a)) files_read(&(char *){(char *)a}, 1, argument_read, NULL);
     else if (str_ends(a, ".eml") || str_ends(a, ".msg")) files_read(&(char *){(char *)a}, 1, letter_read, NULL);
     else {
-        struct stat st;
-        char *path = realpath(a, NULL);
-        if (path && stat(path, &st) == 0 && S_ISREG(st.st_mode)) { // anything else: a letter with the file attached
-            Draft d = {0};
-            OutFile f = {.path = path, .name = xstrdup(strrchr(path, '/') + 1), .size = (u64)st.st_size, .stamp = draft_stamp_of(&st)};
-            vec_push(&d.files, f);
-            compose_open(&d);
-        } else {
-            free(path);
-            char text[768];
-            snprintf(text, sizeof text, tr("“%.200s” could not be opened. Check that the file is still there."), a);
-            shell_error(text);
-        }
+        Opening *o = xcalloc(1, sizeof *o);
+        o->given = xstrdup(a);
+        work_post(opening_look, opening_over, o);
     }
 }
 static void act_on_arguments(int argc, char **argv) {

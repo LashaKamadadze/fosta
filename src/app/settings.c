@@ -401,6 +401,11 @@ static bool any_changed(bool *mine) { // false: there is nothing to be written
     for (int i = 0; i < COUNT(keys) && !*mine; i++) *mine = differs(&keys[i]);
     return *mine || !was_there;
 }
+static bool all_sent(void) { // what is on its way is all there is: at the end it is not given to the disk a second time, when nobody waits for that any more
+    bool all = on_way && touched.n == touched_sent;
+    for (int i = 0; i < COUNT(keys) && all; i++) all = same(&cfg, &sent, &keys[i]);
+    return all;
+}
 static int file_read(const char *path, Buf *out) { // 0, or errno: it is there, and cannot be read just now: that is no empty one, over which everything is written as we think it is
     if (late_read(path, out)) return 0;
     const int why = errno;
@@ -423,7 +428,7 @@ void settings_flush(void) {
     if (!loaded) return;
     if (timer) loop_cancel(timer);
     timer = 0;
-    if (!any_changed(&mine)) return;
+    if (!any_changed(&mine) || all_sent()) return;
     Buf old = {0};
     const int why = file_read(path_file(), &old);
     flush_over(&old, why, mine);
@@ -457,6 +462,7 @@ void settings_now(void) {
     looks = true;
     loop_thread(look_run, l);
 }
+bool settings_looks(void) { return looks; }
 static void on_timer(void *user) { (void)user; timer = 0; settings_now(); }
 void settings_save(void) {
     if (!loaded) return;

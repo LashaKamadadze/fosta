@@ -1885,7 +1885,7 @@ static int said_there(const CalEvent *e, i64 day, const char *s) { // by this li
     Said x;
     if (day && !e->recurrence && event_series(e)) {
         if (s && exception_at(e, day)) return -1;
-        if (said_find(s, day, &x) && x.mark == day_mark(e, day)) return x.said; // a longer one is another question
+        if (said_find(s, day, &x) && (!x.mark || x.mark == day_mark(e, day))) return x.said; // a longer one is another question. 0: noted by a Fosta that did not write down from when to when it was
     }
     return said_find(s, e->recurrence, &x) && x.mark == said_mark(e) ? x.said : -1;
 }
@@ -1944,7 +1944,7 @@ static bool days_answered(int id, int status, const char *comment) {
     Said x;
     for (const char *s = notes; (s = said_next(s, &x));) {
         const CalEvent plain = plain_day(e, x.day);
-        if (!x.day || x.mark & 1 || x.said == status || plain.end <= now || !has_day(e, x.day) || has_time(e, x.day) || exception_at(e, x.day) || own_copy(e, x.day)) continue;
+        if (!x.day || x.said == status || plain.end <= now || !has_day(e, x.day) || has_time(e, x.day) || exception_at(e, x.day) || own_copy(e, x.day)) continue;
         const bool goes = note_answer(e, x.day, NULL, status, comment, false);
         answer_became(&plain, goes), told |= goes;
     }
@@ -2203,7 +2203,7 @@ static void days_noted_follow(const CalEvent *asked, const CalEvent *series, int
         int said = event_day_said(on, d->recurrence);
         if (said < 0 && x && there) said = there->status;
         Said o;
-        if (said <= 0 && said_find(said_list(on), d->recurrence, &o)) said = o.said; // to an earlier version of it
+        if ((said <= 0 || !x) && said_find(said_list(on), d->recurrence, &o)) said = o.said; // to an earlier version of it: that is what the organiser has, whatever was said to the others
         if (!there || said <= 0 || said == status) continue;
         const bool goes = note_answer(on, x ? 0 : d->recurrence, d, status, comment, false);
         answer_day(goes ? last.told : last.missed, goes ? &last.n_told : &last.n, d);

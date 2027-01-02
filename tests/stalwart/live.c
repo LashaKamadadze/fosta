@@ -114,7 +114,7 @@ static Draft *letter(int id, int account, const char *to, const char *subject, c
     return d;
 }
 static int temp = 100;
-static int send_draft(Draft *d) { Op *o = op_new(OP_SEND, d->account); o->draft = d; o->temp = ++temp; engine_push(o); return temp; }
+static int send_draft(Draft *d) { Op *o = op_new(OP_SEND, d->account); o->draft = d; o->temp = ++temp; if (d->send_at > time(NULL) + 120) o->name = xstrdup("later"); engine_push(o); return temp; } // as out_order (mail/draft.c) has it: without that word the seconds are only those for an Undo
 static void restart(void) { engine_stop(); while (loop_step(0), false) {} model_clear(); loop_step(0); engine_start(); }
 
 // ── The tests ───────────────────────────────────────────────────
@@ -369,6 +369,7 @@ static void undo(void) {
     CHECK(!(e->flags & F_DRAFT) && M.sent_ok == before + 1);
     o = op_new(OP_UNSEND, ana);
     o->temp = t;
+    o->name = xstrdup("later"); // likewise (unsend_out)
     engine_push(o);
     WAIT(!by_subject(ana, "Tomorrow") && engine_pending() == 0, 10);
     CHECK(M.failed == 0);
@@ -930,6 +931,7 @@ static void crash(void) { // killed while sending, again and again: each letter 
         if (!p) {
             close(fd[0]);
             M.thread = pthread_self();
+            mail_files_begin(); // as main.c: what a slow disk had not taken when the last one was killed
             engine_start();
             for (int i = next; i < LETTERS; i++) {
                 char s[40];
@@ -955,6 +957,7 @@ static void crash(void) { // killed while sending, again and again: each letter 
         close(fd[0]);
         waitpid(p, NULL, 0);
     }
+    mail_files_begin();
     engine_start();
     WAIT(account_get(ana) && account_get(ana)->state == ACC_OK && engine_pending() == 0, 60);
     int once = 0, twice = 0, none = 0, asked = 0;

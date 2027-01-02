@@ -83,3 +83,4 @@ two letters with one Message-ID and one size count as the same, without a look a
 an order for a letter does not wait until another one for the same, which was called off, has looked for its own | mail/jmap_bring.c | return !r->op->back;\n    return false; | return false;\n    return false;
 that a letter was asked for is not noted: after a lost answer it is made again | mail/jmap_bring.c | static void begins(Acc *a, Rec *r) { r->tried = true; | static void begins(Acc *a, Rec *r) { r->tried = false;
 Undo comes while the old letter is just being given up, and nobody looks | mail/jmap_bring.c | back \|= x->type == OP_DESTROY && x->back && x->temp == o->temp; | (void)x; back \|= false;
+what was taken back and written on is shown as older, and keeps the name of the newer draft: sent again, that one is deleted | mail/draft.c | free(d->mark), d->mark = xstrdup(own), d->id = 0; | (void)own;

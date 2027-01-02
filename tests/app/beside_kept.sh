@@ -9,10 +9,11 @@ run() { printf '%s\n' "size 1600 900 1" "wait 500" "$@" quit >"$d/s.txt"; "$prog
 run "check beside shut" 'key ctrl+shift+\' "wait 400" "drag 1300 600 1200 600" "wait 200" "check beside 400" "hold ctrl" "scroll 1450 600 0 -80" "check hour 56"
 run "check beside 400" "check hour 56" 'key ctrl+shift+\' "wait 400" "check beside shut"
 run "check beside shut" 'key ctrl+shift+\' "wait 400" "check beside 400"
-# Killed in the moment after the button was let go: that was dragged, and is kept
+# Killed in the moment after the button was let go: that was dragged, and is kept. A thread writes it, and how long it takes is up to the disk: `saved` waits for what has been
+# given to it by then, and not for what the settings would write by themselves a fifth of a second later
 rm -rf "$d/data"
 killed() {
-    printf '%s\n' "size 1600 900 1" "wait 500" "$@" "print let go" "wait 5000" >"$d/s.txt"
+    printf '%s\n' "size 1600 900 1" "wait 500" "$@" saved "print let go" "wait 5000" >"$d/s.txt"
     coproc "$program" --demo --headless "$d/s.txt"
     while read -r said <&"${COPROC[0]}"; do case $said in "let go"*) break ;; esac; done
     kill -9 "$COPROC_PID"; wait "$COPROC_PID" 2>/dev/null || true

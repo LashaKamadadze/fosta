@@ -5,6 +5,7 @@ import sys
 sys.dont_write_bytecode = True
 import datetime, email, email.policy, kit
 from kit import *
+os.environ["LC_ALL"] = "C.UTF-8"  # 14:00, not 2:00 PM, whatever this computer is set to
 
 ana = Server("ana")
 app = [None]
@@ -317,14 +318,14 @@ def several_days(n, note):
     check(note or len(here(uid)) == 1, "and only her day is in the calendar", here(uid))
     s = f"Two days{note}"; uid = ms_uid(41 + n); a.do("cmd go-inbox")
     by_outlook(s, "REQUEST", together(outlook("REQUEST", uid, s, week(1) + hour, week(1) + 2 * hour, rid=week(1)), outlook("REQUEST", uid, s, week(2) + 3 * hour, week(2) + 4 * hour, rid=week(2), name="Cellar"), outlook("REQUEST", uid, s, week(3) + hour, week(3) + 2 * hour, rid=week(3)).replace(b"STATUS:CONFIRMED", b"STATUS:CANCELLED")))
-    look(s, "Petra Wyss"); a.shot(f"days{note}"); check(seen("This letter also changes 2 other days") and seen(f"{week(3):%A} {week(3).day} {week(3):%B}, 11:00 AM to 12:00 PM. Cancelled by the organiser"), "more days of the same: it says so, and that one is off"); check(seen(f"{week(2):%A} {week(2).day} {week(2):%B}, 1:00 to 2:00 PM, Cellar"), "and when and where the other one is"); check(not seen("There is more in the file"), "nothing is left out")
+    look(s, "Petra Wyss"); a.shot(f"days{note}"); check(seen("This letter also changes 2 other days") and seen(f"{week(3):%A} {week(3).day} {week(3):%B}, 11:00 to 12:00. Cancelled by the organiser"), "more days of the same: it says so, and that one is off"); check(seen(f"{week(2):%A} {week(2).day} {week(2):%B}, 13:00 to 14:00, Cellar"), "and when and where the other one is"); check(not seen("There is more in the file"), "nothing is left out")
     a.do('click "Yes" button', "wait 1500"); same(lambda: told(PETRA, s), [f"Accepted: {s}"] * 2, "each day that takes place has its answer", 20); time.sleep(2); same(lambda: days_told(PETRA, s), [("Accepted", local(week(1))), ("Accepted", local(week(2)))], "these two, and no other", 2)
     if not note: same(lambda: held(uid), ["accepted"] * 2, "and so it stands on the server", 20); check(not seen("This invitation is no longer in the calendar."), "which had nothing against it")
     if not note:  # the second day gets another time, and then somebody presses Yes again in the first letter
         n2 = f"Two days later{note}"; by_outlook(n2, "REQUEST", outlook("REQUEST", uid, s, week(2) + 5 * hour, week(2) + 6 * hour, seq=1, rid=week(2))); look(n2, "Petra Wyss"); a.do('click "Yes" button', "wait 1500"); had = len(told(PETRA, s)); look(s, "Petra Wyss")
-        a.do('click "Yes" button', "wait 300"); a.shot("days-again"); check(seen(f"This was your answer already: {week(1):%A} {week(1).day} {week(1):%B}, 11:00 AM to 12:00 PM.\\nThe organiser is not told: {week(2):%A} {week(2).day} {week(2):%B}, 1:00 to 2:00 PM.") or seen(f"This was your answer already: {week(1):%A} {week(1).day} {week(1):%B}, 11:00 AM to 12:00 PM."), "the first letter once more: what became of each day"); time.sleep(3); check(len(told(PETRA, s)) == had, "and nothing goes out", told(PETRA, s))
+        a.do('click "Yes" button', "wait 300"); a.shot("days-again"); check(seen(f"This was your answer already: {week(1):%A} {week(1).day} {week(1):%B}, 11:00 to 12:00.\\nThe organiser is not told: {week(2):%A} {week(2).day} {week(2):%B}, 13:00 to 14:00.") or seen(f"This was your answer already: {week(1):%A} {week(1).day} {week(1):%B}, 11:00 to 12:00."), "the first letter once more: what became of each day"); time.sleep(3); check(len(told(PETRA, s)) == had, "and nothing goes out", told(PETRA, s))
     s = f"Off and on{note}"; uid = ms_uid(44 + n); by_outlook(s, "REQUEST", together(outlook("REQUEST", uid, s, week(1) + hour, week(1) + 2 * hour, rid=week(1)).replace(b"STATUS:CONFIRMED", b"STATUS:CANCELLED"), outlook("REQUEST", uid, s, week(2) + hour, week(2) + 2 * hour, rid=week(2))))
-    look(s, "Petra Wyss"); a.shot(f"off-and-on{note}"); check(seen("Yes", "button") and seen(f"{week(1):%A} {week(1).day} {week(1):%B}, 11:00 AM to 12:00 PM. Cancelled by the organiser"), "the first day is off, the second is not: that one can be answered"); a.do('click "Yes" button', "wait 1500"); same(lambda: days_told(PETRA, s), [("Accepted", local(week(2)))], "for the day that takes place", 20)
+    look(s, "Petra Wyss"); a.shot(f"off-and-on{note}"); check(seen("Yes", "button") and seen(f"{week(1):%A} {week(1).day} {week(1):%B}, 11:00 to 12:00. Cancelled by the organiser"), "the first day is off, the second is not: that one can be answered"); a.do('click "Yes" button', "wait 1500"); same(lambda: days_told(PETRA, s), [("Accepted", local(week(2)))], "for the day that takes place", 20)
     s = f"Many days{note}"; uid = ms_uid(42 + n)
     by_outlook(s, "REQUEST", together(*[outlook("REQUEST", uid, s, week(k) + hour, week(k) + 2 * hour, rid=week(k)) for k in range(62)])); look(s, "Petra Wyss"); a.shot(f"manydays{note}")
     check(seen("This letter names 61 other days, too many to show them here."), "more than can be shown: it says so"); check(not seen("Yes", "button"), "and nobody can answer for what he does not see")
@@ -385,9 +386,9 @@ def moved_under_the_card():
     for k, rule in enumerate((None, "FREQ=DAILY;COUNT=5")):
         t = day(45 + 7 * k, 10); at = f"{t:%A} {t.day} {t:%B}"; s = f"Open card {k}"; uid = ms_uid(95 + k)
         by_outlook(s, "REQUEST", outlook("REQUEST", uid, s, t, t + hour, rule=rule)); look(s, "Petra Wyss"); a.do('click "Yes" button', "wait 800"); same(lambda: told(PETRA, s), [f"Accepted: {s}"], "she hears of it", 20); a.quiet()
-        a.do('click "Show in the calendar" button', "wait 600", "key esc", "key d", "wait 300", f'click "{s}" event', "wait 500"); check(seen(f"{at}, 10:00 to 11:00 AM"), "the card says ten", a.tell("sheet")[1][-500:])
+        a.do('click "Show in the calendar" button', "wait 600", "key esc", "key d", "wait 300", f'click "{s}" event', "wait 500"); check(seen(f"{at}, 10:00 to 11:00"), "the card says ten", a.tell("sheet")[1][-500:])
         id_ = next(x["id"] for x in ana.ask("CalendarEvent/get", ids=None)["list"] if x["uid"].upper() == uid.upper()); ana.ask("CalendarEvent/set", update={id_: {"start": (t + hour).strftime("%Y-%m-%dT%H:%M:%S")}}); becomes(lambda: [x["start"] for x in here(uid)] == [epoch(t + hour)], "another computer has moved it", 30)
-        a.tell("wait 400"); a.shot(f"moved-{k}"); check(seen(f"{at}, 11:00 AM to 12:00 PM") and not seen(f"{at}, 10:00 to 11:00 AM"), "and the open card says eleven", a.tell("sheet")[1][-700:])
+        a.tell("wait 400"); a.shot(f"moved-{k}"); check(seen(f"{at}, 11:00 to 12:00") and not seen(f"{at}, 10:00 to 11:00"), "and the open card says eleven", a.tell("sheet")[1][-700:])
         a.tell("key esc")
 
 @test("days")

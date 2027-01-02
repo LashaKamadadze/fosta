@@ -86,6 +86,7 @@ int pthread_create(pthread_t *t, const pthread_attr_t *attr, void *(*fn)(void *)
 static atomic_int to_disk;
 static atomic_bool no_room_now, disk_hangs;
 bool mail_to_disk(void) { while (disk_hangs) usleep(1000); to_disk++; return !no_room_now; } // on a thread
+static void disk_through(void) { for (int i = 0; i < 40; i++) loop_step(.005); } // what goes only when the disk has the outbox goes now
 static struct { int temp; const char *name; } goes_by[4]; // the Message-IDs of what waits
 bool engine_goes_by(int a, int temp, const char *name) { (void)a; for (int i = 0; i < COUNT(goes_by); i++) if (temp && goes_by[i].temp == temp && name && str_eq(goes_by[i].name, name)) return true; return false; }
 static char back_gone_[80];
@@ -1494,6 +1495,15 @@ static void imported_twice(void) { // the same file again brings nothing; people
     CHECK(brings(CARD("FN:Bare Name\r\nORG:Elsewhere\r\n"), 1, 0, n + 11, "Imported 1 contact"));
     CHECK(brings(CARD("FN:Office One\r\nTEL:+995 32 2 44 55 66\r\nBDAY:19910304\r\n"), 1, 0, n + 12, "Imported 1 contact"));
     for (int i = 0; i < 5; i++) act_undo(NULL, 0);
+    { // the name of a group may have any letter in it
+        CHECK(brings(CARD("KIND:group\r\nFN:Quoted\r\nUID:q\"1\\\\z\r\nMEMBER:u1\r\n") CARD("FN:Ilia Kiln\r\nEMAIL:ilia@kiln.example\r\nUID:u1\r\n"), 1, 1, n + 8, "Imported 1 contact"));
+        Arena a = {0};
+        const Op *o = op_last(OP_PUT);
+        const Json *j = o ? json_parse(&a, o->json, strlen(o->json)) : NULL;
+        CHECK((j && str_starts(json_str(j, "uid"), "q\"1") && json_get(j, "members")) || (printf("    %s\n", o ? o->json : "no order"), false));
+        arena_free(&a);
+        act_undo(NULL, 0);
+    }
     // One of two in a file is new; twice in it is once; a group gains whom it lacks
     CHECK(contact_count() == n + 7);
     CHECK(brings(CARD("FN:Ilia Kiln\r\nEMAIL:ilia@kiln.example\r\n") CARD("FN:New One\r\nUID:u9\r\n") CARD("FN:New One\r\nNOTE:again\r\n"), 1, 1, n + 8, "Imported 1 contact"));
@@ -1678,6 +1688,51 @@ static void whole_cards(void) {
     object_there = NULL;
     mail_shutdown(); mail_init(false); model_account(1, "me@post.example"); ops_clear();
     arena_free(&a), buf_free(&file), buf_free(&why);
+}
+// A file of a stranger: what it may not say for a server, what ended the program, and what was shown of such a file before
+static void strange_cards(void) {
+    Arena a = {0};
+    char err[256];
+    Buf b = {0};
+    #define ALONE(x) do { mail_shutdown(); mail_init(false); model_account(1, "me@post.example"); ops_clear(); object_there = NULL; CHECK(contacts_import_text(x, strlen(x), err)); } while (0)
+    #define GOES() json_parse(&a, op_last(OP_PUT)->json, strlen(op_last(OP_PUT)->json))
+    ALONE(CARD("FN:Eka\r\nJSPROP;JSPTR=\"\":1\r\nJSPROP;JSPTR=\"/\":1\r\nJSPROP;JSPTR=\"notes/\":{\"note\":\"n\"}\r\n")); // an entry without a name
+    SAME(contact_at(0)->notes, "n");
+    ALONE(CARD("FN:Eka\r\nEMAIL;PROP-ID=e1:e@x.example\r\nJSPROP;JSPTR=\"addressBookIds~1b9\":true\r\nJSPROP;JSPTR=\"id\":\"c1\"\r\nJSPROP;JSPTR=\"emails\":5\r\nJSPROP;JSPTR=\"media/p\":{\"kind\":\"photo\"\\,\"blobId\":\"G1\"}\r\n"
+        "JSPROP;JSPTR=\"media/q\":{\"kind\":\"photo\"\\,\"blobId\":\"G2\"\\,\"uri\":\"https://x.example/p.jpg\"}\r\n"));
+    const Json *j = GOES();
+    CHECK(!json_get(j, "addressBookIds/b9") && !json_get(j, "id") && !strstr(op_last(OP_PUT)->json, "blobId") && !contact_at(0)->photo_there);
+    CHECK(str_eq(json_str(json_path(j, "media/q"), "uri"), "https://x.example/p.jpg") && !json_path(j, "media/p"));
+    CHECK(contact_at(0)->emails.n == 1);
+    // So deep that no answer with it could be read again
+    buf_str(&b, "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Eka\r\nJSPROP;JSPTR=x:"); for (int i = 0; i < 253; i++) buf_ch(&b, '['); for (int i = 0; i < 253; i++) buf_ch(&b, ']'); buf_str(&b, "\r\nEND:VCARD\r\n");
+    ALONE(b.p);
+    b.n = 0, buf_fmt(&b, "[[[[[[%s]]]]]]", op_last(OP_PUT)->json);
+    CHECK(json_parse(&a, b.p, b.n));
+    // Lines that only other programs write are seen, as in any other file
+    ALONE(CARD("FN:Eka\r\nEMAIL;PROP-ID=e1:e@x.example\r\nTEL;TYPE=boat:1\r\nTEL;TYPE=voice:2\r\nX-NICKNAME:Eko\r\nX-SKYPE:eka.s\r\nX-SOCIALPROFILE;TYPE=twitter:https://t.example/eka\r\n"));
+    const Contact *c = contact_at(0);
+    CHECK(c->phones.n == 2 && str_eq(c->phones.v[0].label, "boat") && !*c->phones.v[1].label && c->links.n == 2);
+    SAME(c->nickname, "Eko");
+    ALONE(CARD("FN:Eka\r\nEMAIL;PROP-ID=e1:e@x.example\r\nX-SOCIALPROFILE;TYPE=twitter;X-USER=eka:https://t.example/42\r\n"));
+    CHECK(strstr(op_last(OP_PUT)->json, "\"user\":\"eka\"") && strstr(op_last(OP_PUT)->json, "https://t.example/42")); // his name there stands in no other place
+    ALONE(CARD("FN:Eka\r\nEMAIL;PROP-ID=e1:e@x.example\r\nTEL;TYPE=boat:1\r\nTEL;TYPE=voice:2\r\nX-NICKNAME:Eko\r\nX-SKYPE:eka.s\r\nX-SOCIALPROFILE;TYPE=twitter:https://t.example/eka\r\n"));
+    c = contact_at(0);
+    for (int i = 0; i < c->links.n; i++) SAME(c->links.v[i].label, str_eq(c->links.v[i].value, "eka.s") ? "Skype" : "twitter");
+    // One of whom there is no line with a name of its own, out and in again: no group of a keyword, no note
+    ALONE(CARD("FN:Eka Kiln\r\nCATEGORIES:kiln\r\nX-ODD:7\r\nJSPROP;JSPTR=\"uid\":1\r\n"));
+    CHECK(contact_count() == 1);
+    char *card = xstrdup(op_last(OP_PUT)->json);
+    Contact one = {.name = "Eka Kiln", .card = card};
+    b.n = 0, vcard_write(&(const Contact *){&one}, 1, &b);
+    const int n = ops.n;
+    CHECK(contacts_import_text(b.p, b.n, err) && contact_count() == 1 && ops.n == n);
+    ALONE(b.p);
+    CHECK(contact_count() == 1 && json_path(GOES(), "keywords/kiln") && !json_get(GOES(), "notes"));
+    #undef ALONE
+    #undef GOES
+    free(card), buf_free(&b), arena_free(&a);
+    mail_shutdown(); mail_init(false); model_account(1, "me@post.example"); ops_clear();
 }
 static void numbered(void) { // 1024: an entry whose name is a number goes in with the whole list, or Stalwart 0.15 refuses the merge, or the Undo, of a contact made here
     static const char *const T[][3] = { // what is there, the patch, what goes out
@@ -1947,6 +2002,15 @@ static void files(void) {
         bool about_letter;
         free(account_heard(account_of(its), &about_letter));
         free(account_of(its)->error), account_of(its)->error = NULL;
+        // It was gone already when the person had found a place for them: also then
+        CHECK(!email_live(whole.v[1]) && mail_export(whole.v, 2, AT("fewer.mbox"), true, err));
+        COMES(!exports_busy());
+        CHECK(read_file(AT("fewer.mbox"), &there) && there.n > 200 && account_get(its)->error && strstr(account_get(its)->error, "Not every letter could be exported"));
+        buf_free(&there);
+        free(account_heard(account_of(its), &about_letter));
+        free(account_of(its)->error), account_of(its)->error = NULL;
+        CHECK(!mail_export(&whole.v[1], 1, AT("fewer.mbox"), false, err) && *err && read_file(AT("fewer.mbox"), &there) && there.n > 200 && access(AT("fewer.mbox.part"), F_OK)); // nothing to write: what lies there stays
+        buf_free(&there);
         vec_del(&whole, 1);
     }
     CHECK(mail_export(whole.v, whole.n, AT("never.mbox"), true, err));
@@ -3769,6 +3833,7 @@ static void engine_talk(void) {
     o = op_last(OP_SEND);
     CHECK(o && o->draft->to.n == 1);
     if (o) model_sent(o->temp, SENT_DOUBT, "nobody knows");
+    disk_through();
     CHECK(finished_gone_ == 1 && finished_last == doubted); // the new one is kept instead
     // Taken back, and the program ends before anybody has written it down: in doubt as before, and the finished message is still there
     int out_id = outbox_at(0).id, held = o->temp, gone_ = finished_gone_;
@@ -3795,8 +3860,10 @@ static void engine_talk(void) {
         model_sent(o->temp, SENT_DOUBT, "full");
         CHECK(outbox_count() == 1 && outbox_at(0).doubt && outbox_at(0).state == 2 && str_eq(outbox_at(0).error, "full"));
     }
+    disk_through();
     CHECK(as_one == steps + 2 && finished_gone_ == 1 && o && atoi(o->parent ? o->parent : "") == o->temp);
     if (o) model_sent(o->temp, SENT_YES, NULL);
+    disk_through();
     CHECK(!outbox_count() && finished_gone_ == 2);
     // Several parts: To and Cc have the letter for certain, only a copy for Bcc is in doubt (353). It lies in Sent like any other
     Account *acc1 = account_get(1);
@@ -3848,6 +3915,7 @@ static void engine_talk(void) {
             o = op_last(OP_SEND);
             model_begun(o->temp);
             model_sent(o->temp, SENT_YES, NULL);
+            disk_through();
             CHECK(!outbox_count() && email_get(lies) && !outbox_copies(lies).id && finished_gone_ == gone_before + 1 && finished_last == number);
         } else if (way == 1) {
             act_destroy(&lies, 1, 0);
@@ -3860,10 +3928,12 @@ static void engine_talk(void) {
             model_email_gone(1, jid);
             ops_clear();
             outbox_check(); outbox_check();
+            disk_through();
             CHECK(!outbox_count() && finished_gone_ == gone_before + 1 && finished_last == number); // the person has decided
         } else {
             ops_clear();
             outbox_let_be(id_);
+            disk_through();
             CHECK(!outbox_count() && !op_last(OP_FILED) && email_get(lies) && finished_gone_ == gone_before + 1); // no second one into Sent
         }
         model_email_gone(1, jid);
@@ -5035,17 +5105,19 @@ static void note_of_before(void) {
 }
 // Undo, and it was written on and saved among the drafts, while the disk was full: the outbox has the older words still, and they may neither take the place of the newer ones nor take them away
 static void undone_and_saved_since(void) {
-    for (int way = 0; way < 6; way++) { // 5: it was, with nothing changed, as right after Undo. 0: nothing was saved since; 1: it was; 2: under another mark; 3: as 1, and only the order says that it was taken back; 4: it was in doubt, and nothing says so
-        const bool older = way == 1 || way == 3 || way == 4;
+    for (int way = 0; way < 8; way++) { // 5: it was, with nothing changed, as right after Undo. 6: the same in plain text; 7: in plain text, and only the end of a line is new. 0: nothing was saved since; 1: it was; 2: under another mark; 3: as 1, and only the order says that it was taken back; 4: it was in doubt, and nothing says so
+        const bool older = way == 1 || way == 3 || way == 4 || way == 7;
         mail_init(false);
         model_account(1, "me@post.example");
         Draft d = {.account = 1, .subject = xstrdup("Older words"), .html = xstrdup("<p>x&nbsp;y</p>"), .rev = 7}, back;
         addr_push(&d.to, NULL, "you@post.example");
+        if (way > 5) free(d.html), d.html = NULL, d.text = xstrdup("one two"), d.plain = true;
         draft_name(&d);
         char *mark = xstrdup(d.mark), letter[17], key[40], note[90];
         snprintf(letter, sizeof letter, "%s", d.letter);
         Draft later = {0};
-        draft_copy(&later, &d), later.rev = 9, free(later.html), later.html = xstrdup("<p>x y</p>"); // a blank is written anew when the letter opens
+        draft_copy(&later, &d), later.rev = 9, free(later.html), later.html = way > 5 ? NULL : xstrdup("<p>x y</p>"); // a blank is written anew when the letter opens
+        if (way == 7) free(later.text), later.text = xstrdup("one\ntwo");
         snprintf(key, sizeof key, "op-saved/%s", letter);
         draft_save(&later), draft_save_now(&later);
         char *same = engine_load_blob(key);
@@ -5056,12 +5128,12 @@ static void undone_and_saved_since(void) {
         keep_now();
         char *disk = engine_load_blob("outbox");
         CHECK(mail_unsend(out, &back));
-        if (way < 3 || way == 5) { free(disk); disk = engine_load_blob("outbox"); }
+        if (way < 3 || way > 4) { free(disk); disk = engine_load_blob("outbox"); }
         draft_free(&back);
         mail_shutdown(); ops_clear();
         engine_save_blob("outbox", disk);
         snprintf(note, sizeof note, "%lld %d %s", (long long)clock_now(), way ? 9 : 7, way == 2 ? "0123456789abcdef01234567" : mark);
-        if (way == 5) snprintf(note, sizeof note, "%s", same ? same : "");
+        if (way > 4) snprintf(note, sizeof note, "%s", same ? same : "");
         free(same);
         engine_save_blob(key, note);
         for (int start = 0; start < 2; start++) { // the same each time
@@ -6870,7 +6942,7 @@ static void at_once(void) {
     open_->flags = F_DRAFT, set_str(&open_->subject, "Shared"), open_->body = BODY_READY;
     model_email_ready(open_, false);
     Draft theirs = {.account = model_account(2, "work@post.example")->id, .draft_email = open_->id};
-    vec_push(&theirs.files, ((OutFile){.name = xstrdup("a.txt"), .path = xstrdup("/etc/hostname"), .stamp = draft_stamp("/etc/hostname")}));
+    vec_push(&theirs.files, ((OutFile){.name = xstrdup("a.txt"), .path = xstrdup("/etc/passwd"), .stamp = draft_stamp("/etc/passwd")}));
     draft_attach(&theirs, 0); // read by a thread, so it has not gone yet
     stopped_in = 0;
     CHECK(draft_take_back(&theirs) && op_last(OP_WITHDRAW)->account == 1 && stopped_in == theirs.account && brought());
@@ -6973,6 +7045,20 @@ static void files_with_it(void) {
         CHECK(mail_unsend(sent, &again));
         draft_free(&again), draft_free(&older);
     }
+    { // It has arrived, and the disk is slow, or takes nothing: what there is of its files stays until the outbox is certain not to name it. A power cut would bring the letter back, and without them
+        for (int way = 0; way < 2; way++) {
+            disk_through();
+            *back_gone_ = 0;
+            mail_send(&d, 0);
+            (way ? &no_room_now : &disk_hangs)[0] = true;
+            model_sent(op_last(OP_SEND)->temp, SENT_YES, NULL);
+            disk_through();
+            CHECK(!*back_gone_ && !outbox_count());
+            disk_hangs = no_room_now = false;
+            for (int i = 0; i < 100 && !*back_gone_; i++) disk_through();
+            CHECK(str_eq(back_gone_, name));
+        }
+    }
     *back_gone_ = 0;
     mail_send(&d, 0);
     mail_back_gone(d.letter);
@@ -6980,6 +7066,7 @@ static void files_with_it(void) {
     CHECK(!*back_gone_ && outbox_at(0).state == 2);
     outbox_retry(outbox_at(0).id);
     model_sent(op_last(OP_SEND)->temp, SENT_YES, NULL);
+    disk_through();
     CHECK(str_eq(back_gone_, name) && !outbox_count());
     close(fd), unlink(here);
     draft_free(&d); draft_free(&back);
@@ -10529,16 +10616,87 @@ static void said_of_what_it_was(void) {
     event_get(in)->end += 1800, model_calendar(1, "home");
     ops_clear();
     CHECK(event_answer_all(in, 1, NULL) && posts_day("Accepted: Kiln, big", "20310304T100000") == 1 && event_day_said(event_get(in), day) == 1);
+    // A Fosta before this one noted the day without what it was: that holds as well
+    CHECK(event_answer_day(in, day, 2, NULL));
+    int old = 0;
+    for (int i = 0; i < kept_keys.n; i++) {
+        long long at, until;
+        int said, n = 0;
+        u32 mark;
+        Buf b = {0};
+        for (const char *s = str_starts(kept_keys.v[i], "op-said/") ? kept_json.v[i] : ""; sscanf(s, "%lld %d %u %lld\n%n", &at, &said, &mark, &until, &n) == 4; s += n) old += at == day, buf_fmt(&b, "%lld %d %u %lld\n", at, said, at == day ? 0 : mark, until);
+        if (b.n) set_str(&kept_json.v[i], b.p);
+        buf_free(&b);
+    }
+    model_calendar(1, "home");
+    ops_clear();
+    CHECK(old == 1 && event_day_said(event_get(in), day) == 2 && event_answer_day(in, day, 2, NULL) && !op_last(OP_SEND));
     vec_free(&e.guests);
     kept_none();
+}
+// No to one day that has another time, in a calendar that we only read. The organiser puts it back among the others: yes to all of them is a yes to that one too, and she has to hear of it
+static void day_put_back(void) {
+    for (int no = 0; no < 2; no++) {
+        mail_init(false);
+        model_account(1, "me@post.example");
+        Calendar *c = model_calendar(1, "home");
+        c->is_default = true;
+        model_changed(CH_CALENDAR);
+        CalEvent e = kiln("put-back", 1);
+        const int in = event_save(&e, 0, 0);
+        const i64 day = e.start + 86400;
+        CalEvent *other = model_event(1, "apart");
+        set_str(&other->uid, "put-back"), set_str(&other->title, "Kiln"), set_str(&other->zone, "UTC");
+        other->calendar = c->id, other->recurrence = day, other->start = day + 7200, other->end = day + 10800, other->my_status = 1;
+        for (int i = 0; i < 2; i++) vec_push(&other->guests, ((Guest){.name = xstrdup(e.guests.v[i].name), .email = xstrdup(e.guests.v[i].email), .organizer = !i, .status = 1}));
+        const int apart = other->id;
+        model_changed(CH_CALENDAR);
+        c->readonly = true;
+        if (no) CHECK(event_answer(apart, 2, NULL) && posts_day("Declined: Kiln", "20310304T100000") == 1);
+        model_event_gone(1, "apart");
+        ops_clear();
+        CHECK(!event_get(apart) && event_answer_all(in, 1, NULL));
+        const int letters = posts_day("Accepted: Kiln", "20310304T100000");
+        CHECK(letters == no || (printf("    a no before %d: %d letters about that day\n", no, letters), false));
+        vec_free(&e.guests);
+        kept_none();
+    }
+}
+// No to one day like the others, in a calendar that we only read. They become longer, and a newer invitation has that day by itself: yes to all of it is a yes to that day too, and he hears of it
+static void longer_then_all(void) {
+    #define ME "ORGANIZER:mailto:ana@else.example\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@post.example\r\nEND:VEVENT\r\n"
+    #define HEAD(seq, end) "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:longer\r\nSEQUENCE:" seq "\r\nDTSTAMP:2026010" seq "T000000Z\r\nSUMMARY:Kiln\r\nDTSTART:20310303T100000Z\r\nDTEND:20310303T" end "00Z\r\nRRULE:FREQ=DAILY;COUNT=9\r\n" ME
+    const i64 day = time_parse_iso("2031-03-05T10:00:00Z");
+    for (int longer = 0; longer < 2; longer++) for (int no = 0; no < 2; no++) {
+        mail_init(false);
+        model_account(1, "me@post.example");
+        Calendar *c = model_calendar(1, "home");
+        c->is_default = true;
+        model_changed(CH_CALENDAR);
+        CalEvent *a = cal_asked(cal_letter(HEAD("4", "1100") "END:VCALENDAR\r\n"));
+        CHECK(event_answer_to(a, 1, NULL));
+        c->readonly = true;
+        const int in = event_find(1, "longer", 0);
+        if (no) CHECK(event_answer_day(in, day, 2, NULL) && posts_day("Declined: Kiln", "20310305T100000") == 1);
+        if (longer) event_get(in)->end += 1800, model_calendar(1, "home");
+        ops_clear();
+        CalEvent *b = cal_asked(cal_letter(HEAD("5", "1130") "BEGIN:VEVENT\r\nUID:longer\r\nSEQUENCE:5\r\nDTSTAMP:20260105T000000Z\r\nSUMMARY:Kiln\r\nRECURRENCE-ID:20310305T100000Z\r\nDTSTART:20310305T150000Z\r\nDTEND:20310305T180000Z\r\n" ME "END:VCALENDAR\r\n"));
+        CHECK(event_answer_to(b, 1, NULL));
+        const int letters = posts_day("Accepted: Kiln", "20310305T100000");
+        CHECK(letters == no || (printf("    longer %d, a no before %d: %d letters about that day\n", longer, no, letters), false));
+        event_free(a), event_free(b);
+        kept_none();
+    }
+    #undef ME
+    #undef HEAD
 }
 int main(int argc, char **argv) {
     setenv("TZ", "Asia/Tbilisi", 1);
     setvbuf(stdout, NULL, _IOLBF, 0);
     loop_init();
     if (argc > 1 && str_eq(argv[1], "hung")) { mail_init(true); hung(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
-    if (argc > 1 && str_eq(argv[1], "cards")) { mail_init(true); whole_cards(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
-    if (argc > 1 && str_eq(argv[1], "answers")) { answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); letter_then_all(); letter_day_readonly(); back_of_an_older(); answer_in_theirs(); answer_as_shown(); newer_then_all(); said_of_what_it_was(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
+    if (argc > 1 && str_eq(argv[1], "cards")) { mail_init(true); whole_cards(); strange_cards(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
+    if (argc > 1 && str_eq(argv[1], "answers")) { answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); letter_then_all(); letter_day_readonly(); back_of_an_older(); answer_in_theirs(); answer_as_shown(); newer_then_all(); said_of_what_it_was(); longer_then_all(); day_put_back(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "other")) { other_account(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "index")) { index_beside(); no_number(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "mbox")) { brought_back(); mbox_marks(); mbox_there(); mbox_waits(); mbox_strange(); mbox_round(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
@@ -10547,7 +10705,7 @@ int main(int argc, char **argv) {
     // ONLY=1: these alone. STORIES=n: so many; STORY=n: that one, with every order it makes
     if (getenv("ONLY") && str_eq(getenv("ONLY"), "2")) { undo_among_others(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (getenv("ONLY")) { undo_stories(); undo_among_others(); beside_the_shown(); series_changed(); days_asked_for(); who_hears(); since_then(); box_to_come(); box_just_made(); rules_follow(); let_be_and_back(); stories(); whole_calendars(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
-    mail_init(true); whole_cards(); mail_shutdown();
+    mail_init(true); whole_cards(); strange_cards(); mail_shutdown();
     unanswered();
     other_account();
     double t = cpu();
@@ -10592,7 +10750,7 @@ int main(int argc, char **argv) {
     account_leaves(); nobody_is_told(); undo_among_others(); beside_the_shown(); undo_stories(); out_of_files(); out_of_letters(); said_in_letters(); cal_dues(); series_changed(); days_asked_for(); who_hears(); since_then(); stories(); whole_calendars();
     own_order(); copies_late();
     sealed_letters(); one_line_each(); answers_as_oneself(); whom_it_goes_to(); preferred_address(); bodies(); only_here();
-    numbers(); saved_version(); out_while_read(); note_lags(); index_beside(); order_gone(); still_held(); doubt_without_order(); answer_again(); answer_back(); answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); letter_then_all(); letter_day_readonly(); back_of_an_older(); answer_in_theirs(); answer_as_shown(); newer_then_all(); said_of_what_it_was(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); import_cut_off(); undone_and_dead(); undone_and_saved_since(); undone_and_its_file(); note_of_before(); whose_copy(); undone_by_order(); no_second_try(); not_to_all(); no_sent_there(); joined_again(); in_the_calendar(); not_read_yet(); order_lost(); opens_unsent(); by_itself_and_killed(); let_be_and_back(); one_letter(); refused_after_doubt(); taken_back_twice(); at_once(); files_with_it(); brought_back(); mbox_marks(); mbox_there(); mbox_waits(); mbox_strange(); mbox_round(); no_archive(); photos_asked(); no_number(); two_lunches(); let_be_and_moved(); draft_told_again(); draft_goes();
+    numbers(); saved_version(); out_while_read(); note_lags(); index_beside(); order_gone(); still_held(); doubt_without_order(); answer_again(); answer_back(); answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); letter_then_all(); letter_day_readonly(); back_of_an_older(); answer_in_theirs(); answer_as_shown(); newer_then_all(); said_of_what_it_was(); longer_then_all(); day_put_back(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); import_cut_off(); undone_and_dead(); undone_and_saved_since(); undone_and_its_file(); note_of_before(); whose_copy(); undone_by_order(); no_second_try(); not_to_all(); no_sent_there(); joined_again(); in_the_calendar(); not_read_yet(); order_lost(); opens_unsent(); by_itself_and_killed(); let_be_and_back(); one_letter(); refused_after_doubt(); taken_back_twice(); at_once(); files_with_it(); brought_back(); mbox_marks(); mbox_there(); mbox_waits(); mbox_strange(); mbox_round(); no_archive(); photos_asked(); no_number(); two_lunches(); let_be_and_moved(); draft_told_again(); draft_goes();
     large();
     address_book();
     vec_free(&whole); vec_free(&up); vec_free(&ops); vec_free(&kept_keys); vec_free(&kept_json);

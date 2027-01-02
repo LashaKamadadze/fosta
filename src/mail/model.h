@@ -247,6 +247,7 @@ void remind_forget(int account, const char *subject, i64 after);
 void draft_to_email(const Draft *d, Email *e); // its fields, flags and body
 void drafts_reset(void);
 void outbox_flush(void);
+void outbox_over_end(void);
 void outbox_written(void); // what it names no more can go
 void outbox_check(void);
 void imports_arrived(const Email *e);        // a letter that was not here before

@@ -642,6 +642,8 @@ void jmap_post_send(Post *p);
 void jmap_post_drop(Post *p); // instead
 char *jmap_open_copy(Rec *withdraw); // what is said when it stays on the server
 int jmap_letter_kept(const char *letter); // engine_letter_kept
+bool jmap_calls_off(const Rec *r, const Rec *made); // a move that was taken back, and what it was to make
+char *jmap_uid_in(const char *json); // of a contact or an event that is to be made, malloc'd; NULL: it has none
 void jmap_post_state(Acc *a, AccState st, const char *why);
 void jmap_run_mails(Acc *a, Post *p);       // mails; flag: from the disk
 void jmap_run_begun(Acc *a, Post *p);       // num: an outbox letter of which somebody has a part

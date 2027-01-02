@@ -4,6 +4,7 @@
 #include "app/reader.h"
 #include "app/shell.h"
 #include "base/loop.h"
+#include "mail/store.h"
 #include "ui/ui_impl.h"
 #include <unistd.h>
 #include <time.h>
@@ -451,7 +452,10 @@ static void script_command(char *line) {
         script_fail("it tells", seen);
     } else if (str_eq(word, "keep")) settle(.3), under_now(under_was, sizeof under_was);
     else if (str_eq(word, "check")) script_check(arg);
-    else if (str_eq(word, "print")) {
+    else if (str_eq(word, "saved")) { // only what somebody has put on its way by now: what a timer would bring later is not waited for
+        for (int i = 0; i < 100 * patience() && settings_looks(); i++) settle(.01);
+        if (settings_looks() || !jmap_late_through()) script_fail("the disk does not take it", NULL);
+    } else if (str_eq(word, "print")) {
         int threads = app.selected.n;
         printf("%s thread=%d cursor=%d selected=%d box=%d search=%s view=%d composers=%d last=%s\n", arg, app.thread, app.cursor, threads, app.query.box,
                app.search, app.view, app.composers.n, act_last() ? act_last() : "");

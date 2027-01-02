@@ -536,7 +536,7 @@ static int writes_at_home(void) { // the fence: the program's own folders, and e
     // A stick that hangs while a file is made certain on it: who else writes where the person has chosen does not wait for that. Of a file that could not be written nothing stays
     pthread_t slow;
     hangs = 1;
-    AT(b, other, "slow"), AT(c, other, "quick");
+    (void)AT(b, other, "slow"), (void)AT(c, other, "quick");
     void *wrote = NULL, *quick = NULL;
     if (pthread_create(&slow, NULL, writes_slowly, b)) bad++; else {
         CAN(at_it() && !pthread_create(&t, NULL, writes_quickly, c) && !pthread_join(t, &quick) && quick == c && there(c) && !there(b));
@@ -551,7 +551,7 @@ static int writes_at_home(void) { // the fence: the program's own folders, and e
     CAN(in_it && !left);
     CAN(!file_sure(AT(b, other, "quick"), NULL, 0, 0) && !there(b) && !file_sure(AT(b, own, "here"), "x", 1, 0600) && there(b) && !file_sure(b, NULL, 0, 0) && !there(b));
     said = NULL; // and every thread that starts later has the same fence
-    AT(a, other, "from-a-thread");
+    (void)AT(a, other, "from-a-thread");
     if (pthread_create(&t, NULL, writes, a) || pthread_join(t, &said) || said || there(a)) bad++, puts("behind the fence: a thread is not");
     buf_free(&in);
     char all[100];

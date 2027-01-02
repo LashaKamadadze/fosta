@@ -308,4 +308,5 @@ def run(names):
     print(f"\n{len(results) - len(bad)} of {len(results)} held")
     for name, _, what, detail in bad:
         print(f"  {name}: {what}  {str(detail)[:200]}")
-    return 1 if bad else 0
+    if not results: print("FAILED  nothing was looked at: no test has such a name")
+    return 1 if bad or not results else 0

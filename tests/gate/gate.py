@@ -490,7 +490,7 @@ def rests(said):
 
 def needs_more(script):
     """A server or a compositor: then it belongs to the full gate (step_desk)"""
-    return re.search(r"stalwart|sway|withdraw\.sh", open(script).read(), re.I)
+    return re.search(r"stalwart|sway|withdraw\.sh|proxy_real\.sh", open(script).read(), re.I)
 
 
 def cameras(kind, step):
@@ -597,7 +597,7 @@ def desk_jobs():
     for f in sorted(glob.glob(f"{T}/tests/app/*.sh")):
         name = os.path.basename(f)[:-3]
         if needs_more(f):
-            jobs.append((name, [f] + ([p] if name in ("desktop", "proxy", "sign_in", "spoken", "welcome") else []), 2400, {}, bool(re.search(r"stalwart|withdraw\.sh", open(f).read(), re.I))))
+            jobs.append((name, [f] + ([p] if name in ("desktop", "proxy", "sign_in", "spoken", "welcome") else []), 2400, {}, bool(re.search(r"stalwart|withdraw\.sh|proxy_real\.sh", open(f).read(), re.I))))
     # Those that only a RUN= starts, one by one: what no other script names
     for f in sorted(glob.glob(f"{T}/tests/app/live/*.py") + glob.glob(f"{T}/tests/app/audit/*.py") + glob.glob(f"{T}/tests/app/*.py")):
         how = run_by(f)

@@ -1664,7 +1664,7 @@ static void path_key(JW *w, const char *a, const char *b, const char *c) { // c 
     path_word(&p, a);
     if (b) buf_ch(&p, '/'), path_word(&p, b);
     if (c) buf_ch(&p, '/'), path_word(&p, c);
-    jw_key(w, p.p);
+    jw_key(w, p.p ? p.p : ""); // an entry may be called so
     buf_free(&p);
 }
 static void fresh_key(JW *w, const char *top) { // of its own, as another computer may be adding something just now

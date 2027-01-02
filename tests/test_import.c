@@ -6,6 +6,9 @@
 #include "steady.h"
 #include <unistd.h>
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 static void lock_got(void *to, int why) { *(int *)to = why; }
 static bool set_lock(const char *pass) { int why = -1; lock_set(pass, lock_got, &why); return !why; } // alone it is written at once
@@ -40,6 +43,103 @@ static bool dialog_says(const char *title, const char *words) {
 static void quiet(void) { // until the messages have gone
     double since = now_s(); // between two frames nothing is named for a moment
     COMES((says("Imported") ? (since = now_s()) : 0, now_s() - since > .5));
+}
+
+// A folder on a stick or in the network. slow: whoever asks there for a name waits; broken: and hears of an error. fold: it does not tell large letters from small ones. Three seconds at most, so that a window that
+// waits is red and not stuck
+static char away[300], fold[300];
+static atomic_bool slow, broken;
+static atomic_int asked, by_window;
+int lstat(const char *restrict path, struct stat *restrict st) {
+    if (*away && str_starts(path, away)) {
+        atomic_fetch_add(&asked, 1);
+        if (gettid() == getpid()) atomic_fetch_add(&by_window, 1);
+        for (double end = now_s() + 3; slow && now_s() < end;) usleep(1000);
+        if (broken) { errno = EIO; return -1; }
+    }
+    if (*fold && str_starts(path, fold)) {
+        DIR *d = opendir(fold);
+        bool is = false;
+        for (struct dirent *e; d && (e = readdir(d));) is |= str_ieq(e->d_name, strrchr(path, '/') + 1);
+        if (d) closedir(d);
+        errno = ENOENT;
+        return is ? fstatat(AT_FDCWD, fold, st, 0) : -1;
+    }
+    return fstatat(AT_FDCWD, path, st, AT_SYMLINK_NOFOLLOW);
+}
+char *realpath(const char *restrict path, char *restrict out) {
+    if (*away && str_starts(path, away)) {
+        if (gettid() == getpid()) atomic_fetch_add(&by_window, 1);
+        for (double end = now_s() + 3; slow && now_s() < end;) usleep(1000);
+    }
+    char *is = canonicalize_file_name(path);
+    if (!is || !out) return is;
+    strcpy(out, is), free(is);
+    return out;
+}
+static int files_in(const char *folder) { int n = -2; DIR *d = opendir(folder); while (d && readdir(d)) n++; if (d) closedir(d); return n; }
+static void quiet_out(void) { // until nothing is said any more of an export before this one
+    double since = now_s();
+    COMES((says("Exported ") || says("Another export") ? (since = now_s()) : 0, now_s() - since > .5));
+}
+static void away_out(void) {
+    char path[400];
+    Buf b = {0};
+    quiet_out();
+    // The folder does not answer: the window goes on, says so, and who quits is asked. Nothing is written before it is known what lies there
+    snprintf(away, sizeof away, "%s/stick", dir);
+    CHECK(!mkdir(away, 0700));
+    slow = true;
+    double at = now_s(), most = 0;
+    export_to(away, NULL);
+    CHECK(now_s() - at < .5);
+    bool said = false;
+    for (const double end = now_s() + 2.3; now_s() < end && (at = now_s());) run(.02), most = MAX(most, now_s() - at), said |= says("Still saving. The disk answers slowly.");
+    CHECK(said && asked && !by_window && exports_busy() && forms_unsaved());
+    CHECK(most < .5 || (printf("    the window stood still for %.1f s\n", most), false));
+    CHECK(!files_in(away));
+    export_to(away, NULL);
+    CHECK(COMES(says("Another export is still going on.")));
+    // Nor does it wait for a file there that is opened with Fosta: the letter with it comes when the folder answers
+    snprintf(path, sizeof path, "%s/plan.txt", away);
+    CHECK(write_file(path, "Plan", 4, 0600));
+    at = now_s();
+    second_start(2, (char *[]){"fosta", path}, NULL, NULL);
+    run(.3);
+    CHECK(now_s() - at < 1 && !by_window && !ui_access_find(app.ui, "plan.txt", NULL, &(Rect){0}));
+    slow = false;
+    CHECK(COMES(ui_access_find(app.ui, "plan.txt", NULL, &(Rect){0})));
+    CHECK(COMES(!exports_busy() && !loop_asides()) && COMES(says("Exported ")) && files_in(away) > cal_count());
+    // It answers with an error: nobody knows what lies there, and nothing is written
+    const int had = files_in(away);
+    quiet_out();
+    broken = true;
+    export_to(away, NULL);
+    CHECK(COMES(!exports_busy() && !loop_asides()));
+    run(.3);
+    CHECK(files_in(away) == had && !says("Exported "));
+    broken = false;
+    *away = 0;
+    // One where files can be made and not listed, and one that does not tell large letters from small ones: what lies there stays
+    for (int way = 0; way < 2; way++) {
+        char folder[300];
+        snprintf(folder, sizeof folder, "%s/%s", dir, way ? "fold" : "blind");
+        snprintf(path, sizeof path, "%s/%s", folder, way ? "CONTACTS.VCF" : "contacts.vcf");
+        CHECK(!mkdir(folder, 0700) && write_file(path, "of last year", 12, 0600));
+        if (way) snprintf(fold, sizeof fold, "%s", folder); else CHECK(!chmod(folder, 0300));
+        quiet_out();
+        export_to(folder, NULL);
+        CHECK(COMES(!exports_busy() && !loop_asides()) && COMES(says("Exported ")));
+        *fold = 0;
+        chmod(folder, 0700);
+        b.n = 0;
+        CHECK(read_file(path, &b) && b.n == 12 && !memcmp(b.p, "of last year", 12));
+        snprintf(path, sizeof path, "%s/contacts 2.vcf", folder);
+        CHECK(!access(path, F_OK));
+        snprintf(path, sizeof path, "%s/contacts.vcf", folder);
+        CHECK(!way || access(path, F_OK));
+    }
+    buf_free(&b);
 }
 
 int main(void) {
@@ -138,6 +238,7 @@ int main(void) {
     CHECK(read_file(first, &kept) && str_eq(kept.p, "of last year"));
     buf_free(&kept);
     CHECK((after - 2 == 2 * (before - 2) && people == 2) || (printf("    %d files, then %d\n", before - 2, after - 2), false));
+    away_out();
     // An empty line before the first letter is no reason to take the whole file for one letter (750)
     quiet();
     char *late_ = file("late.mbox", "\nFrom a@x.example Sat Jan  4 10:00:00 2025\nFrom: A <a@x.example>\nSubject: L1\n\nWords\n\nFrom a@x.example Sat Jan  4 11:00:00 2025\nFrom: A <a@x.example>\nSubject: L2\n\nWords\n");

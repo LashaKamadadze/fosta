@@ -94,8 +94,9 @@ static atomic_bool certain = true;
 static atomic_int syncs;
 static int whole_disk = 1; // what mail_certain says
 static const char *copies_waited; void outbox_copies_wait(const char *why) { copies_waited = why; }
-u64 mail_certain_when(void) { return 1; }
-int mail_certain(u64 when) { (void)when; return whole_disk; }
+static u64 asked_when; static bool counts_; // what was read is certain (the first one), and what is done then is not
+u64 mail_certain_when(void) { return counts_ ? ++asked_when : 1; }
+int mail_certain(u64 when) { return counts_ && when == 1 ? 1 : whole_disk; }
 static const char *posted;
 static char *whole;
 static int saved_rev;
@@ -112,6 +113,9 @@ bool mail_posted(const Draft *copy) { return posted && str_eq(copy->letter, post
 static int unsent_ = -1;
 int mail_unsent(const Draft *copy) { (void)copy; return unsent_; }
 static int joins; // the number that it is taken back under
+static bool on_way; static int unsures; // the outbox still had an order for it
+OutItem outbox_last(const char *l, int before) { (void)before; return on_way && posted && str_eq(l, posted) ? (OutItem){.id = 1, .state = 1} : (OutItem){0}; }
+void mail_unsend_unsure(const Draft *d) { (void)d; unsures++; }
 int mail_posted_join(Draft *copy) { if (!joins || !mail_posted(copy)) return 0; free(copy->mark), copy->mark = xstrdup("later"); return joins; }
 void mail_files_back(Draft *copy) { (void)copy; }
 static char aside_there[80]; // the sealed copy that is on the disk
@@ -584,6 +588,24 @@ int main(void) {
     CHECK(again == calls + 1 && again_time == 31 && !both->taken_back);
     if (both) { keep_drop(both->num); both->dead = true; settle(); }
     posted = NULL, joins = 0;
+    // It was on its way, and is called off because this copy has more: it opens when the disk has that for certain, and not before, or a power cut brings the order back. Once, though the copies are read again. Where the disk takes nothing it opens, and that is said
+    for (int way = 0; way < 2; way++) {
+        sent = compose_open(&(Draft){.subject = xstrdup("Called off"), .letter = "c0ff", .mark = xstrdup("earlier"), .encrypt = true, .rev = 1}); compose_save(sent); settle();
+        posted = "c0ff", joins = 31, on_way = true, unsures = 0; next_start();
+        counts_ = true, asked_when = 0, whole_disk = 0;
+        keep_restore(); settle();
+        for (int i = 0; i < 20; i++) loop_step(.01);
+        CHECK(!opened_times("Called off"));
+        keep_restore(); settle();
+        CHECK(!opened_times("Called off"));
+        whole_disk = way ? -1 : 1, posted = NULL, joins = 0, on_way = false;
+        for (int i = 0; i < 20; i++) loop_step(.01);
+        settle();
+        CHECK(opened_times("Called off") == 1 && unsures == way);
+        whole_disk = 1, counts_ = false;
+        for (int i = app.composers.n; i-- > 0;) if (str_eq(app.composers.v[i]->d.letter, "c0ff")) keep_drop(app.composers.v[i]->num), app.composers.v[i]->dead = true;
+        settle();
+    }
     // Send had been pressed when the end came: the copy says so until that has been seen, and no longer. Or the outbox had it, and it opens all the same (778)
     for (int way = 0; way < 4; way++) { // sending, said and seen, the outbox had it, taken back from there
         next_start(); CHECK(!system(wipe_all));

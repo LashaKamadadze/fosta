@@ -83,6 +83,16 @@ static char *label_of(const CardLine *l) {
     }
     return xstrdup("");
 }
+static char *chat_of(const CardLine *l) { // X-SKYPE: "Skype". NULL: no such line
+    static const char *const chats[] = {"X-JABBER", "X-SKYPE", "X-SKYPE-USERNAME", "X-ICQ", "X-AIM", "X-MSN", "X-TWITTER", "X-GTALK", "X-GOOGLE-TALK", "X-YAHOO", "X-QQ", "X-SIP", "X-MATRIX", "X-MASTODON", "X-TELEGRAM", "X-SIGNAL",
+        "X-WHATSAPP", "X-FACEBOOK", "X-INSTAGRAM", "X-LINKEDIN"};
+    int i = 0;
+    while (i < COUNT(chats) && !str_eq(chats[i], l->name)) i++;
+    if (i == COUNT(chats)) return NULL;
+    char *label = xstrndup(l->name + 2, strcspn(l->name + 2, "-"));
+    for (char *s = label + 1; *s; s++) *s = (char)(*s + 32);
+    return label;
+}
 static char *plain_label(char *s) { // _$!<Mobile>!$_ is how Apple writes its own words
     size_t n = strlen(s);
     if (str_starts(s, "_$!<") && str_ends(s, ">!$_") && n >= 8) { memmove(s, s + 4, n - 8); s[n - 8] = 0; }
@@ -226,7 +236,7 @@ static void other_line(Card *d, const CardLine *l) {
 // A server keeps more of somebody than is shown here (JSContact, RFC 9553). What vCard has a line for is written as that line (RFC 9555), with the name of its entry, PROP-ID. Such lines are read
 // again as soon as they are written, and where that gives something else than what stood there, the rest follows to the letter: JSPROP;JSPTR="the way to it":JSON. So nothing has to be listed here to
 // come back; what is listed is what other programs can read. A card with PROP-ID or JSPROP in it is read so, whoever wrote it; any other as above
-enum { WHOLE_LINES = 10000, WHOLE_JSON = 4 << 20, WHOLE_DEEP = 16 }; // of one card: lines; bytes of JSPROP; steps of a way
+enum { WHOLE_LINES = 10000, WHOLE_JSON = 4 << 20, WHOLE_DEEP = 16, WHOLE_NEST = 64 }; // of one card: lines; bytes of JSPROP; steps of a way; how deep what stands there may be. json_parse goes to 256, and the card comes back within an answer
 typedef struct { const char *name, *top, *kind, *prop, *type; } Way;
 static const Way ways[] = { // of one list those with a kind first
     {"EMAIL", "emails", NULL, "address", "EmailAddress"}, {"TEL", "phones", NULL, "number", "Phone"}, {"ADR", "addresses", NULL, NULL, "Address"}, {"ORG", "organizations", NULL, NULL, "Organization"},
@@ -283,9 +293,13 @@ static void way_set(Whole *d, const char *way, const Json *v) { // what the way 
         char *key = arena_strndup(&d->a, way, n);
         for (size_t i = 0; i < n; i++) key[k++] = way[i] == '~' && i + 1 < n && (way[i + 1] == '0' || way[i + 1] == '1') ? "~/"[way[++i] - '0'] : way[i];
         key[k] = 0;
-        if (!deep && theirs(key)) return;
+        if (!deep && (!*key || theirs(arena_strndup(&d->a, key, strcspn(key, "/"))))) return; // a name "addressBookIds/b1" is a way too, for a server
         if (way[n]) { o = object_in(&d->a, o, key, J_OBJ), way += n + 1; if (o->type != J_OBJ) return; continue; }
-        if (v->type != J_NULL) { put_in(&d->a, o, key, *v); return; }
+        if (v->type != J_NULL) {
+            const Json *is = deep ? NULL : json_get(o, key);
+            if (!is || is->type == v->type) put_in(&d->a, o, key, *v); // no "emails":5 in the place of all of them
+            return;
+        }
         for (Json **x = &o->child; *x; x = &(*x)->next) if (str_eq((*x)->key, key)) { *x = (*x)->next, o->len--; return; }
         return;
     }
@@ -368,7 +382,9 @@ static bool entry_line(Whole *d, const Way *w, const CardLine *l, const char *v,
         if (day) number_in(a, on, "month", day / 100 % 100), number_in(a, on, "day", day % 100);
     } else if (!str_eq(w->top, "onlineServices") || !str_ieq(ics_line_param(l, "VALUE"), "text")) text_in(a, e, w->prop, t);
     else if (!ics_line_param(l, "USERNAME")) text_in(a, e, "user", t);
-    for (int i = 0; i < COUNT(flags); i++) if (flag_fits(i, w) && ics_line_has_type(l, flags[i].type)) put_in(a, object_in(a, e, flags[i].in, J_OBJ), flags[i].flag, (Json){.type = J_BOOL, .b = true});
+    bool said = false;
+    for (int i = 0; i < COUNT(flags); i++) if (flag_fits(i, w) && ics_line_has_type(l, flags[i].type)) put_in(a, object_in(a, e, flags[i].in, J_OBJ), flags[i].flag, (Json){.type = J_BOOL, .b = true}), said |= !str_eq(flags[i].flag, "voice");
+    if (!said && (str_eq(w->top, "emails") || str_eq(w->top, "phones") || str_eq(w->top, "addresses") || str_eq(w->name, "URL"))) { char *own = label_of(l); if (*own) text_in(a, e, "label", own); free(own); } // TYPE=boat
     for (int i = 0; i < COUNT(beside); i++) text_in(a, e, beside[i].prop, ics_line_param(l, beside[i].param));
     if (pref || ics_line_has_type(l, "PREF")) number_in(a, e, "pref", pref ? CLAMP(atoi(pref), 1, 100) : 1);
     if (index) number_in(a, e, "listAs", CLAMP(atoi(index), 1, 1 << 20));
@@ -376,6 +392,7 @@ static bool entry_line(Whole *d, const Way *w, const CardLine *l, const char *v,
     if (l->group) vec_push(&d->labels, ((InGroup){.group = xstrdup(l->group)})), vec_push(&d->named, e);
     return true;
 }
+static bool too_deep(const Json *j, int left) { if (!left) return true; for (const Json *x = j->child; x; x = x->next) if (too_deep(x, left - 1)) return true; return false; }
 static void whole_line(Whole *d, const CardLine *l) {
     static const char *const nothing[] = {"BEGIN", "END", "VERSION", "REV", "MEMBER", "X-ADDRESSBOOKSERVER-MEMBER"}; // who is in a group is found out elsewhere
     const char *n = l->name;
@@ -384,14 +401,16 @@ static void whole_line(Whole *d, const CardLine *l) {
     if ((str_eq(n, "PHOTO") || str_eq(n, "LOGO")) && !ics_line_param(l, "PROP-ID")) return; // the one that is shown
     if ((str_eq(n, "N") || str_eq(n, "FN")) && str_ieq(ics_line_param(l, "DERIVED"), "true")) return;
     char *v = value_of(l), *t = ics_line_text(v), time[24];
-    const Way *w = way_of(str_eq(n, "IMPP") || (str_eq(n, "URL") && (ics_line_param(l, "SERVICE-TYPE") || ics_line_param(l, "USERNAME"))) ? "SOCIALPROFILE" : n);
+    char *chat = str_eq(n, "X-SOCIALPROFILE") ? xstrdup(ics_line_param(l, "X-SERVICE-TYPE") ? ics_line_param(l, "X-SERVICE-TYPE") : ics_line_param(l, "TYPE") ? ics_line_param(l, "TYPE") : "") : chat_of(l); // of programs that do not know SOCIALPROFILE
+    const Way *w = way_of(str_eq(n, "X-NICKNAME") ? "NICKNAME" : str_eq(n, "IMPP") || (str_eq(n, "URL") && (ics_line_param(l, "SERVICE-TYPE") || ics_line_param(l, "USERNAME"))) ? "SOCIALPROFILE" : n);
     int is = 0;
     while (is < COUNT(single) && !str_eq(single[is].name, n)) is++;
-    if (is < COUNT(single)) text_in(a, d->card, single[is].prop, t);
+    if (chat) { if (*t) { const bool uri = strchr(t, ':'); Json *e = entry_new(d, way_of(uri ? "SOCIALPROFILE" : "URL"), ics_line_param(l, "PROP-ID")); if (*chat) text_in(a, e, uri ? "service" : "label", chat); if (uri) text_in(a, e, "user", ics_line_param(l, "X-USER")); text_in(a, e, "uri", t); } } // a bare name is shown among the links, as of any other card
+    else if (is < COUNT(single)) text_in(a, d->card, single[is].prop, t);
     else if (str_eq(n, "JSPROP")) {
         const char *way = ics_line_param(l, "JSPTR");
         Json *j = way && (d->json += strlen(t)) <= WHOLE_JSON ? json_parse(a, t, strlen(t)) : NULL;
-        if (j) j->key = arena_strndup(a, way, strlen(way)), vec_push(&d->rest, j);
+        if (j && !too_deep(j, WHOLE_NEST)) j->key = arena_strndup(a, way, strlen(way)), vec_push(&d->rest, j);
     } else if (str_eq(n, "X-ABLABEL")) { if (l->group) { Json *j = arena_alloc(a, sizeof *j); j->str = arena_strndup(a, t, strlen(t)), vec_push(&d->named, j), vec_push(&d->labels, ((InGroup){.group = xstrdup(l->group), .list = 1})); } }
     else if (str_eq(n, "FN")) { if (!json_str(json_get(d->card, "name"), "full")) text_in(a, object_in(a, d->card, "name", J_OBJ), "full", t); } // the first one; others are in other languages
     else if (str_eq(n, "N")) { if (!json_path(d->card, "name/components")) parts_read(d, object_in(a, d->card, "name", J_OBJ), v, name_parts, COUNT(name_parts)); }
@@ -411,7 +430,7 @@ static void whole_line(Whole *d, const CardLine *l) {
             s += k + (s[k] == ',');
         }
     } else if (!w || !entry_line(d, w, l, v, t)) whole_other(d, l, t);
-    free(v), free(t);
+    free(v), free(t), free(chat);
 }
 static void whole_done(Whole *d) { // all lines are read
     for (int i = 0; i < d->labels.n; i++) for (int k = 0; k < d->labels.n && !d->labels.v[i].list; k++)
@@ -444,6 +463,7 @@ static void one_more(Card *d, const CardLine *l, char **to, const char *title, c
 static void card_line(Card *d, const CardLine *l, PhotoTime *photos) {
     Contact *c = d->c;
     const char *n = l->name;
+    char *chat;
     if (d->whole) {
         const bool named = ics_line_param(l, "PROP-ID"), photo = str_eq(n, "PHOTO");
         if (photo && named && !c->photo) { read_photo(c, l, photos); if (c->photo) return; } // the first one is shown. We write it before all others
@@ -486,13 +506,8 @@ static void card_line(Card *d, const CardLine *l, PhotoTime *photos) {
         if (!service) service = ics_line_param(l, "SERVICE-TYPE");
         if (!service && str_eq(n, "X-SOCIALPROFILE")) service = ics_line_param(l, "TYPE");
         add_field(d, l, 3, service ? xstrdup(service) : label_of(l), text_of(l));
-    } else if (str_eq(n, "X-JABBER") || str_eq(n, "X-SKYPE") || str_eq(n, "X-SKYPE-USERNAME") || str_eq(n, "X-ICQ") || str_eq(n, "X-AIM") || str_eq(n, "X-MSN") || str_eq(n, "X-TWITTER") ||
-               str_eq(n, "X-GTALK") || str_eq(n, "X-GOOGLE-TALK") || str_eq(n, "X-YAHOO") || str_eq(n, "X-QQ") || str_eq(n, "X-SIP") || str_eq(n, "X-MATRIX") || str_eq(n, "X-MASTODON") || str_eq(n, "X-TELEGRAM") || str_eq(n, "X-SIGNAL") ||
-               str_eq(n, "X-WHATSAPP") || str_eq(n, "X-FACEBOOK") || str_eq(n, "X-INSTAGRAM") || str_eq(n, "X-LINKEDIN")) {
-        char *label = xstrdup(n + 2);
-        for (char *s = label + 1; *s; s++) { if (*s == '-') { *s = 0; break; } *s = (char)(*s + 32); }
-        add_field(d, l, 3, label, text_of(l));
-    } else if (str_eq(n, "BDAY")) {
+    } else if ((chat = chat_of(l))) add_field(d, l, 3, chat, text_of(l));
+    else if (str_eq(n, "BDAY")) {
         const char *omit = ics_line_param(l, "X-APPLE-OMIT-YEAR");
         int b = birthday_of(l->value, omit ? atoi(omit) : -1);
         if (b) c->birthday = b; else extra(d, l, "Birthday", text_of(l)); // "circa 1800", or only a month
@@ -1031,6 +1046,9 @@ static void put_whole(Writer *w, const Json *card, const char *shown) { // shown
     buf_str(&way, "");
     put_rest(w, d->card, card, &way);
     whole_free(d);
+    bool more = parts; // a card with none of both words in it would be read as that of any program: its keywords would become groups, and its lines a note
+    for (const Json *x = card->child; x; x = x->next) more |= !theirs(x->key) && !str_eq(x->key, "name") && !str_eq(x->key, "kind");
+    if (more && !strstr(lines.p, ";PROP-ID=") && !strstr(lines.p, ";JSPTR=")) buf_str(&lines, "JSPROP;JSPTR=version:\"1.0\"\r\n");
     w->out = out;
     buf_add(out, lines.p, lines.n);
     buf_free(&lines), buf_free(&way);

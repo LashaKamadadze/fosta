@@ -337,9 +337,14 @@ void pref_frame(Rect r, bool focused) { // as ui_field has it: on a light ground
 }
 // ── A small rich text field ─────────────────────────────────────
 static struct { u64 e; bool shown; int asked; } picture; // the field that gets the picture, as long as it is showing: its editor_number, for it may be gone before the frame is over
-typedef struct { int asked; Buf file; Image *im; } PictureJob;
+typedef struct { int asked; Buf file; char *path; Image *im; } PictureJob; // path: it is still to be read there
 static void picture_read(void *user) { // on a worker: a large one takes its time
     PictureJob *j = user;
+    if (j->path) {
+        Map m = map_file(j->path);
+        if (m.p) buf_add(&j->file, m.p, m.n);
+        unmap(m);
+    }
     j->im = image_foreign(j->file.p, j->file.n, &(ImageAsk){.most_w = 1600}, NULL);
 }
 static void picture_ready(void *user) {
@@ -352,19 +357,18 @@ static void picture_ready(void *user) {
     }
     image_free(j->im);
     buf_free(&j->file);
+    free(j->path);
     free(j);
 }
-static void picture_put(const void *p, size_t n) {
+static void picture_put(const char *path, const void *p, size_t n) {
     PictureJob *j = xcalloc(1, sizeof *j);
     j->asked = ++picture.asked;
-    if (n) buf_add(&j->file, p, n);
+    if (path) j->path = xstrdup(path); else if (n) buf_add(&j->file, p, n);
     work_post(picture_read, picture_ready, j);
 }
 static void picture_picked(char **paths, int n, void *user) {
     if ((int)(intptr_t)user != picture.asked || !editor_numbered(picture.e) || !app.ui || !files_given(n)) return;
-    Map m = map_file(paths[0]);
-    picture_put(m.p, m.p ? m.n : 0);
-    if (m.p) unmap(m);
+    picture_put(paths[0], NULL, 0); // it is read there: on a stick or in the network that may take long
 }
 static void picture_on(Rect r, Editor *e) {
     UI *ui = app.ui;
@@ -378,7 +382,7 @@ static void picture_on(Rect r, Editor *e) {
         if (k) picture_picked(paths, 1, (void *)(intptr_t)++picture.asked);
         for (int i = 0; i < k; i++) free(paths[i]);
         free(paths);
-    } else if ((data = ui_drop(ui, r, "image/*", &n))) picture.e = editor_number(e), picture.shown = true, picture_put(data, n);
+    } else if ((data = ui_drop(ui, r, "image/*", &n))) picture.e = editor_number(e), picture.shown = true, picture_put(NULL, data, n);
 }
 static void picture_drop(Rect r, Editor *e) {
     ui_drop_for(app.ui, 4ull << 60 | editor_number(e));
@@ -917,30 +921,31 @@ static void page_notify(void) {
 
 // ── About ───────────────────────────────────────────────────────
 static struct { int left, total, missing, before; double until; bool ok; char err[768], broke[256], dir[1024]; bool ask_wipe; } data; // missing: letters that are only on the server; before: so many were when it was looked last; until: how long more of them are waited for
-static Vec(char *) export_names; // of the files of this export, as a file system sees them that does not tell large letters from small ones
 static void export_look(void *user);
 static void export_said(bool ok, int letters, const char *err);
-typedef struct { const char *path; bool is; } There;
-static void there_look(void *user) { There *t = user; struct stat sb; t->is = !lstat(t->path, &sb) || errno != ENOENT; }
-static void export_file(const char *name, const char *ending, char out[1200]) { // no two of them are the same file (735), and what lies there from an earlier export stays: it may have letters that are gone by now (844)
+// Where each of them goes. What lies in that folder is looked at beside the window (loop_aside): it may be a network folder that does not answer
+typedef struct { char *name; const char *ending; int box, calendar; char file[1200]; } OutPlace; // box, calendar: 0 and 0 are the contacts
+typedef struct { char dir[1024]; Vec(OutPlace) v; Vec(char *) names; bool demo; int why; } Places; // names: of the files of this export, as a file system sees them that does not tell large letters from small ones
+static void place_find(Places *p, OutPlace *at) { // no two of them are the same file (735), and what lies there from an earlier export stays: it may have letters that are gone by now (844)
     char base[180], full[240];
-    snprintf(base, sizeof base, "%s", name);
-    if (strlen(name) >= sizeof base) base[utf8_prev(base, sizeof base - 1)] = 0; // no half character, and room for ".part"
+    snprintf(base, sizeof base, "%s", at->name);
+    if (strlen(at->name) >= sizeof base) base[utf8_prev(base, sizeof base - 1)] = 0; // no half character, and room for ".part"
     for (char *c = base; *c; c++) if (*c == '/' || (u8)*c < 32) *c = '-';
-    for (int k = 1;; k++) {
-        if (k == 1) snprintf(full, sizeof full, "%s.%s", base, ending); else snprintf(full, sizeof full, "%s %d.%s", base, k, ending);
+    p->why = EEXIST;
+    for (int k = 1; k < 1000 && p->why == EEXIST; k++) {
+        if (k == 1) snprintf(full, sizeof full, "%s.%s", base, at->ending); else snprintf(full, sizeof full, "%s %d.%s", base, k, at->ending);
         Buf small = {0};
         char ch[4];
         bool used = false;
         for (const char *s = full, *end = full + strlen(full); s < end;) buf_add(&small, ch, (size_t)utf8_put(ch, cp_lower(utf8_next(&s, end))));
-        for (int i = 0; i < export_names.n && !used; i++) used = str_eq(export_names.v[i], small.p);
-        snprintf(out, 1200, "%s/%s", data.dir, full);
-        There t = {out, false};
-        if (!used && k < 1000) run_outside(there_look, &t);
-        if (!used && !t.is) { vec_push(&export_names, small.p); break; }
-        buf_free(&small);
+        for (int i = 0; i < p->names.n && !used; i++) used = str_eq(p->names.v[i], small.p);
+        snprintf(at->file, sizeof at->file, "%s/%s", p->dir, full);
+        struct stat sb;
+        if (!used) p->why = !lstat(at->file, &sb) ? EEXIST : errno == ENOENT ? 0 : errno; // each by its name, for the folder may not be listed. Else nobody knows what lies there, and nothing is written
+        if (!p->why) vec_push(&p->names, small.p); else buf_free(&small);
     }
 }
+static void places_find(void *user) { Places *p = user; for (int i = 0; i < p->v.n && !p->why; i++) place_find(p, &p->v.v[i]); }
 static void export_box_name(const Mailbox *b, Buf *out, int deep) { // "Projects - Invoices"
     const Mailbox *up = b->parent && deep < 20 ? box_get(b->parent) : NULL;
     if (up) export_box_name(up, out, deep + 1), buf_str(out, " - ");
@@ -953,54 +958,65 @@ static void beside_done(void *user, bool ok, const char *err) { // the contacts,
     else if (ok && *err) snprintf(data.err, sizeof data.err, "%s", err); // what is missing in it
 }
 static void book_done(bool ok, const char *err, void *user) { beside_done(user, ok, err); }
-static void export_write(void) {
-    char file[1200], err[768] = "";
-    bool ok = true;
+static void export_begin(void *user) { // each has its place now
+    Places *p = user;
+    char err[768] = "";
+    bool ok = !p->why;
     int letters = 0;
+    exports_gather(false);
     data.left = exports_bad();
-    for (int i = 0; i < account_count() && ok; i++) {
-        Account *a = account_at(i);
-        for (int k = 0; k < box_count() && ok; k++) {
-            Mailbox *b = box_at(k);
-            if (b->account != a->id) continue;
-            Query q = {.box = b->id, .account = a->id};
-            List l = mail_list(&q);
-            if (!l.n) continue;
-            Buf name = {0};
-            buf_fmt(&name, "%s ", a->email);
-            export_box_name(b, &name, 0);
-            export_file(name.p, "mbox", file);
-            buf_free(&name);
-            int *ids = xmalloc((size_t)l.n * sizeof *ids);
-            memcpy(ids, l.v, (size_t)l.n * sizeof *ids);
-            ok = mail_export(ids, l.n, file, true, err);
-            letters += l.n;
-            free(ids);
-        }
-    }
     data.err[0] = data.broke[0] = 0;
-    export_file("contacts", "vcf", file);
-    if (ok && contact_count()) contacts_export_then(file, book_done, NULL);
-    for (int i = 0; i < cal_count() && ok; i++) {
-        const Calendar *c = cal_at(i);
-        const Account *a = account_get(c->account);
-        Buf name = {0};
-        if (a) buf_fmt(&name, "%s ", a->email);
-        buf_str(&name, c->name);
-        export_file(name.p, "ics", file);
-        buf_free(&name);
-        cal_export(c->id, file, beside_done, NULL);
+    if (!ok) errno = p->why, file_unwritten(err);
+    for (int i = 0; i < p->v.n && ok && p->demo == app.demo; i++) { // what has gone meanwhile is left out
+        const OutPlace *at = &p->v.v[i];
+        const Mailbox *b = at->box ? box_get(at->box) : NULL;
+        if (b) {
+            Query q = {.box = b->id, .account = b->account};
+            List l = mail_list(&q);
+            int *ids = xmalloc((size_t)MAX(l.n, 1) * sizeof *ids);
+            if (l.n) memcpy(ids, l.v, (size_t)l.n * sizeof *ids), letters += l.n, ok = mail_export(ids, l.n, at->file, true, err);
+            free(ids);
+        } else if (at->calendar && cal_get(at->calendar)) cal_export(at->calendar, at->file, beside_done, NULL);
+        else if (!at->box && !at->calendar) contacts_export_then(at->file, book_done, NULL);
     }
-    for (int i = 0; i < export_names.n; i++) free(export_names.v[i]);
-    vec_free(&export_names);
+    const bool over = p->demo != app.demo; // it was meant for the demo, or for what came after it
+    for (int i = 0; i < p->v.n; i++) free(p->v.v[i].name);
+    for (int i = 0; i < p->names.n; i++) free(p->names.v[i]);
+    vec_free(&p->v), vec_free(&p->names), free(p);
+    if (over) return;
     data.total = letters;
-    saving_watch();
     if (ok && (exports_busy() || loop_asides())) { // the letters come from the server, one after the other
         if (app.ui) ui_toast(app.ui, tr("Exporting your letters. This can take a while."), NULL, NULL, NULL);
         loop_timer(.3, export_look, NULL);
         return;
     }
     export_said(ok, letters, err);
+}
+static void export_write(void) {
+    Places *p = xcalloc(1, sizeof *p);
+    p->demo = app.demo;
+    snprintf(p->dir, sizeof p->dir, "%s", data.dir);
+    for (int i = 0; i < account_count(); i++) for (int k = 0; k < box_count(); k++) {
+        const Account *a = account_at(i);
+        const Mailbox *b = box_at(k);
+        if (b->account != a->id || !mail_list(&(Query){.box = b->id, .account = a->id}).n) continue;
+        Buf name = {0};
+        buf_fmt(&name, "%s ", a->email);
+        export_box_name(b, &name, 0);
+        vec_push(&p->v, ((OutPlace){.name = name.p, .ending = "mbox", .box = b->id}));
+    }
+    if (contact_count()) vec_push(&p->v, ((OutPlace){.name = xstrdup("contacts"), .ending = "vcf"}));
+    for (int i = 0; i < cal_count(); i++) {
+        const Calendar *c = cal_at(i);
+        const Account *a = account_get(c->account);
+        Buf name = {0};
+        if (a) buf_fmt(&name, "%s ", a->email);
+        buf_str(&name, c->name);
+        vec_push(&p->v, ((OutPlace){.name = name.p, .ending = "ics", .calendar = c->id}));
+    }
+    exports_gather(true); // it has begun: no second one, and who quits is asked
+    saving_watch();
+    loop_aside(places_find, export_begin, p);
 }
 // During the first sync, or in a very large mailbox, not every letter is here (746). They are fetched first, for as long as some still come
 static void export_gather(void *user) {

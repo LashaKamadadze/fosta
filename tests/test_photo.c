@@ -292,7 +292,9 @@ int main(int argc, char **argv) {
         Buf b = {0}, out = {0};
         const PhotoIs is = read_file(argv[2], &b) ? photo_bare(b.p, b.n, &out) : PHOTO_NONE;
         puts(words[is]);
-        return out.n && !write_file(argv[3], out.p, out.n, 0600);
+        const bool bad_ = out.n && !write_file(argv[3], out.p, out.n, 0600);
+        buf_free(&b), buf_free(&out);
+        return bad_;
     }
     if (argc > 1) { damaged(argv[1], argc > 2 ? atoi(argv[2]) : 20000, argc > 3); printf("photo %s: %d checks, %d bad\n", argv[1], checks, bad); return bad != 0; }
     samples(), in_the_pixels(), many_pages(), over_each_other(), made_films(), in_the_stream(), turned(), in_text(), random_photos();

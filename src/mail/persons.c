@@ -48,8 +48,8 @@ static size_t digits_of(const char *s, char out[40]) {
 static bool ends_with(const char *all, const char *end) { const size_t n = strlen(all), k = strlen(end); return k >= 7 && k <= n && !strcmp(all + n - k, end); }
 bool fields_match(const char *a, const char *b, bool phone) {
     char x[40], y[40];
-    if (str_ieq(a, b)) return true;
-    const size_t nx = phone ? digits_of(a, x) : 0, ny = phone ? digits_of(b, y) : 0;
+    if (!phone || str_ieq(a, b)) return str_ieq(a, b);
+    const size_t nx = digits_of(a, x), ny = digits_of(b, y);
     const bool same = (*a == '+') == (*b == '+'), first = nx != ny ? nx < ny : *a != '+';
     if (nx == ny && nx && same) return nx >= 7 && !strcmp(x, y); // both of them whole: +1 212 555 1234 is not +1 312 555 1234 (963)
     // +995 599 12 34 56 and 599 12 34 56 are the same line: all of the shorter one stands in the other, but for what is dialled before it within a country, 0, 00 or the Russian 8. Not 312 555 1234 in +1 212 555 1234

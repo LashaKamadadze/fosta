@@ -231,7 +231,7 @@ static bool have_key(void) {
 static void path_of(int num, char *out, int n) { snprintf(out, (size_t)n, "%.1000s/%08x-%d", k.dir, k.session, num); }
 
 // What a letter answers, forwards and was saved as is kept by its name on the server: our own numbers are new in each run
-typedef struct { Draft d; char *path, *links[LINKS]; int links_in[LINKS]; Vec(Was) was; i64 at; bool over, unsent; char *beside; int held, taken_back; } Kept; // held, beside, taken_back: see Composer. at: when it was written, for those of an earlier version, which are not counted; over: there is a later one of the same letter
+typedef struct { Draft d; char *path, *links[LINKS]; int links_in[LINKS]; Vec(Was) was; i64 at; bool over, unsent; char *beside; int held, taken_back; bool called; } Kept; // called: it was on its way, and has just been called off by one_of_each; held, beside, taken_back: see Composer. at: when it was written, for those of an earlier version, which are not counted; over: there is a later one of the same letter
 static const char *const link_keys[LINKS] = {"answers", "forwards", "saved"}, *const link_in_keys[LINKS] = {"answersIn", "forwardsIn", "savedIn"};
 static int *link_of(Draft *d, int i) { return i == LINK_ANSWERS ? &d->reply_to_email : i == LINK_FORWARDS ? &d->forward_email : &d->draft_email; }
 static char *link_name(const Composer *c, int i, int *in) { // malloc'd
@@ -258,7 +258,7 @@ bool links_find(Composer *c, bool now) { // now: no longer waiting for what is n
     return news;
 }
 typedef struct { char *json, *path, id[24]; int rev; bool told, wanted, open; } KeptForm; // told: a message says that it is there; wanted: by its button; open: and nobody has turned to it yet (form_asleep)
-typedef struct { Vec(Kept) v; Vec(KeptForm) forms; double since; u64 sure; bool told; } Found; // sure: see bring_back
+typedef struct { Vec(Kept) v; Vec(KeptForm) forms; double since; u64 sure, called; bool told; } Found; // sure, called: see bring_back
 static void forms_found(KeptForm *v, int n);
 static void forms_again(void);
 // The end can come between any two steps, so the same letter may lie in several copies, and in the outbox as well. It counts once: the outbox before
@@ -304,10 +304,11 @@ static void one_of_each(Found *f) {
         }
         if (!old) continue;
         const int said = goes ? -1 : mail_unsent(&old->d);
+        const OutItem was = goes ? (OutItem){0} : outbox_last(old->d.letter, 0);
         char *mark = goes || !old->d.mark ? NULL : xstrdup(old->d.mark);
         if (!goes && (old->taken_back = mail_posted_join(&old->d)) && mark && !str_eq(mark, old->d.mark)) vec_push(&old->was, ((Was){mark, old->d.account})), mark = NULL;
         free(mark);
-        if (!goes && (old->taken_back || !mail_posted(&old->d))) { if (said >= 0) old->unsent = said; continue; } // it was sent, by all that the person saw, and lies open again
+        if (!goes && (old->taken_back || !mail_posted(&old->d))) { if (said >= 0) old->unsent = said; old->called = was.id && was.state != 2 && !mail_outbox_has(old->d.letter); continue; } // it was sent, by all that the person saw, and lies open again
         if (!goes) mail_letter_kept(old->d.letter, INT_MAX);
         push_job(JOB_REMOVE, NULL, old->path, false, 0), old->path = NULL;
         kept_free(old);
@@ -368,15 +369,27 @@ static void take_newest(Kept *k_) {
     }
     free(mark);
 }
+static Found *calls_off; // these wait for the disk: nobody else looks what the outbox has meanwhile, or a letter would open twice
 static void bring_back(void *user) {
     enum { PATIENCE = 30 }; // seconds, for a disk that takes its time. Longer nobody waits for his letter
     Found *f = user;
+    if (calls_off && calls_off != f) { loop_timer(.05, bring_back, f); return; }
     if (!f->since) f->since = now_s();
-    bool first = f->v.n && !mail_read(); // the outbox comes first, and a letter that was just taken back out of it: one_of_each
-    for (int i = 0; i < f->v.n; i++) first |= sent_opens(&f->v.v[i].d);
+    if (f->called) { // as after Undo (once_certain): until the disk has it a power cut would bring the order back, and he would have seen the letter open, and not sent
+        const int is = mail_certain(f->called);
+        if (!is && now_s() - f->since < PATIENCE) {
+            if (!f->told && now_s() - f->since > 1 && app.ui && !app.locked) f->told = true, ui_toast(app.ui, tr("The disk is slow. The letter opens in a moment."), NULL, NULL, NULL);
+            loop_timer(.05, bring_back, f);
+            return;
+        }
+        for (int i = 0; i < f->v.n && is < 0; i++) if (f->v.v[i].called) mail_unsend_unsure(&f->v.v[i].d); // it takes nothing at all: then it opens, and that is said
+        calls_off = NULL;
+    }
+    bool first = !f->called && f->v.n && !mail_read(); // the outbox comes first, and a letter that was just taken back out of it: one_of_each
+    for (int i = 0; i < f->v.n && !f->called; i++) first |= sent_opens(&f->v.v[i].d);
     // What was read may be in the memory of the computer only: the program was killed before the disk had it. Of a letter that was taken back then a power cut in this moment would leave the one that goes, and he has seen it lie open
     if (f->v.n && !f->sure) f->sure = mail_certain_when();
-    first |= f->sure && !mail_certain(f->sure);
+    first |= !f->called && f->sure && !mail_certain(f->sure);
     if (first && now_s() - f->since < PATIENCE) {
         // Only where it is the disk that is waited for: nobody else would say why his letter is not there
         if (!f->told && now_s() - f->since > 3 && f->sure && !mail_certain(f->sure) && mail_read() && app.ui && !app.locked) f->told = true, ui_toast(app.ui, tr("The disk is slow. The letter opens in a moment."), NULL, NULL, NULL);
@@ -384,7 +397,14 @@ static void bring_back(void *user) {
         return;
     }
     int n = 0, besides = 0;
-    one_of_each(f);
+    bool called = false;
+    if (!f->called) one_of_each(f);
+    for (int i = 0; i < f->v.n; i++) called |= f->v.v[i].called;
+    if (called && !f->called) {
+        f->called = mail_certain_when(), f->since = now_s(), f->told = false, calls_off = f;
+        loop_timer(.005, bring_back, f);
+        return;
+    }
     set_beside(f);
     for (int i = 0; i < f->v.n; i++) {
         Kept *k_ = &f->v.v[i];

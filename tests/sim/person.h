@@ -12,6 +12,7 @@ typedef struct {
     struct { Word w; bool secret; } old[4]; int n_old; // those of the letters in the place of which this one was written: a draft of them may still wait, and go to the server
     Bytes data;        // n 0: the letter has none
     int after;         // attached after so many words
+    bool open;         // this very one hung at it before, when Encrypt was off: the server may have its bytes since then, and the order of that time may still be done
     bool on, secret;   // it hangs at the letter; Encrypt was on when it was put there
     double out; bool never; // the person takes it out again so long after it was put there; and it stays out
     bool goes, away;   // the person deletes it once the letter is on its way; and has
@@ -50,6 +51,7 @@ typedef struct {
     i64 stood;         // SIM_AT=still: for this press
     i64 wants_back;    // Undo or Take back was pressed
     i64 back_at;       // when it was seen open again
+    int newer;        // the outbox has said that what stands there is older than a draft: of that version, and the later one has to be in Drafts at the end
     int beside, beside_life; // so often it came back older than what lies in Drafts, and he has read that a newer version is there; and in which life last
     bool told_copy;    // and then, with Encrypt on, that an unencrypted copy may be in Drafts and that he is to delete it
     i64 told_doubt; // when he read, with its name, that nobody can tell whether it arrived

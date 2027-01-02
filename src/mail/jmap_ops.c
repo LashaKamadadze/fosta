@@ -641,7 +641,7 @@ void jmap_rec_failed(Acc *a, Rec *r, const char *why) { // for good
     free(said);
 }
 // A part of what was asked: a change of its own, that the server refuses. `of` goes on without those
-static void part_failed(Acc *a, Rec *of, const Strs *jids, const char *why) {
+void jmap_part_failed(Acc *a, Rec *of, const Strs *jids, const char *why) {
     Op *o = of->op;
     Rec *r = xcalloc(1, sizeof *r);
     r->op = op_new(o->type, a->id);
@@ -671,7 +671,7 @@ void jmap_op_without(Acc *a, Rec *of, const char *jid, const char *why) {
     Op *o = of->op;
     Strs one = {0};
     jmap_strs_add(&one, jid);
-    if (why) part_failed(a, of, &one, why);
+    if (why) jmap_part_failed(a, of, &one, why);
     else {
         jmap_strs_add(&a->reread, jid);
         for (int k = o->n; k-- > of->done;) if (str_eq(o->jids[k], jid)) { free(o->jids[k]); memmove(o->jids + k, o->jids + k + 1, (size_t)(--o->n - k) * sizeof *o->jids); }
@@ -879,6 +879,13 @@ void jmap_ops_elsewhere(Acc *a) {
 }
 
 // ── New ones ────────────────────────────────────────────────────
+// Is this the order of engine_move_back, and the other what was to be made here? Not by jids: the server's name stands there from the moment on in which it is known (jmap_refs_in), and the run may
+// have ended before the other one was over. Taken for two orders that have nothing to do with each other, the one would delete it here, and the other where it came from
+bool jmap_calls_off(const Rec *r, const Rec *made) {
+    const Op *o = r->op, *m = made->op;
+    return o->type == OP_DEL && o->back && m->type == OP_PUT && m->temp > 0 && m->temp == o->temp && str_eq(m->kind, o->kind); // one of an earlier version has no number: it gets it at the start (adopt)
+}
+static bool taken_home(const Acc *a, const Rec *made) { for (int i = 0; i < a->ops.n; i++) if (jmap_calls_off(a->ops.v[i], made)) return true; return false; }
 void jmap_ops_take(Acc *a, Rec *r) {
     Op *o = r->op;
     if (r->refusal) { // by the run before, and nobody was told
@@ -970,11 +977,17 @@ void jmap_ops_take(Acc *a, Rec *r) {
         snprintf(ref, sizeof ref, "#%d", o->temp);
         if (jmap_set_has(&a->nothing, ref)) nothing_behind(a, o->temp), jmap_set_del(&a->nothing, ref);
     }
-    for (int i = 0; o->type == OP_DEL && o->back && o->n && i < a->ops.n; i++) { // a move is called off: what was to be made here first
+    for (int i = 0; o->back && i < a->ops.n; i++) { // a move is called off: what was to be made here first
         Rec *made = a->ops.v[i];
-        if (made->op->type != OP_PUT || !str_eq(made->op->kind, o->kind) || *o->jids[0] != '#' || made->op->temp != atoi(o->jids[0] + 1)) continue;
+        if (!jmap_calls_off(r, made)) continue;
         if (made->tried) { made->op->from = 0; jmap_rec_save(a, made); break; } // it may be there: then it goes again
-        jmap_rec_forget(a, r); // both, and as one
+        char make[60], back[60];
+        key_of(a, made, make), key_of(a, r, back);
+        jmap_db_together(jmap_ops_db(), true); // both, and as one: without the second the next run would carry out the move
+        jmap_db_del(jmap_ops_db(), make);
+        jmap_db_del(jmap_ops_db(), back);
+        jmap_db_together(jmap_ops_db(), false);
+        jmap_rec_forget(a, r);
         jmap_rec_done(a, made);
         jmap_post_done(a, r->uid);
         jmap_rec_free(r);
@@ -1383,16 +1396,17 @@ static bool of_boxes(OpType t) { return t == OP_BOX_NEW || t == OP_BOX_SET || t 
 static void uid_named(Acc *a, const Op *o, Set *in, bool *has) { // as refs_named
     const Type t = str_eq(o->kind, "ContactCard") ? T_CONTACT : T_EVENT;
     if ((o->type != OP_PUT && o->type != OP_DEL) || (t == T_EVENT && !str_eq(o->kind, "CalendarEvent"))) return;
-    const char *at = o->type == OP_PUT && !o->n && o->json ? strstr(o->json, "\"uid\":\"") : NULL;
+    char *at = o->type == OP_PUT && !o->n && o->json ? jmap_uid_in(o->json) : NULL;
     for (int i = 0; i < (o->n ? o->n : at != NULL); i++) {
         Arena arena = {0};
         char *id = o->n ? jmap_ref_find(a, o->jids[i]) : NULL;
         if (id) id[strcspn(id, "/")] = 0; // a day of a series is the series
-        const char *uid = at ? arena_strndup(&arena, at + 7, strcspn(at + 7, "\"")) : !id ? NULL : t == T_CONTACT ? jmap_map_get(&a->uids, id) : json_str(jmap_stored(a, &arena, T_EVENT, id), "uid");
+        const char *uid = at ? at : !id ? NULL : t == T_CONTACT ? jmap_map_get(&a->uids, id) : json_str(jmap_stored(a, &arena, T_EVENT, id), "uid");
         const char *key = uid ? arena_printf(&arena, "uid %s", uid) : NULL;
         if (key && has) *has |= jmap_set_has(in, key); else if (key) jmap_set_add(in, key);
         arena_free(&arena), free(id);
     }
+    free(at);
 }
 static bool held_back(Acc *a, const Barred *h, const Op *o) {
     bool is = false;
@@ -1728,7 +1742,7 @@ static Net run_looked(Acc *a, int *at_op) { // the op at this place, and what fi
             if (res) a->served = now_s();
             if (parts[i].n && !refused.n && !single) rec->tries = 0, rec->aside = 0; // else the broken one among them would be looked for from the start
             rec->done += parts[i].n;
-            if (refused.n) part_failed(a, rec, &refused, why); // these go back to what the server says; the others are done
+            if (refused.n) jmap_part_failed(a, rec, &refused, why); // these go back to what the server says; the others are done
             a->want |= 1u << T_EMAIL | 1u << T_BOX;
             if (rec->done >= o->n) { told = rec->told; rec->told = (Strs){0}; over[n_over++] = rec; }
             for (int k = 0; k < refused.n; k++) jmap_strs_add(&heard, refused.v[k]);
@@ -2271,8 +2285,7 @@ static char *prepare(Acc *a, Arena *arena, Type t, const char *id, const char *j
 // done, so no crash can lose either
 static void moved_on(Acc *a, Rec *r) {
     Op *o = r->op, *del = op_new(OP_DEL, o->from);
-    char key[60], mine[60], ref[16];
-    snprintf(ref, sizeof ref, "#%d", o->temp);
+    char key[60], mine[60];
     del->kind = xstrdup(o->kind);
     del->quiet = true;
     op_word(del, &del->jids, &del->n, o->from_jid);
@@ -2285,17 +2298,20 @@ static void moved_on(Acc *a, Rec *r) {
     jmap_db_hurry(true); // as in jmap_bring.c
     pthread_mutex_lock(&a->mu);
     bool back = false; // has it been called off just now?
-    for (int i = 0; i < a->incoming.n; i++) { const Op *x = a->incoming.v[i]->op; back |= x->type == OP_DEL && x->back && x->n && str_eq(x->jids[0], ref) && str_eq(x->kind, o->kind); }
+    for (int i = 0; i < a->incoming.n; i++) back |= jmap_calls_off(a->incoming.v[i], r);
     if (!back) {
+        jmap_db_together(jmap_ops_db(), true); // the worker of another account writes as well, and would part them
         jmap_db_put(jmap_ops_db(), key, b.p, b.n);
         jmap_db_del(jmap_ops_db(), mine);
-        jmap_db_commit(jmap_ops_db(), false);
+        jmap_db_together(jmap_ops_db(), false);
         vec_push(&a->moved, ((Moved){o->temp, o->from, d.key, xstrdup(b.p), 0}));
     }
     pthread_mutex_unlock(&a->mu);
     jmap_db_hurry(false);
     jmap_db_commit(jmap_ops_db(), false);
     if (!back) jmap_post_send(jmap_post_new(a, jmap_run_moved));
+    const int linger = atomic_load(&jmap_linger);
+    if (linger) nanosleep(&(struct timespec){linger / 1000, linger % 1000 * 1000000l}, NULL);
     buf_free(&b);
     op_free(del);
 }
@@ -2505,6 +2521,7 @@ static Net put_object(Acc *a, Rec *r, int t, const char *src, bool make, char **
             if (made || (n != NET_OK && n != NET_REFUSED)) { free(json); arena_free(&arena); break; }
         }
         if (make && a->ends) { a->ends = 2, n = NET_OK; free(json); arena_free(&arena); break; }
+        if (make && r->tried) { r->tried_at = time(NULL); if (t != T_EVENT) jmap_rec_save(a, r); } // of this try: the server may still be at it when the move is taken back (run_put)
         if (make && r->tried && t == T_EVENT && !noted(a, r, true)) { free(json); arena_free(&arena); n = NET_LATER; break; } // something else may go along with it this time
         if (make && !r->tried) { r->tried = true; free(r->since); r->since = a->state[t] ? xstrdup(a->state[t]) : NULL;
             const Set *k = &a->known[t];
@@ -3285,7 +3302,8 @@ static Net run_put(Acc *a, Rec *r) {
     const bool several = a->joined = along || fewer;
     a->with = with, a->n_with = along, a->found = false, a->overruled = false;
     a->asks = o->apart;
-    a->ends = off && make;
+    const bool home = make && r->tried && taken_home(a, r); // it was to move here, and lies where it was: it is only looked whether an earlier try got through. Made anew its guests would be invited, and where the server takes no second one of this uid that which was here before would stand for it, and be deleted
+    a->ends = (off && make) || home;
     char *shown = xstrdup(all ? all : o->json);
     Net n = NET_OK;
     for (int again = 0; again < 4 && !done; again++) { // somebody may be asked to a single day at another computer in this very moment: then it is split after all
@@ -3297,7 +3315,7 @@ static Net run_put(Acc *a, Rec *r) {
             if (a->letter_first) break;
         }
         a->alone = t == T_EVENT && !make && !r->then && again < 3;
-        n = t == T_CONTACT ? put_contact(a, r, &made, why, &passing) : put_object(a, r, t, all ? all : o->json, make, &made, why, &passing);
+        n = t == T_CONTACT && !home ? put_contact(a, r, &made, why, &passing) : put_object(a, r, t, all ? all : o->json, make, &made, why, &passing);
         const bool anew = a->alone == 2;
         a->alone = 0;
         if (!anew) break;
@@ -3313,7 +3331,9 @@ static Net run_put(Acc *a, Rec *r) {
     a->ends = 0;
     if (nowhere) { // it was made and deleted again, and it is not at the server
         free(all); free(shown); free(with);
-        if (r->tried && r->tried_at + jmap_settle > time(NULL)) return NET_LATER; // nobody knows whether the server is still at it
+        if (r->tried_at > time(NULL)) r->tried_at = time(NULL), jmap_rec_save(a, r); // the clock was ahead then: from now on, or it would wait until that day
+        const i64 settled = r->tried_at + jmap_settle;
+        if (r->tried && settled > time(NULL)) { if (home) r->again = settled; return home ? NET_OK : NET_LATER; } // nobody knows whether the server is still at it
         never_was(a, o); drop_op(a, r);
         return NET_OK;
     }

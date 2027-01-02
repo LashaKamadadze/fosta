@@ -3148,8 +3148,8 @@ Net jmap_run_unsend(Acc *a, Rec *r) {
     char left[60];
     jmap_left_key(a->id, r->op->temp, left);
     if (jmap_db_has(jmap_ops_db(), left)) {
+        jmap_rec_failed(a, r, left_there()); // first: with only the other one on the disk nobody would hear of it
         jmap_db_del(jmap_ops_db(), left);
-        jmap_rec_failed(a, r, left_there());
         return NET_OK;
     }
     for (int i = 0; i < a->held.n; i++) {

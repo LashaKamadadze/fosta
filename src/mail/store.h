@@ -74,7 +74,7 @@ bool jmap_kept_sure(void);          // false: the disk does not say so
 bool jmap_late_through(void);       // sees to all that stands in line, and waits. Never by the window
 void jmap_db_tidy(Db *s);           // now and then: when most of the file is history it is written anew. Waits for the disk, so never on the interface thread, and nobody else waits meanwhile
 // What this thread puts and deletes between (s, true) and (s, false) is one frame: after a crash all of it is there, or nothing.
-// Commits in between wait for the end; other threads wait as well, so not for long. Records of 48 MB in all
+// Commits in between wait for the end; other threads wait as well, so not for long. However large it is, it counts as one
 void jmap_db_together(Db *s, bool on);
 void jmap_db_hand_on(Db *s); // for the window: what somebody has put there and not written yet goes on its way to the disk. Waits for nobody
 bool jmap_db_kept(Db *s);           // is everything on the disk? Never waits: false also while somebody is writing

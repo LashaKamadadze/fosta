@@ -139,7 +139,7 @@ static struct Server {
     bool no_words;         // the server takes no keyword that it does not know
     char asked_for[600];   // the registration of a program
     char *finished; bool lose_import; // see sealed_once
-    int import_is; // the letter that the next import makes is this one; 0: one that is nowhere else
+    int import_is; // the letter that the next import makes is this one, or for "many7" the seventh behind it; 0: one that is nowhere else
     bool takes; Buf blobs[4000]; int n_blobs, n_took, marked, dated, late; struct { char mid[40]; size_t size; } took[4000]; // see imports_wait; marked: with a star
     int open_words;        // so many requests had them in them, readable: see never_open
     int session_ms; bool no_stream; // see comes_in_time
@@ -218,6 +218,7 @@ static struct Server {
     atomic_int slow;       // milliseconds that the making of a draft takes
     atomic_int slow_letter; // and of a letter that is to go out
     atomic_int slow_gone;   // and of one that is to be deleted
+    atomic_int slow_made;   // and of a contact or an event that is to be made
     int slow_file;         // and an upload
     bool lose_draft;       // the answer to the next one is lost
     bool later, held_off; int held; // it takes letters for later; the number of the one that it holds, from 1, and whether that was called off
@@ -1098,7 +1099,7 @@ static bool objects_call(const char *name, const Json *args, JW *o, Arena *a, co
         jw_key(o, "ids"); jw_arr(o);
         for (int i = 0; i < S.n_obj; i++) {
             const Json *uid = json_path(args, "filter/uid");
-            if (S.obj[i].dead || !str_eq(S.obj[i].account, who) || !str_eq(S.obj[i].kind, kind) || (uid && !strstr(S.obj[i].json, uid->str))) continue;
+            if (S.obj[i].dead || !str_eq(S.obj[i].account, who) || !str_eq(S.obj[i].kind, kind) || (uid && !strstr(S.obj[i].json, uid->str) && !str_eq(json_str(json_parse(a, S.obj[i].json, strlen(S.obj[i].json)), "uid"), uid->str))) continue; // the second: one with a quote in it
             if (at++ >= from && (!S.obj_page || at <= from + S.obj_page)) jw_str(o, S.obj[i].id);
         }
         jw_end_arr(o); jw_kint(o, "total", 0);
@@ -1795,7 +1796,7 @@ static void take_import(const Json *calls, JW *w) { // what an import asks: S.ta
                 snprintf(S.took_into, sizeof S.took_into, "%s", into && into->child ? into->child->key : "");
                 S.marked += json_bool(json_get(one, "keywords"), "$flagged", false) && !json_get(json_get(one, "keywords"), "$seen");
                 S.dated += str_eq(json_str(one, "receivedAt"), "2015-01-01T00:00:00Z");
-                snprintf(made, sizeof made, "{\"m\":{\"id\":\"%c%d\"}}", S.import_is ? 'e' : 'i', S.import_is ? S.import_is : S.n_took);
+                snprintf(made, sizeof made, "{\"m\":{\"id\":\"%c%d\"}}", S.import_is ? 'e' : 'i', S.import_is ? S.import_is + (str_starts(mid, "many") ? atoi(mid + 4) : 0) : S.n_took);
                 jw_key(w, "created"); jw_raw(w, made);
             }
         } else if (json_path(args, "filter/minSize")) { asked = (size_t)json_int(json_get(args, "filter"), "minSize", 0); under = (size_t)json_int(json_get(args, "filter"), "maxSize", 1 << 30); at = (int)json_int(args, "position", 0); most = (int)json_int(args, "limit", 1000); jw_key(w, "ids"); jw_arr(w); for (int i = 0, k = 0; i < S.n_took; i++) if (S.took[i].size >= asked && S.took[i].size < under && k++ >= at && k <= at + most) { char id_[20]; snprintf(id_, sizeof id_, "i%d", i + 1); jw_str(w, id_); } jw_end_arr(w); }
@@ -1893,6 +1894,7 @@ bool http_do(HttpClient *c, const HttpReq *q, HttpRes *r) {
     const char *gone_ = q->body ? strstr(q->body, "\"destroy\":[\"e") : NULL;
     if (gone_ && LOCKED((X.late_gone == 1 && !X.late_at && (X.late_gone = atoi(gone_ + 13), X.late_at = now_s() + 3, true)))) { snprintf(r->err, ERR_TEXT, "The connection broke."); return false; } // nothing of it is done yet
     if (atomic_load(&S.slow_gone) && q->body && memmem(q->body, q->body_n, "\"destroy\":[", 11)) usleep((useconds_t)atomic_load(&S.slow_gone) * 1000);
+    if (atomic_load(&S.slow_made) && q->body && memmem(q->body, q->body_n, "\"create\":{\"x\"", 13)) usleep((useconds_t)atomic_load(&S.slow_made) * 1000);
     if (atomic_load(&S.slow_letter) && q->body && memmem(q->body, q->body_n, "\"create\":{\"e\"", 13)) usleep((useconds_t)atomic_load(&S.slow_letter) * 1000);
     while (slow_one && atomic_load(&no_answer) && !http_stopped(c)) usleep(1000);
     if (slow_one) atomic_store(&creating, false);
@@ -10979,9 +10981,246 @@ static int one_contact(void) {
     printf(bad ? "  one contact: %d wrong\n" : "onecard: good\n", bad);
     return bad != 0;
 }
+// What the runs before have left of a move that was taken back, also those of the version before, and whatever else can part two orders that only mean something together: nothing goes that was not
+// made by this very move, and it is never gone from both
+static void card_at(const char *account, const char *id_, const char *uid) { card_made(id_, uid); LOCKED(snprintf(S.obj[S.n_obj - 1].account, 4, "%s", account)); }
+static void taken_home_again(int other) {
+    extern atomic_int jmap_linger;
+    enum { TWO_RECORDS, BY_ITS_NAME, BY_THE_LIST, THERE_BEFORE, ANSWER_LOST, WAYS };
+    static const char *const SAYS[] = {"the deletion and the move were two records", "no number, and what the order has made", "no number, and the list of names", "one of this uid was there before", "the answer was lost, and nothing was made"};
+    for (int way = 0; way < WAYS; way++) {
+        char uid[16], ref[12], mine[12], theirs[12], key[60], note[80];
+        const int temp = 3070 + way;
+        snprintf(uid, sizeof uid, "home%d", way); snprintf(ref, sizeof ref, "#%d", temp); snprintf(mine, sizeof mine, "h%d", way); snprintf(theirs, sizeof theirs, "t%d", way);
+        card_at("A", mine, uid);
+        if (way == THERE_BEFORE) card_at("Q", theirs, uid), LOCKED(S.card.one_uid = true);
+        for (double end = now_s() + 20; now_s() < end;) { char *a = engine_object(id, "ContactCard", mine), *b = way == THERE_BEFORE ? engine_object(other, "ContactCard", theirs) : xstrdup(""); const bool both = a && b; free(a), free(b); if (both) break; engine_sync(); wait_ms(100); }
+        WAIT(BOTH, 20);
+        M.failed = 0;
+        LOCKED(S.down = 1000000);
+        wait_ms(50);
+        engine_push(card_moves(temp, id, other, mine));
+        wait_ms(50);
+        if (way < THERE_BEFORE) card_at("Q", theirs, uid); // it got there, and the run ends
+        Buf b = {0}, n = {0};
+        CHECK(jmap_db_get(jmap_ops_db(), "op-last", &b));
+        const unsigned long long at = b.p ? strtoull(b.p, NULL, 10) : 0;
+        b.n = 0;
+        snprintf(key, sizeof key, "op/%d/%llu", other, at);
+        CHECK(jmap_db_get(jmap_ops_db(), key, &b));
+        Arena arena = {0};
+        const Json *was = json_parse(&arena, b.p ? b.p : "{}", b.n);
+        char *tried = b.p ? strstr(b.p, "\"tried\":false") : NULL;
+        CHECK(tried && json_str(was, "whose") && json_str(was, "fromWhose"));
+        if (!tried) { arena_free(&arena), buf_free(&b); continue; }
+        buf_fmt(&n, "%.*s\"tried\":true%s", (int)(tried - b.p), b.p, tried + 13);
+        if (way == TWO_RECORDS || way == BY_ITS_NAME) { n.n--; buf_fmt(&n, ",\"ours\":\"%s\"}", theirs); }
+        jmap_db_put(jmap_ops_db(), key, n.p, n.n);
+        n.n = 0;
+        if (way == BY_THE_LIST) { snprintf(note, sizeof note, "op-ref/%d/%s", other, ref); buf_fmt(&n, "%lld %s", (long long)time(NULL), theirs); jmap_db_put(jmap_ops_db(), note, n.p, n.n); n.n = 0; }
+        if (way == TWO_RECORDS) buf_fmt(&n, "{\"op\":\"del\",\"temp\":0,\"jids\":[\"%s\"],\"own\":true,\"whose\":\"%s\",\"quiet\":true,\"kind\":\"ContactCard\"}", mine, json_str(was, "fromWhose"));
+        else buf_fmt(&n, "{\"op\":\"del\",\"temp\":%d,\"jids\":[\"%s\"],\"own\":true,\"whose\":\"%s\",\"quiet\":true,\"back\":true,\"kind\":\"ContactCard\"}", way < THERE_BEFORE ? 0 : temp, way < THERE_BEFORE ? theirs : ref, json_str(was, "whose"));
+        snprintf(key, sizeof key, "op/%d/%llu", way == TWO_RECORDS ? id : other, at + 1);
+        jmap_db_put(jmap_ops_db(), key, n.p, n.n);
+        jmap_db_commit(jmap_ops_db(), true);
+        arena_free(&arena), buf_free(&b), buf_free(&n);
+        writes_are(0);
+        engine_stop(); model_clear(); loop_step(0);
+        writes_are(-1);
+        engine_start();
+        WAIT(contact_named(uid), 5);
+        if (way == TWO_RECORDS) { char *is = engine_move_back(other, "ContactCard", ref, id); CHECK(str_eq(is, mine)); free(is); } // now he takes it back
+        LOCKED(S.down = 0);
+        engine_sync();
+        WAIT(BOTH, 20);
+        wait_ms(300);
+        const bool here = card_is("A", uid), there_ = card_is("Q", uid);
+        CHECK((here && there_ == (way == THERE_BEFORE) && !M.failed) || (printf("    taken back, and %s: %s where it was, %s in the other, %d told %s\n", SAYS[way], here ? "there" : "gone", there_ ? "there" : "not", M.failed, M.refused), false));
+        LOCKED(S.card.one_uid = false);
+    }
+    // Without a line, and the run ends after any write of that: it has not moved. Before the first one nobody knows that it was taken back
+    for (int k = 1; k < 5; k++) {
+        char uid[16], ref[12], mine[12];
+        snprintf(uid, sizeof uid, "stays%d", k); snprintf(ref, sizeof ref, "#%d", 3080 + k); snprintf(mine, sizeof mine, "y%d", k);
+        card_at("A", mine, uid);
+        engine_sync();
+        WAIT(contact_named(uid), 20);
+        WAIT(BOTH, 20);
+        LOCKED(S.down = 1000000);
+        wait_ms(50);
+        engine_push(card_moves(3080 + k, id, other, mine));
+        wait_ms(300);
+        writes_are(k);
+        free(engine_move_back(other, "ContactCard", ref, id));
+        for (double end = now_s() + 3; now_s() < end && atomic_load(&writes_left) > 0;) engine_sync(), wait_ms(50);
+        writes_are(0);
+        engine_stop(); model_clear(); loop_step(0);
+        writes_are(-1);
+        LOCKED(S.down = 0);
+        engine_start(); engine_sync();
+        WAIT(contact_named(uid), 20);
+        WAIT(BOTH, 20);
+        wait_ms(300);
+        CHECK((card_is("A", uid) && !card_is("Q", uid)) || (printf("    taken back without a line, and ended after write %d: %s where it was, %s in the other\n", k, card_is("A", uid) ? "there" : "gone", card_is("Q", uid) ? "there" : "not"), false));
+    }
+    // No run ends at all. The old one has its order to delete it already, and that the move is over is not heard yet
+    card_at("A", "w1", "slowly");
+    engine_sync();
+    WAIT(contact_named("slowly"), 20);
+    WAIT(BOTH, 20);
+    atomic_store(&jmap_linger, 1500);
+    engine_push(card_moves(3090, id, other, "w1"));
+    for (double end = now_s() + 10; now_s() < end && !card_is("Q", "slowly");) loop_step(.01);
+    wait_ms(500);
+    char *is = engine_move_back(other, "ContactCard", "#3090", id);
+    CHECK(!is);
+    free(is);
+    atomic_store(&jmap_linger, 0);
+    WAIT(BOTH, 20);
+    wait_ms(300);
+    CHECK(card_is("A", "slowly") || card_is("Q", "slowly") || (printf("    taken back in the moment when it was just through: it is in neither\n"), false));
+}
+// Moves that are taken back, and what is on the disk beside them
+static Op *moves_beside(int temp, int from, int to, const char *kind, const char *jid) {
+    char *raw = engine_object(from, kind, jid);
+    CHECK(raw);
+    Op *o = op_new(OP_PUT, to);
+    o->kind = xstrdup(kind); o->temp = temp; o->quiet = true;
+    o->json = object_moved_json(raw ? raw : "{}", "{}", NULL, NULL);
+    op_moves(o, from, jid);
+    free(raw);
+    return o;
+}
+static void event_beside(const char *account, const char *id_, const char *uid) {
+    LOCKED(({ typeof(S.obj[0]) *n = &S.obj[S.n_obj++]; snprintf(n->account, 4, "%s", account); snprintf(n->kind, 16, "CalendarEvent"); snprintf(n->id, 12, "%s", id_);
+              Buf b = {0}; buf_fmt(&b, "{\"id\":\"%s\",\"uid\":\"%s\",\"@type\":\"Event\",\"title\":\"%s\",\"calendarIds\":{\"home\":true},\"start\":\"2031-01-01T10:00:00\",\"timeZone\":\"Etc/UTC\"}", id_, uid, uid); n->json = b.p; 0; }));
+}
+static void here_beside(int account, const char *kind, const char *jid) { for (double end = now_s() + 20; now_s() < end;) { char *is = engine_object(account, kind, jid); free(is); if (is) return; engine_sync(); wait_ms(100); } CHECK(!"here"); }
+static int count_beside(const char *account, const char *uid) { int n = 0; char q[40]; snprintf(q, sizeof q, "\"uid\":\"%s\"", uid); pthread_mutex_lock(&S.mu); for (int i = 0; i < S.n_obj; i++) n += !S.obj[i].dead && str_eq(S.obj[i].account, account) && strstr(S.obj[i].json, q); pthread_mutex_unlock(&S.mu); return n; }
+static int moves_back_beside(void) {
+    extern atomic_int jmap_poll, jmap_settle;
+    jmap_poll = 1; jmap_settle = 2;
+    S.objects = S.no_events = true;
+    S.max_calls = 16;
+    for (int i = 0; i < 3; i++) { char a[12], u[12]; snprintf(a, sizeof a, "c%d", i); snprintf(u, sizeof u, "card%d", i); card_made(a, u); }
+    id = engine_add_account("me@x.ge", "Me", "https://api.x.ge/session", "me", "pw", false);
+    int other = engine_add_account("other@x.ge", "Other", "https://api.x.ge/session", "other", "pw", false);
+    WAIT(BOTH && contact_named("card2"), 10);
+    { // moved, taken back while the new server is still at it, and then deleted by the person; the program is killed
+        event_beside("A", "v1", "meeting1");
+        here_beside(id, "CalendarEvent", "v1");
+        WAIT(BOTH, 20);
+        atomic_store(&S.slow_made, 1500); atomic_store(&S.slow_gone, 1500);
+        engine_push(moves_beside(4001, id, other, "CalendarEvent", "v1"));
+        usleep(300000);
+        char *was = engine_move_back(other, "CalendarEvent", "#4001", id);
+        CHECK(str_eq(was, "v1"));
+        free(was);
+        LOCKED(S.down = 1000000); // nor does the old one get through
+        Op *o = op_new(OP_DEL, id); o->kind = xstrdup("CalendarEvent"); o->quiet = true; op_id(o, &o->jids, &o->n, id, "v1"); engine_push(o); // as kev_put has it where nobody is invited
+        usleep(200000);
+        writes_are(0);
+        engine_stop(); model_clear(); loop_step(0);
+        writes_are(-1);
+        atomic_store(&S.slow_made, 0); atomic_store(&S.slow_gone, 0);
+        LOCKED(S.down = 0);
+        engine_start(); engine_sync();
+        WAIT(BOTH, 20);
+        wait_ms(500);
+        CHECK((!count_beside("A", "meeting1") && !count_beside("Q", "meeting1")) || (printf("    taken back and deleted: %d where it was, %d in the other, told %d\n", count_beside("A", "meeting1"), count_beside("Q", "meeting1"), M.failed), false));
+    }
+    { // the first try was lost, and a later one is still being done by the server when it is taken back
+        card_at("A", "w2", "twotries");
+        here_beside(id, "ContactCard", "w2");
+        WAIT(BOTH, 20);
+        LOCKED((S.card.how = CARD_LOST, S.card.destroy = false, S.card.nth = 1, S.card.times = 0, S.card.after = 0, S.card.one_uid = false, 0));
+        engine_push(moves_beside(4002, id, other, "ContactCard", "w2"));
+        for (double end = now_s() + 5; now_s() < end && LOCKED(S.card.how);) usleep(500);
+        LOCKED(S.down = 1000000);
+        wait_ms(3000); // no line for a while
+        LOCKED((S.card.how = CARD_LATE, S.card.nth = 1, S.card.after = 25, 0));
+        LOCKED(S.down = 0);
+        for (double end = now_s() + 30; now_s() < end && LOCKED(S.card.how);) engine_sync(), wait_ms(2);
+        CHECK(!LOCKED(S.card.how));
+        char *was = engine_move_back(other, "ContactCard", "#4002", id);
+        CHECK(str_eq(was, "w2"));
+        free(was);
+        for (double end = now_s() + 30; now_s() < end && !(BOTH && !LOCKED(S.card.late != NULL));) engine_sync(), wait_ms(20);
+        WAIT(BOTH, 20);
+        wait_ms(500);
+        CHECK((count_beside("A", "twotries") == 1 && !count_beside("Q", "twotries")) || (printf("    a later try was done late: %d where it was, %d in the other, told %d\n", count_beside("A", "twotries"), count_beside("Q", "twotries"), M.failed), false));
+        LOCKED((S.card.how = 0, free(S.card.late), S.card.late = NULL, 0));
+    }
+    { // the clock was ahead when it was tried
+        const char *const uid = "clock", *const mine = "k1";
+        char key[60];
+        card_at("A", mine, uid);
+        here_beside(id, "ContactCard", mine);
+        WAIT(BOTH, 20);
+        M.failed = 0;
+        LOCKED(S.down = 1000000);
+        wait_ms(50);
+        engine_push(moves_beside(4010, id, other, "ContactCard", mine));
+        wait_ms(100);
+        Buf b = {0}, n = {0};
+        CHECK(jmap_db_get(jmap_ops_db(), "op-last", &b));
+        const unsigned long long at = b.p ? strtoull(b.p, NULL, 10) : 0;
+        b.n = 0;
+        snprintf(key, sizeof key, "op/%d/%llu", other, at);
+        CHECK(jmap_db_get(jmap_ops_db(), key, &b));
+        char *tried = b.p ? strstr(b.p, "\"tried\":false") : NULL;
+        CHECK(tried);
+        if (!tried) return 1;
+        buf_fmt(&n, "{\"triedAt\":%lld,%.*s\"tried\":true%s", (long long)time(NULL) + 86400 * 365, (int)(tried - b.p - 1), b.p + 1, tried + 13);
+        jmap_db_put(jmap_ops_db(), key, n.p, n.n);
+        Arena arena = {0};
+        Buf d = {0};
+        buf_fmt(&d, "{\"op\":\"del\",\"temp\":%d,\"jids\":[\"#4010\"],\"own\":true,\"whose\":\"%s\",\"quiet\":true,\"back\":true,\"kind\":\"ContactCard\"}", 4010, json_str(json_parse(&arena, b.p, b.n), "whose"));
+        snprintf(key, sizeof key, "op/%d/%llu", other, at + 1);
+        jmap_db_put(jmap_ops_db(), key, d.p, d.n);
+        jmap_db_commit(jmap_ops_db(), true);
+        arena_free(&arena), buf_free(&b), buf_free(&n), buf_free(&d);
+        writes_are(0);
+        engine_stop(); model_clear(); loop_step(0);
+        writes_are(-1);
+        engine_start();
+        LOCKED(S.down = 0);
+        engine_sync();
+        for (double end = now_s() + 15; now_s() < end && !BOTH;) wait_ms(50);
+        CHECK(!engine_pending() || (printf("    after 15 seconds it is still waiting: %d\n", engine_pending()), false));
+        CHECK(count_beside("A", uid) == 1 && !count_beside("Q", uid));
+    }
+    { // both have been invited to the same meeting. It is moved over the other one, and the server takes no second one; then it is taken back
+        event_beside("A", "v5", "meeting5"); event_beside("Q", "q5", "meeting5");
+        here_beside(id, "CalendarEvent", "v5"); here_beside(other, "CalendarEvent", "q5");
+        WAIT(BOTH, 20);
+        M.failed = 0;
+        LOCKED(S.card.one_uid = true); // nor does it say what has changed since
+        atomic_store(&S.slow_made, 1000);
+        engine_push(moves_beside(4020, id, other, "CalendarEvent", "v5"));
+        usleep(300000);
+        char *was = engine_move_back(other, "CalendarEvent", "#4020", id);
+        CHECK(str_eq(was, "v5"));
+        free(was);
+        writes_are(0);
+        engine_stop(); model_clear(); loop_step(0);
+        writes_are(-1);
+        atomic_store(&S.slow_made, 0);
+        engine_start(); engine_sync();
+        WAIT(BOTH, 20);
+        wait_ms(500);
+        CHECK((count_beside("A", "meeting5") == 1 && count_beside("Q", "meeting5") == 1) || (printf("    one of the same meeting was there before: %d where it was, %d in the other, told %d %s\n", count_beside("A", "meeting5"), count_beside("Q", "meeting5"), M.failed, M.refused), false));
+        LOCKED(S.card.one_uid = false);
+    }
+    writes_are(0);
+    engine_stop(); model_clear(); loop_step(0);
+    writes_are(-1);
+    printf(bad ? "  beside: %d wrong\n" : "beside: good\n", bad);
+    return bad != 0;
+}
 static int marks(void) {
-    extern atomic_int jmap_poll;
-    jmap_poll = 1;
+    extern atomic_int jmap_poll, jmap_settle;
+    jmap_poll = 1, jmap_settle = 2;
     S.objects = S.no_events = true;
     S.max_calls = 16;
     for (int i = 0; i < 16; i++) { char a[12], u[12]; snprintf(a, sizeof a, "c%d", i); snprintf(u, sizeof u, "card%d", i); card_made(a, u); }
@@ -11068,6 +11307,46 @@ static int marks(void) {
         wait_ms(300);
         CHECK(card_is("A", uid) || card_is("Q", uid) || (printf("    ended after write %d: it is in neither\n", k), false));
     }
+    // Called off while the other one is just making it. Again the run ends after any write: then it lies where it was, only there, and is shown there from the first moment of the next run on
+    for (int k_ = 0; k_ < 18; k_++) { // from 9 on with a quote in its uid, which is a name like any other (the name itself stays plain, and is looked for)
+        const int k = k_ % 9;
+        char uid[12], ref[12];
+        snprintf(uid, sizeof uid, "moved%d", k_); snprintf(ref, sizeof ref, "#%d", 3020 + k_);
+        Op *o = op_new(OP_PUT, id);
+        o->kind = xstrdup("ContactCard"); o->temp = 3040 + k_;
+        Buf json = {0};
+        buf_fmt(&json, "{\"@type\":\"Card\",\"version\":\"1.0\",\"uid\":\"%s%s\",\"name\":{\"full\":\"%s\"}}", k_ < 9 ? "" : "a\\\"", uid, uid);
+        o->json = json.p;
+        engine_push(o);
+        WAIT(BOTH && contact_named(uid) && *contact_named(uid)->jid != '#', 20);
+        char *jid = xstrdup(contact_named(uid)->jid);
+        atomic_store(&S.slow_made, 300);
+        engine_push(card_moves(3020 + k_, id, other, jid));
+        usleep(150000);
+        char *was = engine_move_back(other, "ContactCard", ref, id);
+        CHECK(str_eq(was, jid));
+        writes_are(k);
+        usleep(600000);
+        writes_are(0);
+        engine_stop(); model_clear(); loop_step(0);
+        writes_are(-1);
+        atomic_store(&S.slow_made, 0);
+        LOCKED(S.down = 1000000);
+        engine_start();
+        for (int way = 0; way < 2; way++) { // without a line, and when all is done
+            WAIT(contact_named(uid), 5);
+            int here = 0, there_ = 0;
+            for (int i = 0; i < M.contacts.n; i++) if (M.contacts.v[i] && str_eq(M.contacts.v[i]->name, uid)) *(M.contacts.v[i]->account == id ? &here : &there_) += 1;
+            CHECK((here == 1 && !there_) || (printf("    called off, and ended after write %d, %s: shown %d times where it was, %d times in the other\n", k, way ? "afterwards" : "without a line", here, there_), false));
+            LOCKED(S.down = 0);
+            engine_sync();
+            WAIT(BOTH, 20);
+            wait_ms(300);
+        }
+        CHECK((card_is("A", uid) && !card_is("Q", uid)) || (printf("    called off, and ended after write %d: %s where it was, %s in the other\n", k, card_is("A", uid) ? "there" : "gone", card_is("Q", uid) ? "there" : "not"), false));
+        free(was), free(jid);
+    }
+    taken_home_again(other);
     // From the disk: one with a mark that this account has had, one with a mark that nobody knows, and one without any
     char key[40], were[17] = "";
     Buf b = {0};
@@ -12044,6 +12323,48 @@ static void imported_and_back(void) {
         CHECK(str_eq(engine_store(id), store) && by_subject(id, "Stays as it is"));
         LOCKED((S.takes = false, S.import_is = 0));
     }
+    WAIT(settled(), 20);
+}
+// Many of them, in one order, as Undo makes it. Where one is another letter, only that one is left alone
+static Op *many_back;
+static void many_came(const char *jid, const char *err, void *user) { (void)err; (void)user; op_id(many_back, &many_back->jids, &many_back->n, id, jid ? jid : "?"); }
+static void many_and_back(int n, bool other, bool restart) {
+    WAIT(settled(), 30);
+    all_quiet();
+    M.failed = 0;
+    pthread_mutex_lock(&S.mu);
+    const int first = S.n + 1, odd = other ? n / 2 : -1;
+    if (S.n + n >= COUNT(S.mail)) abort(); // there is no room for them here
+    for (int i = 0; i < n; i++) {
+        char name[40];
+        snprintf(name, sizeof name, i == odd ? "elsewhere%d@x.example" : "many%d@x.example", i);
+        SMail *m = new_mail("One of many", name);
+        m->made = m->changed = 0, m->ghost = true;
+    }
+    S.import_is = first, S.takes = true;
+    pthread_mutex_unlock(&S.mu);
+    many_back = op_new(OP_BOXES, id);
+    op_id(many_back, &many_back->add, &many_back->n_add, id, "trash"); op_id(many_back, &many_back->remove, &many_back->n_remove, id, "inbox");
+    for (int i = 0; i < n; i++) {
+        char t[200], name[40];
+        snprintf(name, sizeof name, "many%d@x.example", i);
+        const int len = snprintf(t, sizeof t, "From: a@x.example\r\nMessage-ID: <%s>\r\nSubject: One of many\r\n\r\nx\r\n", name);
+        engine_import(id, t, (size_t)len, "inbox", &(ImportAs){0, 1420070400, name, false}, many_came, NULL);
+    }
+    WAIT(many_back->n == n, 60);
+    LOCKED((S.lines++, S.down = 1000000));
+    engine_push(many_back);
+    many_back = NULL;
+    wait_ms(100);
+    if (restart) again();
+    LOCKED(S.down = 0);
+    engine_sync();
+    int there = 0;
+    #define THERE LOCKED(({ there = 0; for (int i = 0; i < n; i++) there += S.mail[first - 1 + i].trash; there; }))
+    WAIT(THERE == n - other && M.failed == other, 30);
+    CHECK((THERE == n - other && M.failed == other && (!other || !LOCKED(S.mail[first - 1 + odd].trash))) || (printf("    %d in one order%s%s: %d in the trash, told %d %s\n", n, other ? ", one is another letter" : "", restart ? ", after a start" : "", there, M.failed, M.why), false));
+    #undef THERE
+    LOCKED((S.takes = false, S.import_is = 0));
     WAIT(settled(), 20);
 }
 static void unsend(int temp) { Op *o = op_new(OP_UNSEND, id); o->temp = temp; o->name = xstrdup("later"); engine_push(o); }
@@ -13834,8 +14155,8 @@ static void closing(void) {
         }
         const int had = LOCKED(C.requests), without = LOCKED(C.asked_without);
         if (swap) LOCKED(C.swap_at = k == K_SEND ? mode == KEEPS ? "EmailSubmission/set" : "#e" : k == K_UNSEND ? "canceled" : k == K_SHARE ? "Calendar/set" : k == K_IMPORT ? swap == 2 ? "/upload/" : "Email/import" : "/set\"");
+        if (k == K_UNSEND && ignores) LOCKED(C.closes = true); // before the order: over a connection that is open and was looked at it may go without a condition, and a quick worker had it gone by then
         c_order(k, temp);
-        if (k == K_UNSEND && ignores) LOCKED(C.closes = true);
         const bool can = mode == KEEPS || k == K_UNSEND || (k != K_IMPORT && !ignores);
         const double end = now_s() + 20;
         if (can && !swap) while (now_s() < end && !LOCKED(c_done(k, 0))) wait_ms(20);
@@ -14023,7 +14344,7 @@ static void one_part(int n) {
     loop_step(0);
     model_clear();
 }
-static const char *const OTHERS[] = {"worse", "across", "files", "uids", "very", "way", "late", "nothing", "closing", "single", "pages", "peers", "list", "lost", "removed", "marks", "onecard", "photos", "cards", "news", "strange", "proved", "availability", "old one", "old two"}; // the long ones first
+static const char *const OTHERS[] = {"undone", "worse", "across", "files", "uids", "very", "way", "late", "nothing", "closing", "single", "pages", "peers", "list", "lost", "removed", "marks", "onecard", "photos", "cards", "news", "strange", "proved", "availability", "old one", "old two"}; // the long ones first
 static struct { const char *self, *dir; atomic_int next; pthread_mutex_t mu; } side = {.mu = PTHREAD_MUTEX_INITIALIZER};
 static void *side_run(void *none) {
     for (int i; (i = atomic_fetch_add(&side.next, 1)) < PARTS + COUNT(OTHERS);) {
@@ -14092,6 +14413,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && str_eq(argv[1], "peers")) { M.thread = pthread_self(); loop_init(); return sealed_peers(); }
     if (argc > 1 && str_eq(argv[1], "list")) { M.thread = pthread_self(); loop_init(); return unread_list(); }
     if (argc > 1 && str_eq(argv[1], "onecard")) { M.thread = pthread_self(); loop_init(); return one_contact(); }
+    if (argc > 1 && str_eq(argv[1], "beside")) { M.thread = pthread_self(); loop_init(); return moves_back_beside(); }
     if (argc > 1 && str_eq(argv[1], "marks")) { M.thread = pthread_self(); loop_init(); return marks(); }
     if (argc > 1 && str_eq(argv[1], "files")) { M.thread = pthread_self(); loop_init(); return files_move(); }
     if (argc > 2) { M.thread = pthread_self(); loop_init(); return old_store(argv[2]); }
@@ -14114,6 +14436,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && str_eq(argv[1], "tokens")) { setting_up(); first_sync(); by_browser(); token_runs_out(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "tokens: good\n", bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "servers")) { setting_up(); first_sync(); other_servers(); first_looked(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "servers: good\n", bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "closing")) { closing(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "closing: good\n", bad); return bad != 0; }
+    if (argc > 1 && str_eq(argv[1], "undone")) { setting_up(); first_sync(); many_and_back(201, false, false); many_and_back(450, false, false); many_and_back(450, true, false); many_and_back(201, false, true); many_and_back(450, true, true); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "undone: good\n", bad); return bad != 0; } // on its own: it needs more letters than part10 has room for
     if (argc > 1 && str_eq(argv[1], "right")) { setting_up(); first_sync(); right_server(); imported_and_back(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "right: good\n", bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "sharing")) { setting_up(); first_sync(); sharing(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "sharing: good\n", bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "hidden")) { setting_up(); first_sync(); hidden_calendars(); engine_stop(); model_clear(); printf(bad ? "%d wrong\n" : "hidden: good\n", bad); return bad != 0; }
