@@ -2476,6 +2476,7 @@ const TrPair tr_ka[] = {
     {"Fosta does not understand the server's answer. It tries again soon.", "Fosta-ს სერვერის პასუხი არ ესმის. მალე ისევ სცდის."},
     // mail/jmap_ops.c
     {"Something you changed just before Fosta closed did not reach the server. Look at it, and change it again.", "რაღაც, რაც Fosta-ს დახურვამდე შეცვალეთ, სერვერამდე ვერ მივიდა. გადახედეთ და ხელახლა შეცვალეთ."},
+    {"Something you changed did not reach the server. Look at it, and change it again.", "რაღაც, რაც შეცვალეთ, სერვერამდე ვერ მივიდა. გადახედეთ და ხელახლა შეცვალეთ."},
     {"A change to an event from before the last update was not carried out, because it might have hit another event. Look at your events and change it again.", "ბოლო განახლებამდე მოვლენაში შეტანილი ერთი ცვლილება არ შესრულდა, რადგან შეიძლებოდა სხვა მოვლენას შეხებოდა. გადახედეთ მოვლენებს და ხელახლა შეცვალეთ."},
     {"The server does not allow this.", "სერვერი ამის უფლებას არ იძლევა."},
     {"Your mailbox is full. Delete something, or ask for more space.", "თქვენი საფოსტო ყუთი სავსეა. წაშალეთ რამე ან მეტი ადგილი ითხოვეთ."},

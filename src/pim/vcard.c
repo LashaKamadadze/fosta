@@ -12,6 +12,7 @@ typedef struct { char *group; int list, at; } InGroup;       // list: 0 emails, 
 typedef struct { char *group, *label; } GroupLabel;
 typedef struct { char *uid; Vec(char *) members, categories; } Uids; // of each card read, to join groups at the end
 typedef struct { char *group, *title, *value; } Extra;       // what has no field here
+typedef struct { char *at, *service, *user; } Named_;
 typedef struct Whole Whole;
 typedef struct {
     Contact *c;
@@ -24,6 +25,7 @@ typedef struct {
     Vec(GroupLabel) labels;
     Vec(char *) members, categories;
     Vec(Extra) extras;
+    Vec(Named_) users;        // of a card without more: what he is called where a link of his leads
     char *label;              // of 2.1: the address as it is printed
 } Card;
 static _Thread_local const char *file_charset; // of the file being read, for lines that do not name one
@@ -397,6 +399,7 @@ static void whole_line(Whole *d, const CardLine *l) {
     static const char *const nothing[] = {"BEGIN", "END", "VERSION", "REV", "MEMBER", "X-ADDRESSBOOKSERVER-MEMBER"}; // who is in a group is found out elsewhere
     const char *n = l->name;
     Arena *a = &d->a;
+    if (str_eq(n, "REV")) { char *at = text_of(l), when[24]; Buf bare = {0}; time_bare(at, &bare); if (time_read(bare.p ? bare.p : "", when)) text_in(a, d->card, "updated", when); buf_free(&bare); free(at); return; }
     if (!*n || in_list(n, nothing, COUNT(nothing)) || ++d->lines > WHOLE_LINES) return;
     if ((str_eq(n, "PHOTO") || str_eq(n, "LOGO")) && !ics_line_param(l, "PROP-ID")) return; // the one that is shown
     if ((str_eq(n, "N") || str_eq(n, "FN")) && str_ieq(ics_line_param(l, "DERIVED"), "true")) return;
@@ -439,6 +442,34 @@ static void whole_done(Whole *d) { // all lines are read
 }
 static char *whole_text(Whole *d) { Buf b = {0}; whole_done(d); json_write(d->card, &b); return b.p; }
 
+// A program that knows nothing of RFC 9555 says with a link what he is called there. There is no field for that here, but the card on the server has one. So that is read as a card of this alone, and
+// whoever makes the whole card puts it in the place of those links (cards_read). Nothing else takes it for a card
+static char *users_text(const Card *c) { // NULL: none
+    Whole *d = whole_new();
+    Arena *a = &d->a;
+    bool any = false;
+    text_in(a, d->card, "@type", VCARD_BESIDE);
+    for (int i = 0; i < c->users.n; i++) {
+        const Named_ *u = &c->users.v[i];
+        const Field *f = NULL;
+        for (int k = 0; k < c->c->links.n && !f; k++) if (str_eq(c->c->links.v[k].value, u->at)) f = (const Field *)&c->c->links.v[k];
+        if (!f) continue;
+        for (int k = 0; k < i && f; k++) if (str_eq(c->users.v[k].at, u->at) && str_eq(c->users.v[k].service, u->service) && str_eq(c->users.v[k].user, u->user)) f = NULL;
+        if (!f) continue;
+        Json *e = entry_new(d, way_of("SOCIALPROFILE"), NULL);
+        text_in(a, e, "service", *u->service ? u->service : NULL), text_in(a, e, "user", u->user), text_in(a, e, "uri", f->value);
+        if (*f->label && !str_eq(f->label, u->service)) text_in(a, e, "label", f->label);
+        any = true;
+    }
+    Buf b = {0};
+    if (any) json_write(d->card, &b);
+    whole_free(d);
+    return b.p;
+}
+static bool keywords_said(const Whole *d) { // as we write them: then the categories are no groups
+    for (int i = 0; i < d->rest.n; i++) { const char *k = d->rest.v[i]->key; k += *k == '/'; if (!strncmp(k, "keywords", 8) && (!k[8] || k[8] == '/')) return true; }
+    return false;
+}
 static void read_photo(Contact *c, const CardLine *l, PhotoTime *t) {
     if (c->photo) return;
     const char *v = l->value, *enc = ics_line_param(l, "ENCODING"), *kind = ics_line_param(l, "VALUE");
@@ -468,7 +499,7 @@ static void card_line(Card *d, const CardLine *l, PhotoTime *photos) {
         const bool named = ics_line_param(l, "PROP-ID"), photo = str_eq(n, "PHOTO");
         if (photo && named && !c->photo) { read_photo(c, l, photos); if (c->photo) return; } // the first one is shown. We write it before all others
         whole_line(d->whole, l);
-        if (str_eq(n, "CATEGORIES") || str_eq(n, "JSPROP") || (named && (photo || str_eq(n, "LOGO")))) return; // words of its own, and other pictures
+        if (str_eq(n, "JSPROP") || (named && (photo || str_eq(n, "LOGO")))) return; // words of its own, and other pictures
     }
     if (str_eq(n, "FN")) take(&d->formatted, text_of(l));
     else if (str_eq(n, "N")) { char *v = value_of(l); take(&d->family_first, name_text(v)); free(v); }
@@ -505,7 +536,12 @@ static void card_line(Card *d, const CardLine *l, PhotoTime *photos) {
         const char *service = ics_line_param(l, "X-SERVICE-TYPE");
         if (!service) service = ics_line_param(l, "SERVICE-TYPE");
         if (!service && str_eq(n, "X-SOCIALPROFILE")) service = ics_line_param(l, "TYPE");
-        add_field(d, l, 3, service ? xstrdup(service) : label_of(l), text_of(l));
+        const char *user = d->whole ? NULL : ics_line_param(l, "X-USER") ? ics_line_param(l, "X-USER") : ics_line_param(l, "USERNAME");
+        char *at = text_of(l);
+        for (size_t k = strlen(at); k && (u8)at[k - 1] <= 32;) at[--k] = 0; // as add_field has it
+        if (user && *user && strchr(at, ':')) vec_push(&d->users, ((Named_){xstrdup(at), xstrdup(service ? service : ""), xstrdup(user)}));
+        else if (user && *user && !str_eq(at, user)) extra(d, l, service && *service ? service : "Profile", xstrdup(user)); // it leads nowhere
+        add_field(d, l, 3, service ? xstrdup(service) : label_of(l), at);
     } else if ((chat = chat_of(l))) add_field(d, l, 3, chat, text_of(l));
     else if (str_eq(n, "BDAY")) {
         const char *omit = ics_line_param(l, "X-APPLE-OMIT-YEAR");
@@ -594,6 +630,8 @@ static void card_clear(Card *d) {
     for (int i = 0; i < d->labels.n; i++) { free(d->labels.v[i].group); free(d->labels.v[i].label); }
     for (int i = 0; i < d->members.n; i++) free(d->members.v[i]);
     for (int i = 0; i < d->categories.n; i++) free(d->categories.v[i]);
+    for (int i = 0; i < d->users.n; i++) { free(d->users.v[i].at); free(d->users.v[i].service); free(d->users.v[i].user); }
+    vec_free(&d->users);
     for (int i = 0; i < d->extras.n; i++) { free(d->extras.v[i].group); free(d->extras.v[i].title); free(d->extras.v[i].value); }
     free(d->label);
     vec_free(&d->grouped); vec_free(&d->labels); vec_free(&d->members); vec_free(&d->categories); vec_free(&d->extras);
@@ -712,7 +750,8 @@ int vcard_parse(const char *p, size_t n, Contact ***out) {
         }
         else if (end && d.c) {
             if (card_end(&d)) {
-                if (d.whole) d.c->card = whole_text(d.whole);
+                if (d.whole && keywords_said(d.whole)) { for (int i = 0; i < d.categories.n; i++) free(d.categories.v[i]); d.categories.n = 0; }
+                d.c->card = d.whole ? whole_text(d.whole) : users_text(&d);
                 vec_push(&cards, d.c);
                 Uids u = {.uid = d.uid};
                 d.uid = NULL;
@@ -1024,7 +1063,11 @@ static void put_whole(Writer *w, const Json *card, const char *shown) { // shown
         else if (x->type == J_OBJ && str_eq(k, "keywords")) {
             Buf b = {0};
             for (const Json *e = x->child; e; e = e->next) if (str_eq(e->key, "favorite")) put(w, "X-FAVORITE", json_bool(x, "favorite", false) ? "true" : "false"); else if (*e->key) { if (b.n) buf_ch(&b, ','); add_escaped(w, e->key, &b); }
-            if (b.n) put(w, "CATEGORIES", b.p);
+            if (b.n) { // and that they are words of his card, for another program writes its groups so
+                put(w, "CATEGORIES", b.p);
+                b.n = 0, json_write(x, &b);
+                put_text(w, "JSPROP;JSPTR=keywords", "", b.p, "");
+            }
             buf_free(&b);
         } else if (x->type == J_OBJ && str_eq(k, "relatedTo")) for (const Json *e = x->child; e; e = e->next) {
             Buf b = {0};
@@ -1060,7 +1103,7 @@ static Json *card_read(Arena *a, const Contact *k, int version) { // NULL: there
         for (Json **x = (*f)->type == J_OBJ ? &(*f)->child : NULL; x && *x;) if (str_eq((*x)->key, "blobId")) *x = (*x)->next, there = true; else x = &(*x)->next;
         if (!there || json_str(*f, "uri")) f = &(*f)->next; else if (!(*f = (*f)->next) && f == &media->child) media->type = J_NULL;
     }
-    return j && j->type == J_OBJ ? j : NULL;
+    return j && j->type == J_OBJ && !str_eq(json_str(j, "@type"), VCARD_BESIDE) ? j : NULL;
 }
 void vcard_write_with(const Contact *const *c, int n, int version, PhotoFn photo, Buf *out) {
     Writer w = {.out = out, .photo = photo, .version = version == 21 || version == 40 ? version : 30};

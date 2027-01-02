@@ -1717,6 +1717,40 @@ static void whole_cards(void) {
     mail_shutdown(); mail_init(false); model_account(1, "me@post.example"); ops_clear();
     arena_free(&a), buf_free(&file), buf_free(&why);
 }
+// Written out of one account, changed there, and read into another one that is named: he is not there twice. Where the file is the newer one, or nobody says when, he comes
+static const char *since_card;
+static char *since_there(const char *kind, const char *jid) { return str_eq(kind, "uid") ? str_eq(jid, "urn:uuid:u-9") ? xstrdup("c9") : NULL : str_eq(kind, "ContactCard") && str_eq(jid, "c9") ? xstrdup(since_card) : NULL; }
+static void changed_since(void) {
+    enum { CHANGED, RENAMED, NOT_CHANGED_BUT_LESS, NEWER_FILE, NO_TIME, WAYS };
+    static const char *const NOW[] = {
+        "{\"uid\":\"urn:uuid:u-9\",\"updated\":\"2026-05-02T10:00:00Z\",\"name\":{\"full\":\"Eka Kiln\"},\"phones\":{\"p\":{\"number\":\"+995599000000\"}}}",
+        "{\"uid\":\"urn:uuid:u-9\",\"updated\":\"2026-05-02T10:00:00Z\",\"name\":{\"full\":\"Eka Loom\"},\"phones\":{\"p\":{\"number\":\"+995599123456\"}}}",
+        "{\"uid\":\"urn:uuid:u-9\",\"updated\":\"2026-05-01T10:00:00Z\",\"name\":{\"full\":\"Eka Kiln\"},\"phones\":{\"p\":{\"number\":\"+995599000000\"}}}",
+        "{\"uid\":\"urn:uuid:u-9\",\"updated\":\"2026-04-01T10:00:00Z\",\"name\":{\"full\":\"Eka Kiln\"},\"phones\":{\"p\":{\"number\":\"+995599000000\"}}}",
+        "{\"uid\":\"urn:uuid:u-9\",\"name\":{\"full\":\"Eka Kiln\"},\"phones\":{\"p\":{\"number\":\"+995599000000\"}}}"};
+    for (int way = 0; way < WAYS; way++) for (int version = 30; version <= 40; version += 10) {
+        mail_shutdown(); mail_init(false); model_account(1, "me@post.example"); model_account(2, "work@post.example"); ops_clear();
+        Contact was = {.name = (char *)"Eka Kiln", .card = (char *)"{\"uid\":\"urn:uuid:u-9\",\"updated\":\"2026-05-01T10:00:00Z\",\"name\":{\"full\":\"Eka Kiln\"},\"phones\":{\"p\":{\"number\":\"+995599123456\"}},\"notes\":{\"n\":{\"note\":\"old words\"}}}"};
+        Buf file = {0};
+        Arena a = {0};
+        ContactPhoto photo;
+        char err[256];
+        vcard_write_version(&(const Contact *){&was}, 1, version, &file);
+        since_card = NOW[way], object_there = since_there;
+        jmap_contact_from_json(json_parse(&a, NOW[way], strlen(NOW[way])), model_contact(2, "c9"), &photo);
+        touch(CH_CONTACTS);
+        contacts_import_into(1);
+        int fresh, known;
+        CHECK(contacts_import_text(file.p, file.n, err));
+        contacts_import_into(0);
+        contacts_imported(&fresh, &known);
+        const bool comes = way > RENAMED;
+        CHECK((contact_count() == 1 + comes && fresh == comes && known == !comes && !ops.n == !comes) || (printf("    changed since, %d, %d: %d contacts, %d new, %d known, %d orders\n", way, version, contact_count(), fresh, known, ops.n), false));
+        arena_free(&a), buf_free(&file);
+    }
+    object_there = NULL;
+    mail_shutdown(); mail_init(false); model_account(1, "me@post.example"); ops_clear();
+}
 // A file of a stranger: what it may not say for a server, what ended the program, and what was shown of such a file before
 static void strange_cards(void) {
     Arena a = {0};
@@ -1747,8 +1781,36 @@ static void strange_cards(void) {
     ALONE(CARD("FN:Eka\r\nEMAIL;PROP-ID=e1:e@x.example\r\nTEL;TYPE=boat:1\r\nTEL;TYPE=voice:2\r\nX-NICKNAME:Eko\r\nX-SKYPE:eka.s\r\nX-SOCIALPROFILE;TYPE=twitter:https://t.example/eka\r\n"));
     c = contact_at(0);
     for (int i = 0; i < c->links.n; i++) SAME(c->links.v[i].label, str_eq(c->links.v[i].value, "eka.s") ? "Skype" : "twitter");
-    // One of whom there is no line with a name of its own, out and in again: no group of a keyword, no note
+    // And in a card that says nothing of this kind besides: what he is called there goes to the server and comes out again, and once more nothing comes
+    for (int version = 30; version <= 40; version += 10) {
+        static const char user[] = CARD("FN:Eka\r\nEMAIL:e@x.example\r\nX-SOCIALPROFILE;TYPE=twitter;X-USER=eka:https://t.example/42\r\nURL:https://eka.example\r\n");
+        ALONE(user);
+        CHECK(contact_count() == 1 && contact_at(0)->links.n == 2 && contact_at(0)->emails.n == 1);
+        const Json *j_ = GOES();
+        CHECK(str_eq(json_str(json_path(j_, "onlineServices/1"), "user"), "eka") && str_eq(json_str(json_path(j_, "onlineServices/1"), "service"), "twitter") && json_get(j_, "links")->len == 1 && str_eq(json_str(j_, "@type"), "Card") && json_str(j_, "uid"));
+        Contact it = {.name = "Eka", .card = op_last(OP_PUT)->json};
+        Buf out = {0};
+        vcard_write_version(&(const Contact *){&it}, 1, version, &out);
+        CHECK(strstr(out.p, "eka") && strstr(out.p, "USERNAME=eka"));
+        const int n_ = ops.n;
+        CHECK(contacts_import_text(out.p, out.n, err) && contact_count() == 1 && ops.n == n_ && contacts_import_text(user, strlen(user), err) && ops.n == n_);
+        ALONE(out.p);
+        CHECK(strstr(op_last(OP_PUT)->json, "\"user\":\"eka\"") && contact_at(0)->links.n == 2);
+        buf_free(&out);
+    }
+    // Of somebody without a name, an address and a number there is only the rest: a second time he is known by all of that, and one word more makes another one
+    static const char *const NAMELESS[] = {CARD("NOTE:The one with the boat\r\n"), CARD("BDAY:19900524\r\nNOTE:x\r\n"), CARD("NOTE:n\r\nHOBBY;PROP-ID=h1:chess\r\n"), CARD("TITLE:Clerk\r\nNOTE:n\r\n"), CARD("NOTE:p\r\nPHOTO;ENCODING=b;TYPE=PNG:iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8Dwn4EIAAAwAgH+8yhLJAAAAABJRU5ErkJggg==\r\n")},
+        *const OTHER[] = {CARD("NOTE:The one with the horse\r\n"), CARD("BDAY:19900525\r\nNOTE:x\r\n"), CARD("NOTE:n\r\nHOBBY;PROP-ID=h1:dancing\r\n"), CARD("TITLE:Baker\r\nNOTE:n\r\n"), CARD("NOTE:p\r\nPHOTO;ENCODING=b;TYPE=PNG:iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR4nGP4z8DwHwwZ/gMAIfIE/CfLLzEAAAAASUVORK5CYII=\r\n")};
+    for (int i = 0; i < COUNT(NAMELESS); i++) {
+        ALONE(NAMELESS[i]);
+        const int n_ = ops.n, had = contact_count();
+        CHECK((contacts_import_text(NAMELESS[i], strlen(NAMELESS[i]), err) && contact_count() == had && ops.n == n_) || (printf("    nameless %d: %d of them\n", i, contact_count()), false));
+        CHECK((contacts_import_text(OTHER[i], strlen(OTHER[i]), err) && contact_count() == had + 1) || (printf("    nameless %d, another one: %d of them\n", i, contact_count()), false));
+    }
+    // One of whom there is no line with a name of its own, out and in again: no group of a keyword, no note. By another program its words would be groups
     ALONE(CARD("FN:Eka Kiln\r\nCATEGORIES:kiln\r\nX-ODD:7\r\nJSPROP;JSPTR=\"uid\":1\r\n"));
+    CHECK(contact_count() == 2);
+    ALONE(CARD("FN:Eka Kiln\r\nCATEGORIES:kiln\r\nX-ODD:7\r\nJSPROP;JSPTR=\"keywords\":{\"kiln\":true}\r\n"));
     CHECK(contact_count() == 1);
     char *card = xstrdup(op_last(OP_PUT)->json);
     Contact one = {.name = "Eka Kiln", .card = card};
@@ -10631,6 +10693,41 @@ static void answer_in_theirs(void) {
     vec_free(&e.guests);
     kept_none();
 }
+// A calendar that we only see. A day of a series was answered there, or all of it, and then the organiser gives that day an entry of its own: nobody is asked again, nor is he told again. At another time, or
+// where the entry says another answer, it is another question
+static void day_made_apart(void) {
+    const i64 begin = time_parse_iso("2031-03-03T10:00:00Z"), day = begin + 86400;
+    enum { ROOM, INHERITS, LATE_, LONGER, SAYS_OTHER, WAYS };
+    for (int way = 0; way < WAYS; way++) for (int all = 0; all < 2; all++) {
+        mail_init(false);
+        model_account(1, "me@post.example");
+        Calendar *c = model_calendar(1, "team");
+        c->is_default = true;
+        model_changed(CH_CALENDAR);
+        const int before = way == INHERITS ? 1 : 0, given = 2;
+        CalEvent e = kiln("apart", before);
+        e.calendar = c->id;
+        const int in = event_save(&e, 0, 0);
+        set_str(&event_get(in)->uid, "apart");
+        c->readonly = true;
+        ops_clear();
+        CHECK((all ? event_answer_all(in, given, NULL) : event_answer_day(in, day, given, NULL)) && answers_out() == 1 && event_day_said(event_get(in), day) == given);
+        CalEvent d = kiln("apart", way == SAYS_OTHER ? 3 : before);
+        d.calendar = c->id, d.rrule = NULL, d.place = "Another room", d.recurrence = day;
+        d.start = day + (way == LATE_ ? 3600 : 0), d.end = d.start + e.end - e.start + (way == LONGER ? 3600 : 0);
+        c->readonly = false;
+        const int own = event_save(&d, 0, 0);
+        c->readonly = true;
+        set_str(&event_get(own)->uid, "apart");
+        ops_clear();
+        const bool same = way == ROOM || way == INHERITS;
+        CHECK(event_get(own)->recurrence == day && ((event_day_said(event_get(own), day) == (same ? given : -1)) ||
+              (printf("    made apart, %d, %s: %d\n", way, all ? "all" : "the day", event_day_said(event_get(own), day)), false)));
+        CHECK(event_answer(own, given, NULL) && answers_out() == !same); // whoever presses it once more
+        vec_free(&e.guests), vec_free(&d.guests);
+        kept_none();
+    }
+}
 // Two addresses of ours are invited. Hers asks only the one; in our own calendar both stand, and the other one has answered already
 static void answer_as_shown(void) {
     for (int way = 0; way < 3; way++) { // all of it, one day alone, all with its days
@@ -10798,8 +10895,8 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     loop_init();
     if (argc > 1 && str_eq(argv[1], "hung")) { mail_init(true); hung(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
-    if (argc > 1 && str_eq(argv[1], "cards")) { mail_init(true); goes_on_after_a_start(); whole_cards(); strange_cards(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
-    if (argc > 1 && str_eq(argv[1], "answers")) { answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); letter_then_all(); letter_day_readonly(); back_of_an_older(); answer_in_theirs(); answer_as_shown(); newer_then_all(); said_of_what_it_was(); longer_then_all(); day_put_back(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
+    if (argc > 1 && str_eq(argv[1], "cards")) { mail_init(true); goes_on_after_a_start(); whole_cards(); strange_cards(); changed_since(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
+    if (argc > 1 && str_eq(argv[1], "answers")) { answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); day_made_apart(); letter_then_all(); letter_day_readonly(); back_of_an_older(); answer_in_theirs(); answer_as_shown(); newer_then_all(); said_of_what_it_was(); longer_then_all(); day_put_back(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "other")) { other_account(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "index")) { index_beside(); no_number(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (argc > 1 && str_eq(argv[1], "mbox")) { brought_back(); mbox_marks(); mbox_there(); mbox_waits(); mbox_strange(); mbox_round(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
@@ -10808,7 +10905,7 @@ int main(int argc, char **argv) {
     // ONLY=1: these alone. STORIES=n: so many; STORY=n: that one, with every order it makes
     if (getenv("ONLY") && str_eq(getenv("ONLY"), "2")) { undo_among_others(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
     if (getenv("ONLY")) { undo_stories(); undo_among_others(); beside_the_shown(); series_changed(); days_asked_for(); who_hears(); since_then(); box_to_come(); box_just_made(); rules_follow(); let_be_and_back(); stories(); whole_calendars(); printf("%d checks, %d bad\n", checks, bad); return bad != 0; }
-    mail_init(true); goes_on_after_a_start(); whole_cards(); strange_cards(); mail_shutdown();
+    mail_init(true); goes_on_after_a_start(); whole_cards(); strange_cards(); changed_since(); mail_shutdown();
     unanswered();
     other_account();
     double t = cpu();
@@ -10853,7 +10950,7 @@ int main(int argc, char **argv) {
     account_leaves(); nobody_is_told(); undo_among_others(); beside_the_shown(); undo_stories(); out_of_files(); out_of_letters(); said_in_letters(); cal_dues(); series_changed(); days_asked_for(); who_hears(); since_then(); stories(); whole_calendars();
     own_order(); copies_late();
     sealed_letters(); one_line_each(); answers_as_oneself(); whom_it_goes_to(); preferred_address(); bodies(); only_here();
-    numbers(); saved_version(); out_while_read(); note_lags(); index_beside(); order_gone(); still_held(); again_without_outbox(); doubt_without_order(); answer_again(); answer_back(); answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); letter_then_all(); letter_day_readonly(); back_of_an_older(); answer_in_theirs(); answer_as_shown(); newer_then_all(); said_of_what_it_was(); longer_then_all(); day_put_back(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); import_cut_off(); undone_and_dead(); undone_and_saved_since(); open_left_over(); undone_and_its_file(); note_of_before(); whose_copy(); undone_by_order(); no_second_try(); not_to_all(); no_sent_there(); joined_again(); in_the_calendar(); not_read_yet(); order_lost(); opens_unsent(); by_itself_and_killed(); let_be_and_back(); one_letter(); refused_after_doubt(); taken_back_twice(); at_once(); files_with_it(); brought_back(); mbox_marks(); mbox_there(); mbox_waits(); mbox_strange(); mbox_round(); no_archive(); photos_asked(); no_number(); two_lunches(); let_be_and_moved(); draft_told_again(); draft_goes();
+    numbers(); saved_version(); out_while_read(); note_lags(); index_beside(); order_gone(); still_held(); again_without_outbox(); doubt_without_order(); answer_again(); answer_back(); answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); day_made_apart(); letter_then_all(); letter_day_readonly(); back_of_an_older(); answer_in_theirs(); answer_as_shown(); newer_then_all(); said_of_what_it_was(); longer_then_all(); day_put_back(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); import_cut_off(); undone_and_dead(); undone_and_saved_since(); open_left_over(); undone_and_its_file(); note_of_before(); whose_copy(); undone_by_order(); no_second_try(); not_to_all(); no_sent_there(); joined_again(); in_the_calendar(); not_read_yet(); order_lost(); opens_unsent(); by_itself_and_killed(); let_be_and_back(); one_letter(); refused_after_doubt(); taken_back_twice(); at_once(); files_with_it(); brought_back(); mbox_marks(); mbox_there(); mbox_waits(); mbox_strange(); mbox_round(); no_archive(); photos_asked(); no_number(); two_lunches(); let_be_and_moved(); draft_told_again(); draft_goes();
     large();
     address_book();
     vec_free(&whole); vec_free(&up); vec_free(&ops); vec_free(&kept_keys); vec_free(&kept_json);

@@ -124,6 +124,13 @@ another server tomorrow, or an older copy of the same one, and there they name s
 - At every new connection the worker asks for the letters that are about to be changed and for the
   newest (`other_letters`). A Message-ID, a size and a time, or a uid, prove that it is the same;
   an error or a wrong answer proves nothing, and then nothing is changed.
+- Where no letter is left that could prove it the server may say that they were deleted since our last state, or it still has a mailbox
+  of ours whose name is given once in the world (a UUID; not the short ones of Stalwart). Where neither is to be had, nobody can tell: it
+  counts as another one, all is fetched anew, and it is said of each order that it was not done.
+- A server in trouble with its calendar or its contacts does not hold back the mail. Only the orders about these wait, however long it
+  lasts, and that they wait is said. Where nothing else has shown that it is the same server (`Acc.blind`) every order waits that names
+  something by the word of the one before, or that may have reached that one (`jmap_blind_holds`); the mailboxes are read anew first.
+- A contact that moves bears a mark of its order (`prodId`), so that after a lost answer no other card is taken for it.
 - The proof belongs to one connection (`struct Line`: whose, and which number the connection has).
   A question is a `Req`, what changes something is an `Order`. An `Order` can only leave through
   `jmap_order_send`, which takes the `Line`, and the other way round does not compile. An upload

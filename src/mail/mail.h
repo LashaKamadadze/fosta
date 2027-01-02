@@ -693,7 +693,7 @@ int contact_complete(const char *prefix, Addr *out, int max); // contacts and pe
 int contact_complete_to(const char *prefix, Addr *out, int max); // and behind them whoever has written: only to choose from. Nothing that tells friends from strangers may ask this
 bool contacts_import(const char *path, char err[256]);
 bool contacts_import_text(const char *vcards, size_t n, char err[256]);
-typedef struct { Contact *is, *after; char *json, *uid, *more; u64 *keys; } ContactMade;   // one of the file as somebody new, all but his number: how he is kept, the same for Undo, and what the server gets. more: his card in the file, where it has what is not shown; NULL: it has not
+typedef struct { Contact *is, *after; char *json, *uid, *more, *was; i64 as_of; u64 *keys; } ContactMade;   // was, as_of: the uid that the file gives him, and when the card was as it stands there. Else one of the file as somebody new, all but his number: how he is kept, the same for Undo, and what the server gets. more: his card in the file, where it has what is not shown; NULL: it has not
 typedef struct { Contact **v; ContactMade *made; struct Import *in; int n; char err[256], set[16]; bool unsure; } ContactFile; // n -1: it could not be read, err says why. made: beside v; is NULL: a group. unsure: it does not say its character set, and set may be the wrong one (vcard_set)
 bool contacts_many(int n, int photos);                            // so many that a deed with them has to go a little at a time
 void contacts_read(const char *path, ContactFile *out);           // on any thread

@@ -1252,7 +1252,7 @@ static void test_long(void) {
         p = seen_first(); was = on_screen(p);
         ev((Event){.type = EV_SCROLL, .x = 200, .y = 200, .dy = -30, .smooth = true});
         one_frame();
-        if (fabsf(on_screen(p) - was - 30) > 1.5f) wrong++;
+        if (fabsf(on_screen(p) - was - 60) > 1.5f) wrong++; // twice the way of the fingers
     }
     CHECK(!wrong, "%d of 40 steps upwards jumped", wrong);
     // To the end by key: it gets there, however wrong the guesses were

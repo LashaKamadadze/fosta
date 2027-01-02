@@ -1,5 +1,5 @@
 #pragma once
-#include "sim.h"
+#include "jmap.h"
 enum { WORDS = 16, FIRST = 12, LETTERS = 3, SHAPES = 4, GOS = 5 }; // FIRST: at most so many are written at first, the rest when it was taken back
 typedef struct {
     char text[20], shapes[SHAPES][24]; // as it is, and as base64 has it at each of the three offsets
@@ -95,9 +95,13 @@ struct Person {
     int starts;
     struct Choices *choices; // kind 3: he changes settings, the lock and accounts
     Moves *moves;      // kind 2: he takes letters from one account into another
+    Things *things;    // kind 4: contacts or events (cards.h)
 };
 void moves_new(void);
 void moves_play(void);
+void things_new(void);
+void things_play(void);
+void things_delivered(const Parted *g);
 void person_new(bool sweep);
 void person_setup(void);  // the life in which the disk is prepared
 void person_plays(void);

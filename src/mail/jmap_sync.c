@@ -95,8 +95,19 @@ static void state_set(Acc *a, Type t, const char *s) {
     a->state[t] = xstrdup(s);
     state_keep(a, t, s);
 }
+// The state of the letters as it was when the last of them came. a->state[T_EMAIL] may be older: of a letter that has come since, and is gone again, the server need not say a word to who asks from there on
+// (RFC 8620, 5.2). It is only for the question whether this is the same server (gone_from_there), and lies beside the letters
+static const char SEEN_STATE[] = "Xseen";
+static void seen_at(Acc *a, const Json *res) {
+    const char *s = json_str(res, "state");
+    const Json *list = json_get(res, "list");
+    if (!s || !list || list->type != J_ARR || !list->child || str_eq(s, a->seen_state)) return;
+    free(a->seen_state), a->seen_state = xstrdup(s);
+    jmap_db_put(a->store, SEEN_STATE, s, strlen(s));
+}
 void jmap_state_forget(Acc *a, Type t) {
     char key[40];
+    if (t == T_EMAIL) free(a->seen_state), a->seen_state = NULL, jmap_db_del(a->store, SEEN_STATE);
     if (t == T_BOX) a->boxes_hash = 0; // told again, also when the server has them just as before: a mailbox that it did not let us delete stands there still (1035)
     free(a->state[t]);
     a->state[t] = NULL;
@@ -460,7 +471,9 @@ static void boxes_first(Acc *a, const Json *list) {
     }
     jmap_strs_free(&want);
 }
-static void take_mails(Acc *a, const Json *list, bool arrived, Strs *strangers) { // strangers: ids known only by their changes
+static void take_mails(Acc *a, const Json *res, bool arrived, Strs *strangers) { // res: the answer that has them; strangers: ids known only by their changes
+    const Json *list = json_get(res, "list");
+    seen_at(a, res);
     boxes_first(a, list);
     char key[600];
     Buf b = {0};
@@ -540,7 +553,7 @@ static Net fetch_some(Acc *a, const char *const *ids, int k, const char *props, 
         return NET_OK;
     }
     if (r == NET_OK && (!res || *mute)) r = NET_LATER;
-    take_mails(a, json_get(res, "list"), arrived, strangers);
+    take_mails(a, res, arrived, strangers);
     Strs dead = {0};
     for (const Json *x = lost && lost->type == J_ARR ? lost->child : NULL; x; x = x->next)
         if (x->type == J_STR && jmap_set_has(&a->known[T_EMAIL], x->str)) jmap_strs_add(&dead, x->str);
@@ -736,7 +749,7 @@ static Net fill_begin(Acc *a) { // the state first: whatever changes from now on
         else {
             state_set(a, T_EMAIL, state);
             a->fill.total = (int)CLAMP(json_int(jmap_req_result(&q, l, "Email/query"), "total", list ? list->len : 0), 0, 1 << 30);
-            take_mails(a, list, false, NULL);
+            take_mails(a, jmap_req_result(&q, g, "Email/get"), false, NULL);
             a->fill.begun = true;
             jmap_db_commit(a->store, false);
             progress_post(a);
@@ -911,7 +924,7 @@ static bool take_changes(Acc *a, const Req *q, const Asked *k, Net *n) {
         Strs strangers = {0};
         for (int i = 0; i < 2 && *n == NET_OK; i++) { // where the answer to all is an error they are asked for by their names: one of them may be the reason
             const Json *got = i ? upd : made, *ids = json_get(c, i ? "updated" : "created");
-            if (got) { take_mails(a, got, !i, i ? &strangers : NULL); continue; }
+            if (got) { take_mails(a, jmap_req_result(q, i ? k->updated : k->created, g), !i, i ? &strangers : NULL); continue; }
             Vec(const char *) v = {0};
             for (const Json *x = ids && ids->type == J_ARR ? ids->child : NULL; x; x = x->next) if (x->type == J_STR) vec_push(&v, x->str);
             *n = fetch(a, v.v, v.n, i ? STATE_PROPS : JMAP_EMAIL_META, !i, i ? &strangers : NULL);
@@ -1034,6 +1047,9 @@ static Net sync_paged(Acc *a, Type t) { // all events or contacts, page by page
     for (int at = 0; r == NET_OK;) {
         Req q;
         jmap_req_start(&q, a->ses);
+        // From which state the changes are asked for: one from before the list was made. What comes between the query and its get is in neither of the two, and a server does one after the other
+        int f = -1;
+        if (!state && t != T_BOX && a->ses->max_calls > 2) { f = jmap_req_open(&q, JMAP_TYPES[t].cap, g); jw_key(&q.w, "ids"); jw_arr(&q.w); jw_end_arr(&q.w); jmap_req_close(&q); }
         int c = jmap_req_open(&q, JMAP_TYPES[t].cap, ql);
         jw_kint(&q.w, "position", at);
         jw_kint(&q.w, "limit", a->ses->max_get);
@@ -1044,7 +1060,7 @@ static Net sync_paged(Acc *a, Type t) { // all events or contacts, page by page
         r = jmap_call(a, &q);
         const Json *found = jmap_req_result(&q, c, ql), *res = jmap_req_result(&q, l, g), *list = json_get(res, "list"), *ids = json_get(found, "ids");
         if (r == NET_OK && denied(a, JMAP_TYPES[t].cap, jmap_req_error(&q, c))) r = NET_REFUSED;
-        else if (r == NET_OK && (!list || list->type != J_ARR || !ids || ids->type != J_ARR)) { log_msg("sync: %s: %s", g, jmap_req_error_text(&q, l) ? jmap_req_error_text(&q, l) : "?"); r = NET_REFUSED; if (!jmap_req_error(&q, l) && !jmap_req_error(&q, c)) in_doubt(a, t); }
+        else if (r == NET_OK && (!list || list->type != J_ARR || !ids || ids->type != J_ARR)) { log_msg("sync: %s: %s", g, jmap_req_error_text(&q, l) ? jmap_req_error_text(&q, l) : "?"); r = NET_REFUSED; const char *no = jmap_req_error(&q, c) ? jmap_req_error(&q, c) : jmap_req_error(&q, l); if (!no || jmap_is_passing(no)) in_doubt(a, t); } // trouble of a moment: without this nobody would ask again in this run, for there is no state from which to ask for changes
         if (r != NET_OK) { jmap_req_free(&q); break; }
         const char *here = json_str(found, "queryState");
         Vec(const char *) v = {0};
@@ -1071,7 +1087,9 @@ static Net sync_paged(Acc *a, Type t) { // all events or contacts, page by page
         const int had = named.n;
         for (const Json *x = ids->child; x; x = x->next) if (x->type == J_STR) jmap_set_add(&named, x->str);
         const bool endless = n && n >= most && (named.n == had || ++full >= JMAP_PAGES); // as in all_asked: nobody new on a full page
-        if (!state && json_str(res, "state")) state = xstrdup(json_str(res, "state")); // of the first page: what changed since comes as changes
+        const char *from = f < 0 ? NULL : json_str(jmap_req_result(&q, f, g), "state");
+        if (!from) from = json_str(res, "state");
+        if (!state && from) state = xstrdup(from); // of the first page: what changed since comes as changes
         if (t != T_BOX) take_objects(a, t, list);
         for (const Json *o = t == T_BOX ? list->child : NULL; o; o = o->next) buf_ch(&boxes, boxes.n ? ',' : '['), json_write(o, &boxes);
         jmap_req_free(&q);
@@ -1275,6 +1293,7 @@ static Net sync_types(Acc *a) { // everything in a->want
     Net r = NET_OK;
     for (int t = 0; t < T_COUNT; t++) if (!a->ses->account[JMAP_TYPES[t].cap] || a->denied & 1u << JMAP_TYPES[t].cap) a->want &= ~(1u << t);
     if (a->fill.complete) a->want &= ~(1u << T_THREAD); // we have every letter: nothing to complete
+    if (a->blind) a->want &= ~(1u << T_EVENT | 1u << T_CONTACT | 1u << T_CALENDAR | 1u << T_BOOK); // what is known of these is all that can still say whose server it is: fetched anew it would be gone. They are asked for when that is known (blind_set)
     if (a->parent) a->want &= ~(1u << T_SHARE); // the account through which it came hears of that
     if (!a->state[T_EMAIL]) a->want &= ~(1u << T_EMAIL); // the first sync asks for the state itself
     // Counts from the server know nothing of the changes that are still on their way; the ops ask for them again when they are done
@@ -1484,6 +1503,8 @@ static void load_one(const char *key, const char *val, size_t n, void *user) {
         return;
     }
     if (*key == 'U') { jmap_held_load(a, id, val, n); return; }
+    if (str_eq(key, SEEN_STATE)) { free(a->seen_state), a->seen_state = xstrndup(val, n); return; }
+    if (str_eq(key, "Xblind")) { a->blind = true, a->blind_from = strtoull(arena_strndup(&l->keys, val, n), NULL, 10); return; }
     if (str_eq(key, "Xfull")) { a->fill.complete = a->fill.begun = a->fill.listed = true; return; }
     if (str_eq(key, "Xcaps")) {
         Arena arena = {0};
@@ -1786,7 +1807,7 @@ static void failed(Acc *a, Net n, const char *err) {
     if (a->onward) a->failures = 0;
     a->onward = false;
     a->failures++;
-    double pause = MAX(jmap_backoff(a->failures - 1, n == NET_OFFLINE ? 60 : 300), a->wait);
+    double pause = MAX(jmap_backoff(a->failures - 1, n == NET_OFFLINE ? 60 : 120), a->wait);
     a->wait = 0;
     a->retry_at = n == NET_AUTH ? INFINITY : now_s() + pause;
     if (n == NET_AUTH) no_session(a, ACC_AUTH, err);
@@ -1863,7 +1884,7 @@ static void by_age(Acc *a) { // those that are still here, the newest first
     if (!a->aged && k) qsort(a->ages.v, (size_t)k, sizeof *a->ages.v, newer);
     a->aged = true;
 }
-typedef struct { bool other, ours, deaf, down, shut, mute, silent, troubled; int missing; const Json *kept; Strs *unknown; } Found; // a name that has another letter; one that is that letter; the server has answered, and said nothing; and it calls that a trouble of its own; we may not look; one is there, and the answer does not say what it is; names, from `count` on, that nobody has; what jmap_vouch has kept; those that an order names, and of which nothing is kept to compare them with
+typedef struct { bool other, ours, deaf, down, shut, mute, silent, troubled, redated; int missing; const Json *kept; Strs *unknown, *dated, *unsaid; } Found; // redated: one without a name is as long as it was, and came at another time; dated: those; unsaid: of each kind of THING, what nobody says because the server is in trouble. The others: a name that has another letter; one that is that letter; the server has answered, and said nothing; and it calls that a trouble of its own; we may not look; one is there, and the answer does not say what it is; names, from `count` on, that nobody has; what jmap_vouch has kept; those that an order names, and of which nothing is kept to compare them with
 static void letter_is(const Json *e, const char *id, u64 bytes, i64 date, Found *f) { // is it the one that is known here under this name?
     const Json *mid = json_at(json_get(e, "messageId"), 0);
     // As it is kept here, without a tab or what turns the writing around: such a name in a single letter would call every connection a new mailbox, and drop whatever waits
@@ -1876,8 +1897,9 @@ static void letter_is(const Json *e, const char *id, u64 bytes, i64 date, Found 
     const i64 came = json_str(e, "receivedAt") ? time_parse_iso(json_str(e, "receivedAt")) : 0;
     const Json *size = json_get(e, "size");
     const bool sized = size && size->type == J_NUM, long_ = sized && (u64)json_int(e, "size", 0) == bytes, named = now && was, dated = came && date;
-    const bool same = (named && str_eq(now, was)) || (long_ && dated && came == date), differs = !same && (named || (sized && !long_) || (dated && came != date));
-    f->ours |= same, f->other |= differs, f->mute |= !same && !differs;
+    // There are servers that do not keep the time of arrival, but give a letter the time at which they got it, or took it out of a backup. So where nothing but that time differs it proves neither
+    const bool same = (named && str_eq(now, was)) || (long_ && dated && came == date), redated = !same && !named && long_ && dated, differs = !same && !redated && (named || (sized && !long_) || (dated && came != date));
+    f->ours |= same, f->other |= differs, f->redated |= redated, f->mute |= !same && !differs && !redated;
     free(now); free(was);
 }
 static bool letter_kept(Acc *a, const char *id, Mail *m, Arena *arena) {
@@ -1907,6 +1929,8 @@ static bool ours_to_go(Acc *a, const char *id) { // that it is gone says nothing
     return is;
 }
 static void letter_look(Acc *a, const Json *e, Found *f) {
+    const bool before = f->redated;
+    f->redated = false;
     Arena arena = {0};
     Mail m = {0};
     const char *id = json_str(e, "id");
@@ -1960,6 +1984,8 @@ static void letter_look(Acc *a, const Json *e, Found *f) {
         f->ours |= ours;
         if (named && !ours && !k && f->unknown && !jmap_strs_has(f->unknown, id)) jmap_strs_add(f->unknown, id);
     }
+    if (f->redated && f->dated && id && !jmap_strs_has(f->dated, id)) jmap_strs_add(f->dated, id);
+    f->redated |= before;
     arena_free(&arena);
 }
 void jmap_vouch_for(Acc *a, const char *jid, const char *mid, i64 size, i64 date) { // one without a name is known by its length and its time
@@ -1983,7 +2009,7 @@ void jmap_vouch(Acc *a) {
     enum { NAMED = 1000, NEW = 4, OLD = 4 };
     char key[40];
     snprintf(key, sizeof key, "op-known/%d", a->id);
-    if (a->emptied || (!a->ages.n && !a->state[T_EMAIL])) return;
+    if (a->emptied || a->blind || (!a->ages.n && !a->state[T_EMAIL])) return;
     Strs ids = {0};
     for (int i = 0; i < a->ops.n; i++) for (int k = a->ops.v[i]->done; a->ops.v[i]->op->type <= OP_DESTROY && k < a->ops.v[i]->op->n && ids.n < NAMED; k++) {
         const char *id = a->ops.v[i]->op->jids[k];
@@ -2235,9 +2261,10 @@ static Net other_things(Acc *a, bool more, Found *f, int *asked, Strs doubt[DOUB
             if (n == NET_REFUSED || n == NET_LATER) n = NET_OK; // it has answered, and what is not said by now nobody knows
             bool open = false;
             for (int i = 0; i < some && n == NET_OK; i++) {
-                f->deaf |= is[i] == UNSAID;
+                f->deaf |= is[i] == UNSAID && !f->troubled; // that one is looked at by itself
                 open |= is[i] == UNSAID;
                 if (k >= EVENT) f->ours |= is[i] == IS_SAME, f->other |= is[i] == IS_ANOTHER, *asked += more && is[i] != NOTHING_KNOWN;
+                if (at + i < named && is[i] == UNSAID && f->troubled && f->unsaid) { jmap_strs_add(&f->unsaid[k], ids[k].v[at + i]); continue; }
                 if (at + i < named && (is[i] == UNSAID || is[i] == IS_ANOTHER || is[i] == IS_MAYBE)) jmap_strs_add(&doubt[is[i] == IS_MAYBE ? DOOMED : k], ids[k].v[at + i]);
             }
             f->troubled = before || (f->troubled && (open || n != NET_OK)); // asked in the other way it has said all there is to say: then nobody waits for its trouble
@@ -2278,9 +2305,77 @@ static void things_given_up(Acc *a, Strs doubt[DOUBTS], bool silence) {
     if (any[BOX]) a->boxes_hash = 0;
     a->unproved = true; // the person may do it again, and it is asked again
 }
+static void things_aside(Acc *a, Strs unsaid[THINGS]) { // the orders that name them wait a little, and what comes behind them for the same thing; and where nobody knows whose server it is those that are for the one before
+    bool any = false;
+    for (int k = 0; k < THINGS; k++) any |= unsaid[k].n > 0;
+    if (any || a->blind) jmap_ops_incoming(a);
+    for (int i = 0; i < a->ops.n; i++) {
+        Rec *r = a->ops.v[i];
+        Strs v[THINGS] = {0};
+        bool named = jmap_blind_holds(a, r);
+        if (any && !r->refusal) things_of(r->op, v), things_named(a, v);
+        for (int k = 0; k < THINGS; k++) { for (int x = 0; x < v[k].n; x++) named |= jmap_strs_has(&unsaid[k], v[k].v[x]); jmap_strs_free(&v[k]); }
+        if (named) jmap_step_aside(r, CLAMP((now_s() - a->trouble_at) / 2, 2, 60)), r->unsaid = true; // soon again at first: it may only be starting
+        else if (r->unsaid) r->unsaid = false, r->aside = 0;
+    }
+    if (any) a->unproved = true;
+}
 // host: it has another name. Else it is asked at every new connection whether the server has been set back to an older copy of its data: then it gives the names of what came since to
 // others, and mostly says nothing of it (611). There only what differs counts: what is not there may have been deleted anywhere. But it is a reason to ask on, for of what was lost the
 // oldest get their names back first: further and further back, until a whole step is there
+static Net gone_since(Acc *a, Type t, const char *from, bool *yes) {
+    const TypeInfo *is = &JMAP_TYPES[t];
+    Net n = NET_OK;
+    char *since = from ? xstrdup(from) : NULL, m[40];
+    snprintf(m, sizeof m, "%s/changes", is->name);
+    for (int page = 0; since && page < 10 && !*yes && n == NET_OK; page++) {
+        Req q;
+        jmap_req_start(&q, a->ses);
+        const int c = jmap_req_open(&q, is->cap, m);
+        jw_kstr(&q.w, "sinceState", since); jw_kint(&q.w, "maxChanges", 500);
+        jmap_req_close(&q);
+        n = jmap_call(a, &q);
+        const Json *res = n == NET_OK ? jmap_req_result(&q, c, m) : NULL, *dead = json_get(res, "destroyed");
+        if (n == NET_OK && !res && (!jmap_req_error(&q, c) || jmap_is_passing(jmap_req_error(&q, c)))) n = NET_LATER; // it cannot say so just now
+        for (const Json *x = dead && str_eq(json_str(res, "oldState") ? json_str(res, "oldState") : since, since) ? dead->child : NULL; x; x = x->next) *yes |= x->type == J_STR && jmap_set_has(&a->known[t], x->str);
+        free(since);
+        since = json_bool(res, "hasMoreChanges", false) && json_str(res, "newState") ? xstrdup(json_str(res, "newState")) : NULL;
+        jmap_req_free(&q);
+    }
+    free(since);
+    return n;
+}
+// A name that no server gives twice: it has a UUID in it, or as long a number that is drawn by chance. Stalwart counts ("a", "b"), and another Stalwart has the same ones; and a name may be made of a path
+static bool once_only(const char *id) {
+    u32 seen = 0;
+    int n = 0;
+    for (const char *s = id; *s; s++) {
+        const int c = *s >= '0' && *s <= '9' ? *s - '0' : *s >= 'a' && *s <= 'f' ? 10 + *s - 'a' : *s >= 'A' && *s <= 'F' ? 10 + *s - 'A' : -1;
+        if (c >= 0) seen |= 1u << c, n++; else if (*s != '-') seen = 0, n = 0;
+        if (n >= 32 && __builtin_popcount(seen) >= 8) return true;
+    }
+    return false;
+}
+// All letters that are known here have been deleted, and the server does not say so. But it has a mailbox of ours by such a name, and its letters have such names as well, so that none of them can mean
+// another letter by now: then it is the same one, whatever became of them
+static Net boxes_say(Acc *a, bool *yes) {
+    enum { SOME = 50 };
+    Strs ids = {0};
+    bool all = a->known[T_EMAIL].n > 0;
+    for (u32 i = 0; i < a->known[T_EMAIL].cap && all; i++) all = !jmap_set_at(&a->known[T_EMAIL], i) || once_only(jmap_set_at(&a->known[T_EMAIL], i));
+    for (u32 i = 0; all && i < a->known[T_BOX].cap && ids.n < MIN(SOME, a->ses->max_get); i++) if (jmap_set_at(&a->known[T_BOX], i) && once_only(jmap_set_at(&a->known[T_BOX], i))) jmap_strs_add(&ids, jmap_set_at(&a->known[T_BOX], i));
+    Net n = NET_OK;
+    if (ids.n) {
+        Req q;
+        jmap_req_start(&q, a->ses);
+        const int c = jmap_req_get(&q, CAP_MAIL, "Mailbox", (const char *const *)ids.v, ids.n, "[\"id\"]");
+        n = jmap_call(a, &q);
+        for (const Json *x = n == NET_OK ? json_path(jmap_req_result(&q, c, "Mailbox/get"), "list/0") : NULL; x; x = x->next) *yes |= jmap_strs_has(&ids, json_str(x, "id"));
+        jmap_req_free(&q);
+    }
+    jmap_strs_free(&ids);
+    return n == NET_REFUSED ? NET_OK : n;
+}
 static Net gone_from_there(Acc *a, bool *yes) { // it goes on from the state that we have, and says of something that we know that it was destroyed since
     static const Type KINDS[] = {T_EMAIL, T_EVENT, T_CONTACT};
     Net n = NET_OK;
@@ -2288,23 +2383,9 @@ static Net gone_from_there(Acc *a, bool *yes) { // it goes on from the state tha
         const Type t = KINDS[i];
         const TypeInfo *is = &JMAP_TYPES[t];
         if (!a->ses->account[is->cap] || a->denied & 1u << is->cap || !a->known[t].n) continue;
-        char *since = a->state[t] ? xstrdup(a->state[t]) : NULL, m[40];
-        snprintf(m, sizeof m, "%s/changes", is->name);
-        for (int page = 0; since && page < 10 && !*yes && n == NET_OK; page++) {
-            Req q;
-            jmap_req_start(&q, a->ses);
-            const int c = jmap_req_open(&q, is->cap, m);
-            jw_kstr(&q.w, "sinceState", since); jw_kint(&q.w, "maxChanges", 500);
-            jmap_req_close(&q);
-            n = jmap_call(a, &q);
-            const Json *res = n == NET_OK ? jmap_req_result(&q, c, m) : NULL, *dead = json_get(res, "destroyed");
-            if (n == NET_OK && !res && (!jmap_req_error(&q, c) || jmap_is_passing(jmap_req_error(&q, c)))) n = NET_LATER; // it cannot say so just now
-            for (const Json *x = dead && str_eq(json_str(res, "oldState") ? json_str(res, "oldState") : since, since) ? dead->child : NULL; x; x = x->next) *yes |= x->type == J_STR && jmap_set_has(&a->known[t], x->str);
-            free(since);
-            since = json_bool(res, "hasMoreChanges", false) && json_str(res, "newState") ? xstrdup(json_str(res, "newState")) : NULL;
-            jmap_req_free(&q);
-        }
-        free(since);
+        if (t == T_EMAIL && a->blind) continue; // see there
+        n = gone_since(a, t, a->state[t], yes);
+        if (t == T_EMAIL && n == NET_OK && !*yes && !str_eq(a->seen_state, a->state[t])) n = gone_since(a, t, a->seen_state, yes);
         if (n == NET_REFUSED) n = NET_OK;
     }
     // Of what others share Stalwart tells only what is there, and not what was deleted. Nothing that an order names is somebody else's, for it is not there; so it is enough that the mailboxes,
@@ -2326,12 +2407,56 @@ static Net gone_from_there(Acc *a, bool *yes) { // it goes on from the state tha
     return n;
 }
 atomic_int jmap_silence = 120, jmap_trouble = 600; // seconds
+static const char BLIND[] = "Xblind"; // beside the letters: the next run has those that came meanwhile, too
+static void blind_note(Acc *a) {
+    char v[24];
+    snprintf(v, sizeof v, "%llu", (unsigned long long)a->blind_from);
+    if (a->blind) jmap_db_put(a->store, BLIND, v, strlen(v)); else if (jmap_db_has(a->store, BLIND)) jmap_db_del(a->store, BLIND);
+}
+static void blind_set(Acc *a, bool is, bool seen) { // seen: the letters that came meanwhile say that it is at least the one that they came from
+    const bool anew = is && (!a->blind || (a->blind_over != a->line->piece && !seen));
+    if (anew) { // first of all its own mailboxes and senders: those that are known here may have other names there
+        a->blind_from = 0;
+        jmap_state_forget(a, T_BOX);
+        a->want |= 1u << T_BOX | 1u << T_IDENTITY;
+    }
+    if (is) a->blind_over = a->line->piece; else if (a->blind) a->want |= ALL_TYPES;
+    if (anew || is != a->blind) a->blind = is, blind_note(a);
+}
+static void blind_read(Acc *a) { // have they come?
+    if (!a->blind || a->blind_from || a->want & (1u << T_BOX | 1u << T_IDENTITY) || (!a->state[T_BOX] && a->ses->account[CAP_MAIL])) return;
+    a->blind_from = jmap_key_now();
+    blind_note(a);
+}
+static Net came_marked(Acc *a, const char *id, bool *is) { // it was moved here, and that order is not over: then it bears a mark that nobody else can know
+    const Rec *by = NULL;
+    for (int i = 0; i < a->ops.n && !by; i++) {
+        if (a->ops.v[i]->op->type != OP_BRING) continue;
+        char ref[16];
+        snprintf(ref, sizeof ref, "#%d", a->ops.v[i]->op->temp);
+        char *its = jmap_ref_find(a, ref);
+        if (str_eq(its, id)) by = a->ops.v[i];
+        free(its);
+    }
+    if (!by) return NET_OK;
+    char mark[48];
+    Req q;
+    jmap_came_mark(by, mark);
+    jmap_req_start(&q, a->ses);
+    const int c = jmap_req_get(&q, CAP_MAIL, "Email", &id, 1, "[\"id\",\"keywords\"]");
+    const Net n = jmap_call(a, &q);
+    const Json *e = n == NET_OK ? json_path(jmap_req_result(&q, c, "Email/get"), "list/0") : NULL;
+    *is = str_eq(json_str(e, "id"), id) && json_bool(json_get(e, "keywords"), mark, false);
+    jmap_req_free(&q);
+    return n == NET_REFUSED ? NET_OK : n;
+}
 static Net other_letters(Acc *a, bool host, bool *other) {
     enum { MORE = 100, NEWEST = 64, DEAF = 5, PATIENT = 8, SINGLE = 8 };
     const int step = MAX(MIN(500, a->ses->max_get), 1);
     Strs ids = {0};
     Strs doubt[DOUBTS] = {0};
-    Found f = {.unknown = &doubt[LETTERS]}; // what nobody knows is not "the same": such an order is not done, and that is said (things_given_up)
+    Strs unsaid[THINGS] = {0}, dated = {0};
+    Found f = {.unknown = &doubt[LETTERS], .dated = &dated, .unsaid = unsaid}; // what nobody knows is not "the same": such an order is not done, and that is said (things_given_up)
     Net n = NET_OK;
     Arena arena = {0};
     Buf kept = {0};
@@ -2377,7 +2502,7 @@ static Net other_letters(Acc *a, bool host, bool *other) {
         n = NET_OK;
         for (int i = 0; i < ids.n && !f.other && n == NET_OK && (tried < SINGLE || (!host && i >= count && i < count + SINGLE && !fresh)); i++) {
             if (!host && i < count && i >= SINGLE) continue;
-            Found one = {.kept = f.kept, .unknown = f.unknown};
+            Found one = {.kept = f.kept, .unknown = f.unknown, .dated = f.dated};
             for (int less = 0; less < 2 && !one.ours && !one.other && !one.missing && (n == NET_OK || n == NET_LATER || n == NET_REFUSED); less++) {
                 one.down = false;
                 n = ask_letters(a, &ids, i, 1, 0, less, &one);
@@ -2404,14 +2529,29 @@ static Net other_letters(Acc *a, bool host, bool *other) {
         }
         log_msg("sync: the letters were asked for one by one: %d as they were, %d not there, %d refused of %d", seen, missing, refused, tried);
     }
+    const int letters = asked;
+    bool beside = false; // an event or a contact that could still say it. Where there is none nothing will ever say it, and nobody waits for that
+    for (int i = 0; i < 2; i++) { const Type t = i ? T_CONTACT : T_EVENT; const Cap c = JMAP_TYPES[t].cap; beside |= a->known[t].n && a->ses->account[c] && !(a->denied & 1u << c); }
+    const bool any = a->known[T_EVENT].n || a->known[T_CONTACT].n, mum = a->blind && any && !beside; // the session leaves out the very ones that could say it, for a moment or for good
+    const bool blind = a->blind && any, seen = blind && f.ours; // letters that came while nobody could say whose server it is prove nothing of what was known before them
+    if (blind) f.ours = false;
     if (n == NET_OK && !f.other && !unsure) n = other_things(a, host || !f.ours, &f, &asked, doubt);
     if (n == NET_OK && mail && !unsure) n = jmap_held_sure(a, !host, &f.ours); // a letter for its time says it too, also where all the others have been deleted
-    // A mailbox or an event that an order names, and the server is in trouble: that says nothing about them, and nobody's order is given up for it. It is asked as long as it takes; where it answers all
-    // the rest, and is in trouble with these alone, for ten minutes, for meanwhile no mail comes either. But only where something else has shown that it is ours: trouble never makes another mailbox of it
-    bool waits_ = false;
-    if (n != NET_OK || !f.troubled || f.other || f.shut) { if (n == NET_OK) a->trouble_at = 0; }
-    else if (!a->trouble_at) a->trouble_at = now_s(), waits_ = true;
-    else waits_ = !f.ours || now_s() - a->trouble_at < atomic_load(&jmap_trouble);
+    // A mailbox or an event that an order names, and the server is in trouble: that says nothing about them, and no order is given up for it, however long it lasts. Those orders stand aside and are
+    // tried again, and the mail comes. Where something else has shown that it is ours all other orders go on as well; where nothing has, only those that cannot hit anything of another one
+    // (jmap_blind_holds). Trouble never makes another mailbox of it. Where letters are known, and none of them is there, or the address is another one, all of it waits for ten minutes first
+    bool waits_ = false, goes_on = false;
+    if (mum && n == NET_OK && !f.other && !f.ours) goes_on = true, a->trouble_at = a->trouble_at ? a->trouble_at : now_s(); // then it stays as it is, and what waits goes on waiting
+    else if (n != NET_OK || !f.troubled || f.other || f.shut) { if (n == NET_OK) a->trouble_at = 0; }
+    else {
+        if (!a->trouble_at || now_s() - a->trouble_last > (double)atomic_load(&jmap_trouble) / 2) a->trouble_at = now_s(); // nobody has asked for long, and it may have been well in between
+        a->trouble_last = now_s();
+        const bool long_ = now_s() - a->trouble_at >= atomic_load(&jmap_trouble);
+        if (!f.ours && letters && !host && !blind && (n = gone_from_there(a, &f.ours)) == NET_LATER) n = NET_OK; // it is in trouble with their changes as well
+        if (!f.ours && letters && !blind && n == NET_OK) n = boxes_say(a, &f.ours);
+        goes_on = f.ours || seen || long_ || (!letters && !host); // never another one, as long as there is somebody who could still say that it is ours
+        waits_ = n == NET_OK && !goes_on;
+    }
     if (waits_) n = NET_LATER, a->deaf = MIN(a->deaf + 1, DEAF - 1);
     if (n == NET_REFUSED && !f.deaf) n = NET_OK; // it does not let itself be asked for those, and that proves nothing
     if (n == NET_OK && f.deaf && !f.other) { // not for ever, or nothing would come and go any more: what waits for it is given up then, and that is said
@@ -2422,15 +2562,29 @@ static Net other_letters(Acc *a, bool host, bool *other) {
         else a->deaf = DEAF - 1; // the next connection need not go through all of it again
     } else if (n == NET_OK) a->deaf = 0;
     else if ((n == NET_LATER || n == NET_REFUSED) && f.deaf && !f.other) a->deaf = MAX(a->deaf, MIN(a->deaf + 1, DEAF - 1)), n = NET_LATER;
+    if (goes_on && !f.ours) asked = 0; // what nobody can say is no word against it
     if (n == NET_OK && !host && asked > 0 && !f.ours && !f.other && !f.shut && !silence) n = gone_from_there(a, &f.ours); // all of them may have been deleted by another program, and it can say so
+    if (n == NET_OK && mail && asked > 0 && !blind && !f.ours && !f.other && !f.shut && !silence) n = boxes_say(a, &f.ours);
     // Nothing says that it is ours, and that something is not there proves nothing: a server with few letters does not know the names that others have on a large one (610)
     if (n == NET_OK && asked > 0 && !f.ours && !f.other && !silence) f.other = true, log_msg("sync: none of %d letters, events and contacts that are known here is there", asked);
     *other = f.other;
     if (f.other) n = NET_OK, a->deaf = 0;
-    jmap_strs_free(&ids);
-    if (n == NET_OK) a->unproved = false;
+    if (n == NET_OK) a->unproved = goes_on; // what comes next may name one of those as well
+    // A letter without a name that is as long as it was, and came at another time: another one may have got its id since. Only the mark of the order that has brought it here says that it is ours. Else
+    // nothing is done to it, and that is said; and it is read anew, so that what stands here, and is ordered next, is of the one that is there
+    for (int i = 0; i < dated.n && n == NET_OK && !f.other; i++) {
+        bool marked = false;
+        n = came_marked(a, dated.v[i], &marked);
+        if (marked) continue;
+        jmap_strs_add(&a->reread, dated.v[i]), a->unproved = true;
+        for (int k = 0; k < count; k++) if (str_eq(ids.v[k], dated.v[i]) && !jmap_strs_has(&doubt[LETTERS], dated.v[i])) jmap_strs_add(&doubt[LETTERS], dated.v[i]);
+    }
+    jmap_strs_free(&ids), jmap_strs_free(&dated);
+    if (n == NET_OK) blind_set(a, goes_on && any && !f.ours && !*other, seen);
     if (n == NET_OK && !*other) things_given_up(a, doubt, silence); // also what was found before it fell silent
+    if (n == NET_OK && !*other) things_aside(a, unsaid);
     for (int k = 0; k < DOUBTS; k++) jmap_strs_free(&doubt[k]);
+    for (int k = 0; k < THINGS; k++) jmap_strs_free(&unsaid[k]);
     buf_free(&kept); arena_free(&arena);
     return n;
 }
@@ -2603,11 +2757,13 @@ static Net step(Acc *a, Strs *older_, char **query, int token) { // one round of
     // was unreadable, or deleted by hand) they come first, or the two would wait for one another for ever (534)
     Net r = jmap_whose(a);
     if (r == NET_OK) r = jmap_lent(a);
-    if (r == NET_OK && a->ops.n && !a->state[T_BOX] && a->ses->account[CAP_MAIL] && !(a->denied & 1u << CAP_MAIL)) a->want |= 1u << T_BOX, r = sync_types(a);
-    if (r == NET_OK) r = jmap_days_heal(a);
+    if (r == NET_OK && (a->ops.n || a->blind) && !a->state[T_BOX] && a->ses->account[CAP_MAIL] && !(a->denied & 1u << CAP_MAIL)) a->want |= 1u << T_BOX, r = sync_types(a);
+    blind_read(a);
+    if (r == NET_OK && !a->blind) r = jmap_days_heal(a);
     if (r == NET_OK) r = jmap_ops_run(a, false);
     if (r == NET_OK && a->want) r = sync_types(a);
-    if (r == NET_OK) r = jmap_days_heal(a); // what has just come: nothing else may wake us for long
+    blind_read(a);
+    if (r == NET_OK && !a->blind) r = jmap_days_heal(a); // what has just come: nothing else may wake us for long
     if (r == NET_OK) { // a letter that has got a new id comes first, then the old one goes. Stalwart does not always tell of the old one. If the line breaks just now, the next tally finds it
         pthread_mutex_lock(&a->mu);
         Strs ask = a->unsure;
@@ -2616,15 +2772,17 @@ static Net step(Acc *a, Strs *older_, char **query, int token) { // one round of
         if (ask.n && a->ses->account[CAP_MAIL] && !(a->denied & 1u << CAP_MAIL)) r = still_there(a, &ask);
         jmap_strs_free(&ask);
     }
-    if (r == NET_OK) r = jmap_held_check(a);
+    if (r == NET_OK && !a->blind) r = jmap_held_check(a);
     if (a->bar) a->bar = BAR_NONE, r = NET_OK; // what is only tidied up need not be, and nobody has to hear of it
     if (r == NET_OK && ((a->litter.n && now_s() >= a->litter_at) || (a->tidy && a->mine.n))) r = jmap_sure(a);
-    if (r == NET_OK) r = jmap_litter_tidy(a);
+    if (r == NET_OK && a->blind && a->litter.n && now_s() >= a->litter_at) a->litter_at = now_s() + 60; // nothing is tidied up at a server that nobody knows
+    if (r == NET_OK && !a->blind) r = jmap_litter_tidy(a);
     if (a->bar) a->bar = BAR_NONE, r = NET_OK, a->litter_at = now_s() + 300;
-    if (r == NET_OK && a->tidy) { int gone; a->tidy = false; r = jmap_subs_tidy(a, false, &gone); }
+    if (r == NET_OK && a->tidy && !a->blind) { int gone; a->tidy = false; r = jmap_subs_tidy(a, false, &gone); }
     if (a->bar) a->bar = BAR_NONE, r = NET_OK;
-    if (r == NET_OK && *query) r = jmap_sure(a);
-    if (r == NET_OK && *query) { char *q = *query; *query = NULL; r = search(a, q, token); if (a->stranger) *query = q; else free(q); }
+    if (r == NET_OK && *query && !a->blind) r = jmap_sure(a);
+    if (r == NET_OK && *query && !a->blind) { // what somebody looks for is told to the one that is meant, and to nobody else
+        char *q = *query; *query = NULL; r = search(a, q, token); if (a->stranger) *query = q; else free(q); }
     for (int i = 0; i < older_->n && r == NET_OK; i++) r = older(a, older_->v[i]);
     if (r == NET_OK && a->recount) {
         a->recount = false;
@@ -2762,7 +2920,7 @@ void *jmap_worker_main(void *user) {
         }
         // Now and then the session anew: what is shared with us, limits, addresses. No push tells of these, so that it is up does not help
         bool look = a->ses && !a->parent && (now || t >= a->poll_at || t >= look_at);
-        if (now) { ask_everything(a); a->failures = 0; a->retry_at = 0; }
+        if (now) { ask_everything(a); a->failures = 0; a->retry_at = 0; for (int i = 0; i < a->ops.n; i++) if (a->ops.v[i]->unsaid) a->ops.v[i]->aside = 0; }
         if (try_now && !a->ses) {
             if (a->retry_at < INFINITY) a->retry_at = 0;
             else jmap_jobs_fail(a, a->why ? a->why : ""); // not again with a password that was refused

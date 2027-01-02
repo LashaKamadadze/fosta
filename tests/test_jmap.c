@@ -161,6 +161,7 @@ static struct Server {
     bool no_asking;    // it does not say for good which letters were handed in
     int sorts;         // of the submissions: 0 as they came, whatever is asked, 1 as it is asked, 2 that is refused
     const char *unmade; // a card with this uid cannot be made
+    int refused_cards; // so many were not made
     int no_card;       // so often no card is given, and nobody says why
     bool uid_fails;    // or the server fails each time when it is asked for one
     bool says_otherwise; // a new version of the server: it reads the Message-ID of the old letters in another way
@@ -269,7 +270,7 @@ static struct Server {
     int no_deleting; bool deny_whole; // so many orders to delete letters fail for a moment: for each letter, or as a whole
     bool objects;          // it has calendars and contacts, and a second person
     bool lose_object;      // the answer to the next object made is lost
-    struct { int how, nth, after, times; bool destroy, one_uid; char *late; } card; // what becomes of the nth order that makes a card, or deletes one: see cards_late
+    struct { int how, nth, after, times; bool destroy, one_uid; char *late; int alters; } card; // what becomes of the nth order that makes a card, or deletes one: see cards_late
     bool no_files_there;   // the files of account A cannot be read just now
     bool no_order; // the state of a query stands only on its first page
     bool people; // it knows who else there is, and says whom a calendar is shared with only when asked for that by name: see P
@@ -356,9 +357,13 @@ static struct {
     int gate; // the next letter to be sent is given to others, and a gateway before the server answers with this status; below 0: with this refusal of its own, and nothing is done
     const char *lies_in;   // the mailbox of a letter that is no draft, where it is asked for together with its keywords; NULL: Sent
     bool full_at_look;     // the disk is full as soon as it is asked what became of a letter for later
-    bool cards_down;       // whoever asks for a card, in whatever way, hears that the server is in trouble
+    bool cards_mute; bool cards_down;       // whoever asks for a card, in whatever way, hears that the server is in trouble
     bool cut_at_move;      // the power goes when a letter is put back among the drafts
     int apart;             // letters are sent from another account than the one that has the mail; 2: from that one, too
+    int nameless;          // this letter has no Message-ID
+    bool omits, stuck, forgets; // the changes: of a letter that came and went since then they say nothing (RFC 8620, 5.2); they never say that they have come further; they cannot be had
+    const char *stale; int stale_used; // an order with this in it goes by names of the server before; so many did
+    const char *long_ids;  // letters and mailboxes have names that are given once in the world: with this behind them
     int name_asked, deaf, boxes, list_asked; char box[200], parameters[80];
 } X;
 static const char *who_asks = "A"; // under mu
@@ -412,7 +417,7 @@ static void write_mail(JW *w, const SMail *m, bool full) {
         jw_kstr(w, "threadId", id); jw_kstr(w, "receivedAt", at); jw_kint(w, "size", 1000 + (m->like ? m->like : m->id)); jw_kstr(w, "subject", m->subject); jw_kstr(w, "preview", "p");
         char mid[sizeof m->mid + 4];
         snprintf(mid, sizeof mid, "%s%s", S.says_otherwise ? "<" : "", m->mid);
-        jw_key(w, "messageId"); jw_arr(w); jw_str(w, mid); jw_end_arr(w);
+        jw_key(w, "messageId"); if (X.nameless == m->id) jw_null(w); else jw_arr(w), jw_str(w, mid), jw_end_arr(w);
         jw_key(w, "from"); jw_arr(w); jw_obj(w); jw_kstr(w, "name", "N"); jw_kstr(w, "email", "n@x.ge"); jw_end_obj(w); jw_end_arr(w);
     }
     if (!full && long_one == m->id) {
@@ -1050,6 +1055,7 @@ static bool objects_call(const char *name, const Json *args, JW *o, Arena *a, co
     if (W.on && W.deaf > 0 && str_eq(kind, "Identity")) { W.deaf--; *answer = "error"; jw_kstr(o, "type", str_eq(verb, "set") ? "unknownMethod" : "serverUnavailable"); return true; }
     if (W.on && W.deaf && str_eq(name, "Identity/get")) { *answer = "error"; jw_kstr(o, "type", "serverUnavailable"); return true; }
     if (S.events_fail && str_starts(name, "CalendarEvent/")) { *answer = "error"; jw_kstr(o, "type", "serverFail"); return true; }
+    if (X.cards_mute && str_eq(name, "ContactCard/changes")) { *answer = "error"; jw_kstr(o, "type", "serverUnavailable"); return true; }
     if (X.cards_down && str_eq(name, "ContactCard/get")) { *answer = "error"; jw_kstr(o, "type", "serverUnavailable"); return true; }
     if (S.card_deaf && str_eq(name, "ContactCard/get") && (json_get(args, "properties") ? json_get(args, "properties")->len == 2 : json_get(args, "ids") && json_get(args, "ids")->len == 1)) { *answer = "error"; jw_kstr(o, "type", "serverFail"); return true; }
     if (W.on && str_eq(kind, "Identity")) return who_call(verb, args, o);
@@ -1127,7 +1133,11 @@ static bool objects_call(const char *name, const Json *args, JW *o, Arena *a, co
             Json *j = (Json *)x;
             Buf b = {0};
             if (S.files == 2) strip_files(j);
-            if (!photo_kept(j) || (S.unmade && str_eq(json_str(j, "uid"), S.unmade))) { jw_key(o, "notCreated"); jw_raw(o, "{\"x\":{\"type\":\"invalidProperties\",\"properties\":[\"media\"],\"description\":\"No pictures here.\"}}"); continue; }
+            if (!photo_kept(j) || (S.unmade && str_eq(json_str(j, "uid"), S.unmade))) { S.refused_cards++; jw_key(o, "notCreated"); jw_raw(o, "{\"x\":{\"type\":\"invalidProperties\",\"properties\":[\"media\"],\"description\":\"No pictures here.\"}}"); continue; }
+            if (S.card.alters && str_eq(kind, "ContactCard")) { // 1: it writes down what kind it is, 2: it says itself which program has made the card, 4: it drops what it does not know
+                static const char *const HOW[] = {"{\"kind\":\"individual\"}", "{\"prodId\":null}", "{\"mine\":null}"};
+                for (int i = 0; i < 3; i++) if (S.card.alters >> i & 1) j = (Json *)jmap_json_patched(a, j, json_parse(a, HOW[i], strlen(HOW[i])));
+            }
             json_write(j, &b);
             const char *f = strstr(b.p, "\"blobId\":\""); // one of ours?
             bool known = !f;
@@ -1521,7 +1531,7 @@ static void run_call(const char *name, const Json *args, const Json *done, const
     } else if (str_eq(name, "Email/changes")) {
         const char *since = json_str(args, "sinceState");
         int from = since ? atoi(since + 1) : 0, most = (int)json_int(args, "maxChanges", 100), upto = MIN(S.state, from + most);
-        if (S.forgets || !since) { S.forgets = false; answer = "error"; jw_kstr(&o, "type", "cannotCalculateChanges"); }
+        if (S.forgets || X.forgets || !since) { S.forgets = false; answer = "error"; jw_kstr(&o, "type", "cannotCalculateChanges"); }
         else {
             for (int pass = 0; pass < 3; pass++) {
                 jw_key(&o, (const char *[]){"created", "updated", "destroyed"}[pass]); jw_arr(&o);
@@ -1529,14 +1539,15 @@ static void run_call(const char *name, const Json *args, const Json *done, const
                     const SMail *m = &S.mail[i];
                     if (m->changed <= from || m->changed > upto) continue;
                     int kind = m->dead ? 2 : m->made > from ? 0 : 1;
+                    if (X.omits && m->dead && m->made > from) continue;
                     char id[20];
                     snprintf(id, sizeof id, "e%d", m->id);
                     if (kind == pass) jw_str(&o, id);
                 }
                 jw_end_arr(&o);
             }
-            snprintf(st, sizeof st, "s%d", upto);
-            jw_kstr(&o, "newState", st); jw_kbool(&o, "hasMoreChanges", upto < S.state);
+            snprintf(st, sizeof st, "s%d", X.stuck ? from : upto);
+            jw_kstr(&o, "newState", st); jw_kbool(&o, "hasMoreChanges", !X.stuck && upto < S.state);
         }
     } else if (str_eq(name, "Email/import") && S.forget_import && S.forget_import--) { // in the words of Stalwart
         jw_key(&o, "notCreated"); jw_raw(&o, "{\"e\":{\"type\":\"blobNotFound\",\"description\":\"BlobId b1 not found.\"}}");
@@ -1862,7 +1873,39 @@ static bool about_drafts(const char *body) { // and not what is asked to find ou
     return false;
 }
 #include "closing_server.h"
+static char *ids_long(const char *p, size_t n, const char *tail, bool on, size_t *len) { // each "e12" and each name of a mailbox, with that behind it or without
+    static const char *const BOXES[] = {"inbox", "trash", "drafts", "sent", "b"};
+    Buf b = {0};
+    buf_add(&b, "", 0);
+    for (size_t i = 0; i < n;) {
+        const char *end = p[i] == '"' ? memchr(p + i + 1, '"', n - i - 1) : NULL;
+        if (!end) { buf_ch(&b, p[i++]); continue; }
+        const char *s = p + i + 1;
+        const size_t k = (size_t)(end - s), t = strlen(tail), bare = !on && k > t && !memcmp(end - t, tail, t) ? k - t : k;
+        bool id_ = bare > 1 && *s == 'e' && strspn(s + 1, "0123456789") == bare - 1;
+        for (int x = 0; x < COUNT(BOXES); x++) id_ |= bare == strlen(BOXES[x]) && !memcmp(s, BOXES[x], bare) && !(i >= 7 && !memcmp(p + i - 7, "\"role\":", 7));
+        buf_ch(&b, '"'), buf_add(&b, s, id_ ? bare : k), id_ && on ? buf_str(&b, tail) : (void)0, buf_ch(&b, '"');
+        i += k + 2;
+    }
+    *len = b.n;
+    return b.p;
+}
 bool http_do(HttpClient *c, const HttpReq *q, HttpRes *r) {
+    static _Thread_local bool inside;
+    const char *tail = LOCKED(X.long_ids);
+    if (tail && !inside) {
+        HttpReq bare = *q;
+        size_t n = 0;
+        if (q->body && X.stale && strstr(q->body, X.stale) && (strstr(q->body, "/set\"") || strstr(q->body, "/import\""))) LOCKED(X.stale_used++);
+        char *body = q->body ? ids_long(q->body, q->body_n, tail, false, &n) : NULL;
+        if (body) bare.body = body, bare.body_n = n;
+        inside = true;
+        const bool is = http_do(c, &bare, r);
+        inside = false;
+        free(body);
+        if (is && r->body.n) { char *all = ids_long(r->body.p, r->body.n, tail, true, &n); buf_free(&r->body), r->body = (Buf){0}, buf_add(&r->body, all, n), free(all); }
+        return is;
+    }
     if (atomic_load(&c->over)) atomic_fetch_add(&ended_.used, 1);
     if (C.on) return closing_do(c, q, r);
     *r = (HttpRes){0};
@@ -10960,8 +11003,9 @@ static int unread_list(void) { // the list of accounts is there and cannot be re
 // No letters, one contact that is known, and a new one that waits. Whoever asks for the known one hears of trouble, in whatever way. That does not make another mailbox of it: what waits is done when
 // the trouble is over
 static int one_contact(void) {
-    extern atomic_int jmap_poll;
+    extern atomic_int jmap_poll, jmap_busy;
     jmap_poll = 1;
+    atomic_store(&jmap_busy, 15 * 60); // as it is in the program: the new one is to wait as long as the server is in trouble
     S.objects = S.no_events = true;
     S.max_calls = 16;
     card_made("c0", "card0");
@@ -10979,7 +11023,7 @@ static int one_contact(void) {
     CHECK(engine_pending() == 1 && !M.failed);
     LOCKED(X.cards_down = false);
     engine_sync();
-    WAIT(settled(), 30);
+    WAIT(settled(), 60);
     wait_ms(300);
     CHECK((!M.failed && card_is("A", "newcard")) || (printf("    a new card, and trouble with the other one: told %d %s, it is %s\n", M.failed, M.refused, card_is("A", "newcard") ? "there" : "not there"), false));
     engine_stop(); model_clear(); loop_step(0);
@@ -11105,6 +11149,8 @@ static void event_beside(const char *account, const char *id_, const char *uid) 
 static void here_beside(int account, const char *kind, const char *jid) { for (double end = now_s() + 20; now_s() < end;) { char *is = engine_object(account, kind, jid); free(is); if (is) return; engine_sync(); wait_ms(100); } CHECK(!"here"); }
 static int count_beside(const char *account, const char *uid) { int n = 0; char q[40]; snprintf(q, sizeof q, "\"uid\":\"%s\"", uid); pthread_mutex_lock(&S.mu); for (int i = 0; i < S.n_obj; i++) n += !S.obj[i].dead && str_eq(S.obj[i].account, account) && strstr(S.obj[i].json, q); pthread_mutex_unlock(&S.mu); return n; }
 static void more_beside(const char *more) { LOCKED(({ char *j = S.obj[S.n_obj - 1].json; Buf b = {0}; buf_fmt(&b, "%.*s,%s}", (int)strlen(j) - 1, j, more); free(j); S.obj[S.n_obj - 1].json = b.p; 0; })); } // the last one that was made says this as well
+static void power_cut(bool last);
+static void power_cut_all(void) { power_cut(false); }
 static int moves_back_beside(void) {
     extern atomic_int jmap_poll, jmap_settle;
     jmap_poll = 1; jmap_settle = 2;
@@ -11253,6 +11299,43 @@ static int moves_back_beside(void) {
         pthread_mutex_unlock(&S.mu);
         const int there_ = count_beside("Q", uid);
         CHECK((!count_beside("A", uid) && whole == 1 && there_ == 1 + (way != MADE) && !M.failed) || (printf("    the power went, %d: %d where it was, %d in the other, %d of them it, told %d %s\n", way, count_beside("A", uid), there_, whole, M.failed, M.refused), false));
+    }
+    for (int way = 0; way < 7; way++) { // the answer is lost, and with it goes the power: what is not on the disk for certain is gone. The server has made something else of the card, or it has a picture; or the order never
+        // arrived, and another computer has put one of this uid there: that one stays what it is
+        enum { KIND, PICTURE, NO_MARK, DROPS, THEIRS, THEIR_PICTURE, AS_IT_IS };
+        char uid[16], mine[8], theirs[8];
+        snprintf(uid, sizeof uid, "cut%d", way); snprintf(mine, sizeof mine, "x%d", way); snprintf(theirs, sizeof theirs, "xq%d", way);
+        const bool foreign = way == THEIRS || way == THEIR_PICTURE, pictured = way == PICTURE || way == NO_MARK || way == THEIR_PICTURE;
+        LOCKED((blob_put("A", "gold", 4), blob_put("Q", "lead", 4), 0));
+        char a_blob[12], q_blob[12], media[200], more[260];
+        LOCKED(({ for (int i = 0; i < S.n_blob; i++) snprintf(*S.blob[i].account == 'A' ? a_blob : q_blob, 12, "%s", S.blob[i].id); 0; }));
+        #define PICTURE_OF(blob) (snprintf(media, sizeof media, ",\"media\":{\"p\":{\"kind\":\"photo\",\"mediaType\":\"image/png\",\"blobId\":\"%s\"}}", blob), pictured ? media : "")
+        card_at("A", mine, uid);
+        snprintf(more, sizeof more, "\"mine\":true%s", PICTURE_OF(a_blob));
+        more_beside(more);
+        for (double end = now_s() + 20; now_s() < end;) { char *is = engine_object(id, "ContactCard", mine); const bool whole = is && strstr(is, "\"mine\""); free(is); if (whole) break; engine_sync(); wait_ms(100); }
+        WAIT(BOTH, 20);
+        M.failed = 0;
+        LOCKED((S.card.how = foreign ? CARD_LOST : CARD_DONE_LOST, S.card.destroy = false, S.card.nth = 1, S.card.times = S.card.after = 0, S.card.alters = (const int[]){1, 0, 2, 4, 0, 0, 2}[way], 0));
+        engine_push(moves_beside(4070 + way, id, other, "ContactCard", mine));
+        for (double end = now_s() + 20; now_s() < end && LOCKED(S.card.how);) loop_step(.002);
+        CHECK(!LOCKED(S.card.how));
+        LOCKED(S.down = 1000000);
+        power_cut_all();
+        LOCKED(S.card.alters = 0);
+        if (foreign) { card_at("Q", theirs, uid); snprintf(more, sizeof more, "\"theirs\":true%s", PICTURE_OF(q_blob)); more_beside(more); }
+        #undef PICTURE_OF
+        engine_start();
+        LOCKED(S.down = 0);
+        engine_sync();
+        WAIT(BOTH, 20);
+        wait_ms(500);
+        int own = 0, others_ = 0;
+        pthread_mutex_lock(&S.mu);
+        for (int i = 0; i < S.n_obj; i++) if (!S.obj[i].dead && str_eq(S.obj[i].account, "Q") && strstr(S.obj[i].json, uid)) { const bool its = strstr(S.obj[i].json, "\"theirs\""); others_ += its, own += !its && (way == DROPS || strstr(S.obj[i].json, "\"mine\"")) && (!pictured || strstr(S.obj[i].json, "\"media\"")); }
+        pthread_mutex_unlock(&S.mu);
+        const int there_ = count_beside("Q", uid);
+        CHECK((!count_beside("A", uid) && own == 1 && others_ == foreign && there_ == 1 + foreign && !M.failed) || (printf("    the power went with the answer, %d: %d where it was, %d in the other, %d of them it, %d another one's, told %d %s\n", way, count_beside("A", uid), there_, own, others_, M.failed, M.refused), false));
     }
     { // it has moved without a line, and the program was started again: from there on only its order has all of it. It can go on into a third account as it is, and with what was changed since
         card_at("A", "g1", "goeson");
@@ -11416,6 +11499,37 @@ static int marks(void) {
         WAIT(BOTH, 20);
         wait_ms(300);
         CHECK(card_is("A", uid) || card_is("Q", uid) || (printf("    ended after write %d: it is in neither\n", k), false));
+    }
+    // The other one refuses it, and the person takes it back before he has heard so: it lies where it was, and nobody is told that something was refused which he does not want any more. Nor does
+    // the next run, whatever write this one ends after (the last way: it does not end)
+    for (int k = 0; k < 7; k++) {
+        char jid[8], uid[12], ref[12];
+        snprintf(jid, sizeof jid, "no%d", k); snprintf(uid, sizeof uid, "notthere%d", k); snprintf(ref, sizeof ref, "#%d", 3100 + k);
+        card_made(jid, uid);
+        engine_sync();
+        WAIT(contact_named(uid) && BOTH, 20);
+        LOCKED(S.unmade = uid);
+        M.failed = 0;
+        const int asked = LOCKED(S.refused_cards);
+        engine_push(card_moves(3100 + k, id, other, jid));
+        for (int i = 0; i < 400 && LOCKED(S.refused_cards) == asked; i++) usleep(10000);
+        CHECK(LOCKED(S.refused_cards) == asked + 1);
+        usleep(200000); // nothing is told meanwhile
+        if (k < 6) writes_are(k + 1);
+        char *was = engine_move_back(other, "ContactCard", ref, id);
+        CHECK(str_eq(was, jid));
+        free(was);
+        if (k < 6) {
+            usleep(300000);
+            writes_are(0);
+            engine_stop(); model_clear(); loop_step(0);
+            writes_are(-1);
+            engine_start(); engine_sync();
+        }
+        WAIT(BOTH, 20);
+        wait_ms(300);
+        LOCKED(S.unmade = NULL);
+        CHECK((!M.failed && card_is("A", uid) && !card_is("Q", uid) && contact_named(uid) && contact_named(uid)->account == id) || (printf("    refused, and taken back before that was told, ended after write %d: told %d %s, it is %s\n", k + 1, M.failed, M.refused, card_is("A", uid) ? "there" : "gone"), false));
     }
     // Called off while the other one is just making it. Again the run ends after any write: then it lies where it was, only there, and is shown there from the first moment of the next run on
     for (int k_ = 0; k_ < 18; k_++) { // from 9 on with a quote in its uid, which is a name like any other (the name itself stays plain, and is looked for)
@@ -12166,6 +12280,429 @@ static void same_or_other(void) {
         LOCKED((S.no_looking = S.look_refused = 0));
     }
 #undef MOVES_TO
+}
+static void star(int n);
+// Is it still the same server? What an account says for it where the letters do not, and what goes on meanwhile. Whoever is taken for another one gets another mark (engine_store)
+static bool same_mark(const char *was, int seconds) { for (double end = now_s() + seconds; now_s() < end; engine_sync(), wait_ms(50)) if (*engine_store(id) && !str_eq(engine_store(id), was)) return false; return true; } // after a start it is not known at once
+static int same_server(void) {
+    extern atomic_int jmap_poll, jmap_trouble, jmap_busy;
+    static const char *const SHORT = "https://api.x.ge/session";
+    char mark[40], jid[20];
+    Op *o;
+    jmap_poll = 1;
+    atomic_store(&jmap_busy, 15 * 60);
+    S.objects = S.no_events = true;
+    S.max_calls = 16;
+    // The server has been moved, or came out of a backup, and gives its letters another time of arrival. One of them has no name: it is as long as it was, and the others say whose server it is
+    const int named = new_mail("Named", "named@x.ge")->id, bare = new_mail("Bare", "")->id;
+    X.nameless = bare;
+    id = engine_add_account("me@x.ge", "Me", SHORT, "me", "pw", false);
+    WAIT(settled() && by_subject(id, "Bare") && *engine_store(id), 20);
+    snprintf(mark, sizeof mark, "%s", engine_store(id));
+    LOCKED(S.down = 1000000); wait_ms(50);
+    snprintf(jid, sizeof jid, "e%d", bare);
+    o = on_mail(OP_KEYWORDS, jid); op_word(o, &o->add, &o->n_add, "$flagged"); engine_push(o);
+    LOCKED((S.mail[bare - 1].other++, S.mail[named - 1].other++, S.lines++, S.down = 0));
+    engine_sync();
+    CHECK((IN_TIME(LOCKED(S.mail[bare - 1].flagged) || M.failed, 20) && M.failed == 1 && !LOCKED(S.mail[bare - 1].flagged) && same_mark(mark, 1)) || (printf("    another time of arrival: told %d %s, %s\n", M.failed, M.why, str_eq(engine_store(id), mark) ? "the same" : "another server"), false));
+    WAIT(by_subject(id, "Bare") && by_subject(id, "Bare")->date == LOCKED(came_at(&S.mail[bare - 1])), 10); // it is read anew, and what is ordered then is for the one that is shown
+    star(bare);
+    CHECK((IN_TIME(LOCKED(S.mail[bare - 1].flagged), 20) && M.failed == 1) || (printf("    once more: told %d %s\n", M.failed, M.why), false));
+    // One that is longer is another one, and so is the server
+    snprintf(mark, sizeof mark, "%s", engine_store(id));
+    LOCKED((S.mail[bare - 1].like = 500, S.lines++));
+    CHECK(!same_mark(mark, 10));
+    WAIT(settled(), 20);
+    X.nameless = 0;
+    only_these(NULL, 0);
+    engine_sync();
+    WAIT(settled() && !by_subject(id, "Named"), 20);
+    // Letters that came after the last state, and another program deletes them all: who asks from that state on hears nothing of them
+    LOCKED((X.omits = X.stuck = true, new_mail("Came late", "late1@x.ge"), new_mail("Came later", "late2@x.ge"), 0));
+    engine_sync();
+    WAIT(settled() && by_subject(id, "Came late") && by_subject(id, "Came later"), 20);
+    for (int over = 0; over < 2; over++) {
+        snprintf(mark, sizeof mark, "%s", engine_store(id));
+        M.failed = 0;
+        LOCKED(S.down = 1000000); wait_ms(50);
+        if (over) again();
+        only_these(NULL, 0);
+        LOCKED((X.stuck = false, S.lines++, S.down = 0));
+        CHECK((same_mark(mark, 2) && !M.failed) || (printf("    letters that came after the last state are deleted, %d: another server, told %d\n", over, M.failed), false));
+        WAIT(settled() && !by_subject(id, "Came late"), 20);
+        LOCKED((X.stuck = true, new_mail("Came late", "late1@x.ge"), new_mail("Came later", "late2@x.ge"), 0));
+        engine_sync();
+        WAIT(settled() && by_subject(id, "Came late") && by_subject(id, "Came later"), 20);
+    }
+    X.omits = X.stuck = false;
+    WAIT(settled(), 20);
+    // All are deleted, and the server cannot say what has changed. Its mailboxes have names that are given once in the world: it is the same. Without such names nobody can tell (0), nor where they are others (2)
+    for (int way = 0; way < 3; way++) {
+        engine_remove_account(id);
+        wait_ms(300);
+        LOCKED((X.long_ids = way ? "-5f1c9a3e-77d2-4b06-8e41-c2d90ab3f6e8" : NULL, 0));
+        for (int i = 0; i < 2; i++) { char t[20], m_[20]; snprintf(t, sizeof t, "Once %d", i); snprintf(m_, sizeof m_, "once%d-%d", way, i); LOCKED(new_mail(t, m_)); }
+        id = engine_add_account("me@x.ge", "Me", SHORT, "me", "pw", false);
+        WAIT(settled() && by_subject(id, "Once 1") && *engine_store(id), 20);
+        snprintf(mark, sizeof mark, "%s", engine_store(id));
+        M.failed = 0;
+        LOCKED(S.down = 1000000); wait_ms(50);
+        only_these(NULL, 0);
+        LOCKED((X.forgets = true, X.long_ids = way == 2 ? "-0b7e42d1-93ac-4f58-a6d7-1e8c35f09b24" : X.long_ids, S.lines++, S.down = 0));
+        const bool same = same_mark(mark, 3);
+        CHECK(same == (way == 1) || (printf("    all deleted, and no changes, way %d: %s\n", way, same ? "the same" : "another one"), false));
+        WAIT(settled() && !by_subject(id, "Once 1"), 20);
+        LOCKED(X.forgets = false);
+    }
+    engine_remove_account(id);
+    wait_ms(300);
+    LOCKED((X.long_ids = NULL, 0));
+    // No letters, one contact, and the server cannot say anything of contacts: the mail comes all the same, at once. What was to be done to him waits, and is done as soon as it can be when somebody presses "Try again"
+    card_made("c0", "card0");
+    id = engine_add_account("me@x.ge", "Me", SHORT, "me", "pw", false);
+    WAIT(settled() && contact_named("card0") && *engine_store(id), 20);
+    const int trouble_ = atomic_load(&jmap_trouble);
+    for (int way = 0; way < 2; way++) { // 1: it stays so for longer than the ten minutes: the order waits all the same, that is said, and all else goes on
+        char said[30], subject[30];
+        snprintf(said, sizeof said, "{\"said%d\":true}", way); snprintf(subject, sizeof subject, "Comes meanwhile %d", way);
+        snprintf(mark, sizeof mark, "%s", engine_store(id));
+        M.failed = 0;
+        only_these(NULL, 0);
+        engine_sync();
+        WAIT(settled(), 20);
+        if (way) atomic_store(&jmap_trouble, 4);
+        LOCKED((X.cards_down = true, S.down = 1000000)); wait_ms(50);
+        engine_push(card_changes(id, "c0", said));
+        LOCKED((new_mail(subject, subject), S.lines++, S.down = 0));
+        engine_sync();
+        CHECK(IN_TIME(by_subject(id, subject), 6) || (printf("    no mail while it is in trouble with its contacts\n"), false));
+        star(number_of(subject));
+        CHECK(IN_TIME(LOCKED(S.mail[number_of(subject) - 1].flagged), 20) || (printf("    nor is anything done\n"), false));
+        snprintf(said, sizeof said, "\"said%d\"", way);
+        if (!way) {
+            for (double end = now_s() + 16; now_s() < end;) loop_step(.02); // nobody presses anything: the pauses grow
+            CHECK(engine_pending() == 1 && !M.failed && !card_says("A", "card0", said));
+            CHECK(account_get(id)->error && strstr(account_get(id)->error, "one of your changes")); // that it waits is said
+            LOCKED(X.cards_down = false);
+            engine_sync();
+            CHECK(IN_TIME(card_says("A", "card0", said), 3) || (printf("    \"Try again\" did not go at once\n"), false));
+        } else {
+            for (double end = now_s() + 14; now_s() < end;) loop_step(.02);
+            CHECK((!M.failed && engine_pending() == 1 && !card_says("A", "card0", said) && account_get(id)->error && strstr(account_get(id)->error, "one of your changes")) || (printf("    it is in trouble for long: told %d, %d wait, %s\n", M.failed, engine_pending(), account_get(id)->error), false));
+            LOCKED(new_mail("And after it", "after-it"));
+            engine_sync();
+            CHECK(IN_TIME(by_subject(id, "And after it"), 6));
+            LOCKED(X.cards_down = false);
+            CHECK(IN_TIME(card_says("A", "card0", said), 5));
+        }
+        engine_sync();
+        WAIT(settled(), 30);
+        CHECK(str_eq(engine_store(id), mark) && contact_named("card0") && there("A", "card0", NULL) == 1 && !M.failed);
+    }
+    atomic_store(&jmap_trouble, trouble_);
+    // It was in trouble while it was looked who answers there, and no order named anybody then. It is another server, and has somebody else under that name: what is ordered later is not done to him
+    M.failed = 0;
+    only_these(NULL, 0);
+    engine_sync();
+    WAIT(settled(), 20);
+    snprintf(mark, sizeof mark, "%s", engine_store(id));
+    LOCKED((X.cards_down = true, S.lines++, new_mail("Looked at in trouble", "in-trouble"), 0));
+    CHECK(IN_TIME(by_subject(id, "Looked at in trouble"), 10));
+    pthread_mutex_lock(&S.mu);
+    for (int i = 0; i < S.n_obj; i++) if (str_eq(S.obj[i].id, "c0")) free(S.obj[i].json), S.obj[i].json = xstrdup("{\"id\":\"c0\",\"uid\":\"stranger\",\"@type\":\"Card\",\"name\":{\"full\":\"stranger\"},\"addressBookIds\":{\"home\":true}}");
+    X.cards_down = false;
+    pthread_mutex_unlock(&S.mu);
+    engine_push(card_changes(id, "c0", "{\"wrong\":true}"));
+    CHECK((IN_TIME(M.failed, 20) && !card_says("A", "stranger", "wrong") && !same_mark(mark, 1)) || (printf("    done to a stranger: told %d\n", M.failed), false));
+    WAIT(settled(), 30);
+    // All of it is down for a while, and the pauses have grown: whoever presses "Try again", or comes back to the network, does not wait for the end of one
+    LOCKED((S.busy = 1000000, 0));
+    for (double end = now_s() + 20; now_s() < end;) loop_step(.02);
+    LOCKED((S.busy = 0, new_mail("Well again", "well-again"), 0));
+    wait_ms(50);
+    const double at = now_s();
+    engine_sync();
+    CHECK(IN_TIME(by_subject(id, "Well again"), 3) || (printf("    after %.1f s\n", now_s() - at), false));
+    for (int i = 0; i < 1000; i++) CHECK(jmap_backoff(30, 120) <= 180);
+    engine_stop(); model_clear(); loop_step(0);
+    for (int i = 0; i < S.n_obj; i++) free(S.obj[i].json);
+    free(S.last);
+    printf(bad ? "%d wrong\n" : "same: good\n", bad);
+    return bad != 0;
+}
+static Op *pair_brings(int from, int to, const char *jid, int n, int temp, const char *in, const char *was, bool copy);
+static Email *pair_mail_of(int account, int n);
+// Counter-tests of a second reader. Each way is a run of its own
+static int second_look(int way) {
+    extern atomic_int jmap_poll, jmap_trouble, jmap_busy;
+    char mark[40], jid[20];
+    Op *o;
+    jmap_poll = 1;
+    atomic_store(&jmap_busy, 15 * 60);
+    S.objects = S.no_events = true;
+    S.max_calls = 16;
+    #define VD_COMES() (id = engine_add_account("me@x.ge", "Me", "https://api.x.ge/session", "me", "pw", false))
+    #define MARKED() snprintf(mark, sizeof mark, "%s", engine_store(id))
+    #define STRANGER() do { pthread_mutex_lock(&S.mu); for (int i = 0; i < S.n_obj; i++) if (str_eq(S.obj[i].id, "c0")) free(S.obj[i].json), S.obj[i].json = xstrdup("{\"id\":\"c0\",\"uid\":\"stranger\",\"@type\":\"Card\",\"name\":{\"full\":\"stranger\"},\"addressBookIds\":{\"home\":true}}"); pthread_mutex_unlock(&S.mu); } while (0)
+    if (way == 1 || way == 2) { // set back to before its last letter; that one had no name, and as long a one has its id now. All others are as they were. 1: an order for it waits; 2: it is given later
+        new_mail("Old one", "old1@x.ge"); new_mail("Old two", "old2@x.ge");
+        const int bare = new_mail("Alarm", "")->id;
+        X.nameless = bare;
+        VD_COMES(); WAIT(settled() && by_subject(id, "Alarm") && *engine_store(id), 20);
+        MARKED();
+        snprintf(jid, sizeof jid, "e%d", bare);
+        LOCKED(S.down = 1000000); wait_ms(50);
+        if (way == 1) { o = on_mail(OP_KEYWORDS, jid); op_word(o, &o->add, &o->n_add, "$flagged"); engine_push(o); }
+        LOCKED((S.mail[bare - 1].other++, S.lines++, S.down = 0));
+        engine_sync();
+        if (way == 2) { // the one that is there now is shown, with its own time, and no order for it is given for the one before
+            WAIT(by_subject(id, "Alarm") && by_subject(id, "Alarm")->date == LOCKED(came_at(&S.mail[bare - 1])), 10);
+            CHECK(!LOCKED(S.mail[bare - 1].flagged) && !M.failed);
+            star(bare);
+            CHECK(IN_TIME(LOCKED(S.mail[bare - 1].flagged), 10) && !M.failed);
+            LOCKED(S.mail[bare - 1].flagged = false);
+        }
+        for (double end = now_s() + 4; now_s() < end;) engine_sync(), wait_ms(50);
+        CHECK(!LOCKED(S.mail[bare - 1].flagged) || (printf("    vd%d: done to another letter; told %d; mark %s\n", way, M.failed, str_eq(engine_store(id), mark) ? "the same" : "new"), false));
+        printf("    vd%d: flagged %d told %d %s mark %s\n", way, LOCKED(S.mail[bare - 1].flagged), M.failed, M.why, str_eq(engine_store(id), mark) ? "same" : "new");
+    }
+    if (way == 3) { // trouble that is long over, and nobody asked again; then a hiccup of a second when somebody changes a contact
+        card_made("c0", "card0");
+        VD_COMES(); WAIT(settled() && contact_named("card0") && *engine_store(id), 20);
+        jmap_poll = 3600;
+        for (double end = now_s() + 3; now_s() < end;) loop_step(.02); // the last round of the fast ones
+        atomic_store(&jmap_trouble, 5);
+        LOCKED((X.cards_down = true, S.lines++, new_mail("While in trouble", "wit"), 0));
+        CHECK(IN_TIME(by_subject(id, "While in trouble"), 10));
+        LOCKED(X.cards_down = false);
+        only_these(NULL, 0);
+        for (double end = now_s() + 7; now_s() < end;) loop_step(.02);
+        LOCKED(X.cards_down = true);
+        M.failed = 0;
+        engine_push(card_changes(id, "c0", "{\"said\":true}"));
+        for (double end = now_s() + 2; now_s() < end;) loop_step(.02);
+        LOCKED(X.cards_down = false);
+        WAIT(settled(), 30);
+        CHECK((!M.failed && card_says("A", "card0", "said")) || (printf("    vd3: given up at the first hiccup: told %d %s\n", M.failed, M.why), false));
+    }
+    if (way == 4) { // the right server: all letters deleted elsewhere, no changes to be had, in trouble with its contacts for longer than the limit. What waits is not thrown away, nor is the store
+        new_mail("Gone one", "g1@x.ge"); new_mail("Gone two", "g2@x.ge");
+        card_made("c0", "card0");
+        VD_COMES(); WAIT(settled() && by_subject(id, "Gone two") && contact_named("card0") && *engine_store(id), 20);
+        MARKED();
+        atomic_store(&jmap_trouble, 4);
+        LOCKED(S.down = 1000000); wait_ms(50);
+        o = card_changes(id, "c0", "{\"said\":true}"); engine_push(o);
+        only_these(NULL, 0);
+        LOCKED((X.forgets = X.cards_down = true, S.lines++, S.down = 0));
+        for (double end = now_s() + 12; now_s() < end;) engine_sync(), wait_ms(50);
+        const bool same = str_eq(engine_store(id), mark);
+        LOCKED(X.cards_down = false);
+        engine_sync(); WAIT(settled(), 60);
+        CHECK((same && card_says("A", "card0", "said")) || (printf("    vd4: taken for another server (%s), told %d %s\n", same ? "no" : "yes", M.failed, M.why), false));
+    }
+    if (way == 5) { // another server, in trouble with its contacts; no letters are known. The order to delete the mailbox b hits its mailbox b
+        card_made("c0", "card0");
+        LOCKED((S.b_can_go = true, 0));
+        VD_COMES(); WAIT(settled() && contact_named("card0") && *engine_store(id), 20);
+        LOCKED(S.down = 1000000); wait_ms(50);
+        o = op_new(OP_BOX_DEL, id); op_id(o, &o->jids, &o->n, id, "b"); o->kind = xstrdup(FOR_GOOD); engine_push(o);
+        LOCKED((({ SMail *m_ = new_mail("Theirs", "theirs@x.ge"); m_->in_b = true; }), X.cards_down = true, S.lines++, S.down = 0));
+        STRANGER();
+        for (double end = now_s() + 5; now_s() < end;) engine_sync(), wait_ms(50);
+        LOCKED(X.cards_down = false);
+        for (double end = now_s() + 5; now_s() < end;) engine_sync(), wait_ms(50);
+        CHECK(!LOCKED(S.b_gone) || (printf("    vd5: the mailbox of another server is deleted, told %d\n", M.failed), false));
+    }
+    if (way == 6) { // another server, in trouble with its contacts at first. A letter comes. Trouble over, new connections: the person of the old server must not stay on show
+        card_made("c0", "card0");
+        VD_COMES(); WAIT(settled() && contact_named("card0") && *engine_store(id), 20);
+        MARKED();
+        LOCKED(S.down = 1000000); wait_ms(50);
+        STRANGER();
+        LOCKED((X.cards_down = true, new_mail("Theirs", "theirs@x.ge"), S.lines++, S.down = 0));
+        IN_TIME(by_subject(id, "Theirs"), 10);
+        LOCKED(X.cards_down = false);
+        for (int i = 0; i < 3; i++) { LOCKED(S.lines++); for (double end = now_s() + 2; now_s() < end;) engine_sync(), wait_ms(50); }
+        CHECK((!contact_named("card0") && !str_eq(engine_store(id), mark)) || (printf("    vd6: two servers in one store: mark %s, the one of the old server is %s, that of the new %s\n", str_eq(engine_store(id), mark) ? "same" : "new", contact_named("card0") ? "shown" : "gone", contact_named("stranger") ? "shown" : "not shown"), false));
+    }
+    if (way == 7) { // names made of a path, as a server that reads folders makes them: another such server has the same ones
+        LOCKED((X.long_ids = "/INBOX.Projects.Kitchen", 0));
+        new_mail("Once 0", "o0"); new_mail("Once 1", "o1");
+        VD_COMES(); WAIT(settled() && by_subject(id, "Once 1") && *engine_store(id), 20);
+        MARKED();
+        LOCKED(S.down = 1000000); wait_ms(50);
+        only_these(NULL, 0);
+        LOCKED((X.forgets = true, S.lines++, S.down = 0));
+        CHECK(!same_mark(mark, 4) || (printf("    vd7: a path is taken for a name given once in the world\n"), false));
+    }
+    if (way == 8) { // names that are given once; all letters deleted, no changes, and in trouble with contacts, also with their changes: new mail has to come
+        LOCKED((X.long_ids = "-5f1c9a3e-77d2-4b06-8e41-c2d90ab3f6e8", 0));
+        new_mail("Once 0", "o0"); new_mail("Once 1", "o1");
+        card_made("c0", "card0");
+        VD_COMES(); WAIT(settled() && by_subject(id, "Once 1") && contact_named("card0") && *engine_store(id), 20);
+        MARKED();
+        LOCKED(S.down = 1000000); wait_ms(50);
+        only_these(NULL, 0);
+        LOCKED((X.forgets = X.cards_down = true, X.cards_mute = true, new_mail("Comes", "comes"), S.lines++, S.down = 0));
+        CHECK(IN_TIME(by_subject(id, "Comes"), 12) || (printf("    vd8: no mail comes\n"), false));
+        CHECK(str_eq(engine_store(id), mark));
+    }
+    if (way == 9) { // trouble, and two orders for one contact: the later one does not go first, also where somebody presses "Try again" in between
+        card_made("c0", "card0");
+        VD_COMES(); WAIT(settled() && contact_named("card0") && *engine_store(id), 20);
+        LOCKED(S.down = 1000000); wait_ms(50);
+        engine_push(card_changes(id, "c0", "{\"v\":1}"));
+        LOCKED((X.cards_down = true, S.lines++, S.down = 0));
+        for (double end = now_s() + 4; now_s() < end;) loop_step(.02);
+        engine_push(card_changes(id, "c0", "{\"v\":2}"));
+        for (double end = now_s() + 3; now_s() < end;) engine_sync(), wait_ms(50);
+        LOCKED(X.cards_down = false);
+        WAIT(settled(), 40);
+        CHECK((!M.failed && card_says("A", "card0", "\"v\":2")) || (printf("    vd9: told %d %s\n", M.failed, M.why), false));
+    }
+    if (way == 14) { // the disk is full, and a contact moves into the other account
+        card_made("c0", "card0");
+        VD_COMES();
+        const int other = engine_add_account("other@x.ge", "Other", "https://api.x.ge/session", "other", "pw", false);
+        WAIT(settled() && account_get(other) && account_get(other)->state == ACC_OK && account_get(other)->sync >= 1 && contact_named("card0"), 20);
+        atomic_store(&no_space, true); // writes_are(0) is a program that has ended: that one has no line either
+        engine_push(moves_beside(4200, id, other, "ContactCard", "c0"));
+        for (double end = now_s() + 4; now_s() < end;) engine_sync(), wait_ms(50);
+        printf("    vd14: %d in A, %d in Q, state of the other %d (well is %d), told %d %s\n", count_beside("A", "card0"), count_beside("Q", "card0"), account_get(other)->state, ACC_OK, M.failed, M.why);
+        CHECK(account_get(other)->state == ACC_OK);
+        atomic_store(&no_space, false);
+        for (double end = now_s() + 5; now_s() < end;) engine_sync(), wait_ms(50);
+        CHECK(!count_beside("A", "card0") && count_beside("Q", "card0") == 1 && !M.failed);
+        printf("    vd14: room again: %d in A, %d in Q, state %d\n", count_beside("A", "card0"), count_beside("Q", "card0"), account_get(other)->state);
+    }
+    if (way == 15) { // the server drops the mark and a part of the card, and the answer is lost
+        card_made("c0", "card0"); more_beside("\"mine\":true");
+        VD_COMES();
+        const int other = engine_add_account("other@x.ge", "Other", "https://api.x.ge/session", "other", "pw", false);
+        WAIT(settled() && account_get(other) && account_get(other)->state == ACC_OK && account_get(other)->sync >= 1 && contact_named("card0"), 20);
+        for (double end = now_s() + 20; now_s() < end;) { char *is = engine_object(id, "ContactCard", "c0"); const bool whole = is && strstr(is, "\"mine\""); free(is); if (whole) break; engine_sync(); wait_ms(100); }
+        LOCKED((S.card.how = CARD_DONE_LOST, S.card.destroy = false, S.card.nth = 1, S.card.times = S.card.after = 0, S.card.alters = 6, 0));
+        engine_push(moves_beside(4300, id, other, "ContactCard", "c0"));
+        for (double end = now_s() + 15; now_s() < end;) engine_sync(), wait_ms(50);
+        int shown = 0;
+        shown = contact_named("card0") != NULL;
+        printf("    vd15: %d in A, %d in Q, %d shown, told %d %s\n", count_beside("A", "card0"), count_beside("Q", "card0"), shown, M.failed, M.why);
+        CHECK(count_beside("A", "card0") == 0 && count_beside("Q", "card0") == 1 && !M.failed);
+    }
+    if (way == 11 || way == 12) { // as 5, and the program is started again in between (11); or it is the right server after all (12): then the mailbox goes when the trouble is over
+        card_made("c0", "card0");
+        LOCKED((S.b_can_go = true, 0));
+        VD_COMES(); WAIT(settled() && contact_named("card0") && *engine_store(id), 20);
+        LOCKED(S.down = 1000000); wait_ms(50);
+        o = op_new(OP_BOX_DEL, id); op_id(o, &o->jids, &o->n, id, "b"); o->kind = xstrdup(FOR_GOOD); engine_push(o);
+        LOCKED((new_mail("Theirs", "theirs@x.ge"), X.cards_down = true, S.lines++, S.down = 0));
+        if (way == 11) STRANGER();
+        CHECK(IN_TIME(by_subject(id, "Theirs"), 10));
+        for (double end = now_s() + 2; now_s() < end;) engine_sync(), wait_ms(50);
+        CHECK(!LOCKED(S.b_gone));
+        again();
+        for (double end = now_s() + 3; now_s() < end;) engine_sync(), wait_ms(50);
+        CHECK(!LOCKED(S.b_gone));
+        LOCKED(X.cards_down = false);
+        for (double end = now_s() + 6; now_s() < end;) engine_sync(), wait_ms(50);
+        CHECK((LOCKED(S.b_gone) == (way == 12) && M.failed == (way == 11)) || (printf("    vd%d: b is %s, told %d %s\n", way, LOCKED(S.b_gone) ? "gone" : "there", M.failed, M.why), false));
+    }
+    if (way == 10 || way == 13) { // 13: and the program is started again. A move whose answer is lost, and that never arrived; meanwhile another computer has moved the same card. Then it is taken back: that other one is not ours to delete
+        card_made("c0", "card0"); more_beside("\"mine\":true");
+        VD_COMES();
+        const int other = engine_add_account("other@x.ge", "Other", "https://api.x.ge/session", "other", "pw", false);
+        #define BOTH_ (settled() && account_get(other) && account_get(other)->state == ACC_OK && account_get(other)->sync >= 1)
+        WAIT(BOTH_ && contact_named("card0"), 20);
+        LOCKED((S.card.how = CARD_LOST, S.card.destroy = false, S.card.nth = 1, S.card.times = S.card.after = 0, 0));
+        engine_push(moves_beside(4100, id, other, "ContactCard", "c0"));
+        for (double end = now_s() + 20; now_s() < end && LOCKED(S.card.how);) usleep(500);
+        LOCKED(S.down = 1000000);
+        pthread_mutex_lock(&S.mu);
+        for (int i = 0; i < S.n_obj; i++) if (str_eq(S.obj[i].id, "c0")) S.obj[i].dead = true, S.obj_moves++;
+        pthread_mutex_unlock(&S.mu);
+        card_at("Q", "theirs", "card0"); more_beside("\"mine\":true,\"prodId\":\"Other program\"");
+        char *was = engine_move_back(other, "ContactCard", "#4100", id);
+        CHECK(was); free(was);
+        if (way == 13) wait_ms(1500), again();
+        LOCKED(S.down = 0);
+        for (double end = now_s() + 12; now_s() < end;) engine_sync(), wait_ms(100);
+        CHECK(count_beside("Q", "card0") == 1 || (printf("    vd10/13: what another computer has moved is deleted: %d in A, %d in Q, told %d %s\n", count_beside("A", "card0"), count_beside("Q", "card0"), M.failed, M.why), false));
+    }
+    if (way == 24) { // a letter is on its way into this account from another one, and behind the address is another server, in trouble with its contacts: the letter does not go there, and stays where it was
+        card_made("c0", "card0");
+        VD_COMES(); WAIT(settled() && contact_named("card0") && *engine_store(id), 20);
+        PAIR((pair_put(0, 1, 'i'), 0));
+        const int from = engine_add_account("me@pair.ge", "Pair", "https://pair.x.ge/session", "me", "pw", false);
+        WAIT(account_get(from) && account_get(from)->state == ACC_OK && pair_mail_of(from, 1), 20);
+        LOCKED(S.down = 1000000); wait_ms(50);
+        pair_brings(from, id, "p1", 1, 700, "b", "i", false);
+        LOCKED((X.cards_down = true, S.lines++, new_mail("Theirs", "theirs@x.ge"), S.down = 0));
+        STRANGER();
+        const int had = LOCKED(S.n);
+        CHECK(IN_TIME(by_subject(id, "Theirs"), 10));
+        for (double end = now_s() + 8; now_s() < end;) engine_sync(), wait_ms(50);
+        CHECK((LOCKED(S.n) == had && pair_has(0, 1, 'i') == 1 && !M.failed) || (printf("    vd24: brought to another server: %d new there, %d where it was, told %d\n", LOCKED(S.n) - had, pair_has(0, 1, 'i'), M.failed), false));
+        LOCKED(X.cards_down = false);
+        for (double end = now_s() + 8; now_s() < end;) engine_sync(), wait_ms(50);
+        CHECK((LOCKED(S.n) == had && pair_has(0, 1, 'i') == 1 && M.failed == 1) || (printf("    vd24, the trouble is over: %d new there, %d where it was, told %d %s\n", LOCKED(S.n) - had, pair_has(0, 1, 'i'), M.failed, M.why), false));
+    }
+    if (way == 25) { // the answer to a letter was lost, and then another server is there, in trouble with its contacts. It knows nothing of the letter: that is no reason to send it once more
+        extern atomic_int jmap_settle;
+        jmap_settle = 1;
+        card_made("c0", "card0");
+        VD_COMES(); WAIT(settled() && contact_named("card0") && *engine_store(id), 20);
+        M.sent_ok = M.sent_bad = in_doubt = 0;
+        LOCKED(S.no_record_at = 1);
+        post(9801, "Only once", "you@x.ge", NULL, false);
+        WAIT(given("you@x.ge Only once;") == 1, 10);
+        LOCKED(S.down = 1000000); wait_ms(50);
+        again();
+        STRANGER();
+        only_these(NULL, 0);
+        pthread_mutex_lock(&S.mu);
+        for (int i = 0; i < S.submissions; i++) S.sub_gone[i] = true;
+        S.no_record_at = 0, X.cards_down = true, S.lines++, S.down = 0;
+        pthread_mutex_unlock(&S.mu);
+        for (double end = now_s() + 10; now_s() < end;) engine_sync(), wait_ms(50);
+        CHECK((given("you@x.ge Only once;") == 1 && !M.sent_ok && !M.sent_bad) || (printf("    vd25: given %d times, sent %d, back %d\n", given("you@x.ge Only once;"), M.sent_ok, M.sent_bad), false));
+        LOCKED(X.cards_down = false);
+        CHECK((IN_TIME(M.sent_ok + M.sent_bad, 20) && given("you@x.ge Only once;") == 1 && in_doubt == 1) || (printf("    vd25, the trouble is over: given %d times, sent %d, back %d, in doubt %d %s\n", given("you@x.ge Only once;"), M.sent_ok, M.sent_bad, in_doubt, M.why), false));
+    }
+    if (way == 27) { // as 5, a letter of the other one has come, and then its session says nothing of contacts any more: that letter is no proof, and the mailbox stays. Nor is the order dropped
+        card_made("c0", "card0");
+        LOCKED((S.b_can_go = true, 0));
+        VD_COMES(); WAIT(settled() && contact_named("card0") && *engine_store(id), 20);
+        LOCKED(S.down = 1000000); wait_ms(50);
+        o = op_new(OP_BOX_DEL, id); op_id(o, &o->jids, &o->n, id, "b"); o->kind = xstrdup(FOR_GOOD); engine_push(o);
+        LOCKED((new_mail("Theirs", "theirs@x.ge"), X.cards_down = true, S.lines++, S.down = 0));
+        STRANGER();
+        CHECK(IN_TIME(by_subject(id, "Theirs"), 10));
+        LOCKED(S.objects = false);
+        again();
+        for (double end = now_s() + 5; now_s() < end;) engine_sync(), wait_ms(50);
+        CHECK((!LOCKED(S.b_gone) && !M.failed && engine_pending() == 1) || (printf("    vd27: b is %s, told %d %s\n", LOCKED(S.b_gone) ? "gone" : "there", M.failed, M.why), false));
+        LOCKED((S.objects = true, X.cards_down = false));
+        for (double end = now_s() + 8; now_s() < end;) engine_sync(), wait_ms(50);
+        CHECK((!LOCKED(S.b_gone) && M.failed == 1) || (printf("    vd27, it says it again: b is %s, told %d %s\n", LOCKED(S.b_gone) ? "gone" : "there", M.failed, M.why), false));
+    }
+    if (way == 26) { // a letter is written without a line, and then another server is there, in trouble with its contacts: it goes, once, and by the mailboxes of that one
+        card_made("c0", "card0");
+        LOCKED((X.long_ids = "-5f1c9a3e-77d2-4b06-8e41-c2d90ab3f6e8", 0));
+        VD_COMES(); WAIT(settled() && contact_named("card0") && *engine_store(id), 20);
+        LOCKED(S.down = 1000000); wait_ms(50);
+        M.sent_ok = M.sent_bad = in_doubt = 0;
+        post(9802, "Goes by theirs", "you@x.ge", NULL, false);
+        STRANGER();
+        LOCKED((X.stale = X.long_ids, X.long_ids = "-0b7e42d1-93ac-4f58-a6d7-1e8c35f09b24", X.cards_down = true, S.lines++, S.down = 0));
+        CHECK((IN_TIME(M.sent_ok + M.sent_bad, 20) && M.sent_ok == 1 && given("you@x.ge Goes by theirs;") == 1 && !LOCKED(X.stale_used)) || (printf("    vd26: sent %d, back %d %s, given %d, %d orders by old names\n", M.sent_ok, M.sent_bad, M.why, given("you@x.ge Goes by theirs;"), LOCKED(X.stale_used)), false));
+        LOCKED(X.stale = NULL);
+    }
+    engine_stop(); model_clear(); loop_step(0);
+    for (int i = 0; i < S.n_obj; i++) free(S.obj[i].json);
+    free(S.last);
+    printf(bad ? "vd%d: %d wrong\n" : "vd%d: good\n", way, bad);
+    return bad != 0;
 }
 // A server that answers otherwise than Stalwart, or has a trouble of its own that lasts: the mail goes on (820 to 824)
 static void star(int n) { char jid[20]; snprintf(jid, sizeof jid, "e%d", n); Op *o = on_mail(OP_KEYWORDS, jid); op_word(o, &o->add, &o->n_add, "$flagged"); engine_push(o); }
@@ -13985,7 +14522,7 @@ static int across_worse(void) { // what goes wrong between two accounts when the
     printf(bad ? "%d wrong\n" : "worse: good\n", bad);
     return bad != 0;
 }
-static void power_cut(void) { // of what was written into local.log and is not certain it leaves the last, and takes all before it
+static void power_cut(bool last) { // of what was written into local.log and is not certain it leaves the last, and takes all before it. last: false: that one as well
     PAIR(P.down = true); // nor does anything more reach the server
     writes_are(0);
     engine_stop(); model_clear(); loop_step(0);
@@ -13998,7 +14535,7 @@ static void power_cut(void) { // of what was written into local.log and is not c
     const int fd = open(path, O_WRONLY);
     static const char none[8192];
     enum { HEAD_ = 28 }; // as where a sector ends behind it: with the head gone as well, nothing after it would be read either, and the order would still stand
-    for (int i = 0; i + 1 < n_loose; i++) CHECK(loose_[i].n > HEAD_ && loose_[i].n <= sizeof none && syscall(SYS_pwrite64, fd, none, loose_[i].n - HEAD_, loose_[i].at + HEAD_) == (long)loose_[i].n - HEAD_);
+    for (int i = 0; i + last < n_loose; i++) CHECK(loose_[i].n > HEAD_ && loose_[i].n <= sizeof none && syscall(SYS_pwrite64, fd, none, loose_[i].n - HEAD_, loose_[i].at + HEAD_) == (long)loose_[i].n - HEAD_);
     close(fd);
     n_loose = 0;
 }
@@ -14130,7 +14667,7 @@ static int across(void) {
         atomic_store(&log_slow, 500);
         for (double end = now_s() + 20; now_s() < end && (jmap_db_has(jmap_ops_db(), order) || !jmap_db_kept(jmap_ops_db()));) usleep(500); // the window stands still, so that nothing else is written
         CHECK(!jmap_db_has(jmap_ops_db(), order));
-        power_cut();
+        power_cut(true);
         engine_start();
         WAIT(account_get(other_) && account_get(other_)->state == ACC_OK && pair_quiet() && !pair_marks(1, n, NULL) && pair_star(1, n), 30);
         CHECK((!pair_marks(1, n, NULL) && pair_star(1, n) && !M.failed && pair_has(1, n, 'e') == 1 && pair_has(0, n, 'i') == k) || (printf("    marks %d, star %d, told %d: %s\n", pair_marks(1, n, NULL), pair_star(1, n), M.failed, M.refused), false));
@@ -14159,28 +14696,31 @@ static int across(void) {
     o = pair_op(OP_KEYWORDS, me_, is9); op_word(o, &o->add, &o->n_add, "$flagged"); engine_push(o); // something else is written down in between
     orders_over(other_, deletes, 20);
     CHECK(order_kept(other_, brings));
-    power_cut();
+    power_cut(true);
     PAIR(P.mute_set = 0);
     engine_start();
     WAIT(account_get(other_) && account_get(other_)->state == ACC_OK && pair_quiet(), 30);
     wait_ms(4000);
     WAIT(pair_quiet(), 30);
     CHECK((!pair_has(1, 18, 0) && !pair_has(0, 18, 0)) || (printf("    here %d, there %d\n", pair_has(0, 18, 0), pair_has(1, 18, 0)), false));
-    printf("  only the order knows the letter, and that server has made it four bytes longer: it is no other mailbox for that\n");
-    PAIR((pair_put(0, 16, 'i'), P.odd = 16, true));
+    for (int late_ = 0; late_ < 2; late_++) { // 1: and it does not keep the time at which the letter came. It has no Message-ID either, and only the mark of the order says whose it is
+    const int n_ = 16 + 3 * late_;
+    printf("  only the order knows the letter, and that server has made it four bytes longer: it is no other mailbox for that%s\n", late_ ? ", nor for another time of arrival" : "");
+    PAIR((pair_put(0, n_, 'i'), P.odd = n_, true));
     engine_sync();
-    WAIT(pair_quiet() && pair_mail_of(me_, 16), 20);
-    pair_id(0, 16, is);
+    WAIT(pair_quiet() && pair_mail_of(me_, n_), 20);
+    pair_id(0, n_, is);
     M.failed = 0;
     PAIR(P.down = true);
     {
-        char text[300], json[300], ref[16] = "#716", name[60];
-        pair_text(16, text);
+        char text[300], json[300], ref[16], name[60];
+        pair_text(n_, text);
+        snprintf(ref, sizeof ref, "#%d", 716 + 100 * late_);
         o = op_new(OP_BRING, other_);
         op_id(o, &o->add, &o->n_add, other_, "e");
         op_moves(o, me_, is);
-        snprintf(json, sizeof json, "{\"subject\":\"Letter 16\",\"size\":%zu,\"date\":1709618828,\"boxes\":[\"i\"],\"on\":[],\"off\":[]}", strlen(text));
-        o->temp = 716, o->json = xstrdup(json);
+        snprintf(json, sizeof json, "{\"subject\":\"Letter %d\",\"size\":%zu,\"date\":%d,\"boxes\":[\"i\"],\"on\":[],\"off\":[]}", n_, strlen(text), late_ ? 1609618828 : 1709618828);
+        o->temp = 716 + 100 * late_, o->json = xstrdup(json);
         engine_push(o);
         Buf last_ = {0}, was_ = {0}, now_ = {0};
         if (jmap_db_get(jmap_ops_db(), "op-last", &last_)) snprintf(name, sizeof name, "op/%d/%.20s", other_, last_.p);
@@ -14191,7 +14731,7 @@ static int across(void) {
         CHECK(yet);
         if (yet) buf_fmt(&now_, "%.*s\"tried\":true%s", (int)(yet - was_.p), was_.p, yet + 13), jmap_db_put(jmap_ops_db(), name, now_.p, now_.n);
         pthread_mutex_lock(&P.mu); // it has got there
-        PairMail *there = pair_put(1, 16, 'e');
+        PairMail *there = pair_put(1, n_, 'e');
         snprintf(there->mark, 48, "$fosta-came-%llx", strtoull(last_.p ? last_.p : "0", NULL, 10));
         snprintf(is, sizeof is, "p%d", there->id);
         pthread_mutex_unlock(&P.mu);
@@ -14205,8 +14745,9 @@ static int across(void) {
     writes_are(-1);
     PAIR(P.down = false);
     engine_start();
-    WAIT(account_get(other_) && account_get(other_)->state == ACC_OK && pair_quiet() && pair_star(1, 16) && !pair_marks(1, 16, NULL), 40);
-    CHECK((!M.failed && pair_has(1, 16, 'e') == 1 && !pair_has(0, 16, 0) && pair_star(1, 16)) || (printf("    told %d times: %s; there %d, here %d, star %d\n", M.failed, M.refused, pair_has(1, 16, 'e'), pair_has(0, 16, 0), pair_star(1, 16)), false));
+    WAIT(account_get(other_) && account_get(other_)->state == ACC_OK && pair_quiet() && pair_star(1, n_) && !pair_marks(1, n_, NULL), 40);
+    CHECK((!M.failed && pair_has(1, n_, 'e') == 1 && !pair_has(0, n_, 0) && pair_star(1, n_)) || (printf("    told %d times: %s; there %d, here %d, star %d\n", M.failed, M.refused, pair_has(1, n_, 'e'), pair_has(0, n_, 0), pair_star(1, n_)), false));
+    }
     jmap_settle = settle;
     printf("  a star that was set before our own store had the letter does not come back when it is taken away, though the disk is full\n");
     PAIR((pair_put(0, 12, 'i'), true));
@@ -14605,7 +15146,7 @@ static void one_part(int n) {
     loop_step(0);
     model_clear();
 }
-static const char *const OTHERS[] = {"undone", "worse", "across", "files", "uids", "very", "way", "late", "nothing", "closing", "single", "pages", "peers", "list", "lost", "removed", "marks", "beside", "older", "record", "emptied", "onecard", "photos", "cards", "news", "strange", "proved", "availability", "old one", "old two"}; // the long ones first
+static const char *const OTHERS[] = {"undone", "worse", "across", "files", "uids", "very", "way", "late", "nothing", "closing", "single", "pages", "peers", "list", "lost", "removed", "marks", "beside", "older", "record", "emptied", "onecard", "same", "vd1", "vd2", "vd3", "vd4", "vd5", "vd6", "vd7", "vd8", "vd9", "vd10", "vd11", "vd12", "vd13", "vd14", "vd15", "vd24", "vd25", "vd26", "vd27", "photos", "cards", "news", "strange", "proved", "availability", "old one", "old two"}; // the long ones first
 static struct { const char *self, *dir; atomic_int next; pthread_mutex_t mu; } side = {.mu = PTHREAD_MUTEX_INITIALIZER};
 static void *side_run(void *none) {
     for (int i; (i = atomic_fetch_add(&side.next, 1)) < PARTS + COUNT(OTHERS);) {
@@ -14673,6 +15214,8 @@ int main(int argc, char **argv) {
     if (argc > 1 && str_eq(argv[1], "removed")) { M.thread = pthread_self(); loop_init(); return removed_wholly(); }
     if (argc > 1 && str_eq(argv[1], "peers")) { M.thread = pthread_self(); loop_init(); return sealed_peers(); }
     if (argc > 1 && str_eq(argv[1], "list")) { M.thread = pthread_self(); loop_init(); return unread_list(); }
+    if (argc > 1 && str_eq(argv[1], "same")) { M.thread = pthread_self(); loop_init(); return same_server(); }
+    if (argc > 1 && str_starts(argv[1], "vd")) { M.thread = pthread_self(); loop_init(); return second_look(atoi(argv[1] + 2)); }
     if (argc > 1 && str_eq(argv[1], "onecard")) { M.thread = pthread_self(); loop_init(); return one_contact(); }
     if (argc > 1 && str_eq(argv[1], "beside")) { M.thread = pthread_self(); loop_init(); return moves_back_beside(); }
     if (argc > 1 && str_eq(argv[1], "marks")) { M.thread = pthread_self(); loop_init(); return marks(); }

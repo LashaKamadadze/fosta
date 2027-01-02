@@ -69,12 +69,13 @@ typedef struct Wire {
 } Wire;
 
 // ── What is due ─────────────────────────────────────────────────
-typedef enum { EV_ARRIVES, EV_ANSWERS, EV_BREAKS, EV_WORK, EV_PUSH, EV_IDLE, EV_KINDS } EvKind;
+typedef enum { EV_ARRIVES, EV_ANSWERS, EV_BREAKS, EV_WORK, EV_PUSH, EV_IDLE, EV_OTHER, EV_KINDS } EvKind;
 typedef struct { i64 at; u64 order; EvKind kind; int wire; size_t n; void *data; } Ev;
 
 typedef struct Server Server; // jmap.c
 typedef struct Person Person; // person.c
 typedef struct Moves Moves;   // person.c
+typedef struct Things Things; // cards.h
 
 typedef struct {
     u64 seed, chance[R_COUNT];
@@ -93,6 +94,7 @@ typedef struct {
     int at;                          // SIM_AT=sent, back or gone: the power goes in the very moment in which "Sent to" is said, a letter opens again after Undo, or the person deletes his file. 1, 2, 3
     bool all_choices;                // SIM_CHOICES=1: every run is about the settings, the lock and the list of accounts (choices_play in person.c)
     bool all_moves;                  // SIM_MOVES=1: every run is about letters that go from one account into another (moves_play in person.c)
+    bool all_cards, all_events;      // SIM_CARDS=1, SIM_EVENTS=1: every run is about contacts, or events, in two accounts, and another computer writes into the same ones (cards.h)
     bool all_encrypt;                // SIM_ENCRYPT=1: every run is about the open version of a letter that is encrypted now
     bool all_files;                  // SIM_FILES=1: files in every run
     bool all_photos;                 // SIM_PHOTOS=1: and each is a photo that says where it was taken, which may never leave this computer

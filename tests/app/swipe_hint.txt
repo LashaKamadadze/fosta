@@ -10,9 +10,9 @@ never "Two fingers to the left do this too." alert
 key ctrl+z
 wait 200
 # The fingers scroll: there is one
-swipe "Amélie, me, The labels, round three" 0 40
+swipe "Amélie, me, The labels, round three" 0 20
 wait 400
-swipe "Amélie, me, The labels, round three" 0 -400
+swipe "Amélie, me, The labels, round three" 0 -200
 wait 400
 rclick "Bank of Rioni, Your card has been suspended"
 click "Archive" menuitem

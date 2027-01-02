@@ -307,7 +307,10 @@ static void derive(const char *use, const u8 *salt, size_t n, u8 out[32]) {
 // the front or the middle, or taken for those of another file. What is cut off at
 // the end looks like a crash, and cannot be told from one.
 // Text: records of op(1) key length(4) value length(4) key value.
-enum { HEAD = 32, FRAME = 28, TAG = 16, REC = 9, MAX_FRAME = 1 << 26, SMALL = 1 << 20, VERSION = 2 };
+#ifndef STORE_FRAME
+#define STORE_FRAME (1 << 26) // more than that is written in several frames. test_store_power.c has it done with a few KB
+#endif
+enum { HEAD = 32, FRAME = 28, TAG = 16, REC = 9, MAX_FRAME = STORE_FRAME, SMALL = 1 << 20, VERSION = 2 };
 #define FRAME_MAGIC 0x4D415246u
 
 #ifndef STORE_SPARE
@@ -318,7 +321,7 @@ enum { HEAD = 32, FRAME = 28, TAG = 16, REC = 9, MAX_FRAME = 1 << 26, SMALL = 1 
 #endif
 
 // What stands in line for the disk, see "In line"
-typedef struct { Db *s; u64 at; u8 *p; size_t n; bool all, before; char *gone, *path; int mode; u64 no, place, ino; i64 when, in_ram; FileDone done; void *user; } Job; // before: the run before left it, and may have got a piece of it onto the disk. gone: the kept file. path: a small one; without p it goes. at: of a frame; 0: this is an entry for the box, sealed
+typedef struct { Db *s; u64 at; u8 *p; size_t n; bool all, before, taken; char *gone, *path; int mode; u64 no, place, ino; i64 when, in_ram; FileDone done; void *user; } Job; // before: the run before left it, and may have got a piece of it onto the disk. taken: the last one with what came out of the box: nothing comes after it before it is certain. gone: the kept file. path: a small one; without p it goes. at: of a frame; 0: this is an entry for the box, sealed
 typedef struct { u64 hash; u64 at; u32 size; u32 frame; } Slot; // at: of the record within its frame's text; size 0: free, 1: deleted
 struct Db {
     pthread_mutex_t lock;   // stays where it is; jmap_db_unlock swaps all that follows
@@ -345,10 +348,11 @@ struct Db {
     atomic_ullong written, synced; // counted in writes that have gone to the file: so many are done, and so many of them are on the disk for certain. Only what was written before the sync began counts as that
     int together;           // jmap_db_together: whoever holds the lock is not done yet
     u64 dirt;               // while it is opened: up to there
-    bool foul;              // what stood behind its end may still be there, on the disk: nothing is written before that is certain (cleaned). Under the pen, or line_run
+    bool foul;              // what stood behind its end may still be there, on the disk, or what came out of the box is not there yet: nothing is written before that is certain (cleaned). Under the pen, or line_run
     bool torn;              // the end of the file was never finished: what stood there is not known
     char *early;            // keys that begin with this are too dear to be only in memory
     atomic_bool early_lost; // and yet one is: the disk did not take it
+    size_t early_merged;    // so much of that waited after it was put together last (jmap_db_settled). Under line_mu
     Buf together_early;     // those of them that were put between (s, true) and (s, false): one entry, when it ends
     Vec(char *) texts;      // decoded frames, until jmap_db_loaded
     Vec(u32) text_n;
@@ -365,7 +369,7 @@ struct Db {
 //   line_run            what stands in line goes to the disk: a store that is dear, the box, a kept file
 //   early_lock          the box
 //   sure_lock           is it on the disk: of local.log and the box, by their names
-//   key_lock, blob_lock, line_mu, and that of the loop: nothing is taken under these
+//   key_lock, blob_lock, line_mu, note_mu, and that of the loop: nothing is taken under these
 // Whoever only tries, and waits for nothing, cannot stand still: line_seen_to tries line_run with line_mu held, and lets go of that one while it waits for its turn (line_cv)
 // The one exception is the store that jmap_db_unlock has just opened (r): nobody else knows of it, and it has its pen and lock taken under the lock of the other one and under early_lock. It is not dear
 // yet, so none of it stands in line: whatever is done to it must not ask for line_run, which waits for early_lock (written_again)
@@ -385,41 +389,65 @@ static bool run_path(char out[1100], const char *what) { // one for each folder 
     snprintf(out, 1100, "%.800s/fosta-open/%016llx.%.200s", run, (unsigned long long)hash_str(dir_data()), what);
     return true;
 }
-static void unsure_note(const char *name, bool is) {
-    char p[1100], what[200];
-    snprintf(what, sizeof what, "%.150s.unsure", name);
-    if (!run_path(p, what)) return;
-    const int fd = is ? open(p, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600) : -1;
-    if (fd >= 0) close(fd); else if (!is) unlink(p);
+// Where no such file can be made (no inode is left there, no room, no such folder), the file itself says it, by a bit of its mode that nothing else uses: that needs neither, and the kernel forgets it
+// with the rest of the file. And within this run a list does, which needs nothing: whoever opens a store again, signed out and in, knows what was heard of it before
+#define UNSURE_BIT S_IXUSR
+static Vec(char *) unsure_ones; // paths, under note_mu
+static pthread_mutex_t note_mu = PTHREAD_MUTEX_INITIALIZER; // nothing is taken under it
+static char *log_path(const char *name);
+static bool unsure_listed(const char *path, int how) { // how: 0 asks, 1 puts it there, -1 takes it away
+    int at = 0;
+    pthread_mutex_lock(&note_mu);
+    while (at < unsure_ones.n && !str_eq(unsure_ones.v[at], path)) at++;
+    const bool is = at < unsure_ones.n;
+    if (is && how < 0) { free(unsure_ones.v[at]); vec_del(&unsure_ones, at); }
+    if (!is && how > 0) vec_push(&unsure_ones, xstrdup(path));
+    pthread_mutex_unlock(&note_mu);
+    return is;
 }
-static bool unsure_noted(const char *name) {
+static void unsure_note(const char *path, const char *name, bool is) {
     char p[1100], what[200];
+    struct stat st;
     snprintf(what, sizeof what, "%.150s.unsure", name);
-    return run_path(p, what) && !access(p, F_OK);
+    const bool run = run_path(p, what);
+    unsure_listed(path, is ? 1 : -1);
+    const int fd = is && run ? open(p, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600) : -1;
+    if (fd >= 0) close(fd);
+    else if (is) { if (chmod(path, 0600 | UNSURE_BIT) && errno != ENOENT) log_msg("store: nowhere can be noted that %s is not certain: %s", path, strerror(errno)); }
+    else {
+        if (run) unlink(p);
+        if (!stat(path, &st) && st.st_mode & UNSURE_BIT) chmod(path, 0600);
+    }
+}
+static bool unsure_noted(const char *path, const char *name) {
+    char p[1100], what[200];
+    struct stat st;
+    snprintf(what, sizeof what, "%.150s.unsure", name);
+    return unsure_listed(path, 0) || (run_path(p, what) && !access(p, F_OK)) || (!stat(path, &st) && st.st_mode & UNSURE_BIT);
 }
 static bool is_unsure(const Db *s) { return s->unsure || (atomic_load(&local_unsure) && str_eq(s->name, LOCAL)); }
 static void unsure_is(Db *s, bool is) {
-    if (is != is_unsure(s)) unsure_note(s->name, is);
+    if (is != is_unsure(s)) unsure_note(s->path, s->name, is);
     s->unsure = is;
     if (str_eq(s->name, LOCAL)) atomic_store(&local_unsure, is);
 }
 static bool store_sure(Db *s) { // what it lacks, if it was unsure, has been written once more before this. The pen is held
     const bool its = str_eq(s->name, LOCAL);
     if (its) pthread_mutex_lock(&sure_lock);
-    unsure_note(s->name, true); // before it is asked: whoever is killed while the disk hangs hears no answer, and nobody else gets that one
+    unsure_note(s->path, s->name, true); // before it is asked: whoever is killed while the disk hangs hears no answer, and nobody else gets that one
     const bool ok = !fdatasync(s->fd);
     s->unsure = !ok;
     if (its) atomic_store(&local_unsure, !ok);
-    if (ok) unsure_note(s->name, false);
+    if (ok) unsure_note(s->path, s->name, false);
     if (its) pthread_mutex_unlock(&sure_lock);
     return ok;
 }
 static bool name_sure(const char *path, const char *name, atomic_bool *unsure) { // false also when it has failed before
     pthread_mutex_lock(&sure_lock);
-    unsure_note(name, true); // as in store_sure
+    unsure_note(path, name, true); // as in store_sure
     if (!sync_path(path)) atomic_store(unsure, true);
     const bool ok = !atomic_load(unsure);
-    if (ok) unsure_note(name, false);
+    if (ok) unsure_note(path, name, false);
     pthread_mutex_unlock(&sure_lock);
     return ok;
 }
@@ -475,16 +503,24 @@ static bool record(const char *p, size_t left, char *op, const char **key, u32 *
     *val = p + REC + *kn;
     return true;
 }
-// What is written at once may be more than one frame takes. Then each but the last ends with this, and each but the first begins with it: they count all together, or none of them (read_log). For whoever does
-// not know of it it deletes what never was there
-static const char BELONGS[REC] = {'D'};
-static bool belongs(const char *text, size_t n, bool next) { // to the next one, or to the one before
+// What is written at once may be more than one frame takes. Then each but the last ends with a mark, and each but the first begins with one: they count all together, or none of them (read_log). For whoever does
+// not know of it it deletes what never was there: a key without a letter. Its value is the name of the group, by chance: after a power cut a frame of another history may stand beside one of these, with the
+// right number and the right length. A file of an older version has marks without one; whoever reads this one there looks only whether it is a mark
+enum { GROUP = 16 };
+typedef struct { bool is; u32 n; const char *of; } Mark;
+static Mark mark_of(const char *text, size_t n, bool next) { // to the next one, or to the one before
     char op;
     const char *key, *val;
     u32 kn, vn;
-    bool is = false;
-    for (size_t at = 0; record(text + at, n - at, &op, &key, &kn, &val, &vn) && (is = op == 'D' && !kn, next); at += REC + (size_t)kn + vn) {} // by the records: a value may end with the same bytes
-    return is;
+    Mark m = {0};
+    for (size_t at = 0; record(text + at, n - at, &op, &key, &kn, &val, &vn) && (m = op == 'D' && !kn ? (Mark){true, vn, val} : (Mark){0}, next); at += REC + (size_t)kn + vn) {} // by the records: a value may end with the same bytes
+    return m;
+}
+static bool one_group(Mark a, Mark b) { return a.is && b.is && a.n == b.n && !memcmp(a.of, b.of, a.n); }
+static void mark_add(Buf *out, const void *of, u32 n) {
+    u8 head[REC] = {'D'};
+    put32(head + 5, n);
+    buf_add(out, head, REC), buf_add(out, of, n);
 }
 static void index_frame(Db *s, u32 frame, const char *text, size_t n) {
     char op;
@@ -625,8 +661,9 @@ static bool read_log(Db *s, const u8 *file, size_t n) { // false: nothing of it 
     int good = 0;
     for (int turn = 0; turn < 2; turn++) for (int k = 0; k < count; k++) { // of those that belong together one is missing: what comes after it goes, then what stands before it
         const int i = turn ? count - 1 - k : k, by = turn ? i + 1 : i - 1;
-        if (!s->texts.v[i] || !belongs(s->texts.v[i], s->text_n.v[i], turn)) continue;
-        if (by >= 0 && by < count && s->texts.v[by] && get64(file + s->frames.v[by] + 8) + !turn == get64(file + s->frames.v[i] + 8) + turn) continue;
+        const Mark m = s->texts.v[i] ? mark_of(s->texts.v[i], s->text_n.v[i], turn) : (Mark){0};
+        if (!m.is) continue;
+        if (by >= 0 && by < count && s->texts.v[by] && get64(file + s->frames.v[by] + 8) + !turn == get64(file + s->frames.v[i] + 8) + turn && one_group(m, mark_of(s->texts.v[by], s->text_n.v[by], !turn))) continue;
         free(s->texts.v[i]), s->texts.v[i] = NULL;
     }
     for (int i = 0; i < count; i++) if (s->texts.v[i]) good = i + 1;
@@ -737,11 +774,11 @@ static Db *db_file(const char *name) { // the key is there
     unmap(m);
     if (readable && s->dirt) {
         end_clean(s, s->dirt);
-        const bool before = unsure_noted(name);
-        unsure_note(name, true);
-        if (fdatasync(s->fd)) unsure_is(s, s->foul = true); else if (!before) unsure_note(name, false); // for certain before anything is written there: else the next power cut may bring back what stood behind it, and frame_behind would find that
+        const bool before = unsure_noted(s->path, name);
+        unsure_note(s->path, name, true);
+        if (fdatasync(s->fd)) unsure_is(s, s->foul = true); else if (!before) unsure_note(s->path, name, false); // for certain before anything is written there: else the next power cut may bring back what stood behind it, and frame_behind would find that
     }
-    if (readable && unsure_noted(name)) unsure_is(s, s->foul = true); // the run before could not make it certain
+    if (readable && unsure_noted(s->path, name)) unsure_is(s, s->foul = true); // the run before could not make it certain
     if (readable) atomic_store(&s->written, 1); // what the run before wrote may never have got to the disk: whoever finds it done already and wants it certain has to ask for that
     if (!readable) {
         if (st.st_size > HEAD) { // not ours, or changed: keep it, and begin a new one
@@ -769,6 +806,8 @@ bool jmap_db_in_memory(Db *s) {
     return yes;
 }
 static bool early_take(Db *r, Db *s, const char *ours), line_seen_to(void);
+static void left_taken(void);
+static bool add_record(Db *s, char op, const char *key, const void *p, size_t n);
 static void own_moves(Db *from, Db *to);
 static void words_of(Db *s, Db *r, const char *ours, bool all) { // what was put into s with the keyring closed. all: also what does not begin with ours
     char op, k[1024];
@@ -779,7 +818,7 @@ static void words_of(Db *s, Db *r, const char *ours, bool all) { // what was put
         if (kn >= sizeof k || !e->size || e->at != at) continue;
         memcpy(k, key, kn);
         k[kn] = 0;
-        if (op == 'D') { if (str_starts(k, ours)) jmap_db_del(r, k); } // the box may not have it, for the disk was full
+        if (op == 'D') { if (str_starts(k, ours)) add_record(r, 'D', k, NULL, 0); } // the box may not have it, for the disk was full. Said also where r does not have it: what took it away there may be lost when the power goes, and this not
         else if (str_starts(k, ours) || (all && !jmap_db_has(r, k))) jmap_db_put(r, k, val, vn);
     }
 }
@@ -804,7 +843,9 @@ bool jmap_db_unlock(Db *s, const char *ours, const atomic_bool *stop) {
             pthread_mutex_unlock(&one);
             return false;
         }
+        r->together++; // what was written as one stays one, however much it is: more than a frame takes is split as a group
         words_of(s, r, ours, true);
+        r->together--;
         jmap_db_commit(r, true);
         // s becomes what r is; r takes the old content along. Others may be waiting for the lock, so nobody touches that
         enum { FROM = offsetof(Db, fd), REST = sizeof(Db) - FROM };
@@ -813,6 +854,9 @@ bool jmap_db_unlock(Db *s, const char *ours, const atomic_bool *stop) {
         memcpy((char *)s + FROM, (char *)r + FROM, REST);
         memcpy((char *)r + FROM, old, REST);
         own_moves(r, s); // what the disk did not take just now
+        pthread_mutex_lock(&early_lock); // whoever deletes a file may be in left_box
+        left_taken();
+        pthread_mutex_unlock(&early_lock);
         pthread_mutex_unlock(&s->lock);
         free_store(r);
     }
@@ -942,9 +986,11 @@ static char ram_name[1100]; // and where it lies: by the time it goes our folder
 static Vec(Job) refused; // under line_mu
 static double refused_at; // when it was tried last
 // And what it left of the stores and for the box. It stays in memory and in that file until it stands where it belongs: a store that is opened takes its frames from here (db_file), and the box gets
-// its entries before anybody reads it or adds to it (left_box)
+// its entries before anybody reads it or adds to it (left_box). What the box refuses in this run comes here as well, behind those, with its store (Job.s): the disk is full, and the program may be killed before there is room
 static Vec(Job) left; // under line_mu; path, ino and at: of a frame; at 0: for the box
 static atomic_int left_boxes;
+static Vec(i64) taken_ram; // where in that file the copies lie of what was for the box, and is in a frame that waits itself: where that one has no copy, for there is no room, these are all there is. Under line_mu
+static void taken_told(void);
 static void left_done(const char *path, u64 at, size_t n) { // so much stands there. The same frame may be in there twice, by itself and with those that follow it (ram_back)
     pthread_mutex_lock(&line_mu);
     for (int i = left.n; i-- > 0;) if (left.v[i].at >= at && left.v[i].at + left.v[i].n <= at + n && str_eq(left.v[i].path, path)) job_free(left.v[i]), vec_del(&left, i);
@@ -1034,6 +1080,7 @@ static bool ram_over(void) { // the disk has it all, but what it refused; or wha
         }
     } else unlink(ram_name);
     close(old);
+    taken_ram.n = 0; // the new file has the frames instead
     return true;
 }
 static void refused_less(const char *path) { for (int i = refused.n; i-- > 0;) if (!path || str_eq(refused.v[i].path, path)) job_free(refused.v[i]), vec_del(&refused, i); }
@@ -1069,9 +1116,53 @@ static void ram_all(void) { // what has no copy there yet, for there was no room
         if (ram_lacks(j) && !(j->at && gap) && !(anew && ram_passed(i))) ram_add(j);
         gap |= j->at && !j->in_ram;
     }
+    bool lacks = false;
+    for (int i = 0; taken_ram.n && i < line.n; i++) lacks |= ram_lacks(&line.v[i]);
+    if (!lacks) taken_told();
 }
 static void ram_told(const Job *j) { // the next start leaves it alone
     if (ram >= 0 && j->in_ram && !write_all(ram, &(u64){RAM_TOLD}, sizeof(u64), j->in_ram - 1 + (i64)offsetof(Ram, at))) log_msg("store: what the disk refused may come at the next start");
+}
+static void taken_told(void) { // killed before this the next run finds them in the list of what was taken (taken_in). After it nobody finds them, also no older version, which has no such list
+    for (int i = 0; i < taken_ram.n; i++) ram_told(&(Job){.in_ram = taken_ram.v[i]});
+    taken_ram.n = 0;
+}
+static void refused_by_box(void) { // the first one in line, under line_mu: it stays, in its order. One that has all in it takes the place of what this run has had refused before
+    const Job j = line.v[0];
+    const typeof(left) was = left;
+    int boxes = 1;
+    vec_del(&line, 0);
+    memset(&left, 0, sizeof left);
+    for (int i = 0; i < was.n; i++) if (was.v[i].at || was.v[i].s != j.s || !j.all) vec_push(&left, was.v[i]), boxes += !was.v[i].at;
+    vec_push(&left, j);
+    if (left.n == was.n + 1 || ram_over()) {
+        if (left.n < was.n + 1) for (int i = 0; i < was.n; i++) if (!was.v[i].at && was.v[i].s == j.s) job_free(was.v[i]);
+        free(was.v);
+    } else { // the file in memory has the others still
+        free(left.v), memcpy(&left, &was, sizeof left);
+        boxes = atomic_load(&left_boxes) + 1;
+        vec_push(&left, j);
+    }
+    size_t waits = 0;
+    for (int i = 0; j.all && i < left.n; i++) waits += !left.v[i].at && left.v[i].s == j.s ? left.v[i].n : 0;
+    if (j.all) j.s->early_merged = waits;
+    atomic_store(&left_boxes, boxes);
+    ram_all(); // killed now, the next run has it all the same
+}
+static void left_taken(void) { // early_lock is held. All that is for the box stands in the store by now: in its file, or in line for it
+    pthread_mutex_lock(&line_mu);
+    for (int i = 0; i < left.n;) { // the copies of these stay until the store has it, or what stands in line has all its own (taken_told)
+        if (left.v[i].at) { i++; continue; }
+        if (left.v[i].in_ram) vec_push(&taken_ram, left.v[i].in_ram);
+        job_free(left.v[i]), vec_del(&left, i);
+    }
+    atomic_store(&left_boxes, 0);
+    if (taken_ram.n && line.n) line_behind = true;
+    if (taken_ram.n) ram_all();
+    bool waits = false;
+    for (int i = 0; i < line.n && !waits; i++) waits = line.v[i].taken;
+    if (!waits) taken_told();
+    pthread_mutex_unlock(&line_mu);
 }
 static void line_up(Job j) {
     if (j.s && j.at) atomic_fetch_add(&j.s->late_n, 1);
@@ -1114,9 +1205,19 @@ static bool all_again(Db *s) { // from the kernel's memory, which still has it: 
     free(p);
     return ok;
 }
-static bool cleaned(Db *s) { return !s->foul || !(s->foul = !all_again(s) || fdatasync(s->fd)); }
+static bool cleaned(Db *s) {
+    if (!s->foul) return true;
+    const bool its = str_eq(s->name, LOCAL);
+    bool ok = all_again(s);
+    if (its) pthread_mutex_lock(&sure_lock); // as in store_sure. The note stays: whoever has the pen takes it away when he has asked as well
+    if (ok) unsure_note(s->path, s->name, true), ok = !fdatasync(s->fd);
+    if (!ok && its) atomic_store(&local_unsure, true);
+    if (its) pthread_mutex_unlock(&sure_lock);
+    return !(s->foul = !ok);
+}
 // All that stands there now is through. What comes meanwhile is for those who ask later: on a slow disk the line may not be empty for minutes, and nobody would ever hear that anything is certain
 static bool line_through(u64 till) { return !line.n || line.v[0].place > till; } // under line_mu
+static i64 wall(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (i64)t.tv_sec * 1000000000 + t.tv_nsec; }
 static bool line_seen_to(void) { // false: the disk does not take the first one
     pthread_mutex_lock(&line_mu);
     const u64 till = line_last;
@@ -1151,15 +1252,19 @@ static bool line_seen_to(void) { // false: the disk does not take the first one
             pthread_mutex_lock(&line_mu);
             if (why && (!j.done || j.mode & FILE_KEEP)) refuse(j);
             else if (why) ram_told(&line.v[0]); // he hears that it was not set, and a start after a kill does not set it all the same
+            for (int i = 1; i < line.n && !why; i++) if (line.v[i].path && str_eq(line.v[i].path, j.path)) line.v[i].when = wall(); // this very program has just written it: that is no reason to leave the next word alone (ram_small), also when the copy of this one has gone (ram_over)
             pthread_mutex_unlock(&line_mu);
         }
         else if (!j.at) {
             pthread_mutex_lock(&early_lock);
-            if (!j.p || !early_write(j.p, j.n)) lost_is(j.s, true); else if (j.all) lost_is(j.s, false); // all that it lacked is in there now
-            pthread_mutex_unlock(&early_lock);
+            const bool in = j.p && early_write(j.p, j.n);
+            if (!in) lost_is(j.s, true); else if (j.all) lost_is(j.s, false); // all that it lacked is in there now
             pthread_mutex_lock(&line_mu);
-            ram_told(&line.v[0]); // the box has it, or lacks it and gets all of them once more (jmap_db_settled). Behind what comes into the box from now on it would be an old word
+            if (in || !j.p) ram_told(&line.v[0]); // behind what comes into the box from now on it would be an old word
+            else refused_by_box(), pthread_cond_broadcast(&line_cv);
             pthread_mutex_unlock(&line_mu);
+            pthread_mutex_unlock(&early_lock);
+            if (j.p && !in) continue;
         }
         else {
             Db *s = j.s;
@@ -1168,7 +1273,9 @@ static bool line_seen_to(void) { // false: the disk does not take the first one
             if (!(ok = write_all(s->fd, j.p, j.n, (off_t)j.at))) { log_msg("store: cannot write %s: %s", s->path, strerror(errno)); break; }
             s->room = MAX(s->room, j.at + j.n);
             atomic_fetch_add(&s->written, 1);
+            s->foul |= j.taken;
             left_done(s->path, j.at, j.n);
+            if (j.taken) { pthread_mutex_lock(&line_mu); taken_told(); pthread_mutex_unlock(&line_mu); }
         }
         pthread_mutex_lock(&line_mu);
         vec_del(&line, 0);
@@ -1219,7 +1326,6 @@ static bool caught_up(void) { // is all of it on its way with the kernel? No loc
     pthread_mutex_unlock(&line_mu);
     return ok;
 }
-static i64 wall(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (i64)t.tv_sec * 1000000000 + t.tv_nsec; }
 static void small_up(const char *path, const void *p, size_t n, int mode, FileDone done, void *user) {
     u8 *own = NULL;
     if (p) own = xmalloc(n + 1), memcpy(own, p, n);
@@ -1257,6 +1363,7 @@ void mail_files_begin(void) {
 }
 void mail_files_drop(void) {
     pthread_mutex_lock(&line_run); // whoever is at one just now is through with it
+    pthread_mutex_lock(&early_lock); // and whoever is in left_box
     pthread_mutex_lock(&line_mu);
     for (int i = line.n; i-- > 0;) if (line.v[i].path) job_free(line.v[i]), vec_del(&line, i);
     refused_less(NULL);
@@ -1265,6 +1372,7 @@ void mail_files_drop(void) {
     if (!line.n) line_behind = false, ram_over();
     pthread_cond_broadcast(&line_cv);
     pthread_mutex_unlock(&line_mu);
+    pthread_mutex_unlock(&early_lock);
     pthread_mutex_unlock(&line_run);
 }
 void mail_files_end(double seconds) {
@@ -1332,6 +1440,7 @@ static void line_without(Db *s) { // it is closed, and the disk has not taken th
         vec_push(&left, j);
         vec_del(&line, i);
     }
+    for (int i = 0; i < left.n; i++) if (left.v[i].s == s) left.v[i].s = NULL; // what the box has refused
     ram_all();
     for (int i = 0; i < s->own.n; i++) job_free(s->own.v[i]);
     vec_free(&s->own);
@@ -1347,6 +1456,7 @@ static bool own_seen_to(Db *s) { // the pen is held, and the lock is not
         if (!j.p) return true;
         if (!cleaned(s) || !write_all(s->fd, j.p, j.n, (off_t)j.at)) { log_msg("store: cannot write %s: %s", s->path, strerror(errno)); return false; }
         atomic_fetch_add(&s->written, 1);
+        s->foul |= j.taken;
         left_done(s->path, j.at, j.n);
         pthread_mutex_lock(&line_mu);
         vec_del(&s->own, 0);
@@ -1388,7 +1498,8 @@ static bool line_merge(Db *s) { // the lock is held
         u32 size;
         if (j->s != s || !j->at) continue;
         if ((all = at < s->frames.n && s->frames.v[at] == j->at && open_frame(s->key, s->name, j->p, j->n, &text, &size))) {
-            if (i == first && belongs(text, size, false)) buf_add(&out, BELONGS, REC); // still
+            const Mark m = i == first ? mark_of(text, size, false) : (Mark){0};
+            if (m.is) mark_add(&out, m.of, m.n); // still
             last_words(s, text, size, (u32)at++, &out), wipe(text, size), free(text);
         }
         all &= out.n <= MERGED;
@@ -1434,6 +1545,8 @@ static bool write_pending(Db *s) {
     if (s->late_size && line_merge(s)) return true;
     if (s->late_size && s->late_size + s->pending.n > HEAP) { squeeze(s); return false; }
     s->heap = 0;
+    u8 group[GROUP];
+    if (s->pending.n > MAX_FRAME) random_bytes(group, GROUP);
     while (s->pending.n) {
         char op;
         const char *key, *val;
@@ -1442,10 +1555,10 @@ static bool write_pending(Db *s) {
         if (s->pending.n > MAX_FRAME) { // after a long time without room: in several
             size_t cut = 0;
             while (record(s->pending.p + cut, s->pending.n - cut, &op, &key, &kn, &val, &vn) && cut + REC + kn + vn <= MERGED) cut += REC + (size_t)kn + vn;
-            buf_add(&rest, BELONGS, REC);
+            mark_add(&rest, group, GROUP);
             buf_add(&rest, s->pending.p + cut, s->pending.n - cut);
             s->pending.n = cut;
-            buf_add(&s->pending, BELONGS, REC);
+            mark_add(&s->pending, group, GROUP);
         }
         const u64 at = s->end;
         size_t n;
@@ -1521,7 +1634,14 @@ static bool early_whole(int fd) { // half an entry, left by a crash or a power c
         if (get32(head) != EARLY_MAGIC || get32(head + 4) > st.st_size - at - EARLY_HEAD - TAG) break;
         at += EARLY_HEAD + (off_t)get32(head + 4) + TAG;
     }
-    return box_looked = at == st.st_size || !ftruncate(fd, at);
+    if (at == st.st_size) return box_looked = true;
+    // It is half an entry, or one in the middle is damaged and hides those behind it, which are whole. Nobody can open them now: what says how long it is, and has its end in the file, is taken for one and stays (early_next)
+    u8 *all = xmalloc((size_t)st.st_size);
+    const bool given = read_all(fd, all, (size_t)st.st_size, 0);
+    for (const u8 *p = all, *end = all + st.st_size; given && (p = memmem(p, (size_t)(end - p), &(u32){EARLY_MAGIC}, 4)); p++)
+        if (end - p >= EARLY_HEAD + TAG && get32(p + 4) <= end - p - EARLY_HEAD - TAG) at = MAX(at, p - all + EARLY_HEAD + (off_t)get32(p + 4) + TAG);
+    free(all);
+    return given && (box_looked = at == st.st_size || !ftruncate(fd, at));
 }
 static void early_text(Buf *out, char op, const char *key, const void *val, size_t n) {
     u8 head[REC] = {(u8)op};
@@ -1555,14 +1675,18 @@ static bool box_add(const u8 *e, size_t n) {
     int fd = open(early_path(p, "early.box"), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     struct stat st = {.st_size = -1};
     bool ok = fd >= 0 && early_whole(fd) && !fstat(fd, &st) && write(fd, e, n) == (ssize_t)n;
-    if (fd >= 0 && !ok && ftruncate(fd, st.st_size)) {} // half an entry would hide those after it
+    if (fd >= 0 && !ok && st.st_size >= 0 && ftruncate(fd, st.st_size)) box_looked = false; // half an entry would hide those after it: looked for again before the next one comes
     if (fd >= 0) close(fd);
     return ok;
 }
 static bool left_box(void) { // early_lock is held: what the last run left for it comes first. False: the disk does not take it
     char p[1100];
     Buf box = {0};
-    if (atomic_load(&left_boxes) && !read_file(early_path(p, BOX), &box) && errno != ENOENT) { buf_free(&box); return false; }
+    bool earlier = false; // what this run has is not in there
+    pthread_mutex_lock(&line_mu);
+    for (int i = 0; i < left.n; i++) earlier |= !left.v[i].at && !left.v[i].s;
+    pthread_mutex_unlock(&line_mu);
+    if (earlier && !read_file(early_path(p, BOX), &box) && errno != ENOENT) { buf_free(&box); return false; }
     while (atomic_load(&left_boxes)) {
         pthread_mutex_lock(&line_mu);
         int i = 0;
@@ -1571,7 +1695,12 @@ static bool left_box(void) { // early_lock is held: what the last run left for i
         pthread_mutex_unlock(&line_mu);
         if (j.p && !(box.n && memmem(box.p, box.n, j.p, j.n)) && !box_add(j.p, j.n)) { buf_free(&box); return false; } // that program may have got further than its file in memory says. All of it: a piece goes (early_whole)
         pthread_mutex_lock(&line_mu);
-        if (j.p) job_free(j), vec_del(&left, i);
+        if (j.p) {
+            for (i = 0; left.v[i].p != j.p;) i++; // a frame before it may have gone meanwhile (left_done), and its store may have been closed (line_without)
+            if (left.v[i].s && j.all) lost_is(left.v[i].s, false); // all that it lacked is in there now
+            ram_told(&left.v[i]); // else the next run would bring it behind what has come since, or after the box has been taken and is gone
+            job_free(j), vec_del(&left, i);
+        }
         pthread_mutex_unlock(&line_mu);
         atomic_fetch_sub(&left_boxes, 1);
     }
@@ -1632,8 +1761,10 @@ static bool ram_newer(const Buf *b, size_t at, const Ram *h, const char *path) {
 }
 static void ram_back(void) { // once, before there are other threads: they would take what this run puts there for what the last one left
     Buf b = {0};
+    char *log = log_path(LOCAL), box[1100];
+    atomic_store(&local_unsure, unsure_noted(log, LOCAL)), atomic_store(&box_unsure, unsure_noted(early_path(box, BOX), BOX));
+    free(log);
     if (!run_path(ram_name, "line")) return;
-    atomic_store(&local_unsure, unsure_noted(LOCAL)), atomic_store(&box_unsure, unsure_noted(BOX));
     const int fd = open(ram_name, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB) && read_file(ram_name, &b)) {
         pthread_mutex_lock(&early_lock);
@@ -1703,7 +1834,7 @@ static bool early_add(char op, const char *key, const void *val, size_t n) { // 
 static bool early_sure(const char *path, Map m) { // early_lock is held. Once the disk has failed with it only a new file helps
     if (!atomic_load(&box_unsure) && name_sure(path, BOX, &box_unsure)) return true;
     if (!write_file(path, m.p, m.n, 0600) || !names_sure(dir_data())) return false;
-    atomic_store(&box_unsure, false), unsure_note(BOX, false);
+    atomic_store(&box_unsure, false), unsure_note(path, BOX, false);
     return true;
 }
 static bool box_sure(void) { // with its name: it may be new
@@ -1714,7 +1845,7 @@ static bool box_sure(void) { // with its name: it may be new
     pthread_mutex_lock(&early_lock);
     Map m = map_ours(p);
     const bool none = !m.p && (stat(p, &st) ? errno == ENOENT : !st.st_size), ok = none || (m.p && early_sure(p, m));
-    if (none) atomic_store(&box_unsure, false), unsure_note(BOX, false);
+    if (none) atomic_store(&box_unsure, false), unsure_note(p, BOX, false);
     unmap(m);
     pthread_mutex_unlock(&early_lock);
     return ok;
@@ -1734,6 +1865,17 @@ static char *early_open(Map m, size_t at, const u8 secret[32], const u8 public[3
     wipe(shared, 32); wipe(seal, 32);
     if (!ok) free(text), text = NULL;
     return (char *)text;
+}
+static char *early_next(Map m, size_t *at, const u8 secret[32], const u8 public[32], u32 *tn, int *closed) { // the next one from there on that opens, and where it is; malloc'd. NULL: there is none. One that is damaged says nothing true about how long it is: what comes behind it is looked for by its sign (as frame_behind does). closed: counts those
+    bool passed = false;
+    for (const u8 *p; m.n > *at && m.n - *at >= EARLY_HEAD + TAG; *at = (size_t)(p - m.p)) {
+        const bool whole = early_entry(m, *at);
+        char *text = whole ? early_open(m, *at, secret, public, tn) : NULL;
+        if (text) { *closed += passed; return text; }
+        passed = true;
+        if (!(p = memmem(m.p + *at + 1, m.n - *at - 1, &(u32){EARLY_MAGIC}, 4))) { *closed += whole; break; } // else it is half of one, at the end
+    }
+    return NULL;
 }
 // Files of the box: which entry has the one that counts. After early_take those that the disk did not take: the box stays for them, and they are read from there
 typedef struct { char *key; size_t at; bool before, gone; } Boxed; // before: this entry was taken by an earlier run. gone: deleted since, and the full disk has not let the box know
@@ -1765,7 +1907,6 @@ static bool boxed_find(const char *name, Buf *out) { // out may be NULL
     unmap(m);
     return ok;
 }
-static bool add_record(Db *s, char op, const char *key, const void *p, size_t n);
 static bool same_again(Db *r, const char *key) { // the word on it that stands now. False: it cannot be read
     Buf b = {0};
     const bool has = jmap_db_has(r, key), ok = !has || jmap_db_get(r, key, &b);
@@ -1773,53 +1914,77 @@ static bool same_again(Db *r, const char *key) { // the word on it that stands n
     buf_wipe(&b);
     return ok;
 }
+// Which entries were taken stands behind the 1 as well, as one name that no file has: a sign, and the first bytes of each one's key. So it is known of each by itself, whatever has become of the first or
+// the last one of them. A version that does not know of it passes over it
+enum { TAKEN_SIGN = 1, TAKEN_EACH = 16 };
+static void taken_name(const u8 *entry, char out[TAKEN_EACH + 1]) { for (int i = 0; i < TAKEN_EACH / 2; i++) snprintf(out + 2 * i, 3, "%02x", entry[8 + i]); }
+static const char *taken_list(const Buf *mark) { // NULL: an older version has written it
+    for (size_t n = 65; n < mark->n; n += strlen(mark->p + n) + 1) if (mark->p[n] == TAKEN_SIGN) return mark->p + n + 1;
+    return NULL;
+}
+static bool taken_in(const char *list, const u8 *entry) {
+    char name[TAKEN_EACH + 1];
+    taken_name(entry, name);
+    for (const char *const end = list + strlen(list); end - list >= TAKEN_EACH; list += TAKEN_EACH) if (!memcmp(list, name, TAKEN_EACH)) return true;
+    return false;
+}
 static bool early_take(Db *r, Db *s, const char *ours) { // the key is there: everything into its place, in order; early_lock is held. False: the disk fails, and nothing is taken yet
     char p[1100], out[1100], k[1024];
-    if (!left_box()) return false;
+    left_box(); // what the full disk does not take now is read from where it waits, behind what is in the box: there is room put by in the store, and none in the box
     Map m = map_ours(early_path(p, "early.box"));
     struct stat st;
-    if (!m.p && (stat(p, &st) ? errno == ENOENT : !st.st_size)) { atomic_store(&box_taken, true); return true; }
-    if (!m.p) return false; // it is there and cannot be read just now: what it says would be done a second time by the next run
+    if (!m.p && (stat(p, &st) ? errno != ENOENT : st.st_size)) return false; // it is there and cannot be read just now: what it says would be done a second time by the next run
+    if (!m.p && !atomic_load(&left_boxes)) { atomic_store(&box_taken, true); return true; }
     if (!x25519) { unmap(m); return true; }
-    if (!early_sure(p, m)) { log_msg("store: the box cannot be brought to the disk: %s", strerror(errno)); unmap(m); return false; }
+    if (m.p && !early_sure(p, m)) { log_msg("store: the box cannot be brought to the disk: %s", strerror(errno)); unmap(m); return false; }
     u8 secret[32], public[32];
     int taken = 0, closed = 0;
-    size_t from = 0, last = SIZE_MAX;
-    Buf mark = {0};
+    size_t from = 0;
+    Buf mark = {0}, list = {0};
     if (!jmap_db_get(r, EARLY_TAKEN, &mark) && jmap_db_has(r, EARLY_TAKEN)) { unmap(m); return false; } // it cannot be read just now: all of the box would be done once more
     early_secret(secret, public);
     early_path(out, "out");
-    const bool known = mark.n >= 64 && m.n >= EARLY_HEAD && !memcmp(m.p + 8, mark.p, 32);
-    if (known) {
-        from = m.n;
-        for (size_t at = 0, n; (n = early_entry(m, at)); at += n) if (!memcmp(m.p + at + 8, mark.p + 32, 32)) from = at + n;
-    }
+    const u8 *const upto = mark.n >= 64 && m.p ? memmem(m.p, m.n, mark.p + 32, 32) : NULL, *last = NULL;
+    const bool known = mark.n >= 64 && m.n >= EARLY_HEAD && (upto || !memcmp(m.p + 8, mark.p, 32));
+    const char *const before = taken_list(&mark);
+    if (known) from = upto ? (size_t)(upto - m.p) : m.n;
+    Vec(Map) all = {0}; // the box, and each that waits
+    bool others = false; // one of these is of an earlier run: nobody else has it
+    vec_push(&all, m);
+    pthread_mutex_lock(&line_mu);
+    for (int i = 0; i < left.n; i++) if (!left.v[i].at && left.v[i].p) { u8 *own = xmalloc(left.v[i].n); memcpy(own, left.v[i].p, left.v[i].n); vec_push(&all, ((Map){own, left.v[i].n})); others |= left.v[i].s != s; }
+    pthread_mutex_unlock(&line_mu);
     while (boxed.n) boxed_del(boxed.n - 1);
     // What an earlier run took of it may not be on the disk yet, and may be lost when the power goes; and then the word on how far the box was taken must not be there without it. So it is said once more with that
     const bool sure = jmap_db_commit(r, true);
     bool unread = false;
     r->together++; // all of it, and how far that was, are one. Nobody else knows of r
-    for (size_t at = 0, size; (size = early_entry(m, at)); at += size) {
+    buf_ch(&list, TAKEN_SIGN);
+    for (int part = 0; part < all.n; part++) {
+        const Map its = all.v[part];
         u32 tn, kn, vn;
         const char *key, *val;
-        char op, *text = early_open(m, at, secret, public, &tn);
-        const bool now = at >= from;
-        if (!text || !record(text, tn, &op, &key, &kn, &val, &vn)) closed++;
-        else for (size_t in = 0; record(text + in, tn - in, &op, &key, &kn, &val, &vn); in += REC + (size_t)kn + vn) { // more than one: they belong together
-            if (kn >= sizeof k) { closed++; continue; }
-            memcpy(k, key, kn);
-            k[kn] = 0;
-            if (op == 'P' && now) jmap_db_put(r, k, val, vn);
-            else if (op == 'D' && now) jmap_db_del(r, k);
-            else if ((op == 'P' || op == 'D') && !sure) unread |= !same_again(r, k);
-            else if (op == 'F' || op == 'G' || op == 'N') boxed_drop(k); // the last word counts
-            if (op == 'F') vec_push(&boxed, ((Boxed){xstrdup(k), at, !now, false}));
-            if (op == 'G' && now) file_del(out, k);
-            taken += now;
+        char op, *text, name[TAKEN_EACH + 1];
+        for (size_t at = 0; (text = early_next(its, &at, secret, public, &tn, &closed)); at += EARLY_HEAD + (size_t)tn + TAG) {
+            const bool now = before ? !taken_in(before, its.p + at) : part || at >= from;
+            if (!record(text, tn, &op, &key, &kn, &val, &vn)) closed++;
+            else for (size_t in = 0; record(text + in, tn - in, &op, &key, &kn, &val, &vn); in += REC + (size_t)kn + vn) { // more than one: they belong together
+                if (kn >= sizeof k) { closed++; continue; }
+                memcpy(k, key, kn);
+                k[kn] = 0;
+                if (op == 'P' && now) jmap_db_put(r, k, val, vn);
+                else if (op == 'D' && now) add_record(r, 'D', k, NULL, 0); // as in words_of
+                else if ((op == 'P' || op == 'D') && !sure) unread |= !same_again(r, k);
+                else if (op == 'F' || op == 'G' || op == 'N') boxed_drop(k); // the last word counts
+                if (op == 'F' && !part) vec_push(&boxed, ((Boxed){xstrdup(k), at, !now, false}));
+                if (op == 'G' && now) file_del(out, k);
+                taken += now;
+            }
+            wipe(text, tn);
+            free(text);
+            taken_name(its.p + at, name), buf_str(&list, name);
+            if (!part || !m.p) last = its.p + at + 8; // an older version goes by this one: the last one of the box, or where there is none of those that will make a new one
         }
-        if (text) wipe(text, tn);
-        free(text);
-        last = at;
     }
     if (s->early_lost) words_of(s, r, ours, false); // the box refused something: that an order was taken back, perhaps. It comes with the order, or a kill in between would leave that alone
     bool files = false;
@@ -1843,27 +2008,38 @@ static bool early_take(Db *r, Db *s, const char *ours) { // the key is there: ev
     }
     if (unread || (files && !(names_sure(out) && names_sure(dir_data())))) { // before the box goes, which has them too
         log_msg("store: what the box has is not on the disk for certain: %s", strerror(errno));
-        r->together--, buf_free(&mark), buf_free(&lacks), wipe(secret, 32), unmap(m);
+        r->together--, buf_free(&mark), buf_free(&lacks), buf_free(&list), wipe(secret, 32), unmap(m);
+        for (int i = 1; i < all.n; i++) free((u8 *)all.v[i].p);
+        vec_free(&all);
         return false;
     }
-    if (last != SIZE_MAX) {
+    if (last) {
         Buf now = {0};
-        buf_add(&now, m.p + 8, 32), buf_add(&now, m.p + last + 8, 32), buf_ch(&now, 1);
+        buf_add(&now, m.p ? m.p + 8 : last, 32), buf_add(&now, last, 32), buf_ch(&now, 1);
         if (lacks.n) buf_add(&now, lacks.p, lacks.n);
+        buf_add(&now, list.p, list.n + 1); // with its NUL
         jmap_db_put(r, EARLY_TAKEN, now.p, now.n);
         buf_free(&now);
     }
     r->together--;
     buf_free(&mark);
     buf_free(&lacks);
+    buf_free(&list);
     wipe(secret, 32);
+    const bool box = m.p;
     unmap(m);
+    for (int i = 1; i < all.n; i++) free((u8 *)all.v[i].p);
+    vec_free(&all);
+    const bool kept = jmap_db_commit(r, true), there = !atomic_load(&r->late_n);
+    if (!there && r->own.n) r->own.v[r->own.n - 1].taken = true; // nobody else knows of r
+    if ((!there && others) || r->pending.n) return false; // the store takes nothing either: what is of an earlier run waits where it is. Or it is too much for the line (HEAP), and killed then nobody would have it
+    if (there) left_taken();
     atomic_store(&boxed_left, boxed.n);
     atomic_store(&box_taken, true);
     log_msg("store: %d entries from before the key was there, %d that do not open, %d files that the disk does not take", taken, closed, boxed.n);
-    const bool kept = jmap_db_commit(r, true);
-    if (r->pending.n) buf_add(&r->untold, r->pending.p, r->pending.n);
-    if (!kept || boxed.n) return true; // the box stays, and is looked at again
+    if (!kept && there) r->foul = true; // the box stays. What is written from now on must not outlive a power cut without what came out of it: the next run would take that once more, and lay it over what is newer
+    if (!kept || boxed.n) return true; // it is looked at again
+    if (!box) return true;
     if (closed) set_aside(p); else unlink(p);
     names_sure(dir_data());
     return true;
@@ -2079,8 +2255,19 @@ bool jmap_db_settled(Db *s) {
     if (!s) return true;
     refused_again();
     if (!jmap_db_in_memory(s)) return jmap_db_commit(s, atomic_load(&local_unsure) && str_eq(s->name, LOCAL)); // till it is written once more nothing counts as certain (mail_to_disk)
+    pthread_mutex_lock(&early_lock);
+    bool room = left_box(); // first what it has refused
+    pthread_mutex_unlock(&early_lock);
     pthread_mutex_lock(&s->lock);
-    if (s->early_lost) { // all of them again, in their order and as one: what is in the box twice does no harm
+    if (!room) {
+        size_t waits = 0;
+        pthread_mutex_lock(&line_mu);
+        ram_all(); // there may be room by now
+        for (int i = 0; i < left.n; i++) waits += !left.v[i].at && left.v[i].s == s ? left.v[i].n : 0;
+        room = waits > FEW + 2 * s->early_merged; // not without end: of several versions of a record only the last one is needed (refused_by_box)
+        pthread_mutex_unlock(&line_mu);
+    }
+    if (room && s->early_lost) { // all of them again, in their order and as one: what is in the box twice does no harm
         char op, k[1024];
         const char *key, *val;
         u32 kn, vn;
@@ -2140,6 +2327,7 @@ bool jmap_db_get(Db *s, const char *key, Buf *out) {
 }
 void jmap_db_close(Db *s) {
     if (!s) return;
+    if (atomic_load(&s->early_lost)) jmap_db_settled(s); // there is no later
     jmap_db_commit(s, true);
     pthread_mutex_lock(&s->lock);
     if (s->dear && s->fd >= 0 && s->pending.n && !s->broken) s->late_size = 0, write_pending(s); // it was too much for the line (HEAP). There is no later any more: now all of it goes there, and with it to the next start
@@ -2171,7 +2359,9 @@ void jmap_db_remove(const char *name) { // with what was once set aside of it
         unlink(p);
     }
     if (d) closedir(d);
-    unsure_note(name, false);
+    char *log = log_path(name);
+    unsure_note(log, name, false);
+    free(log);
 }
 
 // ── Blobs ───────────────────────────────────────────────────────

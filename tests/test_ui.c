@@ -970,8 +970,8 @@ static void test_scroll(void) {
     wheel(120, false, false);
     CHECK(offset < 60, "a wheel step is eased: %.1f", offset);
     float last = offset;
-    for (int i = 0; i < 60 && ui->s->was_moving; i++) { step(1 / 60.0); CHECK(offset >= last && offset <= 120, "steadily: %.1f", offset); last = offset; }
-    CHECK(ui_near(offset, 120), "and exact: %.2f", offset);
+    for (int i = 0; i < 60 && ui->s->was_moving; i++) { step(1 / 60.0); CHECK(offset >= last && offset <= 210, "steadily: %.1f", offset); last = offset; }
+    CHECK(ui_near(offset, 210), "and exact: %.2f", offset); // 1.75 times what the wheel says
     // The same way at another frame rate
     float slow, fast;
     *ui_scroll_offset(ui, ID("list")) = 0; step(1 / 60.0); step(1 / 60.0);
@@ -992,11 +992,11 @@ static void test_scroll(void) {
     row_clicked = -1;
     click(100, 215);
     CHECK(row_clicked == -1, "clipped rows are not there: %d", row_clicked);
-    // Fingers: one to one, then momentum
+    // Fingers on a touchpad: twice their way, then momentum. On the screen it is one to one (touched)
     move(100, 100);
     float a = offset;
     for (int i = 0; i < 6; i++) wheel(12, true, false);
-    CHECK(ui_near(offset - a, 72) || ui_near(offset - a, 60), "with the fingers: %.1f", offset - a);
+    CHECK(ui_near(offset - a, 144) || ui_near(offset - a, 120), "with the fingers: %.1f", offset - a);
     settle(.05);
     a = offset;
     for (int i = 0; i < 6; i++) wheel(12, true, false);
@@ -1008,6 +1008,15 @@ static void test_scroll(void) {
     wheel(12, true, false); fake += .5; wheel(0, true, true);
     a = offset; settle(1);
     CHECK(ui_near(offset, a), "fingers that rested before lifting leave it where it is");
+    // At the very end, and the fingers turn round: it goes with them, and does not glide back against them
+    for (int way = 0; way < 2; way++) {
+        *ui_scroll_offset(ui, ID("list")) = way ? 0 : 1e6f; settle(1);
+        const float end = offset, back = way ? 1 : -1;
+        for (int i = 0; i < 4; i++) wheel(-4 * back, true, false);
+        for (int i = 0; i < 1; i++) wheel(back, true, false);
+        wheel(0, true, true); settle(3);
+        CHECK((offset - end) * back >= 2, "turned round at the %s: %.1f from there", way ? "beginning" : "end", (offset - end) * back);
+    }
     // Keys
     move(200, 280);
     key(KEY_HOME, 0); settle(3);
@@ -1041,7 +1050,7 @@ static void test_scroll(void) {
     ui->reduce_motion = true;
     *ui_scroll_offset(ui, ID("list")) = 0; step(.02);
     wheel(120, false, false); step(.02);
-    CHECK(ui_near(offset, 120), "with reduced motion at once: %.1f", offset);
+    CHECK(ui_near(offset, 210), "with reduced motion at once: %.1f", offset);
 }
 // Nothing is drawn while the pointer rests on the bar, and it goes some time after the pointer has left
 static void test_bar_rests(void) {
@@ -1073,10 +1082,10 @@ static void nested_view(void) {
 static void test_nested(void) {
     open_view(nested_view, 300, 300, 1);
     move(100, 150);
-    wheel(60, false, false); settle(2);
-    CHECK(inner_off == 60 && outer_off == 0, "the inner one first: %.0f %.0f", inner_off, outer_off);
-    wheel(60, false, false); settle(2);
-    wheel(60, false, false); settle(2);
+    wheel(36, false, false); settle(2);
+    CHECK(inner_off == 63 && outer_off == 0, "the inner one first: %.0f %.0f", inner_off, outer_off);
+    wheel(36, false, false); settle(2);
+    wheel(36, false, false); settle(2);
     CHECK(inner_off == 100 && outer_off > 0, "then the outer one: %.0f %.0f", inner_off, outer_off);
 }
 
@@ -1177,12 +1186,12 @@ static void test_zoom(void) {
     ev((Event){.type = EV_SCROLL, .x = 100, .y = 70, .dy = -80, .mods = MOD_CTRL}); step(.02); settle(1);
     CHECK(offset == 0 && fabsf(grown - 1.08f) < .001f, "a notch with Ctrl: %.3f, scrolled %.1f", grown, offset);
     ev((Event){.type = EV_SCROLL, .x = 100, .y = 70, .dy = 80}); step(.02); settle(1);
-    CHECK(offset == 80 && fabsf(grown - 1.08f) < .001f, "and without it: %.3f, scrolled %.1f", grown, offset);
+    CHECK(offset == 140 && fabsf(grown - 1.08f) < .001f, "and without it: %.3f, scrolled %.1f", grown, offset);
     ev((Event){.type = EV_SCROLL, .x = 100, .y = 70, .dy = 80, .mods = MOD_CTRL}); ev((Event){.type = EV_SCROLL, .x = 100, .y = 70, .dy = 80, .mods = MOD_CTRL}); step(.02); step(.02); settle(1);
-    CHECK(offset == 80 && fabsf(grown - 1 / 1.08f) < .001f, "two notches in one frame: %.3f, scrolled %.1f", grown, offset);
+    CHECK(offset == 140 && fabsf(grown - 1 / 1.08f) < .001f, "two notches in one frame: %.3f, scrolled %.1f", grown, offset);
     grown = 1;
     ev((Event){.type = EV_SCROLL, .x = 100, .y = 70, .dy = -35, .mods = MOD_CTRL, .touch = true}); step(.02); settle(.3);
-    CHECK(offset == 80 && fabsf(grown - 1.08f) < .001f, "a pinch: %.3f, scrolled %.1f", grown, offset);
+    CHECK(offset == 140 && fabsf(grown - 1.08f) < .001f, "a pinch: %.3f, scrolled %.1f", grown, offset);
     ev((Event){.type = EV_SCROLL, .x = 100, .y = 250, .dy = -80, .mods = MOD_CTRL}); step(.02); settle(.3);
     CHECK(fabsf(grown - 1.08f) < .001f, "beside it nothing grows: %.3f", grown);
     // Let go of Ctrl while the pointer rests: what it does next is without it

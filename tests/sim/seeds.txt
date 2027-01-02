@@ -1,4 +1,4 @@
-# Seeds that are run every time (sim list; the gate does it before the fresh ones): the number, "files", "moves" or "moves+encrypt" if SIM_FILES=1, SIM_MOVES=1, or that and SIM_ENCRYPT=1 (or SIM_BUSY=1, "moves+busy"), or "busy" if SIM_BUSY=1 alone, belong to it, and
+# Seeds that are run every time (sim list; the gate does it before the fresh ones): the number, "files", "moves" or "moves+encrypt" if SIM_FILES=1, SIM_MOVES=1, or that and SIM_ENCRYPT=1 (or SIM_BUSY=1, "moves+busy"), or "busy" if SIM_BUSY=1 alone, "cards" and "events" likewise, belong to it, and
 # what they stand for. Each was found by putting the old fault back (its line in mutants.txt), and broke a rule with it. When src/ or the person changes, a seed may play
 # another story, and then proves nothing about its fault: mutate.sh finds a new one
 808             522: a letter on the wire can be taken back
@@ -38,3 +38,6 @@
 655024170 files  a letter is taken back while the disk is full, and its file, which is on its way from the open draft, is called gone
 92000834 slow+encrypt  a newer version waited in our own queue, and a word of it went in the open though Encrypt was on
 701047102 full+files  taken back, changed and saved with a full disk, and killed: the old one is sent again out of the outbox, and takes the newer draft away
+580      cards  the first sync takes the state from after its list: what somebody puts there in between never comes
+950      events a series goes from a server with the older JSCalendar to one with the new in words that it does not know: refused, and shown twice
+20183    cards+full what is done and stays in the queue for a full disk holds up the change after it: the older one goes last and wins

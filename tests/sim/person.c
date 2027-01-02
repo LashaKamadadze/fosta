@@ -7,6 +7,7 @@
 #undef script_run
 #include <unistd.h>
 #include "jmap.h"
+#include "js.h"
 #include "person.h"
 #include "pim/pim.h"
 #include "mail/engine.h"
@@ -89,6 +90,7 @@ static bool has_file(const Letter *l, const Buf *words) { return words->p && l->
 // ── What arrives ────────────────────────────────────────────────
 void person_delivered(const Parted *g) {
     if (!P) return;
+    if (P->things) { things_delivered(g); return; }
     char *subject = mail_header(&g->raw, "Subject"), *type = mail_header(&g->raw, "Content-Type");
     Letter *l = letter_of(subject);
     if (!l) { wrong("a letter goes out that nobody wrote: %s", subject ? subject : ""); goto end; }
@@ -170,6 +172,7 @@ void person_new(bool sweep) {
     p->kind = !sweep && !dice(R_PERSON, 12);
     if (W->all_moves) p->kind = 2;
     if (W->all_choices) p->kind = 3;
+    if (W->all_cards || W->all_events) p->kind = 4;
     p->letters = sweep || dice(R_PERSON, 4) ? 1 : 2;
     for (int i = 0; i < p->letters; i++) {
         Letter *l = &p->l[i];
@@ -209,6 +212,7 @@ void person_new(bool sweep) {
     W->mood.idle = idles[dice(R_NET, 6)];
     if (p->kind == 2) moves_new();
     if (p->kind == 3) choices_new();
+    if (p->kind == 4) things_new();
     if (sweep) return;
     if (p->kind >= 2) W->mood.rot = false; else
     if ((W->mood.rot = !dice(R_ROT, 6) || W->all_rot)) server_post(5 + dice(R_ROT, 30));
@@ -246,7 +250,7 @@ void person_new(bool sweep) {
     }
     const int n = dice(R_FAULT, 4);
     if (W->all_rot) plan(PLANS - 1, F_KILL, 1 + dice(R_ROT, 60), (u32)dice64(R_ROT) & 0xFFFFFF);
-    if (W->all_full && p->kind == 3) plan(PLANS - 3, F_FULL, 1 + dice(R_ROT, 120), (u32)dice64(R_ROT) & 0xFFFFFF);
+    if (W->all_full && p->kind >= 3) plan(PLANS - 3, F_FULL, 1 + dice(R_ROT, 120), (u32)dice64(R_ROT) & 0xFFFFFF);
     if (W->all_slow) {
         const int at = 1 + dice(R_ROT, 150);
         plan(PLANS - 2, F_SLOW, at, 40 + (u32)dice(R_ROT, 57));
@@ -424,6 +428,8 @@ static bool still_there(const Letter *l, bool here) { // the file: where it lay,
     return false;
 }
 #define SAYS(x) str_ifind(text, x)
+#define T_ (W->person ? W->person->things : NULL)
+static const char *things_untrue(const char *text);
 static const char *untrue(const char *text, Letter *l) { // NULL: it is so. l: whose letter it is said of, or NULL
     bool any_gone = false, any_back = false, any_copy = false, any_there = false, any_here = false;
     for (int i = 0; i < P->letters; i++) {
@@ -435,6 +441,7 @@ static const char *untrue(const char *text, Letter *l) { // NULL: it is so. l: w
         any_there |= *k->file.was && SAYS(k->file.was) && disk_find(path_named(k->file.was)) >= 0;
         any_here |= k->file.data.n && SAYS(k->file.name) && disk_find(file_path(k)) >= 0;
     }
+    if (T_) { const char *is = things_untrue(text); if (!is || *is) return is; }
     if (SAYS("localhost ") || SAYS("There is no connection") || SAYS("There is no network connection") || SAYS("You are offline")) 
         return lately(W->bad_wire, 300) || (SAYS("stays open") && account_count() && account_at(0)->state != ACC_OK) ? NULL : "nothing had been wrong with the connection for five minutes"; // open: a server that is in trouble will do for that
     if (W->all_busy && SAYS("serverUnavailable") && !SAYS("The draft was not saved")) return "a server that was busy for some minutes has cost the person an order"; // a draft that is not saved yet stays, and goes up again (stays, jmap_send.c)
@@ -547,6 +554,7 @@ static void listens(void) {
         if (strstr(s, "etters could not be sent") || strstr(s, "etters may not have") || strstr(s, "omething went wrong with")) { // so many as failed
             int bad = 0;
             for (int k = 0; k < P->letters; k++) bad += P->l[k].asked_at || P->l[k].decided || (in_outbox(&P->l[k], &o) && o.state == 2);
+            for (int k = 0; T_ && k < outbox_count(); k++) bad += outbox_at(k).state == 2; // answers
             odd |= bad < 2;
             if (odd && !odd_since) odd_since = W->now;
             if (bad < 2 && W->now - odd_since > SECOND) wrong("the person is told \"%s\", and there are %d such letters", s, bad);
@@ -1455,6 +1463,7 @@ void person_plays(void) {
     settle(.05);
     if (P->kind == 2) { moves_play(); return; }
     if (P->kind == 3) { choices_play(); return; }
+    if (P->kind == 4) { things_play(); return; }
     if (P->kind == 1) { first_day(); if (!app_run.quitting) life_ends(END_DONE); return; }
     if (!P->starts++) lives(P->wait_first);
     else {
@@ -1624,9 +1633,11 @@ static bool one_for_two(const Want *has, const Want *want) { return want->n == 2
 static const char *want_text(const Want *w) { static char t[4][80]; static int k; char *s = t[k = (k + 1) % 4]; int n = snprintf(s, 80, "%d:", w->n); for (int i = 0; i < MIN(w->n, 2); i++) n += snprintf(s + n, 80 - (size_t)n, " %s/%c", w->at[i].far ? "far" : "ana", 'a' + w->at[i].box); if (w->star) snprintf(s + n, 80 - (size_t)n, " star"); return s; }
 static int named_in(const char *text) { for (int i = 0; V && i < V->letters; i++) { char name[40]; snprintf(name, sizeof name, "“%s”", V->v[i].subject); if (strstr(text, name)) return i; } return -1; }
 void __real_account_say(Account *a, const char *what);
+static void things_told(const char *what);
 void __wrap_account_say(Account *a, const char *what) { // each sentence, also when the next one takes its place at once. It excuses the letters that it is about, and no others
     __real_account_say(a, what);
     if (what && str_ifind(what, "gone back to an older state")) wrong("the person is told that the server has gone back to an older state, and no server here ever does"); // then all that waits for it is given up
+    if (T_ && what) things_told(what);
     if (!V || !what) return;
     const int i = named_in(what), n = atoi(what);
     const bool no = str_ifind(what, "could not be moved") || str_ifind(what, "could not be copied") || str_ifind(what, "cannot say whether a copy");
@@ -1833,6 +1844,8 @@ void moves_play(void) {
     goes_on(700); // whatever would come a second time has time to do so, and what another program has done is seen
     if (!app_run.quitting) judge_moves(), life_ends(END_DONE);
 }
+
+#include "cards.h"
 
 // ── What the window writes itself ───────────────────────────────
 // SIM_CHOICES=1. The person changes settings, teaches the spelling words, lets pictures of senders load, sets, changes and takes away the lock, colours an account, signs in to another one and removes it,

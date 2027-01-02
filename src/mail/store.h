@@ -24,7 +24,7 @@
 //   the lock of a Db: of `local`, or of an account's store   both only in jmap_db_unlock; jmap_db_together keeps it until its end
 //   line_run: whoever does what stands in line for the disk  held while the disk is waited for, so never by the interface
 //   early_lock (the box of what came before the key)
-//   key_lock, blob_lock, key_one, line_mu (what stands in line), and that of the loop (loop_post): nothing is taken under these
+//   key_lock, blob_lock, key_one, line_mu (what stands in line), note_mu, and that of the loop (loop_post): nothing is taken under these
 // By themselves, with nothing else held: reap_mu, end_mu, disk_lock (draft.c), k.lock (compose_keep.c), those of pgp_*.c and secret.c.
 // The outbox has none: it belongs to the interface. tests/lock_order.h sees every pair that a test takes, and ends it at the first two that contradict each other (676)
 #pragma once

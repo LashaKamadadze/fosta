@@ -3,6 +3,8 @@
 #include "ui/ui_impl.h"
 
 #define FLING_TAU .325     // momentum dies away with this time constant
+#define WHEEL_SPEED 1.75   // a notch is 80 pixels for what zooms or turns pages, and too little in a long letter
+#define PAD_SPEED 2.0      // two fingers on a touchpad move more than their own way: a letter is longer than the pad. A finger on the screen has under it what it holds
 #define EASE_W 26.0        // stiffness of the spring behind wheel steps and jumps
 #define BAR_REST .9        // seconds until the bar fades
 
@@ -170,22 +172,25 @@ static WheelZone *zone_for(UI *ui, bool side, float dy) { // the innermost that 
     }
     return any;
 }
+static double speed_of(const Event *e) { return e->touch ? 1 : e->smooth ? PAD_SPEED : WHEEL_SPEED; }
 static void scroll_by(UI *ui, Id id, const Event *e, double t) {
     UIState *s = ui->s;
     ScrollState *c = ui_state_find(ui, ui_sub(id, 'S'));
     if (!c) return;
     s->key_scroll = id;
+    const double by = e->dy * speed_of(e);
     if (!e->smooth) {
-        if (e->dy != 0) ease_to(ui, c, (c->mode == SC_EASE ? c->target : c->pos) + e->dy);
+        if (by != 0) ease_to(ui, c, (c->mode == SC_EASE ? c->target : c->pos) + by);
         return;
     }
-    if (e->dy != 0) {
+    if (by != 0) {
         double dt = t - c->last_event;
         if (c->mode != SC_REST || dt > .1) c->vel = 0;
         c->mode = SC_REST;
         // The speed of the fingers, evened out over the last few events
-        if (dt > .001 && dt < .1) c->vel += (e->dy / dt - c->vel) * MIN(1, dt / .04);
-        c->pos = CLAMP(c->pos + e->dy, 0, scroll_max(c));
+        const double to = CLAMP(c->pos + by, 0, scroll_max(c)), way = to - c->pos; // at the end of the list what does not move has no speed either: else it would glide back against the fingers that turn round there
+        if (dt > .001 && dt < .1) c->vel += (way / dt - c->vel) * MIN(1, dt / .04);
+        c->pos = to;
         c->last_event = t;
         c->active = ui->now;
     }
@@ -193,7 +198,7 @@ static void scroll_by(UI *ui, Id id, const Event *e, double t) {
         if (!ui->reduce_motion && fabs(c->vel) > 80 && t - c->last_event < .06) {
             c->mode = SC_FLING;
             c->fling_from = c->pos;
-            c->fling_v = CLAMP(c->vel, -9000, 9000);
+            c->fling_v = CLAMP(c->vel, -9000 * PAD_SPEED, 9000 * PAD_SPEED);
             c->fling_at = ui->now;
         }
         c->vel = 0;
@@ -261,7 +266,7 @@ void ui_wheel_event(UI *ui, const Event *ev, double t) {
         if (s->wheels.v[i].id == s->pan_target && s->wheels.v[i].kind != WZ_SCROLL) p = &s->wheels.v[i];
     }
     if (w && w->kind == WZ_SCROLL) scroll_by(ui, w->id, &e, t);
-    else if (w) s->free_dy += e.dy;
+    else if (w) s->free_dy += e.dy, s->free_speed = (float)speed_of(&e);
     if (p && p->kind == WZ_SIDE) {
         s->pan_dx += e.dx;
         s->pan_open = p->id;
