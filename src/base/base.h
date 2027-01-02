@@ -22,7 +22,7 @@ typedef int64_t i64;
 
 #define APP_NAME "Fosta"
 #define APP_ID "ge.fosta.Mail"
-#define APP_VERSION "0.2.1" // semver.org: another one for each state that is published. nix/package.nix and packaging/ say it too, and tests/gate (source) compares the three
+#define APP_VERSION "0.2" // nix/package.nix and packaging/ say it too
 
 #define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))

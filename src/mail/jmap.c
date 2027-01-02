@@ -354,11 +354,20 @@ static void goes_as(const Acc *a, const char *ref, const char *jid, bool theirs)
             if (!s->copy) goes(a->id, ref, NULL, 0);
             if (theirs) s->copy = s->shown = true;
             if (!s->copy) goes(a->id, jid, accs.v[i], s->temp);
-            free(s->from_jid);
+            free(s->was);
+    free(s->from_jid);
             s->from_jid = xstrdup(jid);
             jmap_leaving_named(accs.v[i]->id, s->key, jid);
         }
 }
+static void leaves_as(const Acc *a, const char *ref, const char *jid) { // the same of a contact or an event that moves: under "#17" nobody would know it in what the server tells, and it would be shown here as well
+    for (int i = 0; i < accs.n; i++)
+        for (int k = 0; k < accs.v[i]->shadows.n; k++) {
+            Shadow *s = &accs.v[i]->shadows.v[k];
+            if (s->type == OP_PUT && s->from == a->id && str_eq(s->from_jid, ref)) free(s->from_jid), s->from_jid = xstrdup(jid);
+        }
+}
+static void event_drop(Acc *a, const char *jid, const char *const *keep, int n);
 static void go_by_name(void) { // what an earlier run has ordered may say "#17" for a letter that has its id by now
     for (int i = 0; i < accs.n; i++)
         for (int k = 0; k < accs.v[i]->shadows.n; k++) {
@@ -367,6 +376,13 @@ static void go_by_name(void) { // what an earlier run has ordered may say "#17" 
             char *ref = from ? xstrdup(s->from_jid) : NULL, *is = from ? jmap_ref_find(from, ref) : NULL;
             if (is) goes_as(from, ref, is, jmap_ref_marked(from, "there", ref));
             free(ref); free(is);
+            Acc *old = s->type == OP_PUT && s->from && *s->from_jid == '#' ? acc_of(s->from) : NULL;
+            char *now = old ? jmap_ref_find(old, s->from_jid) : NULL;
+            if (now) { // what the disk had of the old one may have been shown by now
+                set_text(&accs.v[i]->shadows.v[k].from_jid, now), shadows_now++;
+                if (str_eq(s->kind, "ContactCard")) model_contact_gone(old->id, now); else if (str_eq(s->kind, "CalendarEvent")) event_drop(old, now, NULL, 0), model_event_gone(old->id, now);
+            }
+            free(now);
         }
 }
 static void bring_off(Shadow *s) { // that letter does not come any more, or it is here: it is shown where it lies
@@ -831,7 +847,7 @@ static void others_noted(Acc *a, Rec *r) {
     Strs all = uid_ids(a, key.p);
     for (int i = 0; i < all.n; i++) {
         char *is = engine_object(a->id, o->kind, all.v[i]);
-        if (is) jmap_strs_add(&r->before, all.v[i]);
+        if (is || moving_away(a, o->kind, all.v[i])) jmap_strs_add(&r->before, all.v[i]); // the latter lies here still, and only the other account says so: taken for the one that is made here it would be deleted with that move, and then it is in neither
         free(is);
     }
     jmap_strs_free(&all), buf_free(&key), free(uid);
@@ -1174,6 +1190,12 @@ static void show_made(Acc *a, Shadow *s, int type) {
     Post p = {.kind = type};
     const Json *o = waiting_object(&p.arena, s);
     s->late = false;
+    // Killed between the answer and the end of its order: then it has its name, and what was ordered for it afterwards says that one. It counts for what stands here under "#17" as well
+    char ref[16];
+    snprintf(ref, sizeof ref, "#%d", s->temp);
+    char *is = o ? jmap_ref_find(a, ref) : NULL;
+    for (int i = 0; is && i < a->shadows.n; i++) if (jmap_set_has(&a->shadows.v[i].ids, is)) jmap_set_add(&a->shadows.v[i].ids, ref), shadows_now++, named_now++;
+    free(is);
     if (o) {
         Json list = {.type = J_ARR, .child = (Json *)o, .len = 1};
         p.json = &list;
@@ -1559,6 +1581,7 @@ void jmap_run_made(Acc *a, Post *p) {
     const bool letter = str_starts(p->a, "Letter");
     named_as(a, ref, p->b, str_eq(p->a, "LetterThere")); // an event too: else old news goes over a change that waits, and Undo finds nothing to undo (1129)
     if (letter) goes_as(a, ref, p->b, str_eq(p->a, "LetterThere"));
+    else if (*p->a) leaves_as(a, ref, p->b);
     if (*p->a) show_now(a, p->num), model_put_made(p->a, p->num, p->b);
     else model_box_made(p->num, p->b);
 }
@@ -1709,7 +1732,7 @@ static void shadow_add(Acc *a, const Rec *r) {
     s.counts = o->type != OP_SEND || r->send_at <= time(NULL) + 120;
     s.late = r->late;
     s.temp = o->temp;
-    if (o->from) s.from = o->from, s.from_jid = xstrdup(o->from_jid);
+    if (o->from) s.from = o->from, s.from_jid = xstrdup(o->from_jid), s.was = o->type == OP_PUT && r->was ? xstrdup(r->was) : NULL;
     s.copy = o->copy, s.shown = !r->late;
     for (int i = 0; o->type == OP_WITHDRAW && i < o->n_remove; i++) if (str_starts(o->remove[i], KEPT_BACK)) { char *name = xstrndup(o->remove[i], strcspn(o->remove[i], "\t")); jmap_strs_add(&s.brings, name); free(name); }
     copies_late |= o->copy && r->late;
@@ -1850,6 +1873,12 @@ static Rec *rec_of(Op *o, Acc **of) { // NULL: it is over already
         if (r->was && strlen(r->was) > 256 << 10) free(r->was), r->was = NULL; // the record has to stay small
         free(id);
     }
+    if (o->type == OP_PUT && o->from) { // how it lies there now: what somebody else writes into it from here on is news, and goes along before it is deleted (moved_news); and on its way back only what was done here counts
+        char *raw = engine_object_goes(o->from, o->kind, o->from_jid);
+        r->was = object_small_json(raw);
+        if (r->was && strlen(r->was) > 256 << 10) free(r->was), r->was = NULL;
+        free(raw);
+    }
     shadow_add(a, r);
     if (o->type == OP_FILED) { // under the name it went by: what answers it says that one
         char key[60];
@@ -1932,10 +1961,13 @@ static void hand_on(Acc *a) { // the new account has made it: the old one is tol
     for (int i = 0; i < all.n; i++) {
         Acc *old = acc_of(all.v[i].to);
         Rec *r = old ? jmap_rec_read(all.v[i].json, strlen(all.v[i].json)) : NULL;
+        if (!old && !all.v[i].temp && !all.v[i].brought) { char key[80]; snprintf(key, sizeof key, "op-with/%d/%llu", all.v[i].to, (unsigned long long)all.v[i].key); jmap_db_put(local, key, "no", 2); } // that account is gone: whoever waits for this has to hear that it does not come (moved_news)
         if (r) {
             r->op->account = old->id;
             r->uid = ++last_uid;
             r->key = all.v[i].key;
+            char *is = !all.v[i].brought && r->op->n && *r->op->jids[0] == '#' ? jmap_ref_find(old, r->op->jids[0]) : NULL; // the old one is known here by its name: under "#17" nobody would see that it is about to go
+            if (is) free(r->op->jids[0]), r->op->jids[0] = is;
             shadow_add(old, r);
             pthread_mutex_lock(&old->mu);
             vec_push(&old->incoming, r);
@@ -2087,6 +2119,14 @@ char *engine_object_goes(int account, const char *kind, const char *jid) { // af
     arena_free(&arena);
     return b.p;
 }
+char *engine_moved_from(int account, const char *kind, const char *jid, int to) {
+    const Acc *a = engine_is_demo() ? NULL : acc_of(account);
+    for (int i = 0; a && jid && *jid == '#' && i < a->shadows.n; i++) {
+        const Shadow *s = &a->shadows.v[i];
+        if (s->temp == atoi(jid + 1) && s->type == OP_PUT && s->from == to && s->was && str_eq(s->kind, kind)) return xstrdup(s->was);
+    }
+    return NULL;
+}
 char *engine_move_back(int account, const char *kind, const char *jid, int to) {
     Acc *a = engine_is_demo() ? NULL : acc_of(account);
     const bool letter = str_eq(kind, "Email");
@@ -2109,6 +2149,14 @@ char *engine_move_back(int account, const char *kind, const char *jid, int to) {
     }
     char *was = xstrdup(a->shadows.v[at].from_jid);
     o->back = o->quiet = true;
+    const Acc *home = acc_of(to);
+    if (!letter && home && *home->whose_seen && a->shadows.v[at].json && !strchr(was, '/')) { // what another computer has written into it there meanwhile goes back with it: see moved_over
+        Buf where = {0};
+        buf_fmt(&where, "%d %s %s", to, home->whose_seen, was);
+        char *all = engine_object_goes(account, kind, jid); // with what was done to it here on the way: that is no news
+        o->name = where.p, o->json = object_small_json(all ? all : a->shadows.v[at].json);
+        free(all);
+    }
     op_id(o, &o->jids, &o->n, account, jid);
     Rec *r = xcalloc(1, sizeof *r);
     r->op = o; r->uid = ++last_uid; r->made = time(NULL); r->key = jmap_key_now(); r->own = true;
@@ -2132,6 +2180,10 @@ char *engine_move_back(int account, const char *kind, const char *jid, int to) {
     Shadow *s = &a->shadows.v[at];
     bring_off(s);
     s->from = 0, s->off = letter;
+    // It went on from there before the server had named it, and has its name since. That news came while nobody here was called so, and does not come again: under "#17" it would never hear of a change or a
+    // deletion there, and stand here a second time beside the one that the server tells of
+    char *is = !letter && *was == '#' && acc_of(to) ? jmap_ref_find(acc_of(to), was) : NULL;
+    if (is) free(was), was = is;
     return was;
 }
 static int wired_at(const Acc *a, int temp) { for (int i = 0; i < a->wired.n; i++) if (a->wired.v[i].temp == temp) return i; return -1; }

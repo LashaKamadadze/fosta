@@ -3121,6 +3121,56 @@ char *object_moved_json(const char *raw, const char *patch, const CalEvent *was,
     arena_free(&a);
     return b.p;
 }
+static void files_small(Arena *a, Json *j) {
+    for (Json *x = j->child; x; x = x->next) {
+        if (x->type == J_STR && str_istarts(x->str, "data:")) x->str = arena_printf(a, "data:%016llx", (unsigned long long)hash_str(strchr(x->str, ',') ? strchr(x->str, ',') : x->str)), x->len = (int)strlen(x->str);
+        else files_small(a, x);
+    }
+}
+char *object_small_json(const char *raw) {
+    Arena a = {0};
+    char *bare = raw ? object_moved_json(raw, "{}", NULL, NULL) : NULL; // without what its server alone says
+    Json *j = bare ? json_parse(&a, bare, strlen(bare)) : NULL;
+    Buf b = {0};
+    if (j && j->type == J_OBJ) files_small(&a, j), json_write(json_get(j, "recurrenceRules") || json_get(j, "replyTo") || json_get(j, "participants") ? jmap_event_new_style(&a, j) : j, &b); // in one tongue, whatever its server speaks
+    arena_free(&a), free(bare);
+    return b.p;
+}
+char *object_reaching_json(const char *now, const char *patch) {
+    Arena a = {0};
+    Json *is = json_parse(&a, now, strlen(now)), *p = json_parse(&a, patch, strlen(patch));
+    const Json *then = jmap_json_patched(&a, is, p);
+    JW w = {0};
+    Strs had = {0};
+    jw_obj(&w);
+    for (const Json *x = p ? p->child : NULL; x; x = x->next) {
+        const Json *at = is, *to = then;
+        size_t end = 0;
+        for (const char *s = x->key; ; s += strcspn(s, "/") + 1) { // as far as there is something, and one step more
+            const size_t n = strcspn(s, "/");
+            char *part = arena_strndup(&a, s, n), *q = part;
+            for (const char *c = part; *c; c++) *q++ = *c == '~' && c[1] ? *++c == '1' ? '/' : '~' : *c;
+            *q = 0;
+            at = at && at->type == J_OBJ ? json_get(at, part) : NULL, to = to && to->type == J_OBJ ? json_get(to, part) : NULL;
+            end = (size_t)(s - x->key) + n;
+            if (!s[n] || !at || at->type != J_OBJ) break;
+        }
+        char *key = xstrndup(x->key, end);
+        if (!jmap_strs_has(&had, key)) { jmap_strs_add(&had, key), jw_key(&w, key); if (to) put_json(&w, to); else jw_null(&w); }
+        free(key);
+    }
+    jw_end_obj(&w);
+    jmap_strs_free(&had), arena_free(&a);
+    return w.b.p;
+}
+bool object_has_all(const char *is, const char *patch) {
+    Arena a = {0};
+    const Json *j = json_parse(&a, is, strlen(is)), *p = json_parse(&a, patch, strlen(patch));
+    const Json *then = jmap_json_patched(&a, j, p);
+    const bool all = alike(j, then);
+    arena_free(&a);
+    return all;
+}
 char *object_patched_json(const char *on, const char *patch) {
     Arena a = {0};
     Buf b = {0};

@@ -7,7 +7,7 @@
 stdenv.mkDerivation {
   pname = "fosta";
   # The program says the same (src/base/base.h); versionCheckHook compares the two
-  version = "0.2.1";
+  version = "0.2";
 
   # Only what the build reads, so that a new line in the README compiles nothing
   src = lib.fileset.toSource {

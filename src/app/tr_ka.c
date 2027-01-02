@@ -2521,6 +2521,7 @@ const TrPair tr_ka[] = {
     {"The mail server cannot read one of your letters. Ask whoever runs the server.", "საფოსტო სერვერი თქვენს ერთ-ერთ წერილს ვერ კითხულობს. მიმართეთ სერვერის ადმინისტრატორს."},
     {"The mail server cannot do this.", "საფოსტო სერვერს ეს არ შეუძლია."},
     {"The server gave no answer to this.", "სერვერმა ამაზე არ უპასუხა."},
+    {"“%.120s” was changed elsewhere before it was moved, so it stays as well.", "„%.120s“ გადატანამდე სხვაგან შეიცვალა, ამიტომ ისიც რჩება."},
     {"“%.120s” was changed elsewhere before it was merged, so it stays as well.", "„%.120s“ გაერთიანებამდე სხვაგან შეიცვალა, ამიტომ ისიც რჩება."},
     {"This mailbox could not be made on the server.", "ეს საქაღალდე სერვერზე ვერ შეიქმნა."},
     {"This cannot be read.", "ეს არ იკითხება."},

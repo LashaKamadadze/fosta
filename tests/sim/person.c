@@ -1632,6 +1632,9 @@ static bool want_eq(const Want *a, const Want *b) {
 static bool one_for_two(const Want *has, const Want *want) { return want->n == 2 && spot_eq(want->at[0], want->at[1]) && has->n == 1 && spot_eq(has->at[0], want->at[0]); } // a letter is moved to where a copy of it lies: one is enough
 static const char *want_text(const Want *w) { static char t[4][80]; static int k; char *s = t[k = (k + 1) % 4]; int n = snprintf(s, 80, "%d:", w->n); for (int i = 0; i < MIN(w->n, 2); i++) n += snprintf(s + n, 80 - (size_t)n, " %s/%c", w->at[i].far ? "far" : "ana", 'a' + w->at[i].box); if (w->star) snprintf(s + n, 80 - (size_t)n, " star"); return s; }
 static int named_in(const char *text) { for (int i = 0; V && i < V->letters; i++) { char name[40]; snprintf(name, sizeof name, "“%s”", V->v[i].subject); if (strstr(text, name)) return i; } return -1; }
+static void things_told(const char *what);
+void __real_model_says(int account, const char *what);
+void __wrap_model_says(int account, const char *what) { __real_model_says(account, what); if (T_ && what) things_told(what); } // it calls account_say in its own file, and nobody here would hear it
 void __real_account_say(Account *a, const char *what);
 static void things_told(const char *what);
 void __wrap_account_say(Account *a, const char *what) { // each sentence, also when the next one takes its place at once. It excuses the letters that it is about, and no others

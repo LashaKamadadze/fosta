@@ -559,6 +559,16 @@ static Contact *stayed(const Contact *t) { // of one that comes back: he was to 
     free(now);
     return is;
 }
+static bool media_same(const char *x, const char *y) { // of two cards, as object_small_json has them
+    Arena a = {0};
+    Buf p = {0}, q = {0};
+    const Json *of[] = {json_get(json_parse(&a, x, strlen(x)), "media"), json_get(json_parse(&a, y, strlen(y)), "media")};
+    if (of[0] && of[0]->child) json_write(of[0], &p);
+    if (of[1] && of[1]->child) json_write(of[1], &q);
+    const bool same = str_eq(p.p ? p.p : "", q.p ? q.p : "");
+    buf_free(&p), buf_free(&q), arena_free(&a);
+    return same;
+}
 static void kc_put(int id, const void *from_, const void *to) {
     id = contact_as_now(id);
     Contact *old = contact_get(id), *from = (Contact *)from_;
@@ -609,6 +619,7 @@ static void kc_put(int id, const void *from_, const void *to) {
     const int book = old ? old->book : n->book; // where it lies there: Undo does not change that
     if (!old || moves) n->book = 0; // the server says which one it came to
     if (moves) batch_forget(old->account, old->jid);
+    char *base = moves ? engine_moved_from(old->account, o->kind, old->jid, n->account) : NULL; // asked first: then it is not on its way any more
     char *was = moves ? engine_move_back(old->account, o->kind, old->jid, n->account) : NULL, *raw = moves && !was ? engine_object(old->account, o->kind, old->jid) : NULL;
     if (old && (!moves || was)) {
         free(n->jid);
@@ -620,6 +631,15 @@ static void kc_put(int id, const void *from_, const void *to) {
         free(n->jid);
         n->jid = temp_ref(o->temp);
     }
+    if (was && base && !n->is_group) { // it lies there as it set out, or as somebody else has made it since. What was done to it on the way has to get to it, and nothing else
+        char *lies = engine_object(n->account, o->kind, was), *small = object_small_json(now);
+        if (lies && small) {
+            free(patch), patch = card_step_json(lies, base, now);
+            pictured |= !media_same(base, small);
+        }
+        free(lies), free(small);
+    }
+    free(base);
     const bool whole = !old || (moves && !raw && !was);
     o->json = raw ? object_moved_json(raw, patch, NULL, NULL) : !old ? xstrdup(now) : whole ? object_moved_json(now, "{}", NULL, NULL) : xstrdup(patch);
     if (whole ? n->photo != NULL : pictured) {

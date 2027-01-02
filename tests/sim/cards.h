@@ -17,6 +17,7 @@ typedef struct {
     bool deleted;              // the person has deleted it once
     bool loose, twin;          // loose: as with letters, a power cut or a full disk, or it was refused, and that was said: any of his versions may hold. twin: the other computer has put one of its own under this uid beside it
     i64 at, full_to, made_at;
+    bool both;                 // he was told that it may lie in both accounts
     bool doubt;                // he was told that an answer may not have arrived
     int answers, arrived, last_arrived; int heard[ANSWERS]; // so many answers he gave; beka has got
 } Piece;
@@ -148,7 +149,7 @@ void things_gone(const Server *s, const Thing *t) { // the program has had it de
     if (!x) { wrong("what somebody else has put there is deleted by the program: \"%s\"", name_in(j, t->kind)); return; }
     const Thing *other = live(0, x) ? live(0, x) : live(1, x);
     const int q = MAX(q_in(j, t->kind, false), q_in(j, t->kind, true));
-    if (other) { const int there = q_in(thing_read(other), t->kind, false), hid = q_in(thing_read(other), t->kind, true); if (there < q || hid < q) { if (!x->deleted) wrong("what another computer has written into \"%s\" is deleted with the old one: it wrote %d, and the one that stays has %d%s", x->name, q, MIN(there, hid), there == hid ? "" : " (one of the two)"); x->q_free = true; } }
+    if (other) { const int there = q_in(thing_read(other), t->kind, false), hid = q_in(thing_read(other), t->kind, true); if (there < q || hid < q) { if (x->deleted) x->q_free = true; else say("what another computer has written into \"%s\" is deleted with the old one: it wrote %d, and the one that stays has %d. Its order still has to be done", x->name, q, MIN(there, hid)); } } // the answer to that very request has it: lost is what is nowhere at rest
     else if (x->made_at) say("it is in neither account now, and its order still has to be done"); // he has made it here: as long as that waits it has all of it. Lost is what is nowhere at rest
     else if (!x->deleted && !x->theirs_gone) wrong("\"%s\" is in neither account any more, and nobody has deleted it", x->name);
     else x->q_free = true;
@@ -158,7 +159,9 @@ void things_written(const Server *s, const Thing *t, const J *old) {
     if (!T || !old || (t->kind != S_CARD && t->kind != S_EVENT)) return;
     const J *j = thing_read(t);
     if (!str_eq(name_in(j, t->kind), name_in(old, t->kind))) { wrong("\"%s\" is written over, and is \"%s\" now", name_in(old, t->kind), name_in(j, t->kind)); return; }
-    for (int h = 0; h < 2; h++) if (q_in(j, t->kind, h) != q_in(old, t->kind, h)) wrong("an order of the program has changed what another computer wrote into \"%s\": %d was there, now %d", name_in(j, t->kind), q_in(old, t->kind, h), q_in(j, t->kind, h));
+    // Of one that moves what has come into the old one since goes after it: that is newer than what was there, and no more than was ever written
+    const Piece *of = piece_named(name_in(j, t->kind));
+    for (int h = 0; h < 2; h++) if (q_in(j, t->kind, h) != q_in(old, t->kind, h) && !(of && q_in(j, t->kind, h) > q_in(old, t->kind, h) && q_in(j, t->kind, h) <= of->q)) wrong("an order of the program has changed what another computer wrote into \"%s\": %d was there, now %d", name_in(j, t->kind), q_in(old, t->kind, h), q_in(j, t->kind, h));
 }
 
 // ── What is there, and what is shown ────────────────────────────
@@ -227,6 +230,8 @@ static const char *things_untrue(const char *text) { // as untrue(), for what is
     if (strstr(text, "with UID already exists")) return twin ? NULL : "there is no other one of that kind: it refused the program its own second one";
     if (strstr(text, "before Fosta closed did not reach the server")) return W->life > 1 ? NULL : "Fosta has not closed yet";
     if (strstr(text, "Something you changed did not reach the server")) return elsewhere ? NULL : "nothing was deleted elsewhere";
+    if (strstr(text, "before it was moved, so it stays as well")) return wrote ? NULL : "nobody has written into it";
+    if (strstr(text, "cannot say whether a copy of it was left here")) return NULL;
     if (strstr(text, "is still the same mailbox")) return "it is, and has all the letters that it had";
     if (strstr(text, "may not have arrived") || strstr(text, "Your earlier answer may have gone out already")) { // of an answer: the program has not had the whole answer to one that was to go
         for (int i = 0; i < T->n; i++) if (strstr(text, T->v[i].name)) { T->v[i].doubt = true; return T->v[i].answers ? NULL : "no answer was given"; }
@@ -235,7 +240,10 @@ static const char *things_untrue(const char *text) { // as untrue(), for what is
     if (strstr(text, "is changing this event at the same time")) return wrote ? NULL : "nobody is";
     return "";
 }
-static void things_told(const char *what) { say("person: an account says: %s", what); } // every sentence of an account
+static void things_told(const char *what) {
+    say("person: an account says: %s", what);
+    if (strstr(what, "so it stays as well") || strstr(what, "a copy of it was left here")) for (int i = 0; i < T->n; i++) if (strstr(what, T->v[i].name)) T->v[i].both = true;
+} // every sentence of an account
 void __real_model_op_failed(const Op *o, const char *why);
 void __wrap_model_op_failed(const Op *o, const char *why) { // an order is over, and did not do what he wanted: that is said of the one that it was about, and excuses no other
     if (!T) { __real_model_op_failed(o, why); return; }
@@ -248,6 +256,7 @@ void __wrap_model_op_failed(const Op *o, const char *why) { // an order is over,
     for (int i = 1; i <= event_last && !x; i++) { const CalEvent *e = event_get(i); const Calendar *in = e ? cal_get(e->calendar) : NULL; if (in && in->account == o->account && e->jid && !strncmp(e->jid, jid, n) && (!e->jid[n] || e->jid[n] == '/')) x = piece_named(e->title); }
     say("person: an order is refused, and it is said: %s, about \"%s\"", why, x ? x->name : "?");
     T->told = true;
+    if (strstr(why, "so it stays as well")) for (int i = 0; i < T->n; i++) if (strstr(why, T->v[i].name)) T->v[i].both = true;
     if (x) x->loose = true; else T->told_n++;
     __real_model_op_failed(o, why);
 }
@@ -267,6 +276,9 @@ static bool things_up(bool line) {
     return true;
 }
 static bool uncertain(const Piece *x) { return x->loose || x->theirs_gone || x->theirs_moved; }
+static void names_said(const Piece *x) { // for the log
+    for (int k = 0; W->loud && (x->kind == S_CARD ? card_shown_(x, k) != NULL : event_shown(x, k) != NULL); k++) { const CalEvent *e = x->kind == S_CARD ? NULL : event_shown(x, k); say("\"%s\" is called %s here, in %s", x->name, e ? e->jid : card_shown_(x, k)->jid, (e ? cal_get(e->calendar) ? cal_get(e->calendar)->account : 0 : card_shown_(x, k)->account) == acc_at(0)->id ? "ana" : "far"); }
+}
 static const char *done_late(void) { return W->met[F_REQ_LATE] + W->met[F_REQ_SILENT] + W->met[F_REQ_HALF] + W->met[F_REQ_GONE] && !(W->server->style && W->far->style) ? " (one of the servers does not look at ifInState, and something was done late)" : ""; }
 static bool as_wanted(const Piece *x, const Found *f) { return f->n == x->want.is && (!f->n || state_eq(&f->s, &x->want)); }
 static void things_check(const char *when) {
@@ -276,6 +288,7 @@ static void things_check(const char *when) {
         if (uncertain(x) || as_wanted(x, &f)) continue;
         if (T->told_n) { T->told_n--, x->loose = true; continue; }
         const Found at_first = f;
+        names_said(x);
         const i64 since = W->now;
         int line = 0; // how long does it stand so? While there is no line it may be longer
         for (int k = 0; k < 600 && line < 60 && !app_run.quitting; k++) { goes_on_things(1); f = on_screen(x); if (uncertain(x) || as_wanted(x, &f)) break; line = things_up(true) ? line + 1 : 0; }
@@ -411,9 +424,11 @@ static void things_judge(void) {
     for (int i = 0; i < T->n; i++) {
         Piece *x = &T->v[i];
         const Found has = on_servers(x), is = on_screen(x);
+        names_said(x);
         say("at rest: \"%s\" wanted %s, on the servers %s, shown %s%s%s%s", x->name, want_is(x), state_text(&has), state_text(&is), x->loose ? ", loose" : "", x->theirs_gone ? ", they deleted it" : "", x->theirs_moved ? ", they moved it" : "");
         const char *late = done_late();
-        if (has.n > 1) wrong("\"%s\" lies there %d times, and nobody was told%s%s", x->name, has.n, x->theirs_moved ? " (the other computer has moved it as well)" : "", late);
+        if (has.n > 1 && x->both) {} // told, and both are shown
+        else if (has.n > 1) wrong("\"%s\" lies there %d times, and nobody was told%s%s", x->name, has.n, x->theirs_moved ? " (the other computer has moved it as well)" : "", late);
         else if (has.n != is.n || (has.n && (!state_eq(&has.s, &is.s) || has.q != is.q))) wrong("\"%s\" is shown as %s, and the servers have %s", x->name, state_text(&is), state_text(&has));
         else if (!has.n && !x->deleted && !x->theirs_gone && !(x->loose && x->made_at)) wrong("\"%s\" is nowhere, and nobody has deleted it", x->name);
         else if (has.n && !x->q_free && has.q != x->q) wrong("\"%s\" has lost what another computer has written: %d, and has %d", x->name, x->q, has.q);

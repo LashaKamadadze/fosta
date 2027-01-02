@@ -37,7 +37,7 @@ absent "Create the key"
 click "Open" button
 expect "Copy the fingerprint"
 expect "Change this key"
-scroll 800 500 0 170
+scroll 800 500 0 300
 wait 300
 click "Passphrase" password
 type abc defg

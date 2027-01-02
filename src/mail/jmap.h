@@ -233,6 +233,7 @@ int jmap_req_get(Req *q, Cap cap, const char *type, const char *const *ids, int 
 void jmap_req_ref(Req *q, const char *key, int call, const char *method, const char *path);
 Net jmap_req_send(Req *q, Acc *a, HttpClient *h, const char *auth);
 Net jmap_order_send(Order *q, Acc *a, Line *l, const char *auth); // NET_OFFLINE with q->stranger: nothing was sent, and it has to be looked first (l->need says for what)
+bool jmap_heeds(Acc *a, StateOf of, const char *state); // see there
 Net jmap_ask_there(Req *q, Acc *a, Line *l, const char *auth);    // a question that says something about the person: only to the one that is meant
 Net jmap_look_send(Req *q, Acc *a, Line *l, const char *auth);    // a piece of the look itself. Refused (q->stranger) where it does not belong to the pieces before it
 bool jmap_line_there(Acc *a, Line *l);                            // something may go over it now. Under no lock
@@ -309,6 +310,7 @@ typedef struct {
     char *since;               // the server's state before the first try: what it has made after that may be ours
     char *ours;                // of one that moves here with its files: what the server has made of it, by its own word. It is looked at before the order is over, and may not be given back yet
     i64 look;                  // this run only: when the server is asked next whether it went out, see jmap_settling
+    bool heard;                // this run only: the server has answered the last try (put_object)
     i64 made, send_at, tried_at;
     int draft_id;
     char *message_id, *in_reply_to, *references, *answers, *forwards; // the last two: emails to mark
@@ -366,6 +368,7 @@ typedef struct {               // an op as the interface remembers it
     u64 uid, key;
     int type;                  // OpType; SHADOW_OVER (jmap.c): it is over
     int temp;
+    char *was;                 // of one that moves: see engine_moved_from
     char *kind, *json, *mark, *name; // name: of a letter that is to be sent, its Message-ID; of an answer to one day of a series, that day
     Set ids;
     Strs add, remove;
@@ -414,6 +417,7 @@ struct Acc {
     bool overtaken;            // that has just happened
     char *seen_state;          // see seen_at
     bool like_it;              // a move was taken back, and there is one that says the same and does not bear its mark (put_object)
+    bool state_too;            // object_now: and it is changed only while all of its kind is as it was then
     char *event_state, *only_in; // of the events, as they were last looked at; and a change that is taken only while they are still so (prepare)
     bool asks;                 // the order at hand asks somebody to one day only (Op.apart)
     bool joined;               // the order at hand is several that have waited (put_together)
@@ -582,7 +586,6 @@ struct Acc {
     double poll_at, retry_at;
     int failures;
     bool onward;               // since the last failure something that waits has come a step further on the server: a letter in its several steps, or an op to its end
-    bool ended_unsure;         // that a letter which an order brings has gone again is not on the disk for certain yet: no order on letters is forgotten before (letters_done)
     bool carried;              // an order has ended in this round, and that is not on the disk for certain (jmap_ops_run)
     struct { u64 what; double at; int number; } told_of[64]; // meetings whose guests the server has written to in this run (letter_told). number: of the letter that called it off
     int told_at;

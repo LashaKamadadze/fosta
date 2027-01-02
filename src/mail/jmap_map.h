@@ -74,6 +74,9 @@ void vacation_from_json(const char *json, Vacation *out);
 // An event or contact for another account: what the old server had (NULL: nothing), changed by `patch`, without what only
 // that server can say or find
 // `shift`: how far an event moves in time with it, and its changed days too; `series`: it still repeats
+char *object_reaching_json(const char *now, const char *patch); // the same patch, where a way in it leads through what is not there it brings all from there on
+bool object_has_all(const char *is, const char *patch); // does all stand in it that the patch would bring?
+char *object_small_json(const char *raw); // of a card or an event what it is to be held against later: with a mark in the place of each file that lies in it
 char *object_moved_json(const char *raw, const char *patch, const CalEvent *was, const CalEvent *is); // was, is: of an event, its days move as it does
 // One changed day of a series, said property by property, so that what is not shown of it (its files) stays: whole, as
 // event_exception_json has it, for `on`, the event as JSON; NULL when that knows no such day

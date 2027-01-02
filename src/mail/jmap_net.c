@@ -882,6 +882,30 @@ static bool heeds(Req *q, Acc *a, Line *l, const char *auth, const Change *x, Ne
     pthread_mutex_unlock(&a->mu);
     return known == 1;
 }
+bool jmap_heeds(Acc *a, StateOf of, const char *state) { // does it look at ifInState, in a /set of this kind? state: that of now. In doubt, and with no line, it is said that it does: then nothing waits for that
+    pthread_mutex_lock(&a->mu);
+    const int known = a->knows[of][0];
+    pthread_mutex_unlock(&a->mu);
+    if (known == 1 || !state) return true; // once it has, it always does. Else it may begin to, with the first one of this kind (1.3)
+    Req t;
+    jmap_req_start(&t, a->ses);
+    char m[40], wrong[200];
+    snprintf(m, sizeof m, "%s/set", STATES[of].name);
+    const int c = jmap_req_open(&t, STATES[of].cap, m);
+    another_state(state, wrong);
+    jw_kstr(&t.w, "ifInState", wrong);
+    jw_key(&t.w, "update"); jw_obj(&t.w); jw_key(&t.w, "z9z9z9z9z9z9"); jw_obj(&t.w); jw_end_obj(&t.w); jw_end_obj(&t.w);
+    jmap_req_close(&t);
+    const Net n = leaves(&t, a, a->line->http, a->ses->auth, 0, NULL, 0); // it changes nothing, wherever it goes
+    const char *said = n == NET_OK ? jmap_req_error(&t, c) : NULL;
+    const bool heeded = str_eq(said, "stateMismatch"), unsure = n != NET_OK || (said && !heeded && jmap_is_passing(said));
+    jmap_req_free(&t);
+    if (unsure) return true;
+    pthread_mutex_lock(&a->mu);
+    a->knows[of][0] = heeded ? 1 : 2;
+    pthread_mutex_unlock(&a->mu);
+    return heeded;
+}
 static const Json *n_email(const Req *q) { // sending changes the letter as well, and says so in an answer of its own (onSuccessUpdateEmail)
     for (int i = 0; i < q->n_set; i++) if (q->set[i].of == ST_SUBMISSION) return jmap_req_result(q, q->set[i].call, "Email/set");
     return NULL;

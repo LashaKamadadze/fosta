@@ -125,6 +125,7 @@ bool engine_all_shown(int a) { (void)a; return all_shown; }
 char *engine_named(int a, const char *ref) { (void)a; return object_there ? object_there("name", ref) : NULL; }
 char *engine_object(int a, const char *k, const char *j) { (void)a; return object_there && *j != '#' ? object_there(k, j) : NULL; }
 static bool goes_already; // a letter has set out for the other account: it cannot be called off any more
+char *engine_moved_from(int a, const char *k, const char *j, int to) { (void)a; (void)k; (void)j; (void)to; return NULL; }
 char *engine_object_goes(int a, const char *k, const char *j) { (void)a; return object_there ? object_there(k, j) : NULL; } // this one knows names of ours as well
 char *engine_move_back(int a, const char *k, const char *j, int to) {
     for (int i = 0; str_eq(k, "Email") && !goes_already && i < ops.n; i++) {

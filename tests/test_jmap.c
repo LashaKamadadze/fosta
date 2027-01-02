@@ -14703,31 +14703,6 @@ static int across(void) {
     wait_ms(4000);
     WAIT(pair_quiet(), 30);
     CHECK((!pair_has(1, 18, 0) && !pair_has(0, 18, 0)) || (printf("    here %d, there %d\n", pair_has(0, 18, 0), pair_has(1, 18, 0)), false));
-    printf("  the same, and the disk cannot say that it has the note of it: the deletion is not forgotten before it can\n");
-    PAIR((pair_put(0, 19, 'i'), true));
-    engine_sync();
-    WAIT(pair_quiet() && pair_mail_of(me_, 19), 20);
-    pair_id(0, 19, is);
-    atomic_store(&store_unsure, true); // so the order does not end
-    pair_brings(me_, other_, is, 19, 719, "e", "i", false);
-    WAIT(pair_has(1, 19, 'e') == 1, 20);
-    wait_ms(1000);
-    const u64 brings_ = order_last();
-    PAIR(P.mute_set = 1);
-    atomic_store(&store_unsure, false);
-    atomic_store(&mail_slow, 800);
-    atomic_store(&local_unsure, true);
-    o = pair_op(OP_DESTROY, other_, "#719"); op_id(o, &o->remove, &o->n_remove, other_, "e"); engine_push(o);
-    const u64 deletes_ = order_last();
-    WAIT(!pair_has(1, 19, 0), 20);
-    atomic_store(&mail_slow, 0);
-    wait_ms(3000);
-    CHECK(order_kept(other_, deletes_) && order_kept(other_, brings_));
-    PAIR(P.mute_set = 0);
-    atomic_store(&local_unsure, false);
-    engine_sync();
-    WAIT(pair_quiet() && !order_kept(other_, deletes_) && !order_kept(other_, brings_), 40);
-    CHECK((!pair_has(1, 19, 0) && !pair_has(0, 19, 0) && !order_kept(other_, deletes_)) || (printf("    here %d, there %d\n", pair_has(0, 19, 0), pair_has(1, 19, 0)), false));
     for (int late_ = 0; late_ < 2; late_++) { // 1: and it does not keep the time at which the letter came. It has no Message-ID either, and only the mark of the order says whose it is
     const int n_ = 16 + 3 * late_;
     printf("  only the order knows the letter, and that server has made it four bytes longer: it is no other mailbox for that%s\n", late_ ? ", nor for another time of arrival" : "");

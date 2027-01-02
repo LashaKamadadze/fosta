@@ -380,7 +380,7 @@ int ui_menu(UI *ui, Id owner, const MenuItem *items, int n, bool searchable) {
         }
         if (!first && sel_by_key && k == m->keys && l->sel >= 0) reveal(ui, items, v, l, list.h);
         float dy;
-        if (max > 0 && ui_wheel(ui, list, NULL, &dy)) { l->scroll += dy * ui->s->free_speed; m->by_key = false; }
+        if (max > 0 && ui_wheel(ui, list, NULL, &dy)) { l->scroll += dy; m->by_key = false; }
         bool up = max > 0 && l->scroll > .5f, down = max > 0 && l->scroll < max - .5f, edge = false;
         if (max > 0 && inside(r, ui->mx, ui->my) && !m->by_key) { // resting on a chevron rolls the list
             float v0 = up && ui->my < list.y + 20 ? -1.f : down && ui->my > list.y + list.h - 20 ? 1.f : 0;

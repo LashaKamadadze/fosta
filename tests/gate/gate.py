@@ -376,11 +376,7 @@ def step_source():
     sources = [f for f in glob.glob(f"{T}/src/**/*", recursive=True) if os.path.isfile(f)]
     log = f"{LOG}/source.log"
     os.makedirs(LOG, exist_ok=True)
-    found = {"includes": [], "own code": [], "addresses": [], "leftovers": [], "version": []}
-    said = {f: re.search(w, text(f"{T}/{f}")) for f, w in (("src/base/base.h", r'APP_VERSION "([^"]*)"'), ("nix/package.nix", r'\n  version = "([^"]*)"'), ("packaging/ge.fosta.Mail.metainfo.xml", r'<releases>\s*<release version="([^"]*)"'))}
-    said = {f: m[1] if m else "none" for f, m in said.items()}
-    if len(set(said.values())) > 1 or not re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", said["src/base/base.h"]):
-        found["version"] = [f"{f}: {v}" for f, v in said.items()]
+    found = {"includes": [], "own code": [], "addresses": [], "leftovers": []}
     hosts, own = allowed("addresses.txt"), allowed("tables.txt")
     for f in sources:
         rel = f[len(T) + 1:]

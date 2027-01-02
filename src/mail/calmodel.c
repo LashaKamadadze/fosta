@@ -362,11 +362,13 @@ static Op *kev_move(CalEvent *n, const CalEvent *old) {
     Op *o = op_new(OP_PUT, there);
     o->kind = xstrdup("CalendarEvent");
     batch_forget(here, old->jid);
+    char *base = engine_moved_from(here, o->kind, old->jid, there); // asked first: then it is not on its way any more
     char *was = engine_move_back(here, o->kind, old->jid, there), *raw = was ? engine_object(there, o->kind, was) : engine_object_goes(here, o->kind, old->jid), *patch;
     Arena a = {0};
     CalEvent known = {0};
     if (was) {
-        const Json *j = raw ? json_parse(&a, raw, strlen(raw)) : NULL;
+        // Held against what set out, and not against what lies there by now: another computer may have written into it, and its words would be written over
+        const Json *j = base || raw ? json_parse(&a, base ? base : raw, strlen(base ? base : raw)) : NULL;
         patch = event_to_json(n, j && jmap_event_from_json(j, &known, NULL, NULL) ? &known : old, cal_jid(n));
         op_id(o, &o->jids, &o->n, there, was);
         free(n->jid);
@@ -385,7 +387,7 @@ static Op *kev_move(CalEvent *n, const CalEvent *old) {
     }
     event_clear(&known);
     arena_free(&a);
-    free(was); free(raw);
+    free(was); free(raw); free(base);
     return o;
 }
 static void json_version(char **json, int depth, const CalEvent *e, const CalEvent *old) { // into the object that ends with the last `depth` brackets

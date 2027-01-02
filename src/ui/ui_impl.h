@@ -223,7 +223,7 @@ struct UIState {
     double wheel_last;
     int axis;             // of the swipe: 0 undecided, 1 down, 2 sideways
     float acc_x, acc_y;
-    float pan_dx, free_dx, free_dy, free_speed; // free_speed: by which a list that scrolls by itself takes free_dy (speed_of)
+    float pan_dx, free_dx, free_dy;
     Id zoom_target; float zoom_by; // Ctrl and the wheel, or a pinch: 1.08 is 8 % larger; 0: nothing came
     bool pan_end;
     Id pan_open;          // moves sideways and has not been told the end yet
