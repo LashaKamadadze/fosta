@@ -59,8 +59,14 @@ static char swap_link[300], swap_to[300]; // while the next file is being read, 
 static ssize_t read_it(int fd, void *p, size_t n) { if (*swap_link) { char t[310]; snprintf(t, sizeof t, "%s.x", swap_link); syscall(SYS_symlinkat, swap_to, AT_FDCWD, t); syscall(SYS_renameat2, AT_FDCWD, t, AT_FDCWD, swap_link, 0); *swap_link = 0; } return syscall(SYS_read, fd, p, n); }
 ssize_t read(int fd, void *p, size_t n) { return read_it(fd, p, n); }
 ssize_t __read_chk(int fd, void *p, size_t n, size_t room) { (void)room; return read_it(fd, p, n); } // clang calls this one wherever the size of the buffer is known. Not through read(): it takes that for a call of itself that never comes back
+// What was written into local.log and is not certain yet, in its order. A power cut may take the one and leave what came after it
+static struct { off_t at; size_t n; } loose_[64]; static int n_loose; static pthread_mutex_t loose_mu = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int log_slow; // so many milliseconds until it is certain
+static void loose_add(off_t at, size_t n) { pthread_mutex_lock(&loose_mu); if (n_loose == COUNT(loose_)) memmove(loose_, loose_ + 1, sizeof *loose_ * (size_t)--n_loose); loose_[n_loose].at = at, loose_[n_loose++].n = n; pthread_mutex_unlock(&loose_mu); }
+static int loose_now(void) { pthread_mutex_lock(&loose_mu); const int n = n_loose; pthread_mutex_unlock(&loose_mu); return n; }
+static void loose_sure(int n) { pthread_mutex_lock(&loose_mu); n = MIN(n, n_loose); memmove(loose_, loose_ + n, sizeof *loose_ * (size_t)(n_loose - n)); n_loose -= n; pthread_mutex_unlock(&loose_mu); }
 static atomic_bool local_unsure; // local.log cannot be made certain just now, everything else can
-int fdatasync(int fd) { if ((atomic_load(&store_unsure) && is_mail(fd)) || (atomic_load(&local_unsure) && is_log(fd))) { errno = EIO; return -1; } if (!gone_already()) mail_synced(fd); if (is_log(fd) && !gone_already()) atomic_store(&log_sure, atomic_load(&log_end)); return hang(); }
+int fdatasync(int fd) { if ((atomic_load(&store_unsure) && is_mail(fd)) || (atomic_load(&local_unsure) && is_log(fd))) { errno = EIO; return -1; } if (!gone_already()) mail_synced(fd); if (is_log(fd) && !gone_already()) { const int n = loose_now(); usleep((unsigned)atomic_load(&log_slow) * 1000); if (!gone_already()) atomic_store(&log_sure, atomic_load(&log_end)), loose_sure(n); } return hang(); }
 static atomic_int no_room; // so often a new file did not get its words
 static bool new_file(int fd) { char at[40], to[1100]; snprintf(at, sizeof at, "/proc/self/fd/%d", fd); const ssize_t n = readlink(at, to, sizeof to - 1); to[MAX(n, 0)] = 0; return strstr(to, "/out/") != NULL; }
 static bool refused(int fd) { struct stat st; return (atomic_load(&no_space) || (atomic_load(&no_files) && new_file(fd))) && !fstat(fd, &st) && S_ISREG(st.st_mode); }
@@ -102,7 +108,7 @@ int unlink(const char *path) { return dead() ? 0 : (int)syscall(SYS_unlinkat, AT
 int rename(const char *a, const char *b) { return dead() ? 0 : (int)syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, 0); }
 int ftruncate(int fd, off_t n) { return dead() ? 0 : (int)syscall(SYS_ftruncate, fd, n); }
 ssize_t write(int fd, const void *p, size_t n) { if (dies_at(fd)) return (ssize_t)n; const bool full = refused(fd); ssize_t did = -1; if (!full) did = syscall(SYS_write, fd, p, n); else if (new_file(fd)) atomic_fetch_add(&no_room, 1); const int e = full ? ENOSPC : errno; wrote(); errno = e; return did; }
-ssize_t pwrite(int fd, const void *p, size_t n, off_t at) { if (dies_at(fd)) return (ssize_t)n; const bool full = refused(fd); ssize_t did = -1; if (!full) { if (is_log(fd)) { atomic_fetch_add(&log_written, 1); atomic_store(&log_end, at + (off_t)n); if (atomic_load(&full_after) > 0 && atomic_fetch_sub(&full_after, 1) == 1) atomic_store(&no_space, true); } did = syscall(SYS_pwrite64, fd, p, n, at); } const int e = full ? ENOSPC : errno; wrote(); errno = e; return did; }
+ssize_t pwrite(int fd, const void *p, size_t n, off_t at) { if (dies_at(fd)) return (ssize_t)n; const bool full = refused(fd); ssize_t did = -1; if (!full) { if (is_log(fd)) { atomic_fetch_add(&log_written, 1); atomic_store(&log_end, at + (off_t)n); if (atomic_load(&full_after) > 0 && atomic_fetch_sub(&full_after, 1) == 1) atomic_store(&no_space, true); } did = syscall(SYS_pwrite64, fd, p, n, at); if (did > 0 && is_log(fd)) loose_add(at, n); } const int e = full ? ENOSPC : errno; wrote(); errno = e; return did; }
 int clock_gettime(clockid_t which, struct timespec *t) {
     int r = (int)syscall(SYS_clock_gettime, which, t);
     if (which == CLOCK_BOOTTIME) t->tv_sec += atomic_load(&nights);
@@ -11097,6 +11103,7 @@ static void event_beside(const char *account, const char *id_, const char *uid) 
 }
 static void here_beside(int account, const char *kind, const char *jid) { for (double end = now_s() + 20; now_s() < end;) { char *is = engine_object(account, kind, jid); free(is); if (is) return; engine_sync(); wait_ms(100); } CHECK(!"here"); }
 static int count_beside(const char *account, const char *uid) { int n = 0; char q[40]; snprintf(q, sizeof q, "\"uid\":\"%s\"", uid); pthread_mutex_lock(&S.mu); for (int i = 0; i < S.n_obj; i++) n += !S.obj[i].dead && str_eq(S.obj[i].account, account) && strstr(S.obj[i].json, q); pthread_mutex_unlock(&S.mu); return n; }
+static void more_beside(const char *more) { LOCKED(({ char *j = S.obj[S.n_obj - 1].json; Buf b = {0}; buf_fmt(&b, "%.*s,%s}", (int)strlen(j) - 1, j, more); free(j); S.obj[S.n_obj - 1].json = b.p; 0; })); } // the last one that was made says this as well
 static int moves_back_beside(void) {
     extern atomic_int jmap_poll, jmap_settle;
     jmap_poll = 1; jmap_settle = 2;
@@ -11212,6 +11219,40 @@ static int moves_back_beside(void) {
         CHECK((count_beside("A", "meeting5") == 1 && count_beside("Q", "meeting5") == 1) || (printf("    one of the same meeting was there before: %d where it was, %d in the other, told %d %s\n", count_beside("A", "meeting5"), count_beside("Q", "meeting5"), M.failed, M.refused), false));
         LOCKED(S.card.one_uid = false);
     }
+    for (int way = 0; way < 5; way++) { // the power went before the note that it was tried was on the disk: the server has made it all the same. Or it has not, and there is one of this uid that is another one: known here
+        // before the move was ordered, or put there by another computer since. Each time it has gone over whole, once, and nobody is taken for it
+        enum { MADE, BEFORE, BEFORE_AND_MADE, SINCE, SINCE_GROUP };
+        char uid[16], mine[8], theirs[8], ref[8];
+        snprintf(uid, sizeof uid, "power%d", way); snprintf(mine, sizeof mine, "p%d", way); snprintf(theirs, sizeof theirs, "pq%d", way); snprintf(ref, sizeof ref, "pn%d", way);
+        const char *const more = way == SINCE_GROUP ? "\"kind\":\"group\",\"members\":{\"one\":true,\"mine\":true}" : "\"mine\":true";
+        card_at("A", mine, uid);
+        more_beside(more);
+        if (way == BEFORE || way == BEFORE_AND_MADE) card_at("Q", theirs, uid), here_beside(other, "ContactCard", theirs);
+        for (double end = now_s() + 20; now_s() < end;) { char *is = engine_object(id, "ContactCard", mine); const bool whole = is && strstr(is, "\"mine\""); free(is); if (whole) break; engine_sync(); wait_ms(100); }
+        WAIT(BOTH, 20);
+        M.failed = 0;
+        LOCKED(S.down = 1000000);
+        wait_ms(50);
+        engine_push(moves_beside(4040 + way, id, other, "ContactCard", mine));
+        wait_ms(100);
+        if (way >= SINCE) card_at("Q", theirs, uid);
+        if (way == SINCE_GROUP) more_beside("\"kind\":\"group\",\"members\":{\"one\":true}");
+        if (way == MADE || way == BEFORE_AND_MADE) { card_at("Q", ref, uid); more_beside(more); }
+        writes_are(0);
+        engine_stop(); model_clear(); loop_step(0);
+        writes_are(-1);
+        engine_start();
+        LOCKED(S.down = 0);
+        engine_sync();
+        WAIT(BOTH, 20);
+        wait_ms(500);
+        int whole = 0;
+        pthread_mutex_lock(&S.mu);
+        for (int i = 0; i < S.n_obj; i++) whole += !S.obj[i].dead && str_eq(S.obj[i].account, "Q") && strstr(S.obj[i].json, uid) && strstr(S.obj[i].json, "\"mine\"");
+        pthread_mutex_unlock(&S.mu);
+        const int there_ = count_beside("Q", uid);
+        CHECK((!count_beside("A", uid) && whole == 1 && there_ == 1 + (way != MADE) && !M.failed) || (printf("    the power went, %d: %d where it was, %d in the other, %d of them it, told %d %s\n", way, count_beside("A", uid), there_, whole, M.failed, M.refused), false));
+    }
     writes_are(0);
     engine_stop(); model_clear(); loop_step(0);
     writes_are(-1);
@@ -11220,7 +11261,7 @@ static int moves_back_beside(void) {
 }
 static int marks(void) {
     extern atomic_int jmap_poll, jmap_settle;
-    jmap_poll = 1, jmap_settle = 2;
+    jmap_poll = 1; jmap_settle = 2;
     S.objects = S.no_events = true;
     S.max_calls = 16;
     for (int i = 0; i < 16; i++) { char a[12], u[12]; snprintf(a, sizeof a, "c%d", i); snprintf(u, sizeof u, "card%d", i); card_made(a, u); }
@@ -13947,6 +13988,44 @@ static int across(void) {
     CHECK(pair_has(1, 5, 'e') == 1 || (printf("    it lies there %d times\n", pair_has(1, 5, 'e')), false));
     buf_free(&last); buf_free(&was); buf_free(&now);
     jmap_settle = settle;
+    for (int k = 0; k < 2; k++) {
+        printf("  a power cut leaves that the order is over, and takes what was written just before it: %s\n", k ? "a copy" : "a letter that moves");
+        const int n = 14 + k, temp = 710 + k;
+        char order[60] = "", ref[16];
+        Buf at_end = {0};
+        PAIR((pair_put(0, n, 'i'), true));
+        engine_sync();
+        WAIT(pair_quiet() && pair_mail_of(me_, n), 20);
+        pair_id(0, n, is);
+        M.failed = 0;
+        pair_brings(me_, other_, is, n, temp, "e", k ? "" : "i", k);
+        if (jmap_db_get(jmap_ops_db(), "op-last", &at_end)) snprintf(order, sizeof order, "op/%d/%.20s", other_, at_end.p);
+        buf_free(&at_end);
+        CHECK(jmap_db_has(jmap_ops_db(), order));
+        snprintf(ref, sizeof ref, "#%d", temp);
+        o = pair_op(OP_KEYWORDS, other_, ref); op_word(o, &o->add, &o->n_add, "$flagged"); engine_push(o);
+        WAIT(pair_has(1, n, 'e') == 1, 20);
+        atomic_store(&log_slow, 500);
+        for (double end = now_s() + 20; now_s() < end && (jmap_db_has(jmap_ops_db(), order) || !jmap_db_kept(jmap_ops_db()));) usleep(500); // the window stands still, so that nothing else is written
+        CHECK(!jmap_db_has(jmap_ops_db(), order));
+        PAIR(P.down = true); // nor does anything more reach the server
+        writes_are(0);
+        engine_stop(); model_clear(); loop_step(0);
+        writes_are(-1);
+        PAIR(P.down = false);
+        atomic_store(&log_slow, 0);
+        char path[1100];
+        snprintf(path, sizeof path, "%s/local.log", dir_data());
+        const int fd = open(path, O_WRONLY);
+        static const char none[8192];
+        enum { HEAD_ = 28 }; // as where a sector ends behind it: with the head gone as well, nothing after it would be read either, and the order would still stand
+        for (int i = 0; i + 1 < n_loose; i++) CHECK(loose_[i].n > HEAD_ && loose_[i].n <= sizeof none && syscall(SYS_pwrite64, fd, none, loose_[i].n - HEAD_, loose_[i].at + HEAD_) == (long)loose_[i].n - HEAD_);
+        close(fd);
+        n_loose = 0;
+        engine_start();
+        WAIT(account_get(other_) && account_get(other_)->state == ACC_OK && pair_quiet() && !pair_marks(1, n, NULL) && pair_star(1, n), 30);
+        CHECK((!pair_marks(1, n, NULL) && pair_star(1, n) && !M.failed && pair_has(1, n, 'e') == 1 && pair_has(0, n, 'i') == k) || (printf("    marks %d, star %d, told %d: %s\n", pair_marks(1, n, NULL), pair_star(1, n), M.failed, M.refused), false));
+    }
     printf("  a star that was set before our own store had the letter does not come back when it is taken away, though the disk is full\n");
     PAIR((pair_put(0, 12, 'i'), true));
     engine_sync();

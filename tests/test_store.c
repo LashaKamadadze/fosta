@@ -91,6 +91,7 @@ static atomic_bool no_sync; // the disk takes it, and cannot say that it has it
 // A slow disk: whoever waits for it waits, for a store or for one that is written anew. Not for ever: a wrong program is to be found, and not to stand still
 static atomic_bool hangs, hangs_anew, hangs_out, hangs_write, hangs_first, no_room; // hangs_first: looked at after hangs_write, so that one write can be let go and the next one not
 static atomic_bool slow_write, hangs_seal; // hangs_seal: whoever opens key.public, to seal an entry for the box
+static bool dies_unboxed; // killed in the moment when the box has just gone
 static bool dies_without; // killed in the moment when the file in memory has just gone
 static const char *no_room_for; // a file with these words in it does not fit any more
 static atomic_int file_gone_after; // so many writes into a store were done when a kept file was deleted last
@@ -141,6 +142,7 @@ int unlink(const char *path) {
     if (strstr(path, "/out/")) { hang(&hangs_write); file_gone_after = (int)store_writes; }
     const int done = real(path);
     if (dies_without && str_ends(path, ".line")) kill(getpid(), SIGKILL);
+    if (dies_unboxed && str_ends(path, "/early.box")) kill(getpid(), SIGKILL);
     return done;
 }
 static void hang(atomic_bool *on) { if (!*on) return; waiting++; for (double end = now_s() + 5; *on && now_s() < end;) usleep(1000); waiting--; }
@@ -1659,10 +1661,10 @@ static void not_read_now(void) {
             put(s, "op/1", "one"), put(s, "op/2", "two"), jmap_db_commit(s, true);
             if (way > 1) {
                 jmap_db_hurry(true);
-                hangs_write = true, put(s, "op/3", "older"), jmap_db_commit(s, false); // it has its copy
-                hangs_write = false, jmap_db_hurry(false), jmap_late_through(), jmap_db_hurry(true);
-                hangs_write = true, put(s, "op/3", "three"), jmap_db_commit(s, false);
-                if (way == 2) hangs_write = false, jmap_db_hurry(false), jmap_late_through();
+                hangs_write = true; put(s, "op/3", "older"), jmap_db_commit(s, false); // it has its copy
+                hangs_write = false; jmap_db_hurry(false), jmap_late_through(), jmap_db_hurry(true);
+                hangs_write = true; put(s, "op/3", "three"), jmap_db_commit(s, false);
+                if (way == 2) { hangs_write = false; jmap_db_hurry(false), jmap_late_through(); }
             }
             kill(getpid(), SIGKILL);
         }
@@ -1690,6 +1692,44 @@ static void not_read_now(void) {
         jmap_db_close(s), box_gone("unread-box");
     }
 }
+// An order is in the box, and that it was taken back the full disk did not take. Then there is room, and the keyring opens. Killed when the box has just gone, the order does not stand there alone
+static void taken_back_on_full_disk(void) {
+    const pid_t pid = fork();
+    if (!pid) {
+        Db *s = shut_store("taken-back");
+        put(s, "op/1", "send this"), put(s, "op/2", "and this");
+        if (!jmap_db_commit(s, true)) _exit(1);
+        no_room = true; jmap_db_del(s, "op/1"), jmap_db_commit(s, false);
+        if (jmap_db_kept(s)) _exit(2);
+        no_room = false; dies_unboxed = true;
+        opened_store(s), _exit(3);
+    }
+    CHECK(dies(pid));
+    mail_files_begin();
+    Db *s = opened_store(shut_store("taken-back"));
+    CHECK(!jmap_db_has(s, "op/1") && is(s, "op/2", "and this"));
+    jmap_db_close(s), box_gone("taken-back");
+}
+// The box was taken, and stays for a file that the disk did not take. How far it was taken cannot be read just now: then nothing is, and what was carried out since does not come back
+static void mark_not_read(void) {
+    char out[300], aside[320];
+    snprintf(out, sizeof out, "%s/out", dir_data()), snprintf(aside, sizeof aside, "%s.aside", out);
+    Db *s = shut_store("mark");
+    put(s, "op/1", "do this");
+    CHECK(jmap_kept_put("of the mark", "content", 7) && jmap_db_commit(s, true));
+    CHECK((!rename(out, aside) || errno == ENOENT) && write_file(out, "", 0, 0600)); // no file can be put there
+    s = opened_store(s);
+    CHECK(is(s, "op/1", "do this") && box_ino());
+    jmap_db_del(s, "op/1"), jmap_db_close(s);
+    s = shut_store("mark"), closed = false;
+    fail_after = 0;
+    CHECK(!jmap_db_unlock(s, "op", NULL) && jmap_db_in_memory(s));
+    fail_after = -1;
+    CHECK(!unlink(out) && (!rename(aside, out) || errno == ENOENT));
+    opened_store(s);
+    CHECK(!jmap_db_in_memory(s) && !jmap_db_has(s, "op/1") && jmap_kept_has("of the mark"));
+    jmap_kept_del("of the mark"), jmap_db_close(s), box_gone("mark");
+}
 // Killed when half of an entry is in the box: all of it is in memory still, and comes there
 static void half_in_the_box(void) {
     const pid_t pid = fork();
@@ -1698,7 +1738,7 @@ static void half_in_the_box(void) {
         put(s, "op/1", "one"), jmap_db_commit(s, true);
         jmap_db_hurry(true), hangs_write = true;
         put(s, "op/2", "two"), jmap_db_commit(s, false);
-        dies_writing = true, hangs_write = false;
+        dies_writing = true; hangs_write = false;
         sleep(20), _exit(1);
     }
     CHECK(dies(pid));
@@ -1759,7 +1799,7 @@ static void unsure_next_run(void) {
         const pid_t pid = fork();
         if (!pid) {
             Db *s = jmap_db_open("next-run");
-            put(s, "op/1", "one"), no_sync = true, dies_syncing = way;
+            put(s, "op/1", "one"), no_sync = true; dies_syncing = way;
             if (jmap_db_commit(s, true)) _exit(1);
             kill(getpid(), SIGKILL);
         }
@@ -1783,7 +1823,7 @@ static void taken_twice(void) {
         if (!pid) {
             Db *s = shut_store("twice-taken");
             if (!run) { put(s, "op/1", "certain"); if (!jmap_db_commit(s, true)) _exit(1); }
-            else no_sync = true, opened_store(s), is(s, "op/1", "certain") ? (void)0 : _exit(2);
+            else { no_sync = true; opened_store(s); if (!is(s, "op/1", "certain")) _exit(2); }
             kill(getpid(), SIGKILL);
         }
         CHECK(dies(pid));
@@ -1845,6 +1885,29 @@ static void together_in_several(void) {
         }
         jmap_db_remove("several");
     }
+    free(v);
+}
+// Little that is still wanted, then a frame as large as one may be, and much that is not wanted any more: written anew the two do not become one that nobody reads
+static void anew_and_large(void) {
+    enum { EACH = 16750000, FEW = 200000 };
+    char *v = xmalloc(EACH), k[20];
+    memset(v, 'x', EACH);
+    Db *s = jmap_db_open("anew-large");
+    jmap_db_loaded(s);
+    jmap_db_put(s, "few", v, FEW), CHECK(jmap_db_commit(s, false));
+    for (int i = 0; i < 12; i++) {
+        if (i % 4 == 0) jmap_db_together(s, true);
+        snprintf(k, sizeof k, "k%d", i % 4), jmap_db_put(s, k, v, EACH);
+        if (i % 4 == 3) jmap_db_together(s, false);
+    }
+    CHECK(jmap_db_commit(s, false));
+    const int was = named_file;
+    jmap_db_tidy(s);
+    CHECK((int)named_file != was && jmap_db_count(s) == 5);
+    jmap_db_close(s);
+    s = jmap_db_open("anew-large");
+    CHECK(jmap_db_count(s) == 5 && !jmap_db_damaged(s));
+    jmap_db_loaded(s), jmap_db_close(s), jmap_db_remove("anew-large");
     free(v);
 }
 // No thread is to be had: the window does not wait for the disk in its place, and what it gave is written as soon as there is one
@@ -2422,7 +2485,7 @@ int main(int argc, char **argv) {
     snprintf(env, sizeof env, "%s/cache", dir); setenv("XDG_CACHE_HOME", env, 1);
     snprintf(env, sizeof env, "%s/config", dir); setenv("XDG_CONFIG_HOME", env, 1);
     snprintf(env, sizeof env, "%s/run", dir); setenv("XDG_RUNTIME_DIR", env, 1), mkdir(env, 0700);
-    if (argc > 1) { not_read_now(); basics(); versions_wait(); much_at_once(); size_asked(); head_damaged(); not_given(); unsure_once(); unsure_by_name(); dropped_for_good(); killed_and_full(); ended_while_full(); ended_with_much(); line_in_part(); taken_back_in_order(); half_in_the_box(); not_read_now(); not_known_now(); box_certain(); unsure_next_run(); taken_twice(); taken_by_a_bad_disk(); together_in_several(); first_in_order(); passwords_first(); without_threads(); printf(bad ? "%d wrong\n" : "store, a part: good\n", bad); return bad != 0; }
+    if (argc > 1) { not_read_now(); basics(); versions_wait(); much_at_once(); size_asked(); head_damaged(); not_given(); unsure_once(); unsure_by_name(); dropped_for_good(); killed_and_full(); ended_while_full(); ended_with_much(); line_in_part(); taken_back_in_order(); taken_back_on_full_disk(); mark_not_read(); half_in_the_box(); not_read_now(); not_known_now(); box_certain(); unsure_next_run(); taken_twice(); taken_by_a_bad_disk(); together_in_several(); anew_and_large(); first_in_order(); passwords_first(); without_threads(); printf(bad ? "%d wrong\n" : "store, a part: good\n", bad); return bad != 0; }
     made_and_killed();
     no_room_for_the_key();
     not_certain_yet(); basics(); room_put_by();
@@ -2437,7 +2500,7 @@ int main(int argc, char **argv) {
     size_asked(); blobs();
     sweeping();
     one_step_only();
-    slow_disk(); slow_and_anew(); slow_files(); in_line(); in_line_and_killed(); killed_and_full(); ended_while_full(); ended_with_much(); line_in_part(); taken_back_in_order(); half_in_the_box(); not_read_now(); not_known_now(); box_certain(); unsure_next_run(); taken_twice(); taken_by_a_bad_disk(); together_in_several(); first_in_order(); small_files(); passwords_first(); without_threads(); two_are_certain(); box_full(); line_never_empty(); anew_at_last(); anew_among_others();
+    slow_disk(); slow_and_anew(); slow_files(); in_line(); in_line_and_killed(); killed_and_full(); ended_while_full(); ended_with_much(); line_in_part(); taken_back_in_order(); taken_back_on_full_disk(); mark_not_read(); half_in_the_box(); not_read_now(); not_known_now(); box_certain(); unsure_next_run(); taken_twice(); taken_by_a_bad_disk(); together_in_several(); anew_and_large(); first_in_order(); small_files(); passwords_first(); without_threads(); two_are_certain(); box_full(); line_never_empty(); anew_at_last(); anew_among_others();
     gave_the_key_up();
     snprintf(env, sizeof env, "rm -rf %s", dir);
     if (system(env)) bad++;

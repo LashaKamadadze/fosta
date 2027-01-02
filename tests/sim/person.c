@@ -1345,7 +1345,9 @@ static void looks(Letter *l) {
         return;
     }
     if (open < 0 && (out || (l->pressed && has_it(l)) || l->be)) return; // it is on its way, or has gone: judged at the end
-    const int had = W->last_end == END_QUIT && P->quit_at > l->w[0].typed ? l->typed : MAX(kept, W->met[F_SLOW] ? 0 : 1); // the program ended by itself: then all of it has to be there. Else what he was told is kept, and one word: but not that on a slow disk, for which a moment after the last word may be too soon
+    // Nor where the power went so soon after the first word that the disk could not have it yet, and it had taken no copy of the letter, for it was full: nothing had been called kept, and what goes up is the version before that word
+    const bool too_soon = W->last_end == END_CUT && W->met[F_FULL] && W->ended - l->w[0].typed < TIME_ENOUGH;
+    const int had = W->last_end == END_QUIT && P->quit_at > l->w[0].typed ? l->typed : MAX(kept, W->met[F_SLOW] || too_soon ? 0 : 1); // the program ended by itself: then all of it has to be there. Else what he was told is kept, and one word: but not that on a slow disk, for which a moment after the last word may be too soon
     // He ended the program while it waited to go, and what is still open then is saved and closed: it has to stand in Drafts, whole. Not with Encrypt: then an open one on the server is to go
     if (open < 0 && !out && !has_it(l) && !l->on && P->quit_at > l->w[0].typed && (in_drafts(l, had) || draft_shown(l))) {
         bool line = true; // all the while

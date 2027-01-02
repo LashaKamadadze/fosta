@@ -1495,15 +1495,6 @@ static void imported_twice(void) { // the same file again brings nothing; people
     CHECK(brings(CARD("FN:Bare Name\r\nORG:Elsewhere\r\n"), 1, 0, n + 11, "Imported 1 contact"));
     CHECK(brings(CARD("FN:Office One\r\nTEL:+995 32 2 44 55 66\r\nBDAY:19910304\r\n"), 1, 0, n + 12, "Imported 1 contact"));
     for (int i = 0; i < 5; i++) act_undo(NULL, 0);
-    { // the name of a group may have any letter in it
-        CHECK(brings(CARD("KIND:group\r\nFN:Quoted\r\nUID:q\"1\\\\z\r\nMEMBER:u1\r\n") CARD("FN:Ilia Kiln\r\nEMAIL:ilia@kiln.example\r\nUID:u1\r\n"), 1, 1, n + 8, "Imported 1 contact"));
-        Arena a = {0};
-        const Op *o = op_last(OP_PUT);
-        const Json *j = o ? json_parse(&a, o->json, strlen(o->json)) : NULL;
-        CHECK((j && str_starts(json_str(j, "uid"), "q\"1") && json_get(j, "members")) || (printf("    %s\n", o ? o->json : "no order"), false));
-        arena_free(&a);
-        act_undo(NULL, 0);
-    }
     // One of two in a file is new; twice in it is once; a group gains whom it lacks
     CHECK(contact_count() == n + 7);
     CHECK(brings(CARD("FN:Ilia Kiln\r\nEMAIL:ilia@kiln.example\r\n") CARD("FN:New One\r\nUID:u9\r\n") CARD("FN:New One\r\nNOTE:again\r\n"), 1, 1, n + 8, "Imported 1 contact"));

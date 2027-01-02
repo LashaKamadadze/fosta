@@ -924,7 +924,7 @@ static struct { int left, total, missing, before; double until; bool ok; char er
 static void export_look(void *user);
 static void export_said(bool ok, int letters, const char *err);
 // Where each of them goes. What lies in that folder is looked at beside the window (loop_aside): it may be a network folder that does not answer
-typedef struct { char *name; const char *ending; int box, calendar; char file[1200]; } OutPlace; // box, calendar: 0 and 0 are the contacts
+typedef struct { char *name; const char *ending; int *ids, n, calendar; char file[1200]; } OutPlace; // ids: the letters, as they lay when it began: what is moved meanwhile belongs to it still. None of them and no calendar: the contacts
 typedef struct { char dir[1024]; Vec(OutPlace) v; Vec(char *) names; bool demo; int why; } Places; // names: of the files of this export, as a file system sees them that does not tell large letters from small ones
 static void place_find(Places *p, OutPlace *at) { // no two of them are the same file (735), and what lies there from an earlier export stays: it may have letters that are gone by now (844)
     char base[180], full[240];
@@ -939,9 +939,9 @@ static void place_find(Places *p, OutPlace *at) { // no two of them are the same
         bool used = false;
         for (const char *s = full, *end = full + strlen(full); s < end;) buf_add(&small, ch, (size_t)utf8_put(ch, cp_lower(utf8_next(&s, end))));
         for (int i = 0; i < p->names.n && !used; i++) used = str_eq(p->names.v[i], small.p);
-        snprintf(at->file, sizeof at->file, "%s/%s", p->dir, full);
         struct stat sb;
-        if (!used) p->why = !lstat(at->file, &sb) ? EEXIST : errno == ENOENT ? 0 : errno; // each by its name, for the folder may not be listed. Else nobody knows what lies there, and nothing is written
+        if (snprintf(at->file, sizeof at->file, "%s/%s", p->dir, full) >= (int)sizeof at->file) p->why = ENAMETOOLONG; // two that are cut off would be one
+        else if (!used) p->why = !lstat(at->file, &sb) ? EEXIST : errno == ENOENT ? 0 : errno; // each by its name, for the folder may not be listed. Else nobody knows what lies there, and nothing is written
         if (!p->why) vec_push(&p->names, small.p); else buf_free(&small);
     }
 }
@@ -969,18 +969,12 @@ static void export_begin(void *user) { // each has its place now
     if (!ok) errno = p->why, file_unwritten(err);
     for (int i = 0; i < p->v.n && ok && p->demo == app.demo; i++) { // what has gone meanwhile is left out
         const OutPlace *at = &p->v.v[i];
-        const Mailbox *b = at->box ? box_get(at->box) : NULL;
-        if (b) {
-            Query q = {.box = b->id, .account = b->account};
-            List l = mail_list(&q);
-            int *ids = xmalloc((size_t)MAX(l.n, 1) * sizeof *ids);
-            if (l.n) memcpy(ids, l.v, (size_t)l.n * sizeof *ids), letters += l.n, ok = mail_export(ids, l.n, at->file, true, err);
-            free(ids);
-        } else if (at->calendar && cal_get(at->calendar)) cal_export(at->calendar, at->file, beside_done, NULL);
-        else if (!at->box && !at->calendar) contacts_export_then(at->file, book_done, NULL);
+        if (at->ids) letters += at->n, ok = mail_export(at->ids, at->n, at->file, true, err);
+        else if (at->calendar) { if (cal_get(at->calendar)) cal_export(at->calendar, at->file, beside_done, NULL); }
+        else if (!contacts_export_then(at->file, book_done, NULL)) beside_done(NULL, false, tr("Another export is still going on."));
     }
     const bool over = p->demo != app.demo; // it was meant for the demo, or for what came after it
-    for (int i = 0; i < p->v.n; i++) free(p->v.v[i].name);
+    for (int i = 0; i < p->v.n; i++) free(p->v.v[i].name), free(p->v.v[i].ids);
     for (int i = 0; i < p->names.n; i++) free(p->names.v[i]);
     vec_free(&p->v), vec_free(&p->names), free(p);
     if (over) return;
@@ -999,11 +993,14 @@ static void export_write(void) {
     for (int i = 0; i < account_count(); i++) for (int k = 0; k < box_count(); k++) {
         const Account *a = account_at(i);
         const Mailbox *b = box_at(k);
-        if (b->account != a->id || !mail_list(&(Query){.box = b->id, .account = a->id}).n) continue;
+        const List l = mail_list(&(Query){.box = b->id, .account = a->id});
+        if (b->account != a->id || !l.n) continue;
+        int *ids = xmalloc((size_t)l.n * sizeof *ids);
+        memcpy(ids, l.v, (size_t)l.n * sizeof *ids);
         Buf name = {0};
         buf_fmt(&name, "%s ", a->email);
         export_box_name(b, &name, 0);
-        vec_push(&p->v, ((OutPlace){.name = name.p, .ending = "mbox", .box = b->id}));
+        vec_push(&p->v, ((OutPlace){.name = name.p, .ending = "mbox", .ids = ids, .n = l.n}));
     }
     if (contact_count()) vec_push(&p->v, ((OutPlace){.name = xstrdup("contacts"), .ending = "vcf"}));
     for (int i = 0; i < cal_count(); i++) {

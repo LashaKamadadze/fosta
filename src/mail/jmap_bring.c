@@ -464,7 +464,7 @@ static Net marked(Acc *a, const Rec *r, i64 size, char **id, bool *sure, char wh
     return n;
 }
 // Once it is on the disk for certain that their orders are over: a power cut that brought such an order back would leave nothing to know its letter by. Until then, and until the server has
-// taken the mark off, a note says so, "op-over/ACCOUNT/JID", written before the order is forgotten: else a run that ends in between would leave the mark for good. Both there: the order is not over
+// taken the mark off, a note says so, "op-over/ACCOUNT/JID", written with the end of the order: else a run that ends in between would leave the mark for good. Both there: the order is not over
 static void over_key(const Acc *a, const char *jid, char out[600]) { snprintf(out, 600, "op-over/%d/%.500s", a->id, jid); }
 static void over_add(Acc *a, const char *jid, const char *mark) {
     if (jmap_strs_has(&a->over_ids, jid)) return;
@@ -599,8 +599,9 @@ static Net are_here(Acc *a, Came *v, int n, const char *box) {
     return r;
 }
 extern atomic_int jmap_linger; // jmap_ops.c
-// The old one may go now. Its order and the end of this one are one record, so no crash can lose either
-static void old_goes(Acc *a, Rec *r) {
+// The old one may go now. Its order and the end of this one are one record, so no crash can lose either. So is the note that the mark is still on (over_key; note: NULL: none): written before by itself it may be lost in a
+// power cut that leaves what came after it. false: it has been called off, and nothing is written
+static bool old_goes(Acc *a, Rec *r, const char *note, const char *mark) {
     Op *o = r->op, *del = op_new(OP_DESTROY, o->from);
     char key[60], mine[60];
     Arena arena = {0};
@@ -623,6 +624,7 @@ static void old_goes(Acc *a, Rec *r) {
         jmap_db_together(jmap_ops_db(), true);
         jmap_db_put(jmap_ops_db(), key, b.p, b.n);
         jmap_db_del(jmap_ops_db(), mine);
+        if (note) jmap_db_put(jmap_ops_db(), note, mark, strlen(mark));
         jmap_db_together(jmap_ops_db(), false);
         jmap_leaving_handed(a->id, r->key);
         vec_push(&a->moved, ((Moved){o->temp, o->from, d.key, xstrdup(b.p), r->key}));
@@ -635,6 +637,7 @@ static void old_goes(Acc *a, Rec *r) {
     if (linger) nanosleep(&(struct timespec){linger / 1000, linger % 1000 * 1000000l}, NULL);
     buf_free(&b);
     op_free(del);
+    return !back;
 }
 static Net ends(Acc *a, const Strs *ids);
 static Net arrived(Acc *a, Came *v, int n, const char *box) { // takes the ids
@@ -657,7 +660,8 @@ static Net arrived(Acc *a, Came *v, int n, const char *box) { // takes the ids
 }
 static Net ends(Acc *a, const Strs *ids) { // these are here for certain
     const Net n = jmap_sync_fetch_full(a, (const char *const *)ids->v, ids->n, false); // in our own store before the order is forgotten: without a line it would be shown nowhere after the next start
-    if (n == NET_OK && !jmap_db_commit(a->store, true)) { // for certain, or a power cut could take it, and leave that the order is over, and the old one deleted
+    // For certain, or a power cut could take it, and leave that the order is over, and the old one deleted. First under which name it is known here: what was done to it meanwhile calls it "#17", and would find nothing
+    if (n == NET_OK && !(jmap_db_commit(jmap_ops_db(), true) && jmap_db_commit(a->store, true))) {
         for (int i = 0; i < a->ops.n; i++) if (a->ops.v[i]->op->type == OP_BRING && a->ops.v[i]->come && a->ops.v[i]->come->made && jmap_strs_has(ids, a->ops.v[i]->come->made)) a->ops.v[i]->again = time(NULL) + 10;
         return n;
     }
@@ -680,13 +684,16 @@ static Net ends(Acc *a, const Strs *ids) { // these are here for certain
             if (copied_still(r->op)) { r->again = time(NULL) + 2; continue; }
             if (!is && !ours) { i--; failed(a, r, tr("It got there, but cannot be found there any more.")); continue; } // the old one is the only one there is
         }
-        if (marked_) {
-            char key[600];
-            over_key(a, r->come->made, key);
-            jmap_db_put(jmap_ops_db(), key, mark, strlen(mark));
-            over_add(a, r->come->made, mark);
+        char note[600], key[60];
+        over_key(a, r->come->made, note);
+        if (!(!r->op->copy && !r->op->back && r->come->at != GONE && old_goes(a, r, marked_ ? note : NULL, mark)) && marked_) {
+            snprintf(key, sizeof key, "op/%d/%llu", a->id, (unsigned long long)r->key);
+            jmap_db_together(jmap_ops_db(), true);
+            jmap_db_put(jmap_ops_db(), note, mark, strlen(mark));
+            jmap_db_del(jmap_ops_db(), key);
+            jmap_db_together(jmap_ops_db(), false);
         }
-        if (!r->op->copy && !r->op->back && r->come->at != GONE) old_goes(a, r);
+        if (marked_) over_add(a, r->come->made, mark);
         jmap_rec_done(a, r);
         i--;
         a->want |= 1u << T_BOX;
@@ -783,7 +790,7 @@ static Net bring(Acc *a, Rec *r) { // one whose bytes are here; or it is gone wh
         arena_free(&arena);
         if (!r->op->copy && !r->op->back && b->at != GONE) {
             if (copied_still(r->op)) { r->again = time(NULL) + 2; return NET_OK; }
-            old_goes(a, r);
+            old_goes(a, r, NULL, NULL);
         }
         jmap_rec_done(a, r);
         a->want |= 1u << T_BOX;

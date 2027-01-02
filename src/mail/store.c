@@ -366,6 +366,7 @@ struct Db {
 //   early_lock          the box
 //   sure_lock           is it on the disk: of local.log and the box, by their names
 //   key_lock, blob_lock, line_mu, and that of the loop: nothing is taken under these
+// Whoever only tries, and waits for nothing, cannot stand still: line_seen_to tries line_run with line_mu held, and lets go of that one while it waits for its turn (line_cv)
 // The one exception is the store that jmap_db_unlock has just opened (r): nobody else knows of it, and it has its pen and lock taken under the lock of the other one and under early_lock. It is not dear
 // yet, so none of it stands in line: whatever is done to it must not ask for line_run, which waits for early_lock (written_again)
 
@@ -767,8 +768,21 @@ bool jmap_db_in_memory(Db *s) {
     pthread_mutex_unlock(&s->lock);
     return yes;
 }
-static bool early_take(Db *r), line_seen_to(void);
+static bool early_take(Db *r, Db *s, const char *ours), line_seen_to(void);
 static void own_moves(Db *from, Db *to);
+static void words_of(Db *s, Db *r, const char *ours, bool all) { // what was put into s with the keyring closed. all: also what does not begin with ours
+    char op, k[1024];
+    const char *key, *val;
+    u32 kn, vn;
+    for (size_t at = 0; record(s->pending.p + at, s->pending.n - at, &op, &key, &kn, &val, &vn); at += REC + (size_t)kn + vn) {
+        const Slot *e = find(s, key_hash(s, key, kn));
+        if (kn >= sizeof k || !e->size || e->at != at) continue;
+        memcpy(k, key, kn);
+        k[kn] = 0;
+        if (op == 'D') { if (str_starts(k, ours)) jmap_db_del(r, k); } // the box may not have it, for the disk was full
+        else if (str_starts(k, ours) || (all && !jmap_db_has(r, k))) jmap_db_put(r, k, val, vn);
+    }
+}
 bool jmap_db_unlock(Db *s, const char *ours, const atomic_bool *stop) {
     static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER; // two workers may come with the same wish
     if (!jmap_db_in_memory(s) || !load_master(stop)) return false;
@@ -781,7 +795,7 @@ bool jmap_db_unlock(Db *s, const char *ours, const atomic_bool *stop) {
         line_seen_to(); // what came in between: from here on nothing for the box does
         pthread_mutex_lock(&early_lock);
         r->taking = true;
-        const bool taken = early_take(r);
+        const bool taken = early_take(r, s, ours);
         r->taking = false;
         pthread_mutex_unlock(&early_lock);
         if (!taken) { // the disk fails: everything stays as it was, and is tried again
@@ -790,17 +804,7 @@ bool jmap_db_unlock(Db *s, const char *ours, const atomic_bool *stop) {
             pthread_mutex_unlock(&one);
             return false;
         }
-        char op, k[1024];
-        const char *key, *val;
-        u32 kn, vn;
-        for (size_t at = 0; record(s->pending.p + at, s->pending.n - at, &op, &key, &kn, &val, &vn); at += REC + (size_t)kn + vn) {
-            const Slot *e = find(s, key_hash(s, key, kn));
-            if (kn >= sizeof k || !e->size || e->at != at) continue;
-            memcpy(k, key, kn);
-            k[kn] = 0;
-            if (op == 'D') { if (str_starts(k, ours)) jmap_db_del(r, k); } // the box may not have it, for the disk was full
-            else if (str_starts(k, ours) || !jmap_db_has(r, k)) jmap_db_put(r, k, val, vn);
-        }
+        words_of(s, r, ours, true);
         jmap_db_commit(r, true);
         // s becomes what r is; r takes the old content along. Others may be waiting for the lock, so nobody touches that
         enum { FROM = offsetof(Db, fd), REST = sizeof(Db) - FROM };
@@ -1769,7 +1773,7 @@ static bool same_again(Db *r, const char *key) { // the word on it that stands n
     buf_wipe(&b);
     return ok;
 }
-static bool early_take(Db *r) { // the key is there: everything into its place, in order; early_lock is held. False: the disk fails, and nothing is taken yet
+static bool early_take(Db *r, Db *s, const char *ours) { // the key is there: everything into its place, in order; early_lock is held. False: the disk fails, and nothing is taken yet
     char p[1100], out[1100], k[1024];
     if (!left_box()) return false;
     Map m = map_ours(early_path(p, "early.box"));
@@ -1782,9 +1786,10 @@ static bool early_take(Db *r) { // the key is there: everything into its place, 
     int taken = 0, closed = 0;
     size_t from = 0, last = SIZE_MAX;
     Buf mark = {0};
+    if (!jmap_db_get(r, EARLY_TAKEN, &mark) && jmap_db_has(r, EARLY_TAKEN)) { unmap(m); return false; } // it cannot be read just now: all of the box would be done once more
     early_secret(secret, public);
     early_path(out, "out");
-    const bool known = jmap_db_get(r, EARLY_TAKEN, &mark) && mark.n >= 64 && m.n >= EARLY_HEAD && !memcmp(m.p + 8, mark.p, 32);
+    const bool known = mark.n >= 64 && m.n >= EARLY_HEAD && !memcmp(m.p + 8, mark.p, 32);
     if (known) {
         from = m.n;
         for (size_t at = 0, n; (n = early_entry(m, at)); at += n) if (!memcmp(m.p + at + 8, mark.p + 32, 32)) from = at + n;
@@ -1816,6 +1821,7 @@ static bool early_take(Db *r) { // the key is there: everything into its place, 
         free(text);
         last = at;
     }
+    if (s->early_lost) words_of(s, r, ours, false); // the box refused something: that an order was taken back, perhaps. It comes with the order, or a kill in between would leave that alone
     bool files = false;
     Buf lacks = {0};
     for (int i = boxed.n; i-- > 0;) {
@@ -1937,6 +1943,7 @@ static void compact(Db *s, bool alone) {
             const char *k, *v;
             u32 n = 0, kn, vn;
             if (read_all(s->fd, f, size, (off_t)at)) open_frame(s->key, s->name, f, size, &text, &n);
+            if (out.n && (u64)out.n + n > MAX_FRAME) vec_push(&frames, end), ok = write_frame(fd, key, s->name, next++, &out, &end), out.n = 0; // both in one nobody would read
             pthread_mutex_lock(&s->lock);
             same = s->next == of && !s->pending.n;
             for (size_t p = 0; same && text && record(text + p, n - p, &op, &k, &kn, &v, &vn); p += REC + (size_t)kn + vn) {
@@ -1949,7 +1956,7 @@ static void compact(Db *s, bool alone) {
             free(text);
             free(f);
         }
-        if (same && (out.n > SMALL / 4 || (i == count && out.n))) {
+        if (ok && same && (out.n > SMALL / 4 || (i == count && out.n))) {
             vec_push(&frames, end);
             ok = write_frame(fd, key, s->name, next++, &out, &end);
             out.n = 0;

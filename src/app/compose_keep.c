@@ -382,7 +382,7 @@ static void bring_back(void *user) {
             loop_timer(.05, bring_back, f);
             return;
         }
-        for (int i = 0; i < f->v.n && is < 0; i++) if (f->v.v[i].called) mail_unsend_unsure(&f->v.v[i].d); // it takes nothing at all: then it opens, and that is said
+        for (int i = 0; i < f->v.n && is <= 0; i++) if (f->v.v[i].called) mail_unsend_unsure(&f->v.v[i].d); // it takes nothing at all, or not in all that time: then it opens, and that is said
         calls_off = NULL;
     }
     bool first = !f->called && f->v.n && !mail_read(); // the outbox comes first, and a letter that was just taken back out of it: one_of_each

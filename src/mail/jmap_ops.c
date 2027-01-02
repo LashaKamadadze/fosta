@@ -2421,6 +2421,12 @@ static Net all_asked(Acc *a, Arena *arena, Type t, const char *uid, const Json *
 static char *event_files_inside(Acc *a, char *json);
 static void files_keep(Acc *a, Type t, const char *id);
 static char *event_numbered(Acc *a, Rec *r, char *json);
+static bool says_all(const Json *there, const Json *card) { // is nothing lost when that one stands for this card? Of a picture nobody can tell by its name, and those in a group are no news to jmap_card_news
+    if (!there || !card || json_get(card, "media") || !str_eq(json_str(there, "kind"), json_str(card, "kind")) || jmap_card_news(there, card)) return false;
+    const Json *in = json_get(card, "members");
+    for (const Json *x = in ? in->child : NULL; x; x = x->next) if (!json_get(json_get(there, "members"), x->key)) return false;
+    return true;
+}
 // One object made (made: its id) or changed
 static Net put_object(Acc *a, Rec *r, int t, const char *src, bool make, char **made_, char why[ERR_TEXT], bool *passing_) {
     Op *o = r->op;
@@ -2431,8 +2437,8 @@ static Net put_object(Acc *a, Rec *r, int t, const char *src, bool make, char **
     bool before = a->old_calendar;
     // Of an earlier run, and nothing says that it was tried: the power may have taken that note. Its uid is asked for first, or an event would be made twice, and its guests
     // invited twice. What has that uid is ours where it was invented here for this one. An event from a file or an invitation has brought its own, and somebody else may have it: taken
-    // for ours the original would be changed, or deleted, with the copy (674). What moves here has kept its uid (run_move)
-    const bool unsure = make && r->late && !r->tried && !o->from, invented = o->fresh || t != T_EVENT;
+    // for ours the original would be changed, or deleted, with the copy (674). An event that moves here has kept its uid (run_move), and that it was tried is certain on the disk before it goes (noted); of a contact it is not
+    const bool unsure = make && r->late && !r->tried && (!o->from || t == T_CONTACT), invented = o->fresh || t != T_EVENT;
     int other = 0; // so often something else had changed there meanwhile
     for (int pass = 0; pass < 2; pass++) {
         Arena arena = {0};
@@ -2509,11 +2515,26 @@ static Net put_object(Acc *a, Rec *r, int t, const char *src, bool make, char **
                     n = NET_REFUSED, passing = true;
                     break;
                 }
+                const bool moved = unsure && o->from;
+                bool silence = false;
                 for (const Json *id = ids ? ids->child : NULL; id && !made && n == NET_OK; id = id->next) {
                     Since is = SINCE;
                     if (id->type != J_STR || (binds(t) && jmap_strs_has(&r->before, id->str))) continue; // others_noted
                     if (!unsure && jmap_set_has(&a->known[t], id->str)) n = made_since(a, o->kind, JMAP_TYPES[t].cap, r->since, id->str, &is);
+                    if (moved && n == NET_OK) { // the note of our try may be lost, or there was none, and another computer has put this one here meanwhile: with the one that moves what only that one says would be deleted. So it is ours only when it says all of it
+                        const Json *now = NULL;
+                        n = object_now(a, &arena, (Type)t, id->str, NULL, &now);
+                        if (n == NET_REFUSED) { silence = true; break; }
+                        if (n != NET_OK || !says_all(now, json_parse(&arena, json, strlen(json)))) continue;
+                    }
                     if (n == NET_OK && is != NOT_SINCE && (invented || same_place(in, id->str, uid->str, json_parse(&arena, json, strlen(json))))) made = xstrdup(id->str); // one that has come since into another calendar is somebody else's as well (674)
+                }
+                if (silence) {
+                    snprintf(why, ERR_TEXT, "%s", tr("The server has a problem. Fosta tries again soon."));
+                    jmap_req_free(&q);
+                    free(json); arena_free(&arena);
+                    passing = true;
+                    break;
                 }
             }
             jmap_req_free(&q);
