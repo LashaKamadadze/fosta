@@ -71,7 +71,7 @@ static bool copied_still(const Op *o) { // another order has yet to make a copy 
     pthread_mutex_unlock(&leaving_mu);
     return yes;
 }
-static bool goes_soon(Acc *a, const char *id) { // this letter is on its way out of here, or to be deleted: it is not one that stays
+bool jmap_goes_soon(Acc *a, const char *id) { // this letter is on its way out of here, or to be deleted: it is not one that stays
     bool yes = false;
     Strs refs = {0};
     pthread_mutex_lock(&leaving_mu);
@@ -427,7 +427,7 @@ static Net look(Acc *a, const char *box, const char *mid, i64 size, const Buf *d
             const char *is = json_str(e, "id"), *name = mid_of(e), *blob = json_str(e, "blobId");
             if (is && jmap_as_long(json_int(e, "size", 0), size) && json_bool(json_get(e, "keywords"), mark, false)) { *id = xstrdup(is), *ours = a->keeps_marks = true; continue; }
             if (!is || !jmap_as_long(json_int(e, "size", 0), size) || (name && mid && !str_eq(name, mid)) || (!data && (!name || !mid)) || (no && jmap_strs_has(no, is))) continue;
-            if (goes_soon(a, is)) { if (others) jmap_strs_add(others, is); continue; } // should it stay after all, it is not the one that is made now
+            if (jmap_goes_soon(a, is)) { if (others) jmap_strs_add(others, is); continue; } // should it stay after all, it is not the one that is made now
             Buf file = {0};
             if (!data) { if (the_one(e, meant, false)) *id = xstrdup(is); } // two letters may have one name, and be as long
             else if (!blob || !jmap_download(a, a->http, blob, "message.eml", "message/rfc822", &file, why)) n = NET_REFUSED; // not knowing is not "it is another one"

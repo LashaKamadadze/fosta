@@ -5606,6 +5606,40 @@ static void still_held(void) {
     draft_free(&d);
     kept_none();
 }
+// "Send again", and the power took the outbox as it was written with that order, and left the order: it is the letter that stands there in doubt, and not a second one. Another version of it, another letter, or an
+// order that is older than what the outbox knows is not joined to it (891044170)
+static void again_without_outbox(void) {
+    enum { IN_DOUBT, TAKEN_BACK, LATER_WORDS, ANOTHER, OLDER_ORDER, WAYS };
+    for (int way = 0; way < WAYS; way++) {
+        mail_init(false);
+        model_account(1, "me@post.example");
+        Draft d = {.account = 1, .subject = xstrdup("Once more"), .html = xstrdup("<p>x</p>"), .rev = 5}, back;
+        addr_push(&d.to, NULL, "ana@post.example");
+        draft_name(&d);
+        const int id = mail_send(&d, 30), first = op_last(OP_SEND)->temp;
+        if (way == TAKEN_BACK) { CHECK(mail_unsend(id, &back)); draft_free(&back); } else model_sent(first, SENT_DOUBT, "Nobody knows.");
+        keep_now();
+        char *disk = engine_load_blob("outbox"), key[40], note[60];
+        snprintf(key, sizeof key, "op-posted/%s", d.letter), snprintf(note, sizeof note, "%lld 5 0 5 0", (long long)clock_now());
+        if (way == TAKEN_BACK) engine_save_blob(key, note); // it stood with the order, and that was written
+        afresh(disk);
+        free(disk);
+        if (way == LATER_WORDS) d.rev = 6, engine_save_blob(key, "");
+        if (way == ANOTHER) snprintf(d.letter, sizeof d.letter, "feedfeedfeedfeed");
+        const int again_ = way == OLDER_ORDER ? first - 1 : first + 50;
+        model_outgoing(1, again_, &d, clock_now(), 0, NULL, NULL);
+        const bool one = way <= TAKEN_BACK;
+        CHECK(outbox_count() == (one ? 1 : 2) || (printf("    way %d: %d in the outbox\n", way, outbox_count()), false));
+        if (one) {
+            const OutItem o = outbox_at(0);
+            CHECK(o.state < 2 && !o.doubt && !o.error && o.id == id && mail_sent_as(id) == again_ && !model_undone(again_));
+            model_sent(again_, SENT_YES, NULL);
+            CHECK(!outbox_count());
+        }
+        draft_free(&d);
+        kept_none();
+    }
+}
 // The order of a letter was lost, and nobody knows whether it went. An open one can go again as it is. One that is signed or encrypted cannot: the engine has kept no finished message of it,
 // and only "Take back" leads on. Unless it was in doubt before: that message is still there, and stays (637)
 static void doubt_without_order(void) {
@@ -10819,7 +10853,7 @@ int main(int argc, char **argv) {
     account_leaves(); nobody_is_told(); undo_among_others(); beside_the_shown(); undo_stories(); out_of_files(); out_of_letters(); said_in_letters(); cal_dues(); series_changed(); days_asked_for(); who_hears(); since_then(); stories(); whole_calendars();
     own_order(); copies_late();
     sealed_letters(); one_line_each(); answers_as_oneself(); whom_it_goes_to(); preferred_address(); bodies(); only_here();
-    numbers(); saved_version(); out_while_read(); note_lags(); index_beside(); order_gone(); still_held(); doubt_without_order(); answer_again(); answer_back(); answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); letter_then_all(); letter_day_readonly(); back_of_an_older(); answer_in_theirs(); answer_as_shown(); newer_then_all(); said_of_what_it_was(); longer_then_all(); day_put_back(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); import_cut_off(); undone_and_dead(); undone_and_saved_since(); open_left_over(); undone_and_its_file(); note_of_before(); whose_copy(); undone_by_order(); no_second_try(); not_to_all(); no_sent_there(); joined_again(); in_the_calendar(); not_read_yet(); order_lost(); opens_unsent(); by_itself_and_killed(); let_be_and_back(); one_letter(); refused_after_doubt(); taken_back_twice(); at_once(); files_with_it(); brought_back(); mbox_marks(); mbox_there(); mbox_waits(); mbox_strange(); mbox_round(); no_archive(); photos_asked(); no_number(); two_lunches(); let_be_and_moved(); draft_told_again(); draft_goes();
+    numbers(); saved_version(); out_while_read(); note_lags(); index_beside(); order_gone(); still_held(); again_without_outbox(); doubt_without_order(); answer_again(); answer_back(); answer_instead(); answer_older_pair(); answer_after_doubt(); answer_one_day(); answer_apart(); answer_all_days(); answer_far_days(); letter_then_all(); letter_day_readonly(); back_of_an_older(); answer_in_theirs(); answer_as_shown(); newer_then_all(); said_of_what_it_was(); longer_then_all(); day_put_back(); answer_by_whom(); answer_unnamed(); answer_from_shown(); answer_active(); import_cut_off(); undone_and_dead(); undone_and_saved_since(); open_left_over(); undone_and_its_file(); note_of_before(); whose_copy(); undone_by_order(); no_second_try(); not_to_all(); no_sent_there(); joined_again(); in_the_calendar(); not_read_yet(); order_lost(); opens_unsent(); by_itself_and_killed(); let_be_and_back(); one_letter(); refused_after_doubt(); taken_back_twice(); at_once(); files_with_it(); brought_back(); mbox_marks(); mbox_there(); mbox_waits(); mbox_strange(); mbox_round(); no_archive(); photos_asked(); no_number(); two_lunches(); let_be_and_moved(); draft_told_again(); draft_goes();
     large();
     address_book();
     vec_free(&whole); vec_free(&up); vec_free(&ops); vec_free(&kept_keys); vec_free(&kept_json);

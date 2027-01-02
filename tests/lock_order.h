@@ -62,6 +62,7 @@ int pthread_mutex_lock(pthread_mutex_t *l) {
     return r;
 }
 int pthread_mutex_trylock(pthread_mutex_t *l) { // it does not wait, so it cannot stand still
+    if (lo_before) lo_before(); // but who tries again and again does (line_seen_to)
     const int r = lo_call(1, l);
     if (!r) lo_has(l, __builtin_return_address(0));
     return r;

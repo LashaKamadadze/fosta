@@ -104,7 +104,7 @@ static bool dies_at(int fd) {
     pthread_mutex_unlock(&one_write);
     return !left;
 }
-static void writes_are(int n) { pthread_mutex_lock(&one_write); atomic_store(&writes_left, n); pthread_mutex_unlock(&one_write); } // never while one is counted: a worker in the middle of that would set it back
+static void writes_are(int n) { pthread_mutex_lock(&one_write); atomic_store(&writes_left, n); if (n < 0) atomic_store(&end_seen, true); pthread_mutex_unlock(&one_write); } // never while one is counted: a worker in the middle of that would set it back. end_seen: who did the last write just after the interface had found that all went through would stand still for an end that nobody sees any more
 int unlink(const char *path) { return dead() ? 0 : (int)syscall(SYS_unlinkat, AT_FDCWD, path, 0); }
 int rename(const char *a, const char *b) { return dead() ? 0 : (int)syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, 0); }
 int ftruncate(int fd, off_t n) { return dead() ? 0 : (int)syscall(SYS_ftruncate, fd, n); }
@@ -13413,6 +13413,39 @@ static int across_worse(void) { // what goes wrong between two accounts when the
     Op *o;
     jmap_settle = 1;
     pair_starts(9);
+    printf("  the only letter there had been moved back and deleted by us, and a power cut took the word of it: it is no other mailbox for that\n");
+    PAIR((pair_put(1, 600, 'e'), pair_put(0, 601, 'i'), true));
+    engine_sync();
+    WAIT(pair_quiet() && pair_mail_of(other_, 600) && pair_mail_of(me_, 601), 20);
+    PAIR(P.down = true);
+    pair_id(1, 600, is);
+    M.failed = 0;
+    pair_brings(other_, me_, is, 600, 590, "i", "e", false);
+    Buf last = {0}, was = {0}, now = {0};
+    char order[60] = "";
+    if (jmap_db_get(jmap_ops_db(), "op-last", &last)) snprintf(order, sizeof order, "op/%d/%.20s", me_, last.p);
+    pair_id(0, 601, two);
+    pair_brings(me_, other_, two, 601, 591, "e", "i", false); // and this one waits
+    wait_ms(300);
+    CHECK(jmap_db_get(jmap_ops_db(), order, &was));
+    const char *yet = was.p ? strstr(was.p, "\"tried\":false") : NULL;
+    CHECK(yet);
+    if (yet) buf_fmt(&now, "%.*s\"tried\":true%s", (int)(yet - was.p), was.p, yet + 13), jmap_db_put(jmap_ops_db(), order, now.p, now.n), jmap_db_commit(jmap_ops_db(), true);
+    pthread_mutex_lock(&P.mu);
+    snprintf(pair_put(0, 600, 'i')->mark, 48, "$fosta-came-%llx", strtoull(last.p ? last.p : "0", NULL, 10));
+    for (int i = 0; i < P.of[1].n; i++) if (P.of[1].v[i].n == 600) P.of[1].v[i].gone = true, P.of[1].v[i].changed = 0; // it came and went after the state that we have: the server need not speak of it
+    pthread_mutex_unlock(&P.mu);
+    buf_free(&last); buf_free(&was); buf_free(&now);
+    writes_are(0);
+    engine_stop(); model_clear(); loop_step(0);
+    writes_are(-1);
+    PAIR(P.down = false);
+    engine_start();
+    WAIT(account_get(other_) && account_get(other_)->state == ACC_OK && pair_quiet() && pair_has(1, 601, 'e') == 1 && !pair_has(0, 601, 0), 40);
+    CHECK((!M.failed && pair_has(0, 600, 'i') == 1 && !pair_has(1, 600, 0) && pair_has(1, 601, 'e') == 1 && !pair_has(0, 601, 0)) || (printf("    told %d times: %s; 600: here %d, there %d; 601: here %d, there %d\n", M.failed, M.refused, pair_has(0, 600, 0), pair_has(1, 600, 0), pair_has(0, 601, 0), pair_has(1, 601, 0)), false));
+    again(); // what the servers do with a mark is not known any more
+    WAIT(pair_quiet(), 20);
+    M.failed = 0;
     // Undo of a move whose answer was lost, and that never got through. The very same letter lay there before, in another mailbox, and somebody puts it into the one that was meant
     // before we look again: on its own; or behind more of its size than a page has, until some of those go; or the server has forgotten what is new. It stays
     enum { MOVED, BEHIND, BROUGHT, UNMARKED, CASES }; // the third: another program brings the very same letter there meanwhile. The last: of a server that keeps no mark of ours nobody can tell, and that is said
